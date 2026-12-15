@@ -1,0 +1,395 @@
+# Unified progressive form contract supporting both native HTML
+# `<form>` POST (with scripts disabled) and enhanced browser
+# fetch with RFC 9457 `problem` and structured `field-issue`
+# binding.
+mark stable
+
+load @term/base/hash
+  find hash
+  find get-or
+
+load @term/base/json
+  find parse
+  find is-object
+  find object-keys
+  find get-field
+  find is-text
+  find is-boolean
+  find is-null
+  find json-kind
+  find as-text
+  find as-boolean
+  find as-number
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains
+  find to-lower-case
+  find trim
+
+load @tree/network/http/action
+  find field-issue
+  find problem
+  find problem-response
+
+load @tree/network/http/escape
+  find escape-html
+
+load @tree/network/http/http
+  find request
+  find response
+  find get-header
+  find parse-urlencoded-pairs
+  find pairs-to-hash
+  find request-body-text
+
+load ./draft
+  find form-draft
+  find complete-draft-submit-rejected
+  find complete-draft-submit-conflict
+
+# Transport used by an incoming form submission request.
+form form-transport
+  case native-html
+  case enhanced-fetch
+
+# Declarative progressive form contract rendered into SSR HTML
+# and reused identically by enhanced client submissions.
+form progressive-form-contract
+  link action-url, like text
+  link method, like text
+  link csrf-field-name, like text
+  link csrf-token, like text
+  link operation-field-name, like text
+  link operation-identifier, like text
+  link redirect-on-success, like text
+
+# Unified domain outcome produced by a progressive form handler
+# before encoding to either a native 303/HTML response or an
+# enhanced JSON/Problem response.
+form progressive-submission-result
+  case saved
+    link status, like u16
+    link redirect-location, like text
+    link data-json, like text
+  case invalid
+    link issue, like problem
+  case form-conflict
+    link issue, like problem
+    link server-revision, like number
+
+# Build a `progressive-form-contract` defaulting to HTTP POST
+# with hidden CSRF and operation-identifier inputs.
+task make-progressive-form-contract
+  take action-url, like text
+  take csrf-token, like text
+  take operation-identifier, like text
+  take redirect-on-success, like text
+  like progressive-form-contract
+
+  back
+    make progressive-form-contract
+      bind action-url, action-url
+      bind method, 'POST'
+      bind csrf-field-name, '_csrf'
+      bind csrf-token, csrf-token
+      bind operation-field-name, '_operation_id'
+      bind operation-identifier, operation-identifier
+      bind redirect-on-success, redirect-on-success
+
+# Render the opening HTML `<form>` tag plus hidden CSRF and
+# operation-ID inputs so the form works identically when
+# JavaScript is disabled.
+task render-progressive-form-open
+  take specification, like progressive-form-contract
+  like text
+
+  firm action-escaped, escape-html(specification.action-url)
+  firm method-escaped, escape-html(specification.method)
+  firm csrf-name, escape-html(specification.csrf-field-name)
+  firm csrf-value, escape-html(specification.csrf-token)
+  firm operation-name, escape-html(specification.operation-field-name)
+  firm operation-value, escape-html(specification.operation-identifier)
+  flex out
+    '<form method="{method-escaped}" action="{action-escaped}" data-term-progressive="1">'
+
+  fork test
+    hook test, is-unequal(specification.csrf-token, '')
+    hold
+      save out, '{out}<input type="hidden" name="{csrf-name}" value="{csrf-value}">'
+
+  fork test
+    hook test, is-unequal(specification.operation-identifier, '')
+    hold
+      save out
+        '{out}<input type="hidden" name="{operation-name}" value="{operation-value}">'
+
+  back out
+
+task read-header-text, mark private
+  take incoming, like request
+  take header-name, like text
+  like text
+
+  sift get-header(incoming, header-name)
+    case some
+      link value
+      back value
+    case none
+      back ''
+
+# Detect whether `incoming` arrived from enhanced JS fetch or a
+# native HTML `<form>` submission using `x-term-enhanced`,
+# `content-type`, and `accept`.
+task detect-form-transport
+  take incoming, like request
+  like form-transport
+
+  firm enhanced-header
+    to-lower-case(trim(read-header-text(incoming, 'x-term-enhanced')))
+
+  fork test
+    hook test, or(is-equal(enhanced-header, '1'), is-equal(enhanced-header, 'true'))
+    hold back make enhanced-fetch
+
+  firm content-type, to-lower-case(read-header-text(incoming, 'content-type'))
+
+  fork test
+    hook test, contains(content-type, 'application/json')
+    hold back make enhanced-fetch
+
+  firm accept-header, to-lower-case(read-header-text(incoming, 'accept'))
+
+  fork test
+    hook test
+      and
+        contains(accept-header, 'application/json')
+        not(contains(accept-header, 'text/html'))
+    hold back make enhanced-fetch
+
+  back make native-html
+
+task json-scalar-to-text, mark private
+  take value, like dynamic
+  like text
+
+  fork test
+    hook test, is-null(value)
+    hold back ''
+
+  fork test
+    hook test, is-text(value)
+    hold
+      fork
+        mark unsafe
+        back as-text(value)
+
+      halt take
+        take problem
+        read problem
+
+        back ''
+
+  fork test
+    hook test, is-boolean(value)
+    hold
+      fork
+        mark unsafe
+        fork test, as-boolean(value)
+          hold back 'true'
+          miss back 'false'
+
+      halt take
+        take problem
+        read problem
+
+        back ''
+
+  fork test
+    hook test, is-equal(json-kind(value), 'number')
+    hold
+      fork
+        mark unsafe
+        firm numeric, as-number(value)
+        back '{numeric}'
+
+      halt take
+        take problem
+        read problem
+
+        back ''
+
+  back ''
+
+# Decode submitted fields from either
+# `application/x-www-form-urlencoded` (native HTML `<form>`
+# POST) or `application/json` (enhanced JS fetch) into one
+# uniform string map.
+task decode-progressive-form-fields
+  take incoming, like request
+  like hash
+    like text
+    like text
+
+  firm content-type, to-lower-case(read-header-text(incoming, 'content-type'))
+  firm raw-body, request-body-text(incoming)
+
+  fork test
+    hook test, contains(content-type, 'application/json')
+    hold
+      flex fields
+        like hash
+          like text
+          like text
+        make hash
+
+      fork
+        mark unsafe
+        firm parsed, parse(raw-body)
+        fork test
+          hook test, is-object(parsed)
+          hold
+            walk object-keys(parsed)
+              take site, name key-name
+              fields.set(key-name, json-scalar-to-text(get-field(parsed, key-name)))
+
+      halt take
+        take problem
+        read problem
+
+      back fields
+
+  back pairs-to-hash(parse-urlencoded-pairs(raw-body))
+
+# Encode a `progressive-submission-result` appropriately for
+# `transport`:
+#
+# - `native-html` + `saved`: HTTP 303 See Other redirect to `redirect-location`.
+# - `enhanced-fetch` + `saved`: JSON response with `status` and `data-json`.
+# - `invalid` or `conflict`: RFC 9457 `application/problem+json` response for
+#   enhanced fetch, or plain HTML error status carrying `problem` detail for
+#   native HTML form posts.
+task encode-progressive-response
+  take transport, like form-transport
+  take outcome, like progressive-submission-result
+  like response
+
+  sift outcome
+    case saved
+      link status
+      link redirect-location
+      link data-json
+
+      sift transport
+        case native-html
+          flex headers
+            like hash
+              like text
+              like text
+            make hash
+
+          headers.set('location', redirect-location)
+          headers.set('cache-control', 'no-store')
+          headers.set('x-content-type-options', 'nosniff')
+
+          back
+            make response
+              bind status, 303
+              bind body, ''
+              bind headers, headers
+
+        case enhanced-fetch
+          flex headers
+            like hash
+              like text
+              like text
+            make hash
+
+          headers.set('content-type', 'application/json; charset=utf-8')
+          headers.set('cache-control', 'no-store')
+          headers.set('x-content-type-options', 'nosniff')
+
+          back
+            make response
+              bind status, status
+              bind body, data-json
+              bind headers, headers
+
+    case invalid
+      link issue
+
+      sift transport
+        case enhanced-fetch
+          back problem-response(issue)
+
+        case native-html
+          flex headers
+            like hash
+              like text
+              like text
+            make hash
+
+          headers.set('content-type', 'text/html; charset=utf-8')
+          headers.set('cache-control', 'no-store')
+          headers.set('x-content-type-options', 'nosniff')
+
+          firm escaped-title, escape-html(issue.title)
+          firm escaped-detail, escape-html(issue.detail)
+
+          back
+            make response
+              bind status, issue.status
+              bind body
+                '<section role="alert"><h1>{escaped-title}</h1><p>{escaped-detail}</p></section>'
+              bind headers, headers
+
+    case form-conflict
+      link issue
+      link server-revision
+
+      sift transport
+        case enhanced-fetch
+          firm reply, problem-response(issue)
+
+          reply.headers.set('x-server-revision', '{server-revision}')
+          back reply
+
+        case native-html
+          flex headers
+            like hash
+              like text
+              like text
+            make hash
+
+          headers.set('content-type', 'text/html; charset=utf-8')
+          headers.set('x-server-revision', '{server-revision}')
+          headers.set('cache-control', 'no-store')
+
+          firm escaped-detail, escape-html(issue.detail)
+
+          back
+            make response
+              bind status, 412
+              bind body
+                '<section role="alert"><h1>Conflict</h1><p>{escaped-detail}</p></section>'
+              bind headers, headers
+
+# Bind an RFC 9457 `problem` returned from a progressive form
+# submission onto a client `form-draft` (recording a concurrency
+# conflict when status is 412, or binding all structured
+# `field-issue` entries otherwise).
+task bind-problem-to-draft
+  take draft, like form-draft
+  take issue, like problem
+  take server-revision, like number
+    fall 0
+  like void
+
+  fork test
+    hook test, is-equal(issue.status, 412)
+    hold
+      complete-draft-submit-conflict(draft, server-revision)
+    miss
+      complete-draft-submit-rejected(draft, issue)

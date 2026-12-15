@@ -1,0 +1,404 @@
+# Single-use, time-bounded, hashed-token workspace invitations.
+#
+# Stores only SHA-256 hashes of invitation tokens, enforces one
+# redemption, checks expiration and revocation, and re-verifies
+# current inviter authority in the workspace membership
+# directory at redemption time.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/text
+  find trim
+  find to-lower-case
+
+load @term/base/uuid
+  find version4
+
+load @tree/network/http/session
+  find hash-session-token
+  find constant-time-match
+  find random-secret-hex
+
+load ./membership
+  find workspace-role
+  find workspace-role-rank
+  find workspace-membership
+  find membership-directory
+  find read-membership
+  find add-membership
+
+# Server-side invitation record. Raw bearer token is never
+# persisted.
+form invitation-record
+  link invitation-id, like text
+  link workspace-id, like text
+  link email, like text
+  link role, like workspace-role
+  link inviter-account-id, like text
+  link token-hash, like text
+  link created-at-seconds, like number
+  link expires-at-seconds, like number
+  link redeemed-at-seconds, like maybe, like number
+  link redeemed-by-account-id, like maybe, like text
+  link revoked, like boolean
+
+# Newly created invitation containing the stored record and
+# single-delivery raw token.
+form created-invitation
+  link record, like invitation-record
+  link raw-token, like text
+
+# Outcome of attempting to redeem an invitation token.
+form invitation-accept-result
+  case invitation-accepted
+    link membership, like workspace-membership
+    link invitation, like invitation-record
+  case invitation-rejected
+    link reason, like text
+
+# Typed input form for issuing a workspace invitation.
+form invitation-issue-input
+  link workspace-identifier, like text
+  link inviter-account-identifier, like text
+  link email, like text
+  link role, like workspace-role
+  link lifetime-seconds, like number
+  link now-seconds, like number
+
+# In-memory store for pending and redeemed invitations.
+form invitation-store, mark shared
+  link by-id
+    like hash
+      like text
+      like invitation-record
+  link by-token-hash
+    like hash
+      like text
+      like text
+
+  # Issue a single-use workspace invitation using `invitation-issue-input`.
+  task issue
+    take self
+    take memberships, like membership-directory
+    take input, like invitation-issue-input
+    like result
+      like created-invitation
+      like text
+
+    back
+      create-invitation self
+        memberships
+        input.workspace-identifier
+        input.inviter-account-identifier
+        input.email
+        input.role
+        input.lifetime-seconds
+        input.now-seconds
+
+  # Redeem an invitation token requiring a verified matching acceptor email.
+  task accept
+    take self
+    take memberships, like membership-directory
+    take raw-token, like text
+    take acceptor-account-identifier, like text
+    take acceptor-email, like text
+    take now-seconds, like number
+    like invitation-accept-result
+
+    back
+      accept-invitation-verified self
+        memberships
+        raw-token
+        acceptor-account-identifier
+        acceptor-email
+        now-seconds
+
+  # Revoke a pending invitation by identifier.
+  task revoke
+    take self
+    take invitation-identifier, like text
+    like boolean
+
+    back revoke-invitation(self, invitation-identifier)
+
+  # Evict expired invitations at `now-seconds`.
+  task evict-expired
+    take self
+    take now-seconds, like number
+    like number
+
+    back evict-expired-invitations(self, now-seconds)
+
+# Construct an empty `invitation-store`.
+task make-invitation-store
+  like invitation-store
+
+  flex by-id
+    like hash
+      like text
+      like invitation-record
+    make hash
+  flex by-token-hash
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make invitation-store
+      bind by-id, by-id
+      bind by-token-hash, by-token-hash
+
+# Check whether an account currently holds sufficient workspace
+# authority (administrator or owner, and at least as high as the
+# invited role) to invite.
+task inviter-is-authorized, mark private
+  take memberships, like membership-directory
+  take workspace-id, like text
+  take inviter-account-id, like text
+  take invited-role, like workspace-role
+  like boolean
+
+  firm current, read-membership(memberships, workspace-id, inviter-account-id)
+
+  sift current
+    case some
+      link entry
+      firm inviter-rank, workspace-role-rank(entry.role)
+      firm admin-rank, workspace-role-rank(make role-administrator)
+      firm target-rank, workspace-role-rank(invited-role)
+
+      back
+        and
+          is-minimum(inviter-rank, admin-rank)
+          is-minimum(inviter-rank, target-rank)
+
+    case none
+      back false
+
+# Evict expired invitations from `store` to bound in-memory
+# growth. Returns the count of evicted invitation records.
+task evict-expired-invitations
+  take store, like invitation-store
+  take now-seconds, like number
+  like number
+
+  firm ids, keys(store.by-id)
+  flex evicted, 0
+
+  walk ids
+    take invitation-id
+    firm item, store.by-id.get(invitation-id)
+
+    fork test, is-minimum(now-seconds, item.expires-at-seconds)
+      hold
+        store.by-id.delete(invitation-id)
+        store.by-token-hash.delete(item.token-hash)
+        save evicted, add(evicted, 1)
+
+  back evicted
+
+# Issue a single-use, time-bounded invitation for `email` in
+# `workspace-id`.
+task create-invitation
+  take store, like invitation-store
+  take memberships, like membership-directory
+  take workspace-id, like text
+  take inviter-account-id, like text
+  take email, like text
+  take role, like workspace-role
+  take lifetime-seconds, like number
+  take now-seconds, like number
+  like result
+    like created-invitation
+    like text
+
+  fork test
+    or
+      is-equal(workspace-id, '')
+      is-equal(trim(email), '')
+    hold back make error, bind value, 'invalid-invitation-input'
+  fork test, is-maximum(lifetime-seconds, 0)
+    hold back make error, bind value, 'invalid-lifetime'
+  fork test
+    not(inviter-is-authorized(memberships, workspace-id, inviter-account-id, role))
+    hold back make error, bind value, 'inviter-not-authorized'
+
+  evict-expired-invitations(store, now-seconds)
+
+  firm invitation-id, version4()
+  firm raw-token, random-secret-hex(32)
+  firm token-hash, hash-session-token(raw-token)
+  firm normalized-email, to-lower-case(trim(email))
+  firm record
+    make invitation-record
+      bind invitation-id, invitation-id
+      bind workspace-id, workspace-id
+      bind email, normalized-email
+      bind role, role
+      bind inviter-account-id, inviter-account-id
+      bind token-hash, token-hash
+      bind created-at-seconds, now-seconds
+      bind expires-at-seconds, add(now-seconds, lifetime-seconds)
+      bind redeemed-at-seconds, make none
+      bind redeemed-by-account-id, make none
+      bind revoked, false
+
+  store.by-id.set(invitation-id, record)
+  store.by-token-hash.set(token-hash, invitation-id)
+
+  back
+    make okay
+      bind value
+        make created-invitation
+          bind record, record
+          bind raw-token, raw-token
+
+# Redeem a single-use invitation token, verifying hash match,
+# expiration, revocation, one-time consumption, verified
+# acceptor email match (when provided), and current inviter
+# authority.
+task accept-invitation
+  take store, like invitation-store
+  take memberships, like membership-directory
+  take raw-token, like text
+  take acceptor-account-id, like text
+  take now-seconds, like number
+  take acceptor-email, like text
+    fall text ''
+  like invitation-accept-result
+
+  fork test
+    or
+      is-equal(raw-token, '')
+      is-equal(acceptor-account-id, '')
+    hold
+      back make invitation-rejected, bind reason, 'invalid-token'
+
+  firm token-hash, hash-session-token(raw-token)
+
+  fork test, not(store.by-token-hash.has(token-hash))
+    hold back make invitation-rejected, bind reason, 'not-found'
+
+  firm invitation-id, store.by-token-hash.get(token-hash)
+
+  fork test, not(store.by-id.has(invitation-id))
+    hold back make invitation-rejected, bind reason, 'not-found'
+
+  firm record, store.by-id.get(invitation-id)
+
+  fork test, not(constant-time-match(record.token-hash, token-hash))
+    hold
+      back make invitation-rejected, bind reason, 'invalid-token'
+  fork test, record.revoked
+    hold back make invitation-rejected, bind reason, 'revoked'
+  fork test, record.redeemed-at-seconds.is-some()
+    hold
+      back make invitation-rejected, bind reason, 'already-redeemed'
+  fork test, is-minimum(now-seconds, record.expires-at-seconds)
+    hold back make invitation-rejected, bind reason, 'expired'
+  fork test
+    and
+      is-unequal(trim(acceptor-email), '')
+      is-unequal(to-lower-case(trim(acceptor-email)), to-lower-case(trim(record.email)))
+    hold
+      back make invitation-rejected, bind reason, 'email-mismatch'
+  fork test
+    not
+      inviter-is-authorized(memberships, record.workspace-id, record.inviter-account-id, record.role)
+    hold
+      back make invitation-rejected, bind reason, 'inviter-no-longer-authorized'
+
+  firm added
+    add-membership memberships
+      record.workspace-id
+      acceptor-account-id
+      record.role
+      now-seconds
+
+  sift added
+    case membership-rejected
+      link reason
+      back make invitation-rejected, bind reason, reason
+
+    case membership-updated
+      link membership
+      firm redeemed
+        make invitation-record
+          bind invitation-id, record.invitation-id
+          bind workspace-id, record.workspace-id
+          bind email, record.email
+          bind role, record.role
+          bind inviter-account-id, record.inviter-account-id
+          bind token-hash, record.token-hash
+          bind created-at-seconds, record.created-at-seconds
+          bind expires-at-seconds, record.expires-at-seconds
+          bind redeemed-at-seconds, make some, bind value, now-seconds
+          bind redeemed-by-account-id, make some, bind value, acceptor-account-id
+          bind revoked, false
+
+      store.by-id.set(invitation-id, redeemed)
+
+      back
+        make invitation-accepted
+          bind membership, membership
+          bind invitation, redeemed
+
+# Redeem a single-use invitation token requiring a non-empty
+# verified `acceptor-email` matching `record.email`.
+task accept-invitation-verified
+  take store, like invitation-store
+  take memberships, like membership-directory
+  take raw-token, like text
+  take acceptor-account-id, like text
+  take acceptor-email, like text
+  take now-seconds, like number
+  like invitation-accept-result
+
+  fork test, is-equal(trim(acceptor-email), '')
+    hold back make invitation-rejected, bind reason, 'missing-acceptor-email'
+
+  back accept-invitation(store, memberships, raw-token, acceptor-account-id, now-seconds, acceptor-email)
+
+# Revoke a pending invitation by `invitation-id`.
+task revoke-invitation
+  take store, like invitation-store
+  take invitation-id, like text
+  like boolean
+
+  fork test, not(store.by-id.has(invitation-id))
+    hold back false
+
+  firm existing, store.by-id.get(invitation-id)
+
+  fork test
+    or
+      existing.revoked
+      existing.redeemed-at-seconds.is-some()
+    hold back false
+
+  firm updated
+    make invitation-record
+      bind invitation-id, existing.invitation-id
+      bind workspace-id, existing.workspace-id
+      bind email, existing.email
+      bind role, existing.role
+      bind inviter-account-id, existing.inviter-account-id
+      bind token-hash, existing.token-hash
+      bind created-at-seconds, existing.created-at-seconds
+      bind expires-at-seconds, existing.expires-at-seconds
+      bind redeemed-at-seconds, existing.redeemed-at-seconds
+      bind redeemed-by-account-id, existing.redeemed-by-account-id
+      bind revoked, true
+
+  store.by-id.set(invitation-id, updated)
+  back true

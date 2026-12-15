@@ -1,0 +1,983 @@
+# Low-cardinality metrics registry for counters, gauges, and
+# latency histograms.
+#
+# Protects observability backends from cardinality explosions
+# by:
+#
+# - requiring every label key to be explicitly allowlisted (rejecting `user_id`,
+#   `account_id`, `request_id`, `url`, etc.)
+# - rejecting UUID-like, email-like, URL-path-like, or overly long label values
+# - enforcing a strict per-label distinct-value cap (`maximum-values-per-label`)
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+  find sort
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/text
+  find to-lower-case
+  find trim
+  find contains
+  find rune-count
+  find rune-code-at
+  find split
+  find index-of
+  find substring
+  find replace-all
+
+load @term/base/text/unicode
+  find from-runes
+
+load @term/base/json
+  find format, name format-json
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text, name json-from-text
+  find from-number, name json-from-number
+
+load @term/base/float
+  find to-decimal, name float-from-number
+
+load @term/base/network/http
+  find request
+
+load @term/base/exception
+  find defect
+
+# Outcome of recording a counter, gauge, or histogram
+# observation.
+form metric-record-result
+  case metric-recorded
+    link series-key, like text
+  case metric-label-rejected
+    link label-key, like text
+    link reason, like text
+
+# Aggregated latency/distribution histogram snapshot.
+form histogram-snapshot
+  link count, like number
+  link sum, like number
+  link minimum, like number
+  link maximum, like number
+  link bucket-upper-bounds, like list, like number
+  link bucket-counts, like list, like number
+
+# Shared low-cardinality metric registry with Prometheus `0.0.4`
+# text exposition and OTLP HTTP/JSON export.
+form metric-registry, mark shared
+  link allowed-label-keys, like list, like text
+  link allowed-label-values
+    like hash
+      like text
+      like list, like text
+  link observed-label-values
+    like hash
+      like text
+      like list, like text
+  link maximum-values-per-label, like number
+  link counters
+    like hash
+      like text
+      like number
+  link gauges
+    like hash
+      like text
+      like number
+  link histograms
+    like hash
+      like text
+      like histogram-snapshot
+  link default-histogram-bounds, like list, like number
+
+  # Register a permitted low-cardinality label key.
+  task register-label
+    take self
+    take label-key, like text
+    take permitted-values, like list, like text
+      fall make list
+    like boolean
+
+    back register-metric-label(self, label-key, permitted-values)
+
+  # Increment a monotonic counter by positive `delta`.
+  task increment
+    take self
+    take metric-name, like text
+    take labels
+      like hash
+        like text
+        like text
+      fall make hash
+    take delta, like number
+      fall 1
+    like metric-record-result
+
+    back increment-counter(self, metric-name, labels, delta)
+
+  # Set a gauge series to `value`.
+  task record-gauge
+    take self
+    take metric-name, like text
+    take labels
+      like hash
+        like text
+        like text
+      fall make hash
+    take value, like number
+    like metric-record-result
+
+    back set-gauge(self, metric-name, labels, value)
+
+  # Record one numeric observation into a histogram.
+  task observe
+    take self
+    take metric-name, like text
+    take labels
+      like hash
+        like text
+        like text
+      fall make hash
+    take value, like number
+    like metric-record-result
+
+    back observe-histogram(self, metric-name, labels, value)
+
+  # Render all counters, gauges, and histograms in Prometheus
+  # text exposition format (`0.0.4`).
+  task format-prometheus
+    take self
+    like text
+
+    back format-prometheus-exposition(self)
+
+  # Serialize all recorded metrics as an OTLP/HTTP JSON
+  # `resourceMetrics` payload.
+  task build-otlp-json
+    take self
+    take service-name, like text
+    take timestamp-milliseconds, like number
+    like text
+
+    back build-otlp-metrics-json(self, service-name, timestamp-milliseconds)
+
+  # Export all metrics to an OTLP/HTTP JSON collector endpoint.
+  task export-otlp, mark async
+    take self
+    take endpoint-url, like text
+    take service-name, like text
+    take timestamp-milliseconds, like number
+    like result
+      like number
+      like text
+
+    back export-otlp-metrics(self, endpoint-url, service-name, timestamp-milliseconds, wait true)
+
+# Create a `metric-registry` with bounded default latency
+# buckets (milliseconds) and per-label cardinality limit
+# (default 32).
+task make-metric-registry
+  take maximum-values-per-label, like number
+    fall 32
+  like metric-registry
+
+  fork test, is-maximum(maximum-values-per-label, 0)
+    hold
+      halt defect
+        bind thing, 'maximum-values-per-label'
+        bind expected, 'positive maximum distinct values per metric label'
+
+  flex allowed-keys, like list, like text
+    make list
+  flex allowed-vals
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex observed-vals
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex counters
+    like hash
+      like text
+      like number
+    make hash
+  flex gauges
+    like hash
+      like text
+      like number
+    make hash
+  flex histograms
+    like hash
+      like text
+      like histogram-snapshot
+    make hash
+  flex bounds, like list, like number
+    make list
+
+  bounds.push(5)
+  bounds.push(10)
+  bounds.push(25)
+  bounds.push(50)
+  bounds.push(100)
+  bounds.push(250)
+  bounds.push(500)
+  bounds.push(1000)
+  bounds.push(5000)
+
+  back
+    make metric-registry
+      bind allowed-label-keys, allowed-keys
+      bind allowed-label-values, allowed-vals
+      bind observed-label-values, observed-vals
+      bind maximum-values-per-label, maximum-values-per-label
+      bind counters, counters
+      bind gauges, gauges
+      bind histograms, histograms
+      bind default-histogram-bounds, bounds
+
+# Return whether a label key name is inherently high-cardinality
+# and always forbidden (`user_id`, `account_id`, `request_id`,
+# `trace_id`, `session_id`, `email`, `ip`, `url`, `token`).
+task is-forbidden-label-key
+  take label-key, like text
+  like boolean
+
+  firm lowered, to-lower-case(trim(label-key))
+
+  fork test
+    or
+      contains(lowered, 'user_id')
+      contains(lowered, 'user-id')
+      contains(lowered, 'account_id')
+      contains(lowered, 'account-id')
+      contains(lowered, 'request_id')
+      contains(lowered, 'request-id')
+      contains(lowered, 'trace_id')
+      contains(lowered, 'session_id')
+      contains(lowered, 'email')
+      is-equal(lowered, 'ip')
+      is-equal(lowered, 'url')
+      contains(lowered, 'token')
+    hold back true
+    miss back false
+
+# Register an explicitly permitted low-cardinality label key on
+# `registry`, optionally pinned to a closed set of
+# `permitted-values` (empty list means bounded dynamic values up
+# to `maximum-values-per-label`).
+task register-metric-label
+  take registry, like metric-registry
+  take label-key, like text
+  take permitted-values, like list, like text
+  like boolean
+
+  firm clean-key, to-lower-case(trim(label-key))
+
+  fork test, or(is-equal(clean-key, ''), is-forbidden-label-key(clean-key))
+    hold back false
+
+  fork test, not(registry.allowed-label-keys.contains(clean-key))
+    hold
+      registry.allowed-label-keys.push(clean-key)
+
+  fork test, is-above(permitted-values.length, 0)
+    hold
+      registry.allowed-label-values.set(clean-key, permitted-values.copy())
+
+  back true
+
+# Detect whether a label value looks like an unbounded
+# identifier (UUID, email, long hex/digit run, or full URL/query
+# string).
+task looks-high-cardinality-value, mark private
+  take value, like text
+  like boolean
+
+  firm len, rune-count(value)
+
+  fork test, is-above(len, 64)
+    hold back true
+  fork test
+    or
+      contains(value, '@')
+      contains(value, '://')
+      contains(value, '?')
+    hold back true
+
+  # Count digits and hyphens to catch UUIDs
+  # (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) and raw numeric IDs
+  # embedded in label values.
+  flex digit-count, 0
+  flex hyphen-count, 0
+  flex pos, 0
+
+  walk test
+    hook test, is-below(pos, len)
+    hook hold
+      firm code, rune-code-at(value, pos)
+
+      fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+        hold
+          save digit-count, add(digit-count, 1)
+
+      fork test, is-equal(code, 45)
+        hold
+          save hyphen-count, add(hyphen-count, 1)
+
+      save pos, add(pos, 1)
+
+  fork test, and(is-equal(len, 36), is-equal(hyphen-count, 4))
+    hold back true
+  fork test, is-minimum(digit-count, 8)
+    hold back true
+
+  back false
+
+# Validate every `(key, value)` pair in `labels` against
+# `registry`'s low-cardinality rules and return a canonical
+# sorted series key, or reject.
+task build-validated-series-key, mark private
+  take registry, like metric-registry
+  take metric-name, like text
+  take labels
+    like hash
+      like text
+      like text
+  like metric-record-result
+
+  fork test, is-equal(trim(metric-name), '')
+    hold
+      back
+        make metric-label-rejected
+          bind label-key, ''
+          bind reason, 'empty-metric-name'
+
+  firm sorted-keys, sort(keys(labels), from-texts)
+
+  # First pass: validate all labels before mutating
+  # `observed-label-values`.
+  walk sorted-keys
+    take raw-key
+    firm key, to-lower-case(trim(raw-key))
+    firm value, trim(labels.get(raw-key))
+
+    fork test, is-forbidden-label-key(key)
+      hold
+        back
+          make metric-label-rejected
+            bind label-key, raw-key
+            bind reason, 'high-cardinality-label-key-forbidden'
+    fork test, not(registry.allowed-label-keys.contains(key))
+      hold
+        back
+          make metric-label-rejected
+            bind label-key, raw-key
+            bind reason, 'undeclared-label-key'
+    fork test, looks-high-cardinality-value(value)
+      hold
+        back
+          make metric-label-rejected
+            bind label-key, raw-key
+            bind reason, 'high-cardinality-label-value'
+
+    fork test, registry.allowed-label-values.has(key)
+      hold
+        firm closed-set, registry.allowed-label-values.get(key)
+
+        fork test, not(closed-set.contains(value))
+          hold
+            back
+              make metric-label-rejected
+                bind label-key, raw-key
+                bind reason, 'value-not-in-allowed-set'
+      miss
+        fork test, registry.observed-label-values.has(key)
+          hold
+            firm seen, registry.observed-label-values.get(key)
+
+            fork test
+              and
+                not(seen.contains(value))
+                is-minimum(seen.length, registry.maximum-values-per-label)
+              hold
+                back
+                  make metric-label-rejected
+                    bind label-key, raw-key
+                    bind reason, 'label-cardinality-cap-exceeded'
+
+  # Second pass: record newly observed distinct values and
+  # compose series key.
+  flex series, trim(metric-name)
+
+  walk sorted-keys
+    take raw-key
+    firm key, to-lower-case(trim(raw-key))
+    firm value, trim(labels.get(raw-key))
+
+    fork test, not(registry.allowed-label-values.has(key))
+      hold
+        fork test, registry.observed-label-values.has(key)
+          hold
+            firm seen, registry.observed-label-values.get(key)
+
+            fork test, not(seen.contains(value))
+              hold
+                seen.push(value)
+          miss
+            flex fresh, like list, like text
+              make list
+
+            fresh.push(value)
+            registry.observed-label-values.set(key, fresh)
+
+    save series, '{series}|{key}={value}'
+
+  back make metric-recorded, bind series-key, series
+
+# Increment a monotonic counter by positive `delta`.
+task increment-counter
+  take registry, like metric-registry
+  take metric-name, like text
+  take labels
+    like hash
+      like text
+      like text
+  take delta, like number
+    fall 1
+  like metric-record-result
+
+  fork test, is-below(delta, 0)
+    hold
+      back
+        make metric-label-rejected
+          bind label-key, ''
+          bind reason, 'counter-delta-negative'
+
+  firm validated, build-validated-series-key(registry, metric-name, labels)
+
+  sift validated
+    case metric-label-rejected
+      link label-key
+      link reason
+      back
+        make metric-label-rejected
+          bind label-key, label-key
+          bind reason, reason
+
+    case metric-recorded
+      link series-key
+      flex prev, 0
+
+      fork test, registry.counters.has(series-key)
+        hold
+          save prev, registry.counters.get(series-key)
+
+      registry.counters.set(series-key, add(prev, delta))
+      back make metric-recorded, bind series-key, series-key
+
+# Set a point-in-time gauge to `value`.
+task set-gauge
+  take registry, like metric-registry
+  take metric-name, like text
+  take labels
+    like hash
+      like text
+      like text
+  take value, like number
+  like metric-record-result
+
+  firm validated, build-validated-series-key(registry, metric-name, labels)
+
+  sift validated
+    case metric-label-rejected
+      link label-key
+      link reason
+      back
+        make metric-label-rejected
+          bind label-key, label-key
+          bind reason, reason
+
+    case metric-recorded
+      link series-key
+      registry.gauges.set(series-key, value)
+
+      back make metric-recorded, bind series-key, series-key
+
+# Record one numeric observation (e.g. latency milliseconds)
+# into a histogram.
+task observe-histogram
+  take registry, like metric-registry
+  take metric-name, like text
+  take labels
+    like hash
+      like text
+      like text
+  take value, like number
+  like metric-record-result
+
+  firm validated, build-validated-series-key(registry, metric-name, labels)
+
+  sift validated
+    case metric-label-rejected
+      link label-key
+      link reason
+      back
+        make metric-label-rejected
+          bind label-key, label-key
+          bind reason, reason
+
+    case metric-recorded
+      link series-key
+      flex snap
+        make histogram-snapshot
+          bind count, 0
+          bind sum, 0
+          bind minimum, value
+          bind maximum, value
+          bind bucket-upper-bounds, registry.default-histogram-bounds.copy()
+          bind bucket-counts, make list
+
+      fork test, registry.histograms.has(series-key)
+        hold
+          save snap, registry.histograms.get(series-key)
+        miss
+          flex zeros, like list, like number
+            make list
+
+          walk registry.default-histogram-bounds
+            take bound
+            read bound
+            zeros.push(0)
+
+          save snap
+            make histogram-snapshot
+              bind count, 0
+              bind sum, 0
+              bind minimum, value
+              bind maximum, value
+              bind bucket-upper-bounds, registry.default-histogram-bounds.copy()
+              bind bucket-counts, zeros
+
+      flex next-min, snap.minimum
+
+      fork test, is-below(value, next-min)
+        hold
+          save next-min, value
+
+      flex next-max, snap.maximum
+
+      fork test, is-above(value, next-max)
+        hold
+          save next-max, value
+
+      firm next-counts, snap.bucket-counts.copy()
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, snap.bucket-upper-bounds.length)
+        hook hold
+          fork test, is-maximum(value, snap.bucket-upper-bounds.get(i))
+            hold
+              next-counts.set(i, add(next-counts.get(i), 1))
+
+          save i, add(i, 1)
+
+      registry.histograms.set series-key
+        make histogram-snapshot
+          bind count, add(snap.count, 1)
+          bind sum, add(snap.sum, value)
+          bind minimum, next-min
+          bind maximum, next-max
+          bind bucket-upper-bounds, snap.bucket-upper-bounds
+          bind bucket-counts, next-counts
+
+      back make metric-recorded, bind series-key, series-key
+
+# Read current counter total by `series-key` (0 if absent).
+task read-counter
+  take registry, like metric-registry
+  take series-key, like text
+  like number
+
+  fork test, registry.counters.has(series-key)
+    hold back registry.counters.get(series-key)
+    miss back 0
+
+# Read current gauge value by `series-key`, if present.
+task read-gauge
+  take registry, like metric-registry
+  take series-key, like text
+  like maybe, like number
+
+  fork test, registry.gauges.has(series-key)
+    hold
+      back make some, bind value, registry.gauges.get(series-key)
+    miss back make none
+
+# Read current histogram snapshot by `series-key`, if present.
+task read-histogram
+  take registry, like metric-registry
+  take series-key, like text
+  like maybe, like histogram-snapshot
+
+  fork test, registry.histograms.has(series-key)
+    hold
+      back make some, bind value, registry.histograms.get(series-key)
+    miss back make none
+
+# Escape a Prometheus label value per exposition format 0.0.4
+# (`\` -> `\\`, `"` -> `\"`, newline -> `\n`).
+task escape-prometheus-label-value
+  take value, like text
+  like text
+
+  flex out, replace-all(value, '\\', '\\\\')
+  save out, replace-all(out, '"', '\\"')
+  save out, replace-all(out, '\n', '\\n')
+  back out
+
+# Sanitize a metric name into a valid Prometheus identifier
+# (`[a-zA-Z_:][a-zA-Z0-9_:]*`).
+task prometheus-metric-name, mark private
+  take raw-name, like text
+  like text
+
+  flex clean, replace-all(trim(raw-name), '-', '_')
+  save clean, replace-all(clean, '.', '_')
+  save clean, replace-all(clean, ' ', '_')
+  back clean
+
+# Parsed internal representation of a `series-key` (`name|k=v|...`).
+form parsed-series-key, mark hide
+  link metric-name, like text
+  link label-pairs, like list, like text
+
+# Split an internal `series-key` into its metric name and sorted
+# `k=v` label pairs.
+task parse-series-key, mark private
+  take series-key, like text
+  like parsed-series-key
+
+  firm parts, split(series-key, '|')
+  flex name, ''
+  flex pairs, like list, like text
+    make list
+
+  fork test, is-above(parts.length, 0)
+    hold
+      save name, prometheus-metric-name(parts.get(0))
+
+  flex idx, 1
+  walk test
+    hook test, is-below(idx, parts.length)
+    hook hold
+      firm part, parts.get(idx)
+      fork test, is-unequal(part, '')
+        hold
+          pairs.push(part)
+      save idx, add(idx, 1)
+
+  back
+    make parsed-series-key
+      bind metric-name, name
+      bind label-pairs, pairs
+
+# Format Prometheus label braces `{k1="v1",k2="v2"}` with an
+# optional extra label (such as `le="100"` or `le="+Inf"`).
+task format-prometheus-labels, mark private
+  take label-pairs, like list, like text
+  take extra-label, like text
+    fall text ''
+  like text
+
+  flex formatted, like list, like text
+    make list
+
+  walk label-pairs
+    take pair
+    firm eq-pos, index-of(pair, '=')
+    fork test, is-above(eq-pos, 0)
+      hold
+        firm k, prometheus-metric-name(substring(pair, 0, eq-pos))
+        firm v, escape-prometheus-label-value(substring(pair, add(eq-pos, 1)))
+        formatted.push('{k}="{v}"')
+
+  fork test, is-unequal(extra-label, '')
+    hold
+      formatted.push(extra-label)
+
+  fork test, is-equal(formatted.length, 0)
+    hold back ''
+
+  flex open-brace, like list, like number
+    make list
+  open-brace.push(123)
+  flex close-brace, like list, like number
+    make list
+  close-brace.push(125)
+  firm inner, formatted.join(',')
+  back '{from-runes(open-brace)}{inner}{from-runes(close-brace)}'
+
+# Render all recorded counters, gauges, and histograms in
+# `registry` using the Prometheus Text Exposition Format `0.0.4`.
+task format-prometheus-exposition
+  take registry, like metric-registry
+  like text
+
+  flex lines, like list, like text
+    make list
+  flex emitted-type
+    like hash
+      like text
+      like boolean
+    make hash
+
+  # 1. Counters
+  firm counter-keys, sort(keys(registry.counters), from-texts)
+
+  walk counter-keys
+    take series-key
+    firm parsed, parse-series-key(series-key)
+    fork test, not(emitted-type.has(parsed.metric-name))
+      hold
+        lines.push('# HELP {parsed.metric-name} Counter metric {parsed.metric-name}')
+        lines.push('# TYPE {parsed.metric-name} counter')
+        emitted-type.set(parsed.metric-name, true)
+    firm label-str, format-prometheus-labels(parsed.label-pairs, '')
+    lines.push('{parsed.metric-name}{label-str} {registry.counters.get(series-key)}')
+
+  # 2. Gauges
+  firm gauge-keys, sort(keys(registry.gauges), from-texts)
+
+  walk gauge-keys
+    take series-key
+    firm parsed, parse-series-key(series-key)
+    fork test, not(emitted-type.has(parsed.metric-name))
+      hold
+        lines.push('# HELP {parsed.metric-name} Gauge metric {parsed.metric-name}')
+        lines.push('# TYPE {parsed.metric-name} gauge')
+        emitted-type.set(parsed.metric-name, true)
+    firm label-str, format-prometheus-labels(parsed.label-pairs, '')
+    lines.push('{parsed.metric-name}{label-str} {registry.gauges.get(series-key)}')
+
+  # 3. Histograms (cumulative `_bucket`, `le="+Inf"`, `_sum`, `_count`)
+  firm hist-keys, sort(keys(registry.histograms), from-texts)
+
+  walk hist-keys
+    take series-key
+    firm parsed, parse-series-key(series-key)
+    firm snap, registry.histograms.get(series-key)
+    fork test, not(emitted-type.has(parsed.metric-name))
+      hold
+        lines.push('# HELP {parsed.metric-name} Histogram metric {parsed.metric-name}')
+        lines.push('# TYPE {parsed.metric-name} histogram')
+        emitted-type.set(parsed.metric-name, true)
+
+    flex idx, 0
+    walk test
+      hook test, is-below(idx, snap.bucket-upper-bounds.length)
+      hook hold
+        firm bound, snap.bucket-upper-bounds.get(idx)
+        firm count, snap.bucket-counts.get(idx)
+        firm bucket-labels, format-prometheus-labels(parsed.label-pairs, 'le="{bound}"')
+        lines.push('{parsed.metric-name}_bucket{bucket-labels} {count}')
+        save idx, add(idx, 1)
+
+    firm inf-labels, format-prometheus-labels(parsed.label-pairs, 'le="+Inf"')
+    lines.push('{parsed.metric-name}_bucket{inf-labels} {snap.count}')
+    firm base-labels, format-prometheus-labels(parsed.label-pairs, '')
+    lines.push('{parsed.metric-name}_sum{base-labels} {snap.sum}')
+    lines.push('{parsed.metric-name}_count{base-labels} {snap.count}')
+
+  fork test, is-equal(lines.length, 0)
+    hold back ''
+
+  firm joined, lines.join('\n')
+  back '{joined}\n'
+
+# Encode parsed `k=v` label pairs as OTLP JSON attributes array.
+task build-otlp-metric-attributes, mark private
+  take label-pairs, like list, like text
+  like dynamic
+
+  flex arr, make-array()
+
+  walk label-pairs
+    take pair
+    firm eq-pos, index-of(pair, '=')
+    fork test, is-above(eq-pos, 0)
+      hold
+        firm k, substring(pair, 0, eq-pos)
+        firm v, substring(pair, add(eq-pos, 1))
+        flex val-obj, make-object()
+        save val-obj, set-field(val-obj, 'stringValue', json-from-text(v))
+        flex attr, make-object()
+        save attr, set-field(attr, 'key', json-from-text(k))
+        save attr, set-field(attr, 'value', val-obj)
+        save arr, push-item(arr, attr)
+
+  back arr
+
+# Serialize all counters, gauges, and histograms in `registry`
+# into an OTLP/HTTP JSON `resourceMetrics` (`v1/metrics`) payload.
+task build-otlp-metrics-json
+  take registry, like metric-registry
+  take service-name, like text
+  take timestamp-milliseconds, like number
+  like text
+
+  firm time-nano, '{timestamp-milliseconds}000000'
+  flex metric-arr, make-array()
+
+  # Counters -> OTLP Sum (monotonic cumulative).
+  walk sort(keys(registry.counters), from-texts)
+    take series-key
+    firm parsed, parse-series-key(series-key)
+    flex dp, make-object()
+    save dp, set-field(dp, 'timeUnixNano', json-from-text(time-nano))
+    save dp, set-field(dp, 'asInt', json-from-text('{registry.counters.get(series-key)}'))
+    save dp, set-field(dp, 'attributes', build-otlp-metric-attributes(parsed.label-pairs))
+    flex dps, make-array()
+    save dps, push-item(dps, dp)
+    flex sum-obj, make-object()
+    save sum-obj, set-field(sum-obj, 'dataPoints', dps)
+    save sum-obj, set-field(sum-obj, 'aggregationTemporality', json-from-number(float-from-number(2)))
+    flex m-obj, make-object()
+    save m-obj, set-field(m-obj, 'name', json-from-text(parsed.metric-name))
+    save m-obj, set-field(m-obj, 'sum', sum-obj)
+    save metric-arr, push-item(metric-arr, m-obj)
+
+  # Gauges -> OTLP Gauge.
+  walk sort(keys(registry.gauges), from-texts)
+    take series-key
+    firm parsed, parse-series-key(series-key)
+    flex dp, make-object()
+    save dp, set-field(dp, 'timeUnixNano', json-from-text(time-nano))
+    save dp, set-field(dp, 'asDouble', json-from-number(float-from-number(registry.gauges.get(series-key))))
+    save dp, set-field(dp, 'attributes', build-otlp-metric-attributes(parsed.label-pairs))
+    flex dps, make-array()
+    save dps, push-item(dps, dp)
+    flex gauge-obj, make-object()
+    save gauge-obj, set-field(gauge-obj, 'dataPoints', dps)
+    flex m-obj, make-object()
+    save m-obj, set-field(m-obj, 'name', json-from-text(parsed.metric-name))
+    save m-obj, set-field(m-obj, 'gauge', gauge-obj)
+    save metric-arr, push-item(metric-arr, m-obj)
+
+  # Histograms -> OTLP Histogram.
+  walk sort(keys(registry.histograms), from-texts)
+    take series-key
+    firm parsed, parse-series-key(series-key)
+    firm snap, registry.histograms.get(series-key)
+    flex bounds-arr, make-array()
+    walk snap.bucket-upper-bounds
+      take b
+      save bounds-arr, push-item(bounds-arr, json-from-number(float-from-number(b)))
+    flex counts-arr, make-array()
+    walk snap.bucket-counts
+      take c
+      save counts-arr, push-item(counts-arr, json-from-text('{c}'))
+    flex dp, make-object()
+    save dp, set-field(dp, 'timeUnixNano', json-from-text(time-nano))
+    save dp, set-field(dp, 'count', json-from-text('{snap.count}'))
+    save dp, set-field(dp, 'sum', json-from-number(float-from-number(snap.sum)))
+    save dp, set-field(dp, 'explicitBounds', bounds-arr)
+    save dp, set-field(dp, 'bucketCounts', counts-arr)
+    save dp, set-field(dp, 'attributes', build-otlp-metric-attributes(parsed.label-pairs))
+    flex dps, make-array()
+    save dps, push-item(dps, dp)
+    flex hist-obj, make-object()
+    save hist-obj, set-field(hist-obj, 'dataPoints', dps)
+    save hist-obj, set-field(hist-obj, 'aggregationTemporality', json-from-number(float-from-number(2)))
+    flex m-obj, make-object()
+    save m-obj, set-field(m-obj, 'name', json-from-text(parsed.metric-name))
+    save m-obj, set-field(m-obj, 'histogram', hist-obj)
+    save metric-arr, push-item(metric-arr, m-obj)
+
+  flex scope-metric, make-object()
+  flex scope-info, make-object()
+  save scope-info, set-field(scope-info, 'name', json-from-text('@tree/telemetry/metrics'))
+  save scope-metric, set-field(scope-metric, 'scope', scope-info)
+  save scope-metric, set-field(scope-metric, 'metrics', metric-arr)
+
+  flex scope-metrics, make-array()
+  save scope-metrics, push-item(scope-metrics, scope-metric)
+
+  flex svc-val, make-object()
+  save svc-val, set-field(svc-val, 'stringValue', json-from-text(service-name))
+  flex svc-attr, make-object()
+  save svc-attr, set-field(svc-attr, 'key', json-from-text('service.name'))
+  save svc-attr, set-field(svc-attr, 'value', svc-val)
+  flex res-attrs, make-array()
+  save res-attrs, push-item(res-attrs, svc-attr)
+  flex resource-obj, make-object()
+  save resource-obj, set-field(resource-obj, 'attributes', res-attrs)
+
+  flex res-metric, make-object()
+  save res-metric, set-field(res-metric, 'resource', resource-obj)
+  save res-metric, set-field(res-metric, 'scopeMetrics', scope-metrics)
+
+  flex res-metrics, make-array()
+  save res-metrics, push-item(res-metrics, res-metric)
+
+  flex envelope, make-object()
+  save envelope, set-field(envelope, 'resourceMetrics', res-metrics)
+
+  back format-json(envelope)
+
+# POST OTLP/HTTP JSON metrics to an OpenTelemetry collector
+# endpoint (e.g. `http://localhost:4318/v1/metrics`).
+task export-otlp-metrics, mark async
+  take registry, like metric-registry
+  take endpoint-url, like text
+  take service-name, like text
+  take timestamp-milliseconds, like number
+  take timeout-milliseconds, like number
+    fall 10000
+  like result
+    like number
+    like text
+
+  firm payload, build-otlp-metrics-json(registry, service-name, timestamp-milliseconds)
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+  headers.set('content-type', 'application/json')
+
+  flex status-code, 0
+  flex error-note, ''
+
+  fork
+    mark unsafe
+    firm response, request('POST', endpoint-url, payload, headers, timeout-milliseconds, wait true)
+    save status-code, response.status
+
+  halt take
+    take problem
+    save error-note, problem.note
+
+  fork test, is-unequal(error-note, '')
+    hold back make error, bind value, error-note
+
+  fork test, and(is-minimum(status-code, 200), is-below(status-code, 300))
+    hold back make okay, bind value, status-code
+    miss back make error, bind value, 'otlp-metrics-export-http-{status-code}'

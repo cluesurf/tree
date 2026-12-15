@@ -1,0 +1,415 @@
+# Signed double-submit CSRF protection using HMAC-SHA256 and
+# hardware-resistant constant-time comparison.
+#
+# Tokens have the form `{nonce-hex}.{hmac-sha256-hex}` where
+# `nonce-hex` is 32 CSPRNG bytes. Safe methods (`GET`, `HEAD`,
+# `OPTIONS`) pass automatically; state-changing requests
+# (`POST`, `PUT`, `PATCH`, `DELETE`) must carry a validly signed
+# CSRF cookie AND an identical token in the configured request
+# header or form body `_csrf` field.
+#
+# Production defaults delegate to platform standard libraries
+# via `@term/base/cryptography/*` and `./native/security`:
+#
+# - Node: `node:crypto` (`createHmac`, `randomBytes`, `timingSafeEqual`),
+# `URLSearchParams`, `hono/utils/cookie`
+#
+# - Cloudflare Workers / Browser: Web Crypto `SubtleCrypto` (`timingSafeEqual` when
+# present), `URLSearchParams`
+#   - Rust: `hmac`/`sha2`/`rand::OsRng`, `subtle::ConstantTimeEq`, `cookie::Cookie`
+#
+# Pure-Term form parsing and verification reference
+# implementations live in `@tree/network/http/draft`
+# (`mark unstable`) for differential oracle checking.
+mark stable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find length
+  find get
+
+load @term/base/bytes
+  find from-text
+  find to-hex
+
+load @term/base/cryptography/hmac
+  find sha256
+
+load @term/base/cryptography/random
+  find bytes, name random-bytes
+
+load @term/base/text
+  find split
+  find trim
+  find substring
+  find rune-count
+  find rune-code-at
+  find to-lower-case
+  find to-upper-case
+  find starts-with
+
+load @term/base/exception
+  find defect
+
+load ./http
+  find request
+  find get-header
+
+load ./cookie
+  find read-cookie
+
+load ./native/security
+  find host-parse-form-field
+  find host-constant-time-equal
+
+# Whether an HTTP method is read-only / safe under RFC 9110
+# (`GET`, `HEAD`, `OPTIONS`).
+task is-safe-http-method
+  take method, like text
+  like boolean
+
+  firm upper, to-upper-case(method)
+
+  back
+    or
+      is-equal(upper, 'GET')
+      is-equal(upper, 'HEAD')
+      is-equal(upper, 'OPTIONS')
+
+# Whether `req` has an exact `application/x-www-form-urlencoded`
+# media type (before any `;` parameter).
+task is-urlencoded-form-request, mark private
+  take req, like request
+  like boolean
+
+  fork test
+    hook test, is-equal(req.body, '')
+    hold back false
+
+  firm content-type, get-header(req, 'content-type')
+
+  sift content-type
+    case none
+      back false
+    case some
+      link raw-type
+      firm type-parts, split(raw-type, ';')
+      firm media-type, to-lower-case(trim(get(type-parts, 0)))
+
+      back is-equal(media-type, 'application/x-www-form-urlencoded')
+
+# ---- Production Platform-Wrapped CSRF API ----
+# Create a fresh HMAC-SHA256-signed CSRF token
+# (`{nonce-hex}.{sig-hex}`).
+task create-csrf-token, mark async
+  take secret, like text
+  like text
+
+  fork test
+    hook test, is-equal(secret, '')
+    hold
+      halt defect
+        bind thing, 'csrf-secret'
+        bind expected, 'non-empty signing secret'
+
+  firm nonce, to-hex(random-bytes(32))
+  firm digest, sha256(from-text(secret), from-text(nonce), wait true)
+  firm sig, to-hex(digest)
+
+  back '{nonce}.{sig}'
+
+# Verify that `token` is a validly HMAC-SHA256-signed CSRF token
+# under `secret` using platform constant-time comparison
+# (`node:crypto.timingSafeEqual` on Node,
+# `subtle::ConstantTimeEq` on Rust,
+# `crypto.subtle.timingSafeEqual` on Workers).
+task verify-csrf-token, mark async
+  take secret, like text
+  take token, like text
+  like boolean
+
+  fork test
+    hook test, or(is-equal(secret, ''), is-equal(token, ''))
+    hold back false
+
+  firm parts, split(token, '.')
+
+  fork test
+    hook test, is-unequal(length(parts), 2)
+    hold back false
+
+  firm nonce, get(parts, 0)
+  firm given-sig, get(parts, 1)
+
+  fork test
+    hook test
+      or
+        is-equal(nonce, '')
+        is-unequal(rune-count(given-sig), 64)
+    hold back false
+
+  firm expected-digest, sha256(from-text(secret), from-text(nonce), wait true)
+  firm expected-sig, to-hex(expected-digest)
+
+  back host-constant-time-equal(expected-sig, given-sig)
+
+# Extract a CSRF token submitted in an
+# `application/x-www-form-urlencoded` body via platform
+# `URLSearchParams`.
+task read-body-csrf-token, mark private
+  take req, like request
+  take field-name, like text
+  like maybe, like text
+
+  fork test
+    hook test, not(is-urlencoded-form-request(req))
+    hold back make none
+
+  firm found, host-parse-form-field(req.body, field-name)
+
+  fork test
+    hook test, starts-with(found, '1:')
+    hold
+      firm val, substring(found, 2)
+      back make some, bind value, val
+
+  back make none
+
+# Validate CSRF on `req`. Allows safe methods (`GET`, `HEAD`,
+# `OPTIONS`) immediately. For state-changing methods, verifies
+# that the cookie named `cookie-name` holds a validly signed
+# token under `secret` AND matches the token submitted in
+# `header-name` (or form body field `_csrf`) via platform
+# constant-time comparison.
+task require-csrf, mark async
+  take req, like request
+  take secret, like text
+  take cookie-name, like text
+    fall text '__Host-csrf'
+  take header-name, like text
+    fall text 'x-csrf-token'
+  like boolean
+
+  fork test
+    hook test, is-safe-http-method(req.method)
+    hold back true
+
+  firm cookie-maybe, read-cookie(req, cookie-name)
+  flex cookie-token, ''
+
+  sift cookie-maybe
+    case none
+      back false
+    case some
+      link val
+      save cookie-token, val
+
+  firm valid-cookie, verify-csrf-token(secret, cookie-token)
+
+  fork test
+    hook test, not(valid-cookie)
+    hold back false
+
+  firm submitted-maybe, get-header(req, header-name)
+
+  flex submitted, ''
+  flex found-submitted, false
+
+  sift submitted-maybe
+    case some
+      link header-token
+      save submitted, header-token
+      save found-submitted, true
+
+    case none
+      firm body-maybe, read-body-csrf-token(req, '_csrf')
+
+      sift body-maybe
+        case some
+          link body-token
+          save submitted, body-token
+          save found-submitted, true
+        case none
+          save found-submitted, false
+
+  fork test
+    hook test, not(found-submitted)
+    hold back false
+
+  back host-constant-time-equal(cookie-token, submitted)
+
+# Parse a canonical non-negative decimal integer timestamp,
+# returning `-1` if `raw` is empty or contains non-digits.
+task parse-csrf-timestamp, mark private
+  take raw, like text
+  like number
+
+  firm len, rune-count(raw)
+
+  fork test
+    hook test, or(is-equal(len, 0), is-above(len, 18))
+    hold back -1
+
+  flex total, 0
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, len)
+    hook hold
+      firm code-point, rune-code-at(raw, idx)
+
+      fork test
+        hook test, or(is-below(code-point, 48), is-above(code-point, 57))
+        hold back -1
+
+      save total, add(multiply(total, 10), subtract(code-point, 48))
+      save idx, add(idx, 1)
+
+  back total
+
+# Create a session-bound, time-bounded HMAC-SHA256 CSRF token
+# (`{nonce-hex}.{expires-at-seconds}.{sig-hex}`) binding the
+# HMAC over `{nonce}.{expires-at}.{session-id}` so tokens cannot
+# be transplanted across sessions or replayed past expiry.
+task create-bound-csrf-token, mark async
+  take secret, like text
+  take session-id, like text
+  take now-seconds, like number
+  take ttl-seconds, like number
+    fall 7200
+  like text
+
+  fork test, is-equal(secret, '')
+    hold
+      halt defect
+        bind thing, 'csrf-secret'
+        bind expected, 'non-empty signing secret'
+  fork test, is-equal(session-id, '')
+    hold
+      halt defect
+        bind thing, 'session-id'
+        bind expected, 'non-empty session identifier'
+  fork test, is-maximum(ttl-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'ttl-seconds'
+        bind expected, 'positive CSRF token lifetime in seconds'
+
+  firm nonce, to-hex(random-bytes(32))
+  firm expires-at, add(now-seconds, ttl-seconds)
+  firm signed-input, '{nonce}.{expires-at}.{session-id}'
+  firm digest, sha256(from-text(secret), from-text(signed-input), wait true)
+  firm sig, to-hex(digest)
+
+  back '{nonce}.{expires-at}.{sig}'
+
+# Verify a session-bound, time-bounded CSRF token against
+# `secret`, `session-id`, and `now-seconds` using constant-time
+# HMAC comparison.
+task verify-bound-csrf-token, mark async
+  take secret, like text
+  take token, like text
+  take session-id, like text
+  take now-seconds, like number
+  like boolean
+
+  fork test
+    hook test
+      or
+        is-equal(secret, '')
+        is-equal(token, '')
+        is-equal(session-id, '')
+    hold back false
+
+  firm parts, split(token, '.')
+
+  fork test
+    hook test, is-unequal(length(parts), 3)
+    hold back false
+
+  firm nonce, get(parts, 0)
+  firm expires-raw, get(parts, 1)
+  firm given-sig, get(parts, 2)
+
+  fork test
+    hook test
+      or
+        is-equal(nonce, '')
+        is-unequal(rune-count(given-sig), 64)
+    hold back false
+
+  firm expires-at, parse-csrf-timestamp(expires-raw)
+
+  fork test
+    hook test
+      or
+        is-below(expires-at, 0)
+        is-minimum(now-seconds, expires-at)
+    hold back false
+
+  firm signed-input, '{nonce}.{expires-raw}.{session-id}'
+  firm expected-digest, sha256(from-text(secret), from-text(signed-input), wait true)
+  firm expected-sig, to-hex(expected-digest)
+
+  back host-constant-time-equal(expected-sig, given-sig)
+
+# Validate session-bound, expiring double-submit CSRF on `req`.
+task require-bound-csrf, mark async
+  take req, like request
+  take secret, like text
+  take session-id, like text
+  take now-seconds, like number
+  take cookie-name, like text
+    fall text '__Host-csrf'
+  take header-name, like text
+    fall text 'x-csrf-token'
+  like boolean
+
+  fork test
+    hook test, is-safe-http-method(req.method)
+    hold back true
+
+  firm cookie-maybe, read-cookie(req, cookie-name)
+  flex cookie-token, ''
+
+  sift cookie-maybe
+    case none
+      back false
+    case some
+      link val
+      save cookie-token, val
+
+  firm valid-cookie
+    verify-bound-csrf-token(secret, cookie-token, session-id, now-seconds, wait true)
+
+  fork test
+    hook test, not(valid-cookie)
+    hold back false
+
+  firm submitted-maybe, get-header(req, header-name)
+  flex submitted, ''
+  flex found-submitted, false
+
+  sift submitted-maybe
+    case some
+      link header-token
+      save submitted, header-token
+      save found-submitted, true
+    case none
+      firm body-maybe, read-body-csrf-token(req, '_csrf')
+
+      sift body-maybe
+        case some
+          link body-token
+          save submitted, body-token
+          save found-submitted, true
+        case none
+          save found-submitted, false
+
+  fork test
+    hook test, not(found-submitted)
+    hold back false
+
+  back host-constant-time-equal(cookie-token, submitted)

@@ -1,0 +1,574 @@
+# Inbound HMAC-SHA256 webhook verification with replay-timestamp
+# tolerance and durable consumer-inbox deduplication, plus
+# outbound signed webhook delivery with stable event IDs, secret
+# rotation, pause control, and bounded retries.
+#
+# Signature wire format:
+# `t={timestamp-seconds},v1={hmac-sha256-hex}` computed over
+# `{timestamp-seconds}.{raw-payload}` using
+# `@term/base/cryptography/hmac` and verified in constant time
+# via `@tree/network/http/session`.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/bytes
+  find from-text
+  find to-hex
+
+load @term/base/cryptography/hmac
+  find sha256
+
+load @term/base/text
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/exception
+  find defect
+
+load @tree/network/http/session
+  find constant-time-match
+  find random-secret-hex
+
+load @tree/cluster/inbox
+  find consumer-inbox
+  find accept-inbox-message
+
+load @tree/cluster/retry
+  find failure-class
+  find retry-policy
+  find default-retry-policy
+  find evaluate-retry
+
+# Outcome of verifying an inbound webhook signature and
+# timestamp window.
+form webhook-verification-result
+  case webhook-signature-valid
+    link timestamp-seconds, like number
+  case webhook-signature-invalid
+    link reason, like text
+
+# Outcome of receiving an inbound webhook through signature
+# verification and durable inbox deduplication.
+form inbound-webhook-result
+  case inbound-webhook-accepted
+    link event-identifier, like text
+    link timestamp-seconds, like number
+  case inbound-webhook-duplicate
+    link event-identifier, like text
+  case inbound-webhook-rejected
+    link reason, like text
+
+# Outbound webhook subscription with primary and optional
+# secondary secret for zero-downtime key rotation.
+form webhook-subscription
+  link subscription-identifier, like text
+  link workspace-identifier, like text
+  link target-url, like text
+  link subscribed-events, like list, like text
+  link active-secret, like text
+  link previous-secret, like maybe, like text
+  link paused, like boolean
+  link retry-policy, like retry-policy
+
+# Signed outbound webhook envelope prepared for HTTP transport.
+form signed-webhook-envelope
+  link event-identifier, like text
+  link event-type, like text
+  link envelope-version, like number
+  link timestamp-seconds, like number
+  link signature-header, like text
+  link payload-json, like text
+
+# Redacted attempt record stored for outbound webhook delivery
+# history.
+form webhook-delivery-attempt
+  link attempt-identifier, like text
+  link subscription-identifier, like text
+  link event-identifier, like text
+  link attempt-number, like number
+  link http-status, like number
+  link succeeded, like boolean
+  link next-retry-at-seconds, like maybe, like number
+  link attempted-at-seconds, like number
+  link error-summary, like text
+
+# Outcome of attempting to deliver an outbound webhook event.
+form outbound-delivery-result
+  case outbound-delivered
+    link attempt, like webhook-delivery-attempt
+  case outbound-retry-scheduled
+    link attempt, like webhook-delivery-attempt
+    link delay-milliseconds, like number
+  case outbound-failed-permanently
+    link attempt, like webhook-delivery-attempt
+    link reason, like text
+  case outbound-skipped
+    link reason, like text
+
+# Typed input form for delivering an outbound webhook event.
+form webhook-deliver-input
+  link subscription-identifier, like text
+  link event-identifier, like text
+  link event-type, like text
+  link envelope-version, like number
+  link payload-json, like text
+  link attempt-number, like number
+  link now-seconds, like number
+
+# Shared outbound webhook registry managing subscriptions and
+# delivery history.
+form outbound-webhook-hub, mark shared
+  link subscriptions
+    like hash
+      like text
+      like webhook-subscription
+  link attempt-history, like list, like webhook-delivery-attempt
+
+  # Register or update an outbound `webhook-subscription`.
+  task register
+    take self
+    take subscription, like webhook-subscription
+    like void
+
+    register-webhook-subscription(self, subscription)
+
+  # Deliver one signed outbound webhook attempt using `webhook-deliver-input`.
+  task deliver, mark async
+    take self
+    take input, like webhook-deliver-input
+    take transport
+      like task
+        take target-url, like text
+        take envelope, like signed-webhook-envelope
+        like number
+    like outbound-delivery-result
+
+    back
+      deliver-outbound-webhook self
+        input.subscription-identifier
+        input.event-identifier
+        input.event-type
+        input.envelope-version
+        input.payload-json
+        input.attempt-number
+        input.now-seconds
+        transport
+        wait true
+
+# Compute the HMAC-SHA256 hex signature of
+# `{timestamp-seconds}.{raw-payload}` under `secret` and format
+# the `t=...,v1=...` signature header.
+task sign-webhook-payload, mark async
+  take raw-payload, like text
+  take secret, like text
+  take timestamp-seconds, like number
+  like text
+
+  fork test, is-equal(secret, '')
+    hold
+      halt defect
+        bind thing, 'secret'
+        bind expected, 'non-empty webhook signing secret'
+
+  firm signed-content, '{timestamp-seconds}.{raw-payload}'
+  firm mac, sha256(from-text(secret), from-text(signed-content), wait true)
+  firm hex-signature, to-hex(mac)
+
+  back 't={timestamp-seconds},v1={hex-signature}'
+
+# Sign `raw-payload` with primary `active-secret` and optional
+# `previous-secret` (for zero-downtime key rotation), emitting
+# `t=...,v1=<active>[,v1=<previous>]`.
+task sign-webhook-payload-rotated, mark async
+  take raw-payload, like text
+  take active-secret, like text
+  take previous-secret, like maybe, like text
+  take timestamp-seconds, like number
+  like text
+
+  firm primary-header
+    sign-webhook-payload(raw-payload, active-secret, timestamp-seconds)
+
+  sift previous-secret
+    case none
+      back primary-header
+
+    case some
+      link old-secret
+
+      fork test, is-equal(old-secret, '')
+        hold back primary-header
+
+      firm signed-content, '{timestamp-seconds}.{raw-payload}'
+      firm old-mac, sha256(from-text(old-secret), from-text(signed-content), wait true)
+      firm old-hex, to-hex(old-mac)
+
+      back '{primary-header},v1={old-hex}'
+
+# Verify an inbound `t=...,v1=...` signature header against
+# `raw-payload`, a prioritized list of `secrets`, `now-seconds`,
+# and `tolerance-seconds` (replay window). Uses constant-time
+# comparison and rejects future or expired timestamps outside
+# `tolerance-seconds`.
+task verify-inbound-webhook-signature, mark async
+  take raw-payload, like text
+  take signature-header, like text
+  take secrets, like list, like text
+  take now-seconds, like number
+  take tolerance-seconds, like number
+    fall 300
+  like webhook-verification-result
+
+  fork test, or(is-equal(signature-header, ''), is-equal(secrets.length, 0))
+    hold
+      back make webhook-signature-invalid, bind reason, 'missing-signature-or-secret'
+
+  firm segments, split(signature-header, ',')
+
+  flex timestamp-text, ''
+  flex signatures, like list, like text
+    make list
+
+  walk segments
+    take segment
+    firm trimmed, trim(segment)
+    fork test, starts-with(trimmed, 't=')
+      hold
+        save timestamp-text, substring(trimmed, 2)
+      miss
+        fork test, starts-with(trimmed, 'v1=')
+          hold
+            signatures.push(substring(trimmed, 3))
+
+  fork test, or(is-equal(timestamp-text, ''), is-equal(signatures.length, 0))
+    hold
+      back make webhook-signature-invalid, bind reason, 'malformed-signature-header'
+
+  flex parsed-ts, 0
+  flex ts-ok, false
+
+  fork
+    mark unsafe
+    save parsed-ts, parse-integer(timestamp-text, 10)
+    save ts-ok, true
+
+  halt take
+    take problem
+    read problem
+
+  fork test, not(ts-ok)
+    hold
+      back make webhook-signature-invalid, bind reason, 'invalid-timestamp'
+
+  flex age, subtract(now-seconds, parsed-ts)
+
+  fork test, is-below(age, 0)
+    hold
+      save age, subtract(0, age)
+
+  fork test, is-above(age, tolerance-seconds)
+    hold
+      back
+        make webhook-signature-invalid, bind reason, 'timestamp-outside-replay-window'
+
+  firm signed-content, '{parsed-ts}.{raw-payload}'
+
+  walk secrets
+    take secret
+
+    fork test, is-unequal(secret, '')
+      hold
+        firm expected-mac
+          sha256(from-text(secret), from-text(signed-content), wait true)
+        firm expected-hex, to-hex(expected-mac)
+
+        walk signatures
+          take given-hex
+
+          fork test, constant-time-match(expected-hex, given-hex)
+            hold
+              back make webhook-signature-valid, bind timestamp-seconds, parsed-ts
+
+  back make webhook-signature-invalid, bind reason, 'signature-mismatch'
+
+# Verify an inbound webhook against its provider signing secrets
+# and record `(provider-name, event-identifier)` durably in
+# `inbox` so repeated deliveries execute business logic at most
+# once.
+task receive-inbound-webhook, mark async
+  take inbox, like consumer-inbox
+  take provider-name, like text
+  take event-identifier, like text
+  take raw-payload, like text
+  take signature-header, like text
+  take secrets, like list, like text
+  take now-seconds, like number
+  take tolerance-seconds, like number
+    fall 300
+  like inbound-webhook-result
+
+  fork test, or(is-equal(provider-name, ''), is-equal(event-identifier, ''))
+    hold
+      back make inbound-webhook-rejected, bind reason, 'missing-provider-or-event-id'
+
+  firm verification
+    verify-inbound-webhook-signature raw-payload
+      signature-header
+      secrets
+      now-seconds
+      tolerance-seconds
+
+  sift verification
+    case webhook-signature-invalid
+      link reason
+      back make inbound-webhook-rejected, bind reason, reason
+
+    case webhook-signature-valid
+      link timestamp-seconds
+      firm accepted
+        accept-inbox-message inbox
+          'webhook:{provider-name}'
+          event-identifier
+          raw-payload
+          now-seconds
+
+      sift accepted
+        case inbox-first
+          link entry
+          read entry
+
+          back
+            make inbound-webhook-accepted
+              bind event-identifier, event-identifier
+              bind timestamp-seconds, timestamp-seconds
+
+        case inbox-duplicate
+          link entry
+          read entry
+
+          back make inbound-webhook-duplicate, bind event-identifier, event-identifier
+
+        case inbox-payload-conflict
+          link expected-digest
+          link actual-digest
+          read expected-digest
+          read actual-digest
+
+          back make inbound-webhook-rejected, bind reason, 'event-id-payload-conflict'
+
+# Create an empty `outbound-webhook-hub`.
+task make-outbound-webhook-hub
+  like outbound-webhook-hub
+
+  flex subscriptions
+    like hash
+      like text
+      like webhook-subscription
+    make hash
+  flex attempt-history, like list, like webhook-delivery-attempt
+    make list
+
+  back
+    make outbound-webhook-hub
+      bind subscriptions, subscriptions
+      bind attempt-history, attempt-history
+
+# Register or update an outbound `webhook-subscription`.
+task register-webhook-subscription
+  take hub, like outbound-webhook-hub
+  take subscription, like webhook-subscription
+  like void
+
+  hub.subscriptions.set(subscription.subscription-identifier, subscription)
+
+# Build a versioned, HMAC-signed outbound envelope preserving a
+# stable `event-identifier` across retries.
+task prepare-outbound-webhook, mark async
+  take subscription, like webhook-subscription
+  take event-identifier, like text
+  take event-type, like text
+  take envelope-version, like number
+  take payload-json, like text
+  take now-seconds, like number
+  like signed-webhook-envelope
+
+  firm signature
+    sign-webhook-payload-rotated payload-json
+      subscription.active-secret
+      subscription.previous-secret
+      now-seconds
+
+  back
+    make signed-webhook-envelope
+      bind event-identifier, event-identifier
+      bind event-type, event-type
+      bind envelope-version, envelope-version
+      bind timestamp-seconds, now-seconds
+      bind signature-header, signature
+      bind payload-json, payload-json
+
+# Deliver one outbound webhook attempt through `transport`,
+# recording redacted attempt history and evaluating bounded
+# retry/backoff on failure.
+task deliver-outbound-webhook, mark async
+  take hub, like outbound-webhook-hub
+  take subscription-identifier, like text
+  take event-identifier, like text
+  take event-type, like text
+  take envelope-version, like number
+  take payload-json, like text
+  take attempt-number, like number
+  take now-seconds, like number
+  take transport
+    like task
+      take target-url, like text
+      take envelope, like signed-webhook-envelope
+      like number
+  like outbound-delivery-result
+
+  fork test, not(hub.subscriptions.has(subscription-identifier))
+    hold
+      back make outbound-skipped, bind reason, 'subscription-not-found'
+
+  firm subscription, hub.subscriptions.get(subscription-identifier)
+
+  fork test, subscription.paused
+    hold
+      back make outbound-skipped, bind reason, 'subscription-paused'
+  fork test
+    and
+      is-above(subscription.subscribed-events.length, 0)
+      not(subscription.subscribed-events.contains(event-type))
+    hold
+      back make outbound-skipped, bind reason, 'event-not-subscribed'
+
+  firm envelope
+    prepare-outbound-webhook subscription
+      event-identifier
+      event-type
+      envelope-version
+      payload-json
+      now-seconds
+  firm http-status, transport(subscription.target-url, envelope)
+  firm attempt-id, 'wh-att-{random-secret-hex(6)}'
+
+  fork test, and(is-minimum(http-status, 200), is-below(http-status, 300))
+    hold
+      firm attempt
+        make webhook-delivery-attempt
+          bind attempt-identifier, attempt-id
+          bind subscription-identifier, subscription-identifier
+          bind event-identifier, event-identifier
+          bind attempt-number, attempt-number
+          bind http-status, http-status
+          bind succeeded, true
+          bind next-retry-at-seconds, make none
+          bind attempted-at-seconds, now-seconds
+          bind error-summary, ''
+
+      hub.attempt-history.push(attempt)
+      back make outbound-delivered, bind attempt, attempt
+
+  flex classification, make failure-transient
+
+  fork test, is-equal(http-status, 429)
+    hold
+      save classification
+        make failure-rate-limited, bind retry-after-milliseconds, 5000
+    miss
+      fork test, and(is-minimum(http-status, 400), is-below(http-status, 500))
+        hold
+          save classification, make failure-permanent
+
+  firm retry-decision
+    evaluate-retry subscription.retry-policy
+      '{subscription-identifier}:{event-identifier}'
+      classification
+      attempt-number
+      true
+      -1
+
+  sift retry-decision
+    case retry-scheduled
+      link next-attempt
+      link delay-milliseconds
+      read next-attempt
+
+      firm delay-seconds, divide(add(delay-milliseconds, 999), 1000)
+      firm attempt
+        make webhook-delivery-attempt
+          bind attempt-identifier, attempt-id
+          bind subscription-identifier, subscription-identifier
+          bind event-identifier, event-identifier
+          bind attempt-number, attempt-number
+          bind http-status, http-status
+          bind succeeded, false
+          bind next-retry-at-seconds
+            make some, bind value, add(now-seconds, delay-seconds)
+          bind attempted-at-seconds, now-seconds
+          bind error-summary, 'http-status-{http-status}'
+
+      hub.attempt-history.push(attempt)
+
+      back
+        make outbound-retry-scheduled
+          bind attempt, attempt
+          bind delay-milliseconds, delay-milliseconds
+
+    case retry-stop-permanent
+      link reason
+      firm attempt
+        make webhook-delivery-attempt
+          bind attempt-identifier, attempt-id
+          bind subscription-identifier, subscription-identifier
+          bind event-identifier, event-identifier
+          bind attempt-number, attempt-number
+          bind http-status, http-status
+          bind succeeded, false
+          bind next-retry-at-seconds, make none
+          bind attempted-at-seconds, now-seconds
+          bind error-summary, reason
+
+      hub.attempt-history.push(attempt)
+
+      back
+        make outbound-failed-permanently
+          bind attempt, attempt
+          bind reason, reason
+
+    case retry-stop-exhausted
+      link attempts-used
+      link reason
+      read attempts-used
+
+      firm attempt
+        make webhook-delivery-attempt
+          bind attempt-identifier, attempt-id
+          bind subscription-identifier, subscription-identifier
+          bind event-identifier, event-identifier
+          bind attempt-number, attempt-number
+          bind http-status, http-status
+          bind succeeded, false
+          bind next-retry-at-seconds, make none
+          bind attempted-at-seconds, now-seconds
+          bind error-summary, reason
+
+      hub.attempt-history.push(attempt)
+
+      back
+        make outbound-failed-permanently
+          bind attempt, attempt
+          bind reason, reason

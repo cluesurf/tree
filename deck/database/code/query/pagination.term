@@ -1,0 +1,482 @@
+# Opaque cursor-encoded keyset pagination (never `OFFSET`).
+#
+# Orders every page deterministically by
+# `(sort-column, tie-break-column)`, fetches `page-size + 1`
+# rows to compute `has-more` without `COUNT(*)`, handles equal
+# sort keys cleanly via composite tie-breaker predicates so no
+# row is ever skipped or duplicated, and binds every cursor to
+# its authorization scope digest.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/json
+  find parse
+  find format
+  find make-object
+  find set-field
+  find from-text
+  find is-object
+  find is-text
+  find get-field
+  find as-text
+
+load @term/base/text
+  find starts-with
+  find substring
+
+load @term/base/exception
+  find defect
+
+load @term/base/database/value
+  find sql-param
+  find sql-row
+  find sql-text
+  find sql-number
+
+load @tree/network/http/session
+  find hash-session-token
+  find constant-time-match
+  find encode-base64url-text
+  find decode-base64url-text
+
+load ./query
+  find select-query
+  find query-predicate
+  find sort-direction
+  find filter-query
+  find order-query
+  find limit-query
+
+# Decoded keyset position bound to a specific sort order and
+# authorization scope.
+form keyset-cursor
+  link sort-column, like text
+  link tie-break-column, like text
+  link direction, like sort-direction
+  link sort-value, like text
+  link tie-break-value, like text
+  link sort-is-number, like boolean
+  link tie-break-is-number, like boolean
+  link scope-digest, like text
+
+# One page of keyset-paginated results with an opaque
+# `next-cursor`.
+form page-result
+  suit t
+  link items, like list, like t
+  link has-more, like boolean
+  link next-cursor, like maybe, like text
+
+# Convert a `sort-direction` to its canonical cursor tag.
+task direction-tag, mark private
+  take direction, like sort-direction
+  like text
+
+  sift direction
+    case sort-ascending
+      back 'asc'
+    case sort-descending
+      back 'desc'
+
+# Encode a `keyset-cursor` into an opaque, scope-bound, URL-safe
+# token (`k1.`).
+task encode-keyset-cursor
+  take cursor, like keyset-cursor
+  like text
+
+  flex sn-tag, '0'
+
+  fork test, cursor.sort-is-number
+    hold
+      save sn-tag, '1'
+
+  flex tn-tag, '0'
+
+  fork test, cursor.tie-break-is-number
+    hold
+      save tn-tag, '1'
+
+  flex obj, make-object()
+  save obj, set-field(obj, 'sc', from-text(cursor.sort-column))
+  save obj, set-field(obj, 'tc', from-text(cursor.tie-break-column))
+  save obj, set-field(obj, 'dir', from-text(direction-tag(cursor.direction)))
+  save obj, set-field(obj, 'sv', from-text(cursor.sort-value))
+  save obj, set-field(obj, 'tv', from-text(cursor.tie-break-value))
+  save obj, set-field(obj, 'sn', from-text(sn-tag))
+  save obj, set-field(obj, 'tn', from-text(tn-tag))
+  save obj, set-field(obj, 'sb', from-text(cursor.scope-digest))
+  flex json-text, format(obj)
+
+  back 'k1.{encode-base64url-text(json-text)}'
+
+# Read a required text field from a parsed JSON object.
+task read-cursor-field, mark private
+  take obj, like dynamic
+  take field-name, like text
+  like maybe, like text
+
+  firm raw, get-field(obj, field-name)
+
+  fork test, is-text(raw)
+    hold back make some, bind value, as-text(raw)
+    miss back make none
+
+# Decode and verify an opaque keyset cursor token against
+# `expected-scope-binding`. Rejects malformed tokens and
+# cross-scope cursor reuse.
+task decode-keyset-cursor
+  take opaque-token, like text
+  take expected-scope-binding, like text
+  like result
+    like keyset-cursor
+    like text
+
+  fork test, not(starts-with(opaque-token, 'k1.'))
+    hold back make error, bind value, 'invalid-cursor-version'
+
+  firm encoded, substring(opaque-token, 3)
+  firm decoded-maybe, decode-base64url-text(encoded)
+
+  flex json-text, ''
+  flex decoded-ok, false
+
+  sift decoded-maybe
+    case some
+      link text-value
+      save json-text, text-value
+      save decoded-ok, true
+    case none
+      save decoded-ok, false
+
+  fork test, not(decoded-ok)
+    hold back make error, bind value, 'invalid-cursor-encoding'
+
+  flex parsed-ok, false
+  flex parsed, make-object()
+
+  fork
+    mark unsafe
+    save parsed, parse(json-text)
+    save parsed-ok, is-object(parsed)
+
+  halt take
+    take problem
+    read problem
+
+    save parsed-ok, false
+
+  fork test, not(parsed-ok)
+    hold back make error, bind value, 'invalid-cursor-json'
+
+  firm sc, read-cursor-field(parsed, 'sc')
+  firm tc, read-cursor-field(parsed, 'tc')
+  firm dir-text, read-cursor-field(parsed, 'dir')
+  firm sv, read-cursor-field(parsed, 'sv')
+  firm tv, read-cursor-field(parsed, 'tv')
+  firm sn, read-cursor-field(parsed, 'sn')
+  firm tn, read-cursor-field(parsed, 'tn')
+  firm sb, read-cursor-field(parsed, 'sb')
+
+  fork test
+    or
+      sc.is-none()
+      tc.is-none()
+      dir-text.is-none()
+      sv.is-none()
+      tv.is-none()
+      sb.is-none()
+    hold back make error, bind value, 'missing-cursor-fields'
+
+  firm expected-digest, hash-session-token(expected-scope-binding)
+  firm given-digest, sb.unwrap-or('')
+
+  fork test, not(constant-time-match(expected-digest, given-digest))
+    hold back make error, bind value, 'cursor-scope-mismatch'
+
+  firm dir-value, dir-text.unwrap-or('')
+  flex direction, make sort-ascending
+
+  fork test, is-equal(dir-value, 'desc')
+    hold
+      save direction, make sort-descending
+    miss
+      fork test, is-unequal(dir-value, 'asc')
+        hold
+          back make error, bind value, 'invalid-cursor-direction'
+
+  back
+    make okay
+      bind value
+        make keyset-cursor
+          bind sort-column, sc.unwrap-or('')
+          bind tie-break-column, tc.unwrap-or('')
+          bind direction, direction
+          bind sort-value, sv.unwrap-or('')
+          bind tie-break-value, tv.unwrap-or('')
+          bind sort-is-number, is-equal(sn.unwrap-or('0'), '1')
+          bind tie-break-is-number, is-equal(tn.unwrap-or('0'), '1')
+          bind scope-digest, given-digest
+
+# Build a `sql-param` from a cursor value and numeric flag.
+task cursor-param, mark private
+  take raw-text, like text
+  take is-num, like boolean
+  like sql-param
+
+  fork test, is-num
+    hold back sql-number(parse-decimal-integer(raw-text))
+    miss back sql-text(raw-text)
+
+# Parse an integer string for numeric cursor tie-breakers.
+task parse-decimal-integer, mark private
+  take value, like text
+  like number
+
+  flex parsed, 0
+  flex sign, 1
+  flex start, 0
+  firm total, value.length
+
+  fork test
+    and
+      is-above(total, 0)
+      is-equal(substring(value, 0, 1), '-')
+    hold
+      save sign, subtract(0, 1)
+      save start, 1
+
+  flex index, start
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm digit-text, substring(value, index, add(index, 1))
+      flex digit, 0
+
+      fork test, is-equal(digit-text, '1')
+        hold
+          save digit, 1
+
+      fork test, is-equal(digit-text, '2')
+        hold
+          save digit, 2
+
+      fork test, is-equal(digit-text, '3')
+        hold
+          save digit, 3
+
+      fork test, is-equal(digit-text, '4')
+        hold
+          save digit, 4
+
+      fork test, is-equal(digit-text, '5')
+        hold
+          save digit, 5
+
+      fork test, is-equal(digit-text, '6')
+        hold
+          save digit, 6
+
+      fork test, is-equal(digit-text, '7')
+        hold
+          save digit, 7
+
+      fork test, is-equal(digit-text, '8')
+        hold
+          save digit, 8
+
+      fork test, is-equal(digit-text, '9')
+        hold
+          save digit, 9
+
+      save parsed, add(multiply(parsed, 10), digit)
+      save index, add(index, 1)
+
+  back multiply(parsed, sign)
+
+# Apply keyset pagination to `query`: appends deterministic
+# `ORDER BY sort-column,
+# tie-break-column`, injects a composite keyset predicate when
+# `after-cursor` is present (so equal sort values never skip
+# rows), and sets `LIMIT page-size + 1`.
+task apply-keyset-page
+  take query, like select-query
+  take sort-column, like text
+  take tie-break-column, like text
+  take direction, like sort-direction
+  take after-cursor, like maybe, like keyset-cursor
+  take page-size, like number
+  like select-query
+
+  fork test, is-maximum(page-size, 0)
+    hold
+      halt defect
+        bind thing, 'page-size'
+        bind expected, 'positive integer page size'
+
+  flex working, query
+
+  sift after-cursor
+    case some
+      link cursor
+      flex compare-op, make operator-greater-than
+
+      sift direction
+        case sort-ascending
+          save compare-op, make operator-greater-than
+        case sort-descending
+          save compare-op, make operator-less-than
+
+      firm sort-param, cursor-param(cursor.sort-value, cursor.sort-is-number)
+      firm tie-param, cursor-param(cursor.tie-break-value, cursor.tie-break-is-number)
+      firm strictly-after
+        make predicate-compare
+          bind column, sort-column
+          bind operator, compare-op
+          bind value, sort-param
+      flex tie-children, like list, like query-predicate
+        make list
+
+      tie-children.push
+        make predicate-compare
+          bind column, sort-column
+          bind operator, make operator-equal
+          bind value, sort-param
+      tie-children.push
+        make predicate-compare
+          bind column, tie-break-column
+          bind operator, compare-op
+          bind value, tie-param
+
+      firm tie-branch, make predicate-all-of, bind children, tie-children
+      flex or-children, like list, like query-predicate
+        make list
+
+      or-children.push(strictly-after)
+      or-children.push(tie-branch)
+
+      save working
+        filter-query working, make predicate-any-of, bind children, or-children
+
+    case none
+      code 0
+
+  save working, order-query(working, sort-column, direction)
+  save working, order-query(working, tie-break-column, direction)
+  save working, limit-query(working, add(page-size, 1))
+
+  back working
+
+# Extract a cursor value string and numeric indicator from a
+# `sql-row` column.
+task extract-row-cursor-value, mark private
+  take row, like sql-row
+  take column, like text
+  like text
+
+  sift row.get(column)
+    case some
+      link param
+
+      sift param
+        case text
+          link value
+          back value
+        case number
+          link value
+          back '{value}'
+        case float
+          link value
+          back '{value}'
+        case boolean
+          link value
+
+          fork test, value
+            hold back '1'
+            miss back '0'
+        miss back ''
+
+    case none
+      back ''
+
+# Check whether a `sql-row` column holds an integer value.
+task row-column-is-number, mark private
+  take row, like sql-row
+  take column, like text
+  like boolean
+
+  sift row.get(column)
+    case some
+      link param
+
+      sift param
+        case number
+          back true
+        miss back false
+
+    case none
+      back false
+
+# Trim the `page-size + 1` fetched rows to `page-size`, set
+# `has-more`, and encode an opaque scope-bound `next-cursor`
+# from the last returned row.
+task finalize-keyset-page
+  take rows, like list, like sql-row
+  take sort-column, like text
+  take tie-break-column, like text
+  take direction, like sort-direction
+  take page-size, like number
+  take scope-binding, like text
+  like page-result, like sql-row
+
+  firm has-more, is-above(rows.length, page-size)
+
+  flex items, like list, like sql-row
+    make list
+  flex limit-index, rows.length
+
+  fork test, has-more
+    hold
+      save limit-index, page-size
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, limit-index)
+    hook hold
+      items.push(get(rows, index))
+
+      save index, add(index, 1)
+
+  flex next-cursor, like maybe, like text
+    make none
+
+  fork test, and(has-more, is-above(items.length, 0))
+    hold
+      firm last-row, get(items, subtract(items.length, 1))
+      firm cursor
+        make keyset-cursor
+          bind sort-column, sort-column
+          bind tie-break-column, tie-break-column
+          bind direction, direction
+          bind sort-value, extract-row-cursor-value(last-row, sort-column)
+          bind tie-break-value, extract-row-cursor-value(last-row, tie-break-column)
+          bind sort-is-number, row-column-is-number(last-row, sort-column)
+          bind tie-break-is-number, row-column-is-number(last-row, tie-break-column)
+          bind scope-digest, hash-session-token(scope-binding)
+      save next-cursor, make some, bind value, encode-keyset-cursor(cursor)
+
+  back
+    make page-result
+      bind items, items
+      bind has-more, has-more
+      bind next-cursor, next-cursor

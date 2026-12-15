@@ -1,0 +1,868 @@
+# Production JWT / JWS signing and verification (`HS256`,
+# `EdDSA`, `RS256` verifier seam), JWK / JWKS key sets with
+# key-identifier (`kid`) lookup, and OpenID Connect (OIDC)
+# discovery document parsing and ID-token claims verification.
+#
+# Security invariants:
+# - Never trusts an unverified header's `alg` (`alg: "none"` is
+#   unconditionally rejected; callers MUST pass an explicit
+#   allowed-algorithm list).
+# - Verifies HMAC signatures in constant time via
+#   `@term/base/cryptography/hmac` (`is-equal-secret`).
+# - Enforces `exp`, `nbf`, `iss`, `aud`, and OIDC `nonce` with
+#   explicit clock skew and injected `now-seconds`.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/bytes
+  find from-text
+  find to-text
+  find to-base64
+  find parse-base64
+  find decode-utf8
+
+load @term/base/cryptography/hmac
+  find sha256, name hmac-sha256
+  find is-equal-secret
+
+load @term/base/cryptography/signature
+  find sign, name ed25519-sign
+  find verify, name ed25519-verify
+
+load @term/base/text
+  find split
+  find trim
+  find replace-all
+  find ends-with
+  find substring
+  find rune-count
+
+load @term/base/json
+  find parse, name parse-json
+  find format, name format-json
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text, name json-from-text
+  find from-number, name json-from-number
+  find is-object
+  find is-array
+  find is-text
+  find is-boolean
+  find is-null
+  find get-field
+  find as-text
+  find as-number
+  find as-boolean
+  find array-size
+  find array-item
+  find object-keys
+
+load @term/base/float
+  find to-decimal, name float-from-number
+  find to-number, name float-to-number
+
+load @term/base/exception
+  find defect
+
+load @tree/network/http/session
+  find constant-time-match
+
+# Supported JWT / JWS signing algorithms (explicitly excludes
+# `none`).
+form jwt-algorithm
+  case jwt-hs256
+  case jwt-eddsa
+  case jwt-rs256
+
+# Decoded JOSE protected header.
+form jwt-header
+  link algorithm, like text
+  link token-type, like maybe, like text
+  link key-identifier, like maybe, like text
+
+# Standard RFC 7519 + OIDC registered JWT claims plus custom
+# string claims.
+form jwt-claims
+  link subject, like maybe, like text
+    fall make none
+  link issuer, like maybe, like text
+    fall make none
+  link audience, like list, like text
+    fall make list
+  link issued-at-seconds, like maybe, like number
+    fall make none
+  link expires-at-seconds, like maybe, like number
+    fall make none
+  link not-before-seconds, like maybe, like number
+    fall make none
+  link jwt-identifier, like maybe, like text
+    fall make none
+  link nonce, like maybe, like text
+    fall make none
+  link email, like maybe, like text
+    fall make none
+  link email-verified, like boolean
+    fall false
+  link custom-claims
+    like hash
+      like text
+      like text
+    fall make hash
+
+# Parsed compact JWS token before cryptographic signature check.
+form parsed-jwt
+  link header, like jwt-header
+  link claims, like jwt-claims
+  link signing-input, like text
+  link signature-bytes, like bytes
+
+# JSON Web Key (RFC 7517) entry supporting symmetric (`oct`),
+# Ed25519 (`OKP`), and RSA (`RSA`) key material.
+form jwk-key
+  link key-identifier, like text
+  link key-type, like text
+  link algorithm, like text
+  link curve, like maybe, like text
+    fall make none
+  link key-material, like bytes
+  link rsa-verifier
+    like maybe
+      like task
+        take signing-input, like bytes
+        take signature, like bytes
+        like boolean
+    fall make none
+
+# JSON Web Key Set supporting `kid` resolution and key rotation.
+form jwks-key-set
+  link keys-list, like list, like jwk-key
+
+  # Resolve a JWK by `key-identifier`.
+  task find-key
+    take self
+    take key-identifier, like text
+    like maybe, like jwk-key
+
+    walk self.keys-list
+      take candidate
+      fork test, is-equal(candidate.key-identifier, key-identifier)
+        hold back make some, bind value, candidate
+
+    back make none
+
+  # Return the number of keys currently loaded in this JWKS.
+  task length
+    take self
+    like number
+
+    back self.keys-list.length
+
+# Verification policy passed to `verify-jwt`.
+form jwt-verify-options
+  link allowed-algorithms, like list, like jwt-algorithm
+  link expected-issuer, like maybe, like text
+    fall make none
+  link expected-audience, like maybe, like text
+    fall make none
+  link clock-skew-seconds, like number
+    fall 60
+  link now-seconds, like number
+
+# Parsed OpenID Connect Discovery 1.0 metadata document
+# (`/.well-known/openid-configuration`).
+form oidc-discovery-document
+  link issuer, like text
+  link authorization-endpoint, like text
+  link token-endpoint, like text
+  link jwks-uri, like text
+  link userinfo-endpoint, like maybe, like text
+  link id-token-signing-algorithms, like list, like text
+
+# Verified OIDC identity extracted from a validated ID token.
+form oidc-verified-identity
+  link issuer, like text
+  link subject, like text
+  link audience, like list, like text
+  link email, like maybe, like text
+  link email-verified, like boolean
+  link nonce, like maybe, like text
+  link expires-at-seconds, like number
+
+# Encode raw bytes into unpadded RFC 4648 URL-safe Base64.
+task base64url-encode
+  take input, like bytes
+  like text
+
+  firm standard, to-base64(input)
+  firm step1, replace-all(standard, '+', '-')
+  firm step2, replace-all(step1, '/', '_')
+  flex clean, step2
+
+  walk test
+    hook test, ends-with(clean, '=')
+    hook hold
+      save clean, substring(clean, 0, subtract(rune-count(clean), 1))
+
+  back clean
+
+# Decode an unpadded or padded RFC 4648 URL-safe Base64 string.
+task base64url-decode
+  take encoded, like text
+  like maybe, like bytes
+
+  firm step1, replace-all(encoded, '-', '+')
+  firm step2, replace-all(step1, '_', '/')
+  firm rem, modulo(rune-count(step2), 4)
+
+  fork test, is-equal(rem, 1)
+    hold back make none
+
+  flex padded, step2
+
+  fork test, is-equal(rem, 2)
+    hold
+      save padded, '{padded}=='
+    hook test, is-equal(rem, 3)
+    hold
+      save padded, '{padded}='
+
+  back parse-base64(padded)
+
+# Canonical JOSE `alg` string for a `jwt-algorithm`.
+task jwt-algorithm-name
+  take algorithm, like jwt-algorithm
+  like text
+
+  sift algorithm
+    case jwt-hs256
+      back 'HS256'
+    case jwt-eddsa
+      back 'EdDSA'
+    case jwt-rs256
+      back 'RS256'
+
+# Check whether `header-alg` is explicitly permitted by `allowed`.
+task is-jwt-algorithm-allowed, mark private
+  take header-alg, like text
+  take allowed, like list, like jwt-algorithm
+  like boolean
+
+  walk allowed
+    take candidate
+    fork test, is-equal(jwt-algorithm-name(candidate), header-alg)
+      hold back true
+
+  back false
+
+# Encode a `jwt-claims` record into compact JSON text.
+task encode-jwt-claims-json, mark private
+  take claims, like jwt-claims
+  like text
+
+  flex obj, make-object()
+
+  sift claims.subject
+    case some
+      link v
+      save obj, set-field(obj, 'sub', json-from-text(v))
+    case none
+      code 0
+
+  sift claims.issuer
+    case some
+      link v
+      save obj, set-field(obj, 'iss', json-from-text(v))
+    case none
+      code 0
+
+  fork test, is-equal(claims.audience.length, 1)
+    hold
+      save obj, set-field(obj, 'aud', json-from-text(claims.audience.get(0)))
+    miss
+      fork test, is-above(claims.audience.length, 1)
+        hold
+          flex arr, make-array()
+          walk claims.audience
+            take item
+            save arr, push-item(arr, json-from-text(item))
+          save obj, set-field(obj, 'aud', arr)
+
+  sift claims.issued-at-seconds
+    case some
+      link v
+      save obj, set-field(obj, 'iat', json-from-number(float-from-number(v)))
+    case none
+      code 0
+
+  sift claims.expires-at-seconds
+    case some
+      link v
+      save obj, set-field(obj, 'exp', json-from-number(float-from-number(v)))
+    case none
+      code 0
+
+  sift claims.not-before-seconds
+    case some
+      link v
+      save obj, set-field(obj, 'nbf', json-from-number(float-from-number(v)))
+    case none
+      code 0
+
+  sift claims.jwt-identifier
+    case some
+      link v
+      save obj, set-field(obj, 'jti', json-from-text(v))
+    case none
+      code 0
+
+  sift claims.nonce
+    case some
+      link v
+      save obj, set-field(obj, 'nonce', json-from-text(v))
+    case none
+      code 0
+
+  sift claims.email
+    case some
+      link v
+      save obj, set-field(obj, 'email', json-from-text(v))
+    case none
+      code 0
+
+  walk keys(claims.custom-claims)
+    take custom-key
+    save obj, set-field(obj, custom-key, json-from-text(claims.custom-claims.get(custom-key)))
+
+  back format-json(obj)
+
+# Build the base64url-encoded JOSE header + payload signing input.
+task build-jws-signing-input, mark private
+  take algorithm-name, like text
+  take key-identifier, like maybe, like text
+  take claims, like jwt-claims
+  like text
+
+  flex header-obj, make-object()
+  save header-obj, set-field(header-obj, 'alg', json-from-text(algorithm-name))
+  save header-obj, set-field(header-obj, 'typ', json-from-text('JWT'))
+
+  sift key-identifier
+    case some
+      link kid
+      fork test, is-unequal(kid, '')
+        hold
+          save header-obj, set-field(header-obj, 'kid', json-from-text(kid))
+    case none
+      code 0
+
+  firm header-b64, base64url-encode(from-text(format-json(header-obj)))
+  firm payload-b64, base64url-encode(from-text(encode-jwt-claims-json(claims)))
+  back '{header-b64}.{payload-b64}'
+
+# Sign a compact JWT using HMAC-SHA256 (`HS256`).
+task sign-jwt-hs256, mark async
+  take claims, like jwt-claims
+  take secret-key, like bytes
+  take key-identifier, like maybe, like text
+    fall make none
+  like text
+
+  firm signing-input, build-jws-signing-input('HS256', key-identifier, claims)
+  firm mac, hmac-sha256(secret-key, from-text(signing-input), wait true)
+  firm sig-b64, base64url-encode(mac)
+  back '{signing-input}.{sig-b64}'
+
+# Sign a compact JWT using Ed25519 (`EdDSA`).
+task sign-jwt-eddsa, mark async
+  take claims, like jwt-claims
+  take private-key, like bytes
+  take key-identifier, like maybe, like text
+    fall make none
+  like text
+
+  firm signing-input, build-jws-signing-input('EdDSA', key-identifier, claims)
+  firm sig, ed25519-sign(private-key, from-text(signing-input), wait true)
+  firm sig-b64, base64url-encode(sig)
+  back '{signing-input}.{sig-b64}'
+
+# Read an optional text field from a parsed JSON object.
+task json-maybe-text, mark private
+  take obj, like dynamic
+  take field-name, like text
+  like maybe, like text
+
+  firm raw, get-field(obj, field-name)
+  fork test, is-text(raw)
+    hold back make some, bind value, as-text(raw)
+    miss back make none
+
+# Read an optional integer field from a parsed JSON object.
+task json-maybe-number, mark private
+  take obj, like dynamic
+  take field-name, like text
+  like maybe, like number
+
+  firm raw, get-field(obj, field-name)
+  fork test, or(is-null(raw), is-text(raw), is-boolean(raw), is-array(raw), is-object(raw))
+    hold back make none
+
+  flex result-num, 0
+  flex ok, false
+
+  fork
+    mark unsafe
+    save result-num, float-to-number(as-number(raw))
+    save ok, true
+
+  halt take
+    take problem
+    read problem
+
+  fork test, ok
+    hold back make some, bind value, result-num
+    miss back make none
+
+# Parse a compact 3-part JWS (`header.payload.signature`) without
+# trusting its claims until verified with `verify-jwt`.
+task parse-jwt
+  take token, like text
+  like result
+    like parsed-jwt
+    like text
+
+  firm parts, split(trim(token), '.')
+
+  fork test, is-unequal(parts.length, 3)
+    hold back make error, bind value, 'malformed-jwt-segments'
+
+  firm header-b64, parts.get(0)
+  firm payload-b64, parts.get(1)
+  firm sig-b64, parts.get(2)
+
+  flex header-json-text, ''
+  sift base64url-decode(header-b64)
+    case none
+      back make error, bind value, 'invalid-header-base64url'
+    case some
+      link raw-bytes
+      sift decode-utf8(raw-bytes)
+        case none
+          back make error, bind value, 'invalid-header-utf8'
+        case some
+          link decoded
+          save header-json-text, decoded
+
+  flex payload-json-text, ''
+  sift base64url-decode(payload-b64)
+    case none
+      back make error, bind value, 'invalid-payload-base64url'
+    case some
+      link raw-bytes
+      sift decode-utf8(raw-bytes)
+        case none
+          back make error, bind value, 'invalid-payload-utf8'
+        case some
+          link decoded
+          save payload-json-text, decoded
+
+  flex sig-bytes, from-text('')
+  sift base64url-decode(sig-b64)
+    case none
+      back make error, bind value, 'invalid-signature-base64url'
+    case some
+      link raw-sig
+      save sig-bytes, raw-sig
+
+  flex header-obj, make-object()
+  flex payload-obj, make-object()
+  flex json-ok, false
+
+  fork
+    mark unsafe
+    save header-obj, parse-json(header-json-text)
+    save payload-obj, parse-json(payload-json-text)
+    save json-ok, true
+
+  halt take
+    take problem
+    read problem
+
+  fork test, or(not(json-ok), not(is-object(header-obj)), not(is-object(payload-obj)))
+    hold back make error, bind value, 'invalid-jwt-json'
+
+  flex alg, ''
+  sift json-maybe-text(header-obj, 'alg')
+    case none
+      back make error, bind value, 'missing-jwt-algorithm'
+    case some
+      link v
+      save alg, v
+
+  firm header
+    make jwt-header
+      bind algorithm, alg
+      bind token-type, json-maybe-text(header-obj, 'typ')
+      bind key-identifier, json-maybe-text(header-obj, 'kid')
+
+  flex audiences, like list, like text
+    make list
+  firm raw-aud, get-field(payload-obj, 'aud')
+
+  fork test, is-text(raw-aud)
+    hold
+      audiences.push(as-text(raw-aud))
+    miss
+      fork test, is-array(raw-aud)
+        hold
+          firm count, array-size(raw-aud)
+          flex index, 0
+          walk test
+            hook test, is-below(index, count)
+            hook hold
+              firm elem, array-item(raw-aud, index)
+              fork test, is-text(elem)
+                hold
+                  audiences.push(as-text(elem))
+              save index, add(index, 1)
+
+  flex email-verified, false
+  firm raw-ev, get-field(payload-obj, 'email_verified')
+  fork test, is-boolean(raw-ev)
+    hold
+      save email-verified, as-boolean(raw-ev)
+
+  flex custom
+    like hash
+      like text
+      like text
+    make hash
+
+  firm payload-keys, object-keys(payload-obj)
+
+  walk payload-keys
+    take k
+    firm known
+      or
+        is-equal(k, 'sub')
+        is-equal(k, 'iss')
+        is-equal(k, 'aud')
+        is-equal(k, 'iat')
+        is-equal(k, 'exp')
+        is-equal(k, 'nbf')
+        is-equal(k, 'jti')
+        is-equal(k, 'nonce')
+        is-equal(k, 'email')
+        is-equal(k, 'email_verified')
+    fork test, not(known)
+      hold
+        firm val, get-field(payload-obj, k)
+        fork test, is-text(val)
+          hold
+            custom.set(k, as-text(val))
+
+  firm claims
+    make jwt-claims
+      bind subject, json-maybe-text(payload-obj, 'sub')
+      bind issuer, json-maybe-text(payload-obj, 'iss')
+      bind audience, audiences
+      bind issued-at-seconds, json-maybe-number(payload-obj, 'iat')
+      bind expires-at-seconds, json-maybe-number(payload-obj, 'exp')
+      bind not-before-seconds, json-maybe-number(payload-obj, 'nbf')
+      bind jwt-identifier, json-maybe-text(payload-obj, 'jti')
+      bind nonce, json-maybe-text(payload-obj, 'nonce')
+      bind email, json-maybe-text(payload-obj, 'email')
+      bind email-verified, email-verified
+      bind custom-claims, custom
+
+  back
+    make okay
+      bind value
+        make parsed-jwt
+          bind header, header
+          bind claims, claims
+          bind signing-input, '{header-b64}.{payload-b64}'
+          bind signature-bytes, sig-bytes
+
+# Verify a compact JWT against a `jwks-key-set` and
+# `jwt-verify-options`, enforcing strict algorithm allowlisting,
+# signature verification, `exp`, `nbf`, `iss`, and `aud`.
+task verify-jwt, mark async
+  take token, like text
+  take key-set, like jwks-key-set
+  take options, like jwt-verify-options
+  like result
+    like jwt-claims
+    like text
+
+  fork test, is-equal(options.allowed-algorithms.length, 0)
+    hold back make error, bind value, 'empty-algorithm-allowlist'
+
+  sift parse-jwt(token)
+    case error
+      link reason
+      back make error, bind value, reason
+    case okay
+      link parsed
+
+      # Explicitly reject `alg: none` and any algorithm not allowlisted.
+      fork test
+        or
+          is-equal(parsed.header.algorithm, 'none')
+          is-equal(parsed.header.algorithm, 'NONE')
+          not(is-jwt-algorithm-allowed(parsed.header.algorithm, options.allowed-algorithms))
+        hold back make error, bind value, 'disallowed-jwt-algorithm'
+
+      # Resolve verification key by `kid` (or single-key fallback).
+      flex selected-key, like maybe, like jwk-key
+        make none
+
+      sift parsed.header.key-identifier
+        case some
+          link kid
+          save selected-key, key-set.find-key(kid)
+        case none
+          fork test, is-equal(key-set.keys-list.length, 1)
+            hold
+              save selected-key, make some, bind value, key-set.keys-list.get(0)
+
+      sift selected-key
+        case none
+          back make error, bind value, 'verification-key-not-found'
+        case some
+          link jwk
+          fork test
+            and
+              is-unequal(jwk.algorithm, '')
+              is-unequal(jwk.algorithm, parsed.header.algorithm)
+            hold back make error, bind value, 'key-algorithm-mismatch'
+
+          firm input-bytes, from-text(parsed.signing-input)
+          flex signature-valid, false
+
+          fork test, is-equal(parsed.header.algorithm, 'HS256')
+            hold
+              firm expected-mac, hmac-sha256(jwk.key-material, input-bytes, wait true)
+              save signature-valid, is-equal-secret(expected-mac, parsed.signature-bytes)
+            hook test, is-equal(parsed.header.algorithm, 'EdDSA')
+            hold
+              save signature-valid
+                ed25519-verify(jwk.key-material, input-bytes, parsed.signature-bytes, wait true)
+            hook test, is-equal(parsed.header.algorithm, 'RS256')
+            hold
+              sift jwk.rsa-verifier
+                case none
+                  back make error, bind value, 'rsa-verifier-not-configured'
+                case some
+                  link verify-rsa
+                  save signature-valid, call verify-rsa, input-bytes, parsed.signature-bytes
+
+          fork test, not(signature-valid)
+            hold back make error, bind value, 'invalid-jwt-signature'
+
+          # Enforce `exp` and `nbf` with `clock-skew-seconds`.
+          sift parsed.claims.expires-at-seconds
+            case some
+              link exp
+              fork test, is-minimum(subtract(options.now-seconds, options.clock-skew-seconds), exp)
+                hold back make error, bind value, 'jwt-expired'
+            case none
+              code 0
+
+          sift parsed.claims.not-before-seconds
+            case some
+              link nbf
+              fork test, is-below(add(options.now-seconds, options.clock-skew-seconds), nbf)
+                hold back make error, bind value, 'jwt-not-yet-valid'
+            case none
+              code 0
+
+          # Enforce expected issuer.
+          sift options.expected-issuer
+            case some
+              link wanted-iss
+              sift parsed.claims.issuer
+                case none
+                  back make error, bind value, 'missing-jwt-issuer'
+                case some
+                  link actual-iss
+                  fork test, is-unequal(actual-iss, wanted-iss)
+                    hold back make error, bind value, 'jwt-issuer-mismatch'
+            case none
+              code 0
+
+          # Enforce expected audience.
+          sift options.expected-audience
+            case some
+              link wanted-aud
+              fork test, not(parsed.claims.audience.contains(wanted-aud))
+                hold back make error, bind value, 'jwt-audience-mismatch'
+            case none
+              code 0
+
+          back make okay, bind value, parsed.claims
+
+# Parse an OpenID Connect Discovery JSON document
+# (`/.well-known/openid-configuration`).
+task parse-oidc-discovery
+  take json-text, like text
+  like result
+    like oidc-discovery-document
+    like text
+
+  flex doc-obj, make-object()
+  flex parsed-ok, false
+
+  fork
+    mark unsafe
+    save doc-obj, parse-json(json-text)
+    save parsed-ok, true
+
+  halt take
+    take problem
+    read problem
+
+  fork test, or(not(parsed-ok), not(is-object(doc-obj)))
+    hold back make error, bind value, 'invalid-oidc-discovery-json'
+
+  flex issuer, ''
+  sift json-maybe-text(doc-obj, 'issuer')
+    case none
+      back make error, bind value, 'missing-oidc-issuer'
+    case some
+      link v
+      save issuer, v
+
+  flex auth-ep, ''
+  sift json-maybe-text(doc-obj, 'authorization_endpoint')
+    case none
+      back make error, bind value, 'missing-oidc-authorization-endpoint'
+    case some
+      link v
+      save auth-ep, v
+
+  flex token-ep, ''
+  sift json-maybe-text(doc-obj, 'token_endpoint')
+    case none
+      back make error, bind value, 'missing-oidc-token-endpoint'
+    case some
+      link v
+      save token-ep, v
+
+  flex jwks-uri, ''
+  sift json-maybe-text(doc-obj, 'jwks_uri')
+    case none
+      back make error, bind value, 'missing-oidc-jwks-uri'
+    case some
+      link v
+      save jwks-uri, v
+
+  flex algs, like list, like text
+    make list
+  firm raw-algs, get-field(doc-obj, 'id_token_signing_alg_values_supported')
+
+  fork test, is-array(raw-algs)
+    hold
+      firm count, array-size(raw-algs)
+      flex index, 0
+      walk test
+        hook test, is-below(index, count)
+        hook hold
+          firm item, array-item(raw-algs, index)
+          fork test, is-text(item)
+            hold
+              algs.push(as-text(item))
+          save index, add(index, 1)
+
+  back
+    make okay
+      bind value
+        make oidc-discovery-document
+          bind issuer, issuer
+          bind authorization-endpoint, auth-ep
+          bind token-endpoint, token-ep
+          bind jwks-uri, jwks-uri
+          bind userinfo-endpoint, json-maybe-text(doc-obj, 'userinfo_endpoint')
+          bind id-token-signing-algorithms, algs
+
+# Verify an OIDC ID token against `discovery.issuer`, `client-identifier`,
+# `expected-nonce`, and `key-set`, enforcing required `sub`, `exp`,
+# `iss`, `aud`, and constant-time `nonce` match.
+task verify-oidc-id-token, mark async
+  take id-token, like text
+  take discovery, like oidc-discovery-document
+  take key-set, like jwks-key-set
+  take client-identifier, like text
+  take expected-nonce, like text
+  take allowed-algorithms, like list, like jwt-algorithm
+  take now-seconds, like number
+  like result
+    like oidc-verified-identity
+    like text
+
+  firm options
+    make jwt-verify-options
+      bind allowed-algorithms, allowed-algorithms
+      bind expected-issuer, make some, bind value, discovery.issuer
+      bind expected-audience, make some, bind value, client-identifier
+      bind clock-skew-seconds, 60
+      bind now-seconds, now-seconds
+
+  sift verify-jwt(id-token, key-set, options, wait true)
+    case error
+      link reason
+      back make error, bind value, reason
+    case okay
+      link claims
+      flex subject, ''
+      sift claims.subject
+        case none
+          back make error, bind value, 'oidc-missing-subject'
+        case some
+          link sub
+          fork test, is-equal(trim(sub), '')
+            hold back make error, bind value, 'oidc-empty-subject'
+          save subject, sub
+
+      flex expires-at, 0
+      sift claims.expires-at-seconds
+        case none
+          back make error, bind value, 'oidc-missing-expiration'
+        case some
+          link exp
+          save expires-at, exp
+
+      fork test, is-unequal(expected-nonce, '')
+        hold
+          sift claims.nonce
+            case none
+              back make error, bind value, 'oidc-missing-nonce'
+            case some
+              link actual-nonce
+              fork test, not(constant-time-match(actual-nonce, expected-nonce))
+                hold back make error, bind value, 'oidc-nonce-mismatch'
+
+      back
+        make okay
+          bind value
+            make oidc-verified-identity
+              bind issuer, discovery.issuer
+              bind subject, subject
+              bind audience, claims.audience
+              bind email, claims.email
+              bind email-verified, claims.email-verified
+              bind nonce, claims.nonce
+              bind expires-at-seconds, expires-at

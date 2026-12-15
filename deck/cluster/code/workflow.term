@@ -1,0 +1,365 @@
+# Opt-in durable step-memoized multi-step workflow engine with
+# reverse-order compensation hooks and deterministic replay
+# safety.
+#
+# Each completed step stores its serialized result keyed by
+# `(workflow-id,
+# step-name)` so restarting or replaying a workflow returns memoized outputs
+# without re-executing completed external side effects.
+# Registered compensation actions run in reverse LIFO order as
+# explicit business operations on failure.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/exception
+  find defect
+
+load @tree/network/http/session
+  find random-secret-hex
+
+# Lifecycle state of a durable workflow instance.
+form workflow-status
+  case workflow-running
+  case workflow-waiting-event
+  case workflow-compensating
+  case workflow-compensated
+  case workflow-completed
+  case workflow-failed
+
+# Memoized step completion stored in the workflow journal.
+form workflow-step-record
+  link step-name, like text
+  link sequence-number, like number
+  link output-json, like text
+  link recorded-at-seconds, like number
+
+# Registered business compensation action paired with a
+# completed step.
+form workflow-compensation
+  link step-name, like text
+  link action-name, like text
+  link payload-json, like text
+  link executed, like boolean
+  link executed-at-seconds, like maybe, like number
+
+# Accepted external event recorded in the workflow history.
+form workflow-event-record
+  link event-identifier, like text
+  link event-name, like text
+  link payload-json, like text
+  link received-at-seconds, like number
+
+# Durable state of one workflow execution instance.
+form workflow-instance, mark shared
+  link workflow-identifier, like text
+  link workspace-identifier, like text
+  link definition-name, like text
+  link definition-version, like number
+  link status, like workflow-status
+  link current-step, like text
+  link input-json, like text
+  link output-json, like text
+  link failure-reason, like text
+  link next-sequence, like number
+  link steps
+    like hash
+      like text
+      like workflow-step-record
+  link step-order, like list, like text
+  link compensations, like list, like workflow-compensation
+  link events, like list, like workflow-event-record
+  link event-identifiers, like list, like text
+  link created-at-seconds, like number
+  link updated-at-seconds, like number
+
+# Outcome of executing a memoized workflow step.
+form workflow-step-outcome
+  case step-executed
+    link output-json, like text
+  case step-replayed
+    link output-json, like text
+  case step-blocked
+    link reason, like text
+
+# Report returned when executing LIFO compensations on workflow
+# failure.
+form compensation-report
+  link workflow-identifier, like text
+  link executed-actions, like list, like text
+  link final-status, like workflow-status
+
+# Shared registry managing durable workflow instances.
+form workflow-engine, mark shared
+  link instances
+    like hash
+      like text
+      like workflow-instance
+
+# Create an empty `workflow-engine`.
+task make-workflow-engine
+  like workflow-engine
+
+  flex instances
+    like hash
+      like text
+      like workflow-instance
+    make hash
+
+  back make workflow-engine, bind instances, instances
+
+# Start a new durable workflow instance and return it.
+task start-workflow
+  take engine, like workflow-engine
+  take workspace-identifier, like text
+  take definition-name, like text
+  take definition-version, like number
+  take input-json, like text
+  take now-seconds, like number
+  like workflow-instance
+
+  fork test, is-equal(definition-name, '')
+    hold
+      halt defect
+        bind thing, 'definition-name'
+        bind expected, 'non-empty workflow definition name'
+
+  firm workflow-id, 'wf-{random-secret-hex(8)}'
+
+  flex steps
+    like hash
+      like text
+      like workflow-step-record
+    make hash
+  flex step-order, like list, like text
+    make list
+  flex compensations, like list, like workflow-compensation
+    make list
+  flex events, like list, like workflow-event-record
+    make list
+  flex event-identifiers, like list, like text
+    make list
+  firm instance
+    make workflow-instance
+      bind workflow-identifier, workflow-id
+      bind workspace-identifier, workspace-identifier
+      bind definition-name, definition-name
+      bind definition-version, definition-version
+      bind status, make workflow-running
+      bind current-step, ''
+      bind input-json, input-json
+      bind output-json, ''
+      bind failure-reason, ''
+      bind next-sequence, 1
+      bind steps, steps
+      bind step-order, step-order
+      bind compensations, compensations
+      bind events, events
+      bind event-identifiers, event-identifiers
+      bind created-at-seconds, now-seconds
+      bind updated-at-seconds, now-seconds
+
+  engine.instances.set(workflow-id, instance)
+  back instance
+
+# Run a named durable step with memoization. If `step-name`
+# already completed in `instance`, returns
+# `step-replayed(cached)` WITHOUT invoking `execute`.
+task run-memoized-step
+  take instance, like workflow-instance
+  take step-name, like text
+  take execute, like task, like text
+  take now-seconds, like number
+  like workflow-step-outcome
+
+  fork test, is-equal(step-name, '')
+    hold back make step-blocked, bind reason, 'empty-step-name'
+
+  fork test, instance.steps.has(step-name)
+    hold
+      firm cached, instance.steps.get(step-name)
+      back make step-replayed, bind output-json, cached.output-json
+
+  sift instance.status
+    case workflow-completed
+      back make step-blocked, bind reason, 'workflow-already-completed'
+    case workflow-compensated
+      back make step-blocked, bind reason, 'workflow-already-compensated'
+    case workflow-failed
+      back make step-blocked, bind reason, 'workflow-failed'
+    case workflow-compensating
+      back make step-blocked, bind reason, 'workflow-compensating'
+    case workflow-running
+      code 0
+    case workflow-waiting-event
+      code 0
+
+  firm output, execute()
+  firm sequence-number, instance.next-sequence
+
+  save instance.next-sequence, add(sequence-number, 1)
+  save instance.current-step, step-name
+  save instance.updated-at-seconds, now-seconds
+  firm record
+    make workflow-step-record
+      bind step-name, step-name
+      bind sequence-number, sequence-number
+      bind output-json, output
+      bind recorded-at-seconds, now-seconds
+
+  instance.steps.set(step-name, record)
+  instance.step-order.push(step-name)
+
+  back make step-executed, bind output-json, output
+
+# Register an explicit business compensation action for a
+# completed step. Compensations execute in reverse LIFO order on
+# failure.
+task register-workflow-compensation
+  take instance, like workflow-instance
+  take step-name, like text
+  take action-name, like text
+  take payload-json, like text
+  like void
+
+  instance.compensations.push
+    make workflow-compensation
+      bind step-name, step-name
+      bind action-name, action-name
+      bind payload-json, payload-json
+      bind executed, false
+      bind executed-at-seconds, make none
+
+# Pause the workflow waiting for a named external event or
+# timer.
+task wait-for-workflow-event
+  take instance, like workflow-instance
+  take step-name, like text
+  take now-seconds, like number
+  like void
+
+  save instance.status, make workflow-waiting-event
+  save instance.current-step, step-name
+  save instance.updated-at-seconds, now-seconds
+
+# Record an external event idempotently by `event-identifier`
+# and resume a waiting workflow. Duplicate event IDs return
+# `false` without re-applying.
+task deliver-workflow-event
+  take instance, like workflow-instance
+  take event-identifier, like text
+  take event-name, like text
+  take payload-json, like text
+  take now-seconds, like number
+  like boolean
+
+  fork test, instance.event-identifiers.contains(event-identifier)
+    hold back false
+
+  instance.event-identifiers.push(event-identifier)
+  instance.events.push
+    make workflow-event-record
+      bind event-identifier, event-identifier
+      bind event-name, event-name
+      bind payload-json, payload-json
+      bind received-at-seconds, now-seconds
+
+  sift instance.status
+    case workflow-waiting-event
+      save instance.status, make workflow-running
+    case workflow-running
+      code 0
+    case workflow-compensating
+      code 0
+    case workflow-compensated
+      code 0
+    case workflow-completed
+      code 0
+    case workflow-failed
+      code 0
+
+  save instance.updated-at-seconds, now-seconds
+  back true
+
+# Mark the workflow completed with its final `output-json`.
+task complete-workflow
+  take instance, like workflow-instance
+  take output-json, like text
+  take now-seconds, like number
+  like void
+
+  save instance.status, make workflow-completed
+  save instance.output-json, output-json
+  save instance.updated-at-seconds, now-seconds
+
+# Fail `instance` and invoke every unexecuted registered
+# compensation in reverse LIFO order through
+# `run-action(action-name, payload-json)`. Re-calling on an
+# already compensated workflow is idempotent and runs zero
+# duplicate actions.
+task fail-and-compensate-workflow
+  take instance, like workflow-instance
+  take failure-reason, like text
+  take run-action
+    like task
+      take action-name, like text
+      take payload-json, like text
+      like void
+  take now-seconds, like number
+  like compensation-report
+
+  save instance.status, make workflow-compensating
+  save instance.failure-reason, failure-reason
+  flex executed, like list, like text
+    make list
+  flex index, subtract(instance.compensations.length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      firm entry, instance.compensations.get(index)
+
+      fork test, not(entry.executed)
+        hold
+          run-action(entry.action-name, entry.payload-json)
+          executed.push(entry.action-name)
+
+          firm marked
+            make workflow-compensation
+              bind step-name, entry.step-name
+              bind action-name, entry.action-name
+              bind payload-json, entry.payload-json
+              bind executed, true
+              bind executed-at-seconds, make some, bind value, now-seconds
+
+          instance.compensations.set(index, marked)
+
+      save index, subtract(index, 1)
+
+  save instance.status, make workflow-compensated
+  save instance.updated-at-seconds, now-seconds
+
+  back
+    make compensation-report
+      bind workflow-identifier, instance.workflow-identifier
+      bind executed-actions, executed
+      bind final-status, make workflow-compensated
+
+# Read a workflow instance from `engine` by
+# `workflow-identifier`.
+task read-workflow
+  take engine, like workflow-engine
+  take workflow-identifier, like text
+  like maybe, like workflow-instance
+
+  fork test, engine.instances.has(workflow-identifier)
+    hold
+      back make some, bind value, engine.instances.get(workflow-identifier)
+    miss back make none

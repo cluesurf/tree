@@ -1,0 +1,199 @@
+# Typed route loader keyed by navigation generation and
+# canonical parameters.
+#
+# Older slow route responses cannot overwrite a newer page
+# because every navigation advances a monotonic
+# `cancellation-token` generation and verifies its
+# `commit-guard` before committing loaded data or redirects.
+mark stable
+
+load @term/base/maybe
+  find maybe
+
+load @tree/network/http/action
+  find problem
+
+load ../scope/cancellation
+  find cancellation-reason
+  find cancellation-token
+  find commit-guard
+  find make-cancellation-token
+  find is-commit-current
+
+# Result returned by a route loader implementation before commit
+# verification.
+form loader-response
+  suit t
+  case value
+    link data, like t
+  case redirect
+    link location, like text
+    link status, like number
+  case load-problem
+    link issue, like problem
+
+# Final commit-guarded outcome observed by a caller of
+# `run-route-loader`.
+form loader-outcome
+  suit t
+  case loaded
+    link data, like t
+    link generation, like number
+    link route-key, like text
+  case redirected
+    link location, like text
+    link status, like number
+    link generation, like number
+  case load-failed
+    link issue, like problem
+    link generation, like number
+  case stale
+    link generation, like number
+    link current-generation, like number
+  case cancelled
+    link generation, like number
+
+# Stateful route navigation controller tracking active load
+# generation, cancellation ownership, and last committed route
+# identity.
+form route-loader-controller, mark shared
+  link navigation-token, like cancellation-token
+  link active-route-key, like text
+  link active-parameters-key, like text
+  link active-generation, like number
+  link has-committed, like boolean
+  link committed-route-key, like text
+  link committed-parameters-key, like text
+
+# Construct a fresh `route-loader-controller` starting at
+# generation 1.
+task make-route-loader-controller
+  like route-loader-controller
+
+  firm token, make-cancellation-token()
+
+  back
+    make route-loader-controller
+      bind navigation-token, token
+      bind active-route-key, ''
+      bind active-parameters-key, ''
+      bind active-generation, token.current-generation()
+      bind has-committed, false
+      bind committed-route-key, ''
+      bind committed-parameters-key, ''
+
+# Begin a new navigation load for `(route-key, parameters-key)`,
+# superseding any previous in-flight load and returning a
+# monotonic `commit-guard`.
+task begin-route-load
+  take controller, like route-loader-controller
+  take route-key, like text
+  take parameters-key, like text
+  like commit-guard
+
+  fork test
+    hook test, controller.navigation-token.is-cancelled()
+    hold
+      save controller.navigation-token, make-cancellation-token()
+
+  firm next-generation, controller.navigation-token.supersede()
+
+  save controller.active-route-key, route-key
+  save controller.active-parameters-key, parameters-key
+  save controller.active-generation, next-generation
+
+  back controller.navigation-token.issue-commit-guard()
+
+# Return whether a route loader's `commit-guard` still owns the
+# active route.
+task is-route-load-current
+  take guard, like commit-guard
+  like boolean
+
+  back is-commit-current(guard)
+
+# Cancel the currently active route load so its late completion
+# cannot commit.
+task cancel-active-load
+  take controller, like route-loader-controller
+  take detail, like text
+    fall text 'navigation cancelled'
+  like void
+
+  firm reason, make caller-cancelled, bind detail, detail
+
+  controller.navigation-token.cancel(reason)
+
+# Run an async route loader function keyed by
+# `(route-key, parameters-key)` under a fresh navigation
+# generation. Late responses from superseded or cancelled
+# navigations return `stale` or `cancelled` without overwriting
+# the committed route state, and server redirects stay distinct
+# from loaded data.
+task run-route-loader, mark async
+  suit t
+  take controller, like route-loader-controller
+  take route-key, like text
+  take parameters-key, like text
+  take fetch-route
+    like task
+      mark async
+      take guard, like commit-guard
+      like loader-response, like t
+  like loader-outcome, like t
+
+  firm guard, begin-route-load(controller, route-key, parameters-key)
+  firm response, fetch-route(guard, wait true)
+
+  fork test
+    hook test, controller.navigation-token.is-cancelled()
+    hold back make cancelled, bind generation, guard.generation
+  fork test
+    hook test, not(is-commit-current(guard))
+    hold
+      back
+        make stale
+          bind generation, guard.generation
+          bind current-generation, controller.active-generation
+
+  sift response
+    case value
+      link data
+      save controller.has-committed, true
+      save controller.committed-route-key, route-key
+      save controller.committed-parameters-key, parameters-key
+
+      back
+        make loaded
+          bind data, data
+          bind generation, guard.generation
+          bind route-key, route-key
+
+    case redirect
+      link location
+      link status
+      back
+        make redirected
+          bind location, location
+          bind status, status
+          bind generation, guard.generation
+
+    case load-problem
+      link issue
+      back
+        make load-failed
+          bind issue, issue
+          bind generation, guard.generation
+
+# Return the currently committed route key, or `none` before the
+# first commit.
+task committed-route-of
+  take controller, like route-loader-controller
+  like maybe, like text
+
+  fork test
+    hook test, controller.has-committed
+    hold
+      back make some, bind value, controller.committed-route-key
+
+  back make none

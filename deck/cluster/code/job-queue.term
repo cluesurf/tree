@@ -1,0 +1,1118 @@
+# Durable job queue with monotonic fencing-token leases,
+# priority ordering, bounded payloads, retry scheduling,
+# cancellation race tracking, and dead-letter routing.
+#
+# Every claimed job receives an incrementing
+# `fencing-generation` from `lease-store`. Heartbeats,
+# completions, and failure reports carrying an expired or
+# superseded generation are rejected so a paused worker can
+# never overwrite a reclaimed job.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find rune-count
+
+load @term/base/exception
+  find defect
+
+load @tree/network/http/session
+  find random-secret-hex
+
+load ./lease
+  find lease-store
+  find lease-record
+  find make-lease-store
+  find acquire-lease
+  find renew-lease
+  find release-lease
+  find validate-fencing-token
+
+load ./retry
+  find failure-class
+  find retry-policy
+  find default-retry-policy
+  find evaluate-retry
+
+load ./failed-jobs
+  find failed-job-store
+  find make-failed-job-store
+  find record-failed-job
+  find failed-job-replay-plan
+
+# Lifecycle state of one durable job.
+form job-status
+  case job-ready
+  case job-claimed
+  case job-delayed
+  case job-succeeded
+  case job-dead
+  case job-cancelled
+
+# Enqueued job specification.
+form job-enqueue-request
+  link workspace-identifier, like text
+  link job-kind, like text
+  link payload-version, like number
+  link payload-json, like text
+  link business-intent-key, like text
+  link run-at-seconds, like number
+  link priority, like number
+  link is-idempotent, like boolean
+  link retry-policy, like retry-policy
+
+# Stored durable job record.
+form job-record
+  link job-identifier, like text
+  link workspace-identifier, like text
+  link job-kind, like text
+  link payload-version, like number
+  link payload-json, like text
+  link business-intent-key, like text
+  link status, like job-status
+  link priority, like number
+  link run-at-seconds, like number
+  link attempts, like number
+  link is-idempotent, like boolean
+  link retry-policy, like retry-policy
+  link active-worker, like text
+  link fencing-generation, like number
+  link lease-expires-at-seconds, like number
+  link result-summary, like text
+  link last-error-message, like text
+  link created-at-seconds, like number
+  link updated-at-seconds, like number
+
+# Claimed job handed to a worker together with its monotonic
+# fencing generation.
+form job-claim
+  link job, like job-record
+  link worker-identifier, like text
+  link fencing-generation, like number
+  link lease-expires-at-seconds, like number
+
+# Outcome of a worker heartbeat, completion, or failure report.
+form job-acknowledge-result
+  case job-acknowledged
+    link job, like job-record
+  case job-fenced-out
+    link expected-generation, like number
+    link given-generation, like number
+    link reason, like text
+
+# Outcome of attempting to cancel a job.
+form job-cancel-result
+  case job-cancel-applied
+    link job, like job-record
+  case job-cancel-raced
+    link observed-status, like job-status
+    link reason, like text
+
+# Persistent backing store contract for durable SQL/Redis job
+# queues alongside the explicit in-memory `job-queue`.
+form job-store-port
+  link driver-label, like text
+  link save-job
+    like task
+      take record, like job-record
+      like void
+  link load-job
+    like task
+      take job-identifier, like text
+      like maybe, like job-record
+
+# Lifecycle state of a graceful `job-worker` loop.
+form worker-lifecycle-state
+  case worker-idle
+  case worker-running
+  case worker-draining
+  case worker-stopped
+
+# Outcome returned by a registered job handler inside `job-worker`.
+form job-handler-outcome
+  case handler-succeeded
+    link result-summary, like text
+  case handler-failed
+    link classification, like failure-class
+    link failure-code, like text
+    link failure-message, like text
+
+# Shared durable job queue coordinating leases and dead-letter
+# storage.
+form job-queue, mark shared
+  link jobs
+    like hash
+      like text
+      like job-record
+  link ordered-identifiers, like list, like text
+  link leases, like lease-store
+  link dead-letters, like failed-job-store
+  link maximum-payload-runes, like number
+
+  # Enqueue a versioned job request at `now-seconds`.
+  task enqueue
+    take self
+    take request, like job-enqueue-request
+    take now-seconds, like number
+    like job-record
+
+    back enqueue-job(self, request, now-seconds)
+
+  # Claim the next highest-priority runnable job.
+  task claim
+    take self
+    take worker-identifier, like text
+    take lease-duration-seconds, like number
+    take now-seconds, like number
+    like maybe, like job-claim
+
+    back claim-next-job(self, worker-identifier, lease-duration-seconds, now-seconds)
+
+  # Extend an active job lease while fencing token matches.
+  task heartbeat
+    take self
+    take job-identifier, like text
+    take worker-identifier, like text
+    take fencing-generation, like number
+    take extension-seconds, like number
+    take now-seconds, like number
+    like job-acknowledge-result
+
+    back
+      heartbeat-job self
+        job-identifier
+        worker-identifier
+        fencing-generation
+        extension-seconds
+        now-seconds
+
+  # Complete a claimed job while fencing token matches.
+  task complete
+    take self
+    take job-identifier, like text
+    take worker-identifier, like text
+    take fencing-generation, like number
+    take result-summary, like text
+    take now-seconds, like number
+    like job-acknowledge-result
+
+    back
+      complete-job self
+        job-identifier
+        worker-identifier
+        fencing-generation
+        result-summary
+        now-seconds
+
+  # Fail a claimed job and schedule retry or route to dead-letter store.
+  task fail
+    take self
+    take job-identifier, like text
+    take worker-identifier, like text
+    take fencing-generation, like number
+    take classification, like failure-class
+    take failure-code, like text
+    take failure-message, like text
+    take now-seconds, like number
+    like job-acknowledge-result
+
+    back
+      fail-job self
+        job-identifier
+        worker-identifier
+        fencing-generation
+        classification
+        failure-code
+        failure-message
+        now-seconds
+
+  # Cancel a non-terminal job.
+  task cancel
+    take self
+    take job-identifier, like text
+    take now-seconds, like number
+    like job-cancel-result
+
+    back cancel-job(self, job-identifier, now-seconds)
+
+  # Reclaim expired job leases back to `job-ready`.
+  task reclaim-expired
+    take self
+    take now-seconds, like number
+    like number
+
+    back reclaim-expired-jobs(self, now-seconds)
+
+  # Read one job record by `job-identifier`.
+  task get
+    take self
+    take job-identifier, like text
+    like maybe, like job-record
+
+    back read-job(self, job-identifier)
+
+# Graceful worker coordinator supporting `register-handler`,
+# `start`, `tick`, `drain` (finish claimed/pending up to bound
+# without accepting new claims after draining), and `stop`.
+form job-worker, mark shared
+  link worker-identifier, like text
+  link queue, like job-queue
+  link lease-duration-seconds, like number
+  link handlers
+    like hash
+      like text
+      like task
+        take job, like job-record
+        like job-handler-outcome
+  link state, like worker-lifecycle-state
+  link processed-count, like number
+  link failed-count, like number
+
+  # Register a typed handler for `job-kind`.
+  task register-handler
+    take self
+    take job-kind, like text
+    take handler
+      like task
+        take job, like job-record
+        like job-handler-outcome
+    like void
+
+    self.handlers.set(job-kind, handler)
+
+  # Transition worker into `worker-running`.
+  task start
+    take self
+    like void
+
+    save self.state, make worker-running
+
+  # Process at most one ready job if the worker is `worker-running`.
+  task tick
+    take self
+    take now-seconds, like number
+    like boolean
+
+    sift self.state
+      case worker-running
+        code 0
+      case worker-idle
+        back false
+      case worker-draining
+        back false
+      case worker-stopped
+        back false
+
+    self.queue.reclaim-expired(now-seconds)
+
+    sift self.queue.claim(self.worker-identifier, self.lease-duration-seconds, now-seconds)
+      case none
+        back false
+      case some
+        link claimed
+        fork test, not(self.handlers.has(claimed.job.job-kind))
+          hold
+            self.queue.fail claimed.job.job-identifier
+              self.worker-identifier
+              claimed.fencing-generation
+              make failure-permanent
+              'unregistered-job-kind'
+              'no handler registered for {claimed.job.job-kind}'
+              now-seconds
+            save self.failed-count, add(self.failed-count, 1)
+            back true
+
+        firm handler, self.handlers.get(claimed.job.job-kind)
+        firm outcome, call handler, claimed.job
+
+        sift outcome
+          case handler-succeeded
+            link result-summary
+            self.queue.complete claimed.job.job-identifier
+              self.worker-identifier
+              claimed.fencing-generation
+              result-summary
+              now-seconds
+            save self.processed-count, add(self.processed-count, 1)
+          case handler-failed
+            link classification
+            link failure-code
+            link failure-message
+            self.queue.fail claimed.job.job-identifier
+              self.worker-identifier
+              claimed.fencing-generation
+              classification
+              failure-code
+              failure-message
+              now-seconds
+            save self.failed-count, add(self.failed-count, 1)
+
+        back true
+
+  # Drain up to `maximum-jobs` ready jobs cleanly and then stop.
+  task drain
+    take self
+    take now-seconds, like number
+    take maximum-jobs, like number
+      fall 100
+    like number
+
+    flex drained, 0
+    flex was-running, false
+
+    sift self.state
+      case worker-running
+        save was-running, true
+      case worker-idle
+        save self.state, make worker-running
+        save was-running, true
+      case worker-draining
+        code 0
+      case worker-stopped
+        back 0
+
+    fork test, was-running
+      hold
+        walk test
+          hook test, is-below(drained, maximum-jobs)
+          hook hold
+            fork test, self.tick(now-seconds)
+              hold
+                save drained, add(drained, 1)
+              miss
+                save self.state, make worker-draining
+                save drained, drained
+                back drained
+
+    save self.state, make worker-stopped
+    back drained
+
+  # Stop the worker immediately so future `tick` calls are no-ops.
+  task stop
+    take self
+    like void
+
+    save self.state, make worker-stopped
+
+# Construct a graceful `job-worker` attached to `queue`.
+task make-job-worker
+  take worker-identifier, like text
+  take queue, like job-queue
+  take lease-duration-seconds, like number
+    fall 30
+  like job-worker
+
+  fork test, is-equal(worker-identifier, '')
+    hold
+      halt defect
+        bind thing, 'worker-identifier'
+        bind expected, 'non-empty worker identifier'
+
+  flex handlers
+    like hash
+      like text
+      like task
+        take job, like job-record
+        like job-handler-outcome
+    make hash
+
+  back
+    make job-worker
+      bind worker-identifier, worker-identifier
+      bind queue, queue
+      bind lease-duration-seconds, lease-duration-seconds
+      bind handlers, handlers
+      bind state, make worker-idle
+      bind processed-count, 0
+      bind failed-count, 0
+
+# Create an empty `job-queue` with an explicit maximum payload
+# size (default 65536).
+task make-job-queue
+  take maximum-payload-runes, like number
+    fall 65536
+  like job-queue
+
+  fork test, is-maximum(maximum-payload-runes, 0)
+    hold
+      halt defect
+        bind thing, 'maximum-payload-runes'
+        bind expected, 'positive payload size limit'
+
+  flex jobs
+    like hash
+      like text
+      like job-record
+    make hash
+  flex ordered-identifiers, like list, like text
+    make list
+
+  back
+    make job-queue
+      bind jobs, jobs
+      bind ordered-identifiers, ordered-identifiers
+      bind leases, make-lease-store()
+      bind dead-letters, make-failed-job-store()
+      bind maximum-payload-runes, maximum-payload-runes
+
+# Internal lease resource key for a job identifier.
+task job-lease-key, mark private
+  take job-identifier, like text
+  like text
+
+  back 'job:{job-identifier}'
+
+# Enqueue a new versioned job into `queue`. Enforces bounded
+# payload size and non-empty job kind.
+task enqueue-job
+  take queue, like job-queue
+  take request, like job-enqueue-request
+  take now-seconds, like number
+  like job-record
+
+  fork test, is-equal(request.job-kind, '')
+    hold
+      halt defect
+        bind thing, 'job-kind'
+        bind expected, 'non-empty job kind'
+  fork test, is-above(rune-count(request.payload-json), queue.maximum-payload-runes)
+    hold
+      halt defect
+        bind thing, 'payload-json'
+        bind expected, 'job payload within maximum-payload-runes bound'
+
+  firm job-id, 'job-{random-secret-hex(8)}'
+  flex initial-status, make job-ready
+
+  fork test, is-above(request.run-at-seconds, now-seconds)
+    hold
+      save initial-status, make job-delayed
+
+  firm record
+    make job-record
+      bind job-identifier, job-id
+      bind workspace-identifier, request.workspace-identifier
+      bind job-kind, request.job-kind
+      bind payload-version, request.payload-version
+      bind payload-json, request.payload-json
+      bind business-intent-key, request.business-intent-key
+      bind status, initial-status
+      bind priority, request.priority
+      bind run-at-seconds, request.run-at-seconds
+      bind attempts, 0
+      bind is-idempotent, request.is-idempotent
+      bind retry-policy, request.retry-policy
+      bind active-worker, ''
+      bind fencing-generation, 0
+      bind lease-expires-at-seconds, 0
+      bind result-summary, ''
+      bind last-error-message, ''
+      bind created-at-seconds, now-seconds
+      bind updated-at-seconds, now-seconds
+
+  queue.jobs.set(job-id, record)
+  queue.ordered-identifiers.push(job-id)
+
+  back record
+
+# Re-enqueue a prepared dead-letter replay plan as a fresh job
+# preserving original kind, payload, and effective intent key.
+task enqueue-replay-plan
+  take queue, like job-queue
+  take plan, like failed-job-replay-plan
+  take now-seconds, like number
+  like job-record
+
+  firm request
+    make job-enqueue-request
+      bind workspace-identifier, plan.workspace-identifier
+      bind job-kind, plan.job-kind
+      bind payload-version, plan.payload-version
+      bind payload-json, plan.payload-json
+      bind business-intent-key, plan.effective-intent-key
+      bind run-at-seconds, now-seconds
+      bind priority, 10
+      bind is-idempotent, true
+      bind retry-policy, default-retry-policy()
+
+  back enqueue-job(queue, request, now-seconds)
+
+# Return whether a job is currently eligible to be claimed at
+# `now-seconds` (ready, delayed whose
+# `run-at-seconds <= now-seconds`, or claimed whose lease has
+# already expired).
+task is-job-claimable, mark private
+  take job, like job-record
+  take now-seconds, like number
+  like boolean
+
+  sift job.status
+    case job-ready
+      back is-minimum(now-seconds, job.run-at-seconds)
+    case job-delayed
+      back is-minimum(now-seconds, job.run-at-seconds)
+    case job-claimed
+      back is-minimum(now-seconds, job.lease-expires-at-seconds)
+    case job-succeeded
+      back false
+    case job-dead
+      back false
+    case job-cancelled
+      back false
+
+# Reclaim any claimed jobs whose lease expired at or before
+# `now-seconds`, moving them back to `job-ready` so another
+# worker can claim them under a strictly higher fencing
+# generation. Returns count of reclaimed jobs.
+task reclaim-expired-jobs
+  take queue, like job-queue
+  take now-seconds, like number
+  like number
+
+  flex reclaimed, 0
+
+  walk queue.ordered-identifiers
+    take job-identifier
+
+    fork test, queue.jobs.has(job-identifier)
+      hold
+        firm job, queue.jobs.get(job-identifier)
+
+        sift job.status
+          case job-claimed
+            fork test, is-minimum(now-seconds, job.lease-expires-at-seconds)
+              hold
+                firm updated
+                  make job-record
+                    bind job-identifier, job.job-identifier
+                    bind workspace-identifier, job.workspace-identifier
+                    bind job-kind, job.job-kind
+                    bind payload-version, job.payload-version
+                    bind payload-json, job.payload-json
+                    bind business-intent-key, job.business-intent-key
+                    bind status, make job-ready
+                    bind priority, job.priority
+                    bind run-at-seconds, now-seconds
+                    bind attempts, job.attempts
+                    bind is-idempotent, job.is-idempotent
+                    bind retry-policy, job.retry-policy
+                    bind active-worker, ''
+                    bind fencing-generation, job.fencing-generation
+                    bind lease-expires-at-seconds, 0
+                    bind result-summary, job.result-summary
+                    bind last-error-message, job.last-error-message
+                    bind created-at-seconds, job.created-at-seconds
+                    bind updated-at-seconds, now-seconds
+
+                queue.jobs.set(job-identifier, updated)
+
+                save reclaimed, add(reclaimed, 1)
+
+          case job-ready
+            code 0
+          case job-delayed
+            code 0
+          case job-succeeded
+            code 0
+          case job-dead
+            code 0
+          case job-cancelled
+            code 0
+
+  back reclaimed
+
+# Claim the highest-priority runnable job at `now-seconds` for
+# `worker-identifier`, acquiring a fresh monotonic fencing
+# generation lease for `lease-duration-seconds`.
+task claim-next-job
+  take queue, like job-queue
+  take worker-identifier, like text
+  take lease-duration-seconds, like number
+  take now-seconds, like number
+  like maybe, like job-claim
+
+  fork test, is-equal(worker-identifier, '')
+    hold
+      halt defect
+        bind thing, 'worker-identifier'
+        bind expected, 'non-empty worker identifier'
+
+  flex best-id, ''
+  flex best-priority, -2147483648
+  flex found-any, false
+
+  walk queue.ordered-identifiers
+    take job-identifier
+
+    fork test, queue.jobs.has(job-identifier)
+      hold
+        firm candidate, queue.jobs.get(job-identifier)
+
+        fork test, is-job-claimable(candidate, now-seconds)
+          hold
+            fork test, or(not(found-any), is-above(candidate.priority, best-priority))
+              hold
+                save found-any, true
+                save best-id, job-identifier
+                save best-priority, candidate.priority
+
+  fork test, not(found-any)
+    hold back make none
+
+  firm target, queue.jobs.get(best-id)
+  firm lease-result
+    acquire-lease queue.leases
+      job-lease-key(best-id)
+      worker-identifier
+      lease-duration-seconds
+      now-seconds
+
+  sift lease-result
+    case lease-busy
+      link current-holder
+      link current-generation
+      link expires-at-seconds
+      read current-holder
+      read current-generation
+      read expires-at-seconds
+
+      back make none
+
+    case lease-acquired
+      link lease
+      firm claimed
+        make job-record
+          bind job-identifier, target.job-identifier
+          bind workspace-identifier, target.workspace-identifier
+          bind job-kind, target.job-kind
+          bind payload-version, target.payload-version
+          bind payload-json, target.payload-json
+          bind business-intent-key, target.business-intent-key
+          bind status, make job-claimed
+          bind priority, target.priority
+          bind run-at-seconds, target.run-at-seconds
+          bind attempts, add(target.attempts, 1)
+          bind is-idempotent, target.is-idempotent
+          bind retry-policy, target.retry-policy
+          bind active-worker, worker-identifier
+          bind fencing-generation, lease.fencing-generation
+          bind lease-expires-at-seconds, lease.expires-at-seconds
+          bind result-summary, target.result-summary
+          bind last-error-message, target.last-error-message
+          bind created-at-seconds, target.created-at-seconds
+          bind updated-at-seconds, now-seconds
+
+      queue.jobs.set(best-id, claimed)
+
+      back
+        make some
+          bind value
+            make job-claim
+              bind job, claimed
+              bind worker-identifier, worker-identifier
+              bind fencing-generation, lease.fencing-generation
+              bind lease-expires-at-seconds, lease.expires-at-seconds
+
+# Extend the active lease for a claimed job while
+# `(worker-identifier,
+# fencing-generation)` is still current. Stale workers are fenced out.
+task heartbeat-job
+  take queue, like job-queue
+  take job-identifier, like text
+  take worker-identifier, like text
+  take fencing-generation, like number
+  take extension-seconds, like number
+  take now-seconds, like number
+  like job-acknowledge-result
+
+  fork test, not(queue.jobs.has(job-identifier))
+    hold
+      back
+        make job-fenced-out
+          bind expected-generation, 0
+          bind given-generation, fencing-generation
+          bind reason, 'job-not-found'
+
+  firm job, queue.jobs.get(job-identifier)
+  firm renewed
+    renew-lease queue.leases
+      job-lease-key(job-identifier)
+      worker-identifier
+      fencing-generation
+      extension-seconds
+      now-seconds
+
+  sift renewed
+    case lease-stale
+      link expected-generation
+      link given-generation
+      link reason
+      back
+        make job-fenced-out
+          bind expected-generation, expected-generation
+          bind given-generation, given-generation
+          bind reason, reason
+
+    case lease-current
+      link lease
+      firm updated
+        make job-record
+          bind job-identifier, job.job-identifier
+          bind workspace-identifier, job.workspace-identifier
+          bind job-kind, job.job-kind
+          bind payload-version, job.payload-version
+          bind payload-json, job.payload-json
+          bind business-intent-key, job.business-intent-key
+          bind status, job.status
+          bind priority, job.priority
+          bind run-at-seconds, job.run-at-seconds
+          bind attempts, job.attempts
+          bind is-idempotent, job.is-idempotent
+          bind retry-policy, job.retry-policy
+          bind active-worker, job.active-worker
+          bind fencing-generation, job.fencing-generation
+          bind lease-expires-at-seconds, lease.expires-at-seconds
+          bind result-summary, job.result-summary
+          bind last-error-message, job.last-error-message
+          bind created-at-seconds, job.created-at-seconds
+          bind updated-at-seconds, now-seconds
+
+      queue.jobs.set(job-identifier, updated)
+      back make job-acknowledged, bind job, updated
+
+# Mark a claimed job succeeded ONLY if
+# `(worker-identifier, fencing-generation)` still owns the
+# active unexpired lease. A stale worker whose lease expired or
+# was reclaimed is strictly rejected.
+task complete-job
+  take queue, like job-queue
+  take job-identifier, like text
+  take worker-identifier, like text
+  take fencing-generation, like number
+  take result-summary, like text
+  take now-seconds, like number
+  like job-acknowledge-result
+
+  fork test, not(queue.jobs.has(job-identifier))
+    hold
+      back
+        make job-fenced-out
+          bind expected-generation, 0
+          bind given-generation, fencing-generation
+          bind reason, 'job-not-found'
+
+  firm job, queue.jobs.get(job-identifier)
+  firm checked
+    validate-fencing-token queue.leases
+      job-lease-key(job-identifier)
+      worker-identifier
+      fencing-generation
+      now-seconds
+
+  sift checked
+    case lease-stale
+      link expected-generation
+      link given-generation
+      link reason
+      back
+        make job-fenced-out
+          bind expected-generation, expected-generation
+          bind given-generation, given-generation
+          bind reason, reason
+
+    case lease-current
+      link lease
+      read lease
+      release-lease queue.leases
+        job-lease-key(job-identifier)
+        worker-identifier
+        fencing-generation
+        now-seconds
+
+      firm completed
+        make job-record
+          bind job-identifier, job.job-identifier
+          bind workspace-identifier, job.workspace-identifier
+          bind job-kind, job.job-kind
+          bind payload-version, job.payload-version
+          bind payload-json, job.payload-json
+          bind business-intent-key, job.business-intent-key
+          bind status, make job-succeeded
+          bind priority, job.priority
+          bind run-at-seconds, job.run-at-seconds
+          bind attempts, job.attempts
+          bind is-idempotent, job.is-idempotent
+          bind retry-policy, job.retry-policy
+          bind active-worker, ''
+          bind fencing-generation, job.fencing-generation
+          bind lease-expires-at-seconds, 0
+          bind result-summary, result-summary
+          bind last-error-message, ''
+          bind created-at-seconds, job.created-at-seconds
+          bind updated-at-seconds, now-seconds
+
+      queue.jobs.set(job-identifier, completed)
+      back make job-acknowledged, bind job, completed
+
+# Report failure of a claimed job under its current fencing
+# generation. Evaluates `job.retry-policy` to either schedule a
+# delayed backoff retry or move the job to `job-dead` and record
+# it in `queue.dead-letters`.
+task fail-job
+  take queue, like job-queue
+  take job-identifier, like text
+  take worker-identifier, like text
+  take fencing-generation, like number
+  take classification, like failure-class
+  take failure-code, like text
+  take failure-message, like text
+  take now-seconds, like number
+  like job-acknowledge-result
+
+  fork test, not(queue.jobs.has(job-identifier))
+    hold
+      back
+        make job-fenced-out
+          bind expected-generation, 0
+          bind given-generation, fencing-generation
+          bind reason, 'job-not-found'
+
+  firm job, queue.jobs.get(job-identifier)
+  firm checked
+    validate-fencing-token queue.leases
+      job-lease-key(job-identifier)
+      worker-identifier
+      fencing-generation
+      now-seconds
+
+  sift checked
+    case lease-stale
+      link expected-generation
+      link given-generation
+      link reason
+      back
+        make job-fenced-out
+          bind expected-generation, expected-generation
+          bind given-generation, given-generation
+          bind reason, reason
+
+    case lease-current
+      link lease
+      read lease
+      release-lease queue.leases
+        job-lease-key(job-identifier)
+        worker-identifier
+        fencing-generation
+        now-seconds
+
+      firm decision
+        evaluate-retry job.retry-policy
+          job.job-identifier
+          classification
+          job.attempts
+          job.is-idempotent
+          -1
+
+      sift decision
+        case retry-scheduled
+          link next-attempt
+          link delay-milliseconds
+          read next-attempt
+
+          flex delay-seconds, divide(add(delay-milliseconds, 999), 1000)
+
+          fork test, is-maximum(delay-seconds, 0)
+            hold
+              save delay-seconds, 1
+
+          firm delayed
+            make job-record
+              bind job-identifier, job.job-identifier
+              bind workspace-identifier, job.workspace-identifier
+              bind job-kind, job.job-kind
+              bind payload-version, job.payload-version
+              bind payload-json, job.payload-json
+              bind business-intent-key, job.business-intent-key
+              bind status, make job-delayed
+              bind priority, job.priority
+              bind run-at-seconds, add(now-seconds, delay-seconds)
+              bind attempts, job.attempts
+              bind is-idempotent, job.is-idempotent
+              bind retry-policy, job.retry-policy
+              bind active-worker, ''
+              bind fencing-generation, job.fencing-generation
+              bind lease-expires-at-seconds, 0
+              bind result-summary, ''
+              bind last-error-message, failure-message
+              bind created-at-seconds, job.created-at-seconds
+              bind updated-at-seconds, now-seconds
+
+          queue.jobs.set(job-identifier, delayed)
+          back make job-acknowledged, bind job, delayed
+
+        case retry-stop-permanent
+          link reason
+          read reason
+          record-failed-job queue.dead-letters
+            job.job-identifier
+            job.workspace-identifier
+            job.job-kind
+            job.payload-version
+            job.payload-json
+            job.business-intent-key
+            job.attempts
+            failure-code
+            failure-message
+            now-seconds
+
+          firm dead
+            make job-record
+              bind job-identifier, job.job-identifier
+              bind workspace-identifier, job.workspace-identifier
+              bind job-kind, job.job-kind
+              bind payload-version, job.payload-version
+              bind payload-json, job.payload-json
+              bind business-intent-key, job.business-intent-key
+              bind status, make job-dead
+              bind priority, job.priority
+              bind run-at-seconds, job.run-at-seconds
+              bind attempts, job.attempts
+              bind is-idempotent, job.is-idempotent
+              bind retry-policy, job.retry-policy
+              bind active-worker, ''
+              bind fencing-generation, job.fencing-generation
+              bind lease-expires-at-seconds, 0
+              bind result-summary, ''
+              bind last-error-message, failure-message
+              bind created-at-seconds, job.created-at-seconds
+              bind updated-at-seconds, now-seconds
+
+          queue.jobs.set(job-identifier, dead)
+          back make job-acknowledged, bind job, dead
+
+        case retry-stop-exhausted
+          link attempts-used
+          link reason
+          read attempts-used
+          read reason
+          record-failed-job queue.dead-letters
+            job.job-identifier
+            job.workspace-identifier
+            job.job-kind
+            job.payload-version
+            job.payload-json
+            job.business-intent-key
+            job.attempts
+            failure-code
+            failure-message
+            now-seconds
+
+          firm dead
+            make job-record
+              bind job-identifier, job.job-identifier
+              bind workspace-identifier, job.workspace-identifier
+              bind job-kind, job.job-kind
+              bind payload-version, job.payload-version
+              bind payload-json, job.payload-json
+              bind business-intent-key, job.business-intent-key
+              bind status, make job-dead
+              bind priority, job.priority
+              bind run-at-seconds, job.run-at-seconds
+              bind attempts, job.attempts
+              bind is-idempotent, job.is-idempotent
+              bind retry-policy, job.retry-policy
+              bind active-worker, ''
+              bind fencing-generation, job.fencing-generation
+              bind lease-expires-at-seconds, 0
+              bind result-summary, ''
+              bind last-error-message, failure-message
+              bind created-at-seconds, job.created-at-seconds
+              bind updated-at-seconds, now-seconds
+
+          queue.jobs.set(job-identifier, dead)
+          back make job-acknowledged, bind job, dead
+
+# Cancel a job if it has not yet reached a terminal state. When
+# cancellation races with completion, returns `job-cancel-raced`
+# recording the observed status.
+task cancel-job
+  take queue, like job-queue
+  take job-identifier, like text
+  take now-seconds, like number
+  like job-cancel-result
+
+  fork test, not(queue.jobs.has(job-identifier))
+    hold
+      back
+        make job-cancel-raced
+          bind observed-status, make job-cancelled
+          bind reason, 'job-not-found'
+
+  firm job, queue.jobs.get(job-identifier)
+
+  sift job.status
+    case job-succeeded
+      back
+        make job-cancel-raced
+          bind observed-status, make job-succeeded
+          bind reason, 'already-succeeded'
+    case job-dead
+      back
+        make job-cancel-raced
+          bind observed-status, make job-dead
+          bind reason, 'already-dead'
+    case job-cancelled
+      back
+        make job-cancel-raced
+          bind observed-status, make job-cancelled
+          bind reason, 'already-cancelled'
+    case job-ready
+      code 0
+    case job-delayed
+      code 0
+    case job-claimed
+      code 0
+
+  firm cancelled
+    make job-record
+      bind job-identifier, job.job-identifier
+      bind workspace-identifier, job.workspace-identifier
+      bind job-kind, job.job-kind
+      bind payload-version, job.payload-version
+      bind payload-json, job.payload-json
+      bind business-intent-key, job.business-intent-key
+      bind status, make job-cancelled
+      bind priority, job.priority
+      bind run-at-seconds, job.run-at-seconds
+      bind attempts, job.attempts
+      bind is-idempotent, job.is-idempotent
+      bind retry-policy, job.retry-policy
+      bind active-worker, ''
+      bind fencing-generation, job.fencing-generation
+      bind lease-expires-at-seconds, 0
+      bind result-summary, job.result-summary
+      bind last-error-message, job.last-error-message
+      bind created-at-seconds, job.created-at-seconds
+      bind updated-at-seconds, now-seconds
+
+  queue.jobs.set(job-identifier, cancelled)
+  back make job-cancel-applied, bind job, cancelled
+
+# Read a job record by `job-identifier`.
+task read-job
+  take queue, like job-queue
+  take job-identifier, like text
+  like maybe, like job-record
+
+  fork test, queue.jobs.has(job-identifier)
+    hold
+      back make some, bind value, queue.jobs.get(job-identifier)
+    miss back make none

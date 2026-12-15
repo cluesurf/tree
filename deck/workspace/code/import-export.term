@@ -1,0 +1,389 @@
+# Resumable cursor-based data import jobs (with preview
+# validation and per-record deduplication across restarts) and
+# snapshot report export jobs (with fresh policy & membership
+# verification on every download).
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find trim
+
+load @term/base/exception
+  find defect
+
+load @tree/network/http/session
+  find random-secret-hex
+
+load @tree/identity/authorization/membership
+  find membership-directory
+  find read-membership
+
+load @tree/identity/authorization/policy
+  find policy-engine
+  find actor-context
+  find resource-descriptor
+  find evaluate-policy
+
+# One candidate input row in a resumable import batch.
+form import-row
+  link row-number, like number
+  link stable-record-key, like text
+  link payload-json, like text
+
+# Validation issue discovered during import preview before any
+# mutation occurs.
+form import-validation-issue
+  link row-number, like number
+  link stable-record-key, like text
+  link code, like text
+  link message, like text
+
+# Preview summary showing valid vs invalid rows before starting
+# an import job.
+form import-preview-report
+  link total-rows, like number
+  link valid-rows, like number
+  link issues, like list, like import-validation-issue
+
+# Resumable import job state tracking chunk cursor and
+# already-committed keys.
+form import-job-state, mark shared
+  link job-identifier, like text
+  link workspace-identifier, like text
+  link cursor-index, like number
+  link total-rows, like number
+  link chunk-size, like number
+  link committed-count, like number
+  link skipped-duplicate-count, like number
+  link completed, like boolean
+  link committed-keys
+    like hash
+      like text
+      like boolean
+
+# Result of advancing one bounded chunk of a resumable import
+# job.
+form import-chunk-report
+  link job-identifier, like text
+  link processed-in-chunk, like number
+  link duplicates-skipped, like number
+  link next-cursor-index, like number
+  link completed, like boolean
+
+# Snapshot-pinned report export job.
+form export-job-record
+  link export-identifier, like text
+  link workspace-identifier, like text
+  link created-by-account-identifier, like text
+  link resource-kind, like text
+  link snapshot-revision, like number
+  link format, like text
+  link row-count, like number
+  link payload-text, like text
+  link created-at-seconds, like number
+  link expires-at-seconds, like number
+
+# Outcome of downloading a previously generated export job.
+form export-download-result
+  case export-download-ready
+    link export, like export-job-record
+  case export-download-denied
+    link reason, like text
+
+# Shared manager holding resumable import jobs and snapshot
+# export jobs.
+form import-export-manager, mark shared
+  link import-jobs
+    like hash
+      like text
+      like import-job-state
+  link export-jobs
+    like hash
+      like text
+      like export-job-record
+
+# Create an empty `import-export-manager`.
+task make-import-export-manager
+  like import-export-manager
+
+  flex import-jobs
+    like hash
+      like text
+      like import-job-state
+    make hash
+  flex export-jobs
+    like hash
+      like text
+      like export-job-record
+    make hash
+
+  back
+    make import-export-manager
+      bind import-jobs, import-jobs
+      bind export-jobs, export-jobs
+
+# Validate every row in `rows` using `validate-row` before
+# mutating any state.
+task preview-import-rows
+  take rows, like list, like import-row
+  take validate-row
+    like task
+      take row, like import-row
+      like maybe, like text
+  like import-preview-report
+
+  flex issues, like list, like import-validation-issue
+    make list
+  flex seen-keys
+    like hash
+      like text
+      like boolean
+    make hash
+  flex valid-count, 0
+
+  walk rows
+    take row
+
+    fork test, is-equal(trim(row.stable-record-key), '')
+      hold
+        issues.push
+          make import-validation-issue
+            bind row-number, row.row-number
+            bind stable-record-key, row.stable-record-key
+            bind code, 'missing-record-key'
+            bind message, 'stable-record-key is required'
+      miss
+        fork test, seen-keys.has(row.stable-record-key)
+          hold
+            issues.push
+              make import-validation-issue
+                bind row-number, row.row-number
+                bind stable-record-key, row.stable-record-key
+                bind code, 'duplicate-record-key-in-file'
+                bind message, 'duplicate stable-record-key inside import batch'
+          miss
+            seen-keys.set(row.stable-record-key, true)
+
+            sift validate-row(row)
+              case some
+                link err-msg
+                issues.push
+                  make import-validation-issue
+                    bind row-number, row.row-number
+                    bind stable-record-key, row.stable-record-key
+                    bind code, 'validation-failed'
+                    bind message, err-msg
+
+              case none
+                save valid-count, add(valid-count, 1)
+
+  back
+    make import-preview-report
+      bind total-rows, rows.length
+      bind valid-rows, valid-count
+      bind issues, issues
+
+# Start a resumable chunked import job for
+# `workspace-identifier`.
+task start-import-job
+  take manager, like import-export-manager
+  take workspace-identifier, like text
+  take total-rows, like number
+  take chunk-size, like number
+  like import-job-state
+
+  fork test, is-maximum(chunk-size, 0)
+    hold
+      halt defect
+        bind thing, 'chunk-size'
+        bind expected, 'positive import chunk size'
+
+  firm job-id, 'imp-{random-secret-hex(8)}'
+  flex committed-keys
+    like hash
+      like text
+      like boolean
+    make hash
+  firm state
+    make import-job-state
+      bind job-identifier, job-id
+      bind workspace-identifier, workspace-identifier
+      bind cursor-index, 0
+      bind total-rows, total-rows
+      bind chunk-size, chunk-size
+      bind committed-count, 0
+      bind skipped-duplicate-count, 0
+      bind completed, is-equal(total-rows, 0)
+      bind committed-keys, committed-keys
+
+  manager.import-jobs.set(job-id, state)
+  back state
+
+# Advance one bounded chunk starting at `resume-from-cursor`
+# (which may overlap already-committed rows after a
+# crash/retry). Already committed `stable-record-key` entries
+# are skipped idempotently so resuming NEVER duplicates
+# completed records.
+task advance-import-chunk
+  take job, like import-job-state
+  take rows, like list, like import-row
+  take resume-from-cursor, like number
+  take commit-row
+    like task
+      take row, like import-row
+      like void
+  like import-chunk-report
+
+  flex start-idx, resume-from-cursor
+
+  fork test, is-below(start-idx, 0)
+    hold
+      save start-idx, 0
+
+  flex end-idx, add(start-idx, job.chunk-size)
+
+  fork test, is-above(end-idx, rows.length)
+    hold
+      save end-idx, rows.length
+
+  flex processed, 0
+  flex skipped-dupes, 0
+  flex pos, start-idx
+
+  walk test
+    hook test, is-below(pos, end-idx)
+    hook hold
+      firm row, rows.get(pos)
+
+      fork test, job.committed-keys.has(row.stable-record-key)
+        hold
+          save skipped-dupes, add(skipped-dupes, 1)
+          save job.skipped-duplicate-count, add(job.skipped-duplicate-count, 1)
+        miss
+          commit-row(row)
+          job.committed-keys.set(row.stable-record-key, true)
+
+          save processed, add(processed, 1)
+          save job.committed-count, add(job.committed-count, 1)
+
+      save pos, add(pos, 1)
+
+  fork test, is-above(end-idx, job.cursor-index)
+    hold
+      save job.cursor-index, end-idx
+
+  fork test, is-minimum(job.cursor-index, rows.length)
+    hold
+      save job.completed, true
+
+  back
+    make import-chunk-report
+      bind job-identifier, job.job-identifier
+      bind processed-in-chunk, processed
+      bind duplicates-skipped, skipped-dupes
+      bind next-cursor-index, job.cursor-index
+      bind completed, job.completed
+
+# Create a snapshot-pinned export job recording its
+# `snapshot-revision` and expiration timestamp.
+task create-export-job
+  take manager, like import-export-manager
+  take workspace-identifier, like text
+  take created-by-account-identifier, like text
+  take resource-kind, like text
+  take snapshot-revision, like number
+  take format, like text
+  take row-count, like number
+  take payload-text, like text
+  take lifetime-seconds, like number
+  take now-seconds, like number
+  like export-job-record
+
+  firm export-id, 'exp-{random-secret-hex(8)}'
+  firm record
+    make export-job-record
+      bind export-identifier, export-id
+      bind workspace-identifier, workspace-identifier
+      bind created-by-account-identifier, created-by-account-identifier
+      bind resource-kind, resource-kind
+      bind snapshot-revision, snapshot-revision
+      bind format, format
+      bind row-count, row-count
+      bind payload-text, payload-text
+      bind created-at-seconds, now-seconds
+      bind expires-at-seconds, add(now-seconds, lifetime-seconds)
+
+  manager.export-jobs.set(export-id, record)
+  back record
+
+# Download a previously created export job after freshly
+# checking expiry, current live workspace membership (including
+# current role & generation), and `policy-engine` authorization.
+# A role demotion or revocation between export creation and
+# download immediately denies access.
+task download-export-job
+  take manager, like import-export-manager
+  take engine, like policy-engine
+  take directory, like membership-directory
+  take actor, like actor-context
+  take export-identifier, like text
+  take now-seconds, like number
+  like export-download-result
+
+  fork test, not(manager.export-jobs.has(export-identifier))
+    hold
+      back make export-download-denied, bind reason, 'export-not-found'
+
+  firm record, manager.export-jobs.get(export-identifier)
+
+  fork test, is-minimum(now-seconds, record.expires-at-seconds)
+    hold
+      back make export-download-denied, bind reason, 'export-expired'
+
+  firm live-membership
+    read-membership(directory, record.workspace-identifier, actor.account-id)
+
+  flex fresh-actor, actor
+  flex active-member, false
+
+  sift live-membership
+    case none
+      save active-member, false
+
+    case some
+      link membership
+      save active-member, true
+      save fresh-actor
+        make actor-context
+          bind account-id, actor.account-id
+          bind workspace-id, membership.workspace-id
+          bind role, membership.role
+          bind scopes, actor.scopes
+          bind authorization-generation, membership.authorization-generation
+          bind is-authenticated, actor.is-authenticated
+
+  fork test, not(active-member)
+    hold
+      back make export-download-denied, bind reason, 'membership-revoked'
+
+  firm descriptor
+    make resource-descriptor
+      bind kind, record.resource-kind
+      bind workspace-id, record.workspace-identifier
+      bind resource-id, record.export-identifier
+      bind owner-account-id, record.created-by-account-identifier
+
+  sift evaluate-policy(engine, fresh-actor, 'report.export.download', descriptor)
+    case policy-allow
+      back make export-download-ready, bind export, record
+    case policy-deny
+      link reason
+      back make export-download-denied, bind reason, reason

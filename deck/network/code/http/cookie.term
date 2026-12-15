@@ -1,0 +1,253 @@
+# RFC 6265 / RFC 6265bis HTTP cookies: safe parsing,
+# header-injection-checked formatting, and multi-value
+# `Set-Cookie` response helpers.
+#
+# Production defaults wrap audited platform libraries via
+# `./native/security`:
+#   - Node: `hono/utils/cookie` + Web `Headers`
+#   - Cloudflare Workers / Browser: Web RFC 6265 + Web `Headers`
+# - Rust: `cookie` crate (`cookie::Cookie`, `cookie::SameSite`,
+# `cookie::time::Duration`) + `hyper::header::HeaderValue`
+#
+# Pure-Term reference implementations live in
+# `@tree/network/http/draft` (`mark unstable`) for
+# differential oracle verification against the platform-wrapped
+# defaults (see `note/practices/security.md`).
+mark stable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+  find get
+
+load @term/base/text
+  find index-of
+  find substring
+  find starts-with
+
+load @term/base/text/unicode
+  find to-runes
+
+load @term/base/exception
+  find defect
+
+load ./http
+  find request
+  find response
+  find get-header
+  find append-header
+
+load ./native/security
+  find host-parse-cookies
+  find host-format-cookie
+
+# Attributes for a `Set-Cookie` header. `max-age` below 0 omits
+# `Max-Age` (session cookie); `0` expires immediately.
+form cookie-options
+  link path, like text
+    fall text '/'
+  link domain, like text
+    fall text ''
+  link max-age, like number
+    fall code -1
+  link http-only, like boolean
+    fall true
+  link secure, like boolean
+    fall true
+  link same-site, like text
+    fall text 'Lax'
+
+# Return default production-safe cookie options (`Path=/`,
+# `HttpOnly`, `Secure`, `SameSite=Lax`).
+task default-cookie-options
+  like cookie-options
+
+  back make cookie-options
+
+# Whether a single Unicode code point is an RFC 2616 / RFC 6265
+# token character valid in a cookie name.
+task is-cookie-name-rune, mark private
+  take rune, like number
+  like boolean
+
+  fork test
+    hook test, or(is-below(rune, 33), is-above(rune, 126))
+    hold back false
+
+  # forbid separators: ( ) < > @ , ; : \ " / [ ] ? = { }
+  fork test
+    hook test
+      or
+        is-equal(rune, 40)
+        is-equal(rune, 41)
+        is-equal(rune, 60)
+        is-equal(rune, 62)
+        is-equal(rune, 64)
+        is-equal(rune, 44)
+        is-equal(rune, 59)
+        is-equal(rune, 58)
+        is-equal(rune, 92)
+        is-equal(rune, 34)
+        is-equal(rune, 47)
+        is-equal(rune, 91)
+        is-equal(rune, 93)
+        is-equal(rune, 63)
+        is-equal(rune, 61)
+        is-equal(rune, 123)
+        is-equal(rune, 125)
+    hold back false
+
+  back true
+
+# Whether `name` is a non-empty RFC 6265 cookie name free of
+# control characters, spaces, `=`, and `;`.
+task is-valid-cookie-name
+  take name, like text
+  like boolean
+
+  firm runes, to-runes(read name)
+
+  fork test
+    hook test, is-equal(runes.length, 0)
+    hold back false
+
+  walk runes
+    take site, name rune
+
+    fork test
+      hook test, not(is-cookie-name-rune(rune))
+      hold back false
+
+  back true
+
+# Whether `value` is free of CR, LF, semicolon, ASCII control
+# characters, DEL, and non-ASCII characters that could inject
+# headers/attributes or fail HTTP ByteString serialization.
+task is-valid-cookie-value
+  take value, like text
+  like boolean
+
+  walk to-runes(value)
+    take site, name rune
+
+    fork test
+      hook test
+        or
+          is-below(rune, 32)
+          is-equal(rune, 59)
+          is-above(rune, 126)
+      hold back false
+
+  back true
+
+# ---- Production Platform-Wrapped Cookie API ----
+# Parse an HTTP `Cookie` request header into a
+# `hash<text, text>` using the platform cookie library
+# (`hono/utils/cookie` on Node, Web RFC 6265 on
+# Cloudflare/Browser, `cookie::Cookie::split_parse` on Rust).
+# Keeps the first value when a name repeats, preserves `=`
+# inside values, unwraps balanced RFC 6265 quotes, and safely
+# percent-decodes UTF-8.
+task parse-cookies
+  take header-text, like text
+  like hash
+    like text
+    like text
+
+  back host-parse-cookies(header-text)
+
+# Read one cookie from a request's `Cookie` header, returning
+# `some(value)` or `none`.
+task read-cookie
+  take req, like request
+  take name, like text
+  like maybe, like text
+
+  firm raw-header, get-header(req, 'cookie')
+
+  sift raw-header
+    case some
+      link header-val
+      firm parsed, parse-cookies(header-val)
+
+      back get(parsed, read name)
+    case none
+      back make none
+
+# Format a `Set-Cookie` header value via the platform cookie
+# library (`hono/utils/cookie` + Web `Headers` on Node, Web
+# `Headers` on Cloudflare/Browser, `cookie::Cookie::build` +
+# `hyper::header::HeaderValue` on Rust), halting with `defect`
+# if name, value, prefix, SameSite, or any attribute violates
+# RFC 6265bis or header-injection invariants.
+task format-cookie
+  take name, like text
+  take value, like text
+  take options, like cookie-options
+  like text
+
+  firm result
+    host-format-cookie
+      read name
+      value
+      options.path
+      options.domain
+      options.max-age
+      options.http-only
+      options.secure
+      options.same-site
+
+  fork test
+    hook test, starts-with(result, '__ERR__:')
+    hold
+      firm detail, substring(result, 8)
+      firm sep, index-of(detail, '|')
+
+      fork test
+        hook test, is-minimum(sep, 0)
+        hold
+          firm thing-name, substring(detail, 0, sep)
+          firm expected-msg, substring(detail, add(sep, 1))
+
+          halt defect
+            bind thing, thing-name
+            bind expected, expected-msg
+
+      halt defect
+        bind thing, 'cookie'
+        bind expected, detail
+
+  back result
+
+# Append a `Set-Cookie` header to `res` via `extra-headers` so
+# multiple cookies never overwrite one another.
+task with-cookie
+  take res, like response
+  take name, like text
+  take value, like text
+  take options, like cookie-options
+  like response
+
+  firm formatted, format-cookie(read(name), value, options)
+  back append-header(res, 'Set-Cookie', formatted)
+
+# Append a `Set-Cookie` header with `Max-Age=0` and empty value
+# to clear `name` on the client.
+task clear-cookie
+  take res, like response
+  take name, like text
+  take options, like cookie-options
+  like response
+
+  firm expired
+    make cookie-options
+      bind path, options.path
+      bind domain, options.domain
+      bind max-age, 0
+      bind http-only, options.http-only
+      bind secure, options.secure
+      bind same-site, options.same-site
+
+  back with-cookie(res, read(name), '', expired)

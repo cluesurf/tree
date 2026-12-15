@@ -1,0 +1,283 @@
+# Idempotency receipt store persisted atomically alongside mutations.
+#
+# Scopes every receipt by `(workspace-id, principal-id, operation, intent-key)`,
+# binds the SHA-256 digest of the canonical payload, replays the stored minimal
+# response on exact retry, and rejects key reuse with a mismatched payload
+# (`409`).
+mark unstable
+
+load @term/base/list
+  find list
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/exception
+  find defect
+
+load @term/base/database/value
+  find sql-param
+  find sql-row
+  find sql-text
+  find sql-number
+
+load @term/base/database/sqlite
+  find sqlite-db
+
+load @term/base/database/postgres
+  find postgres-pool
+
+load @tree/network/http/session
+  find constant-time-match
+
+# Composite idempotency key scoped to workspace, principal, operation, and
+# caller-supplied intent key.
+form receipt-key
+  link workspace-id, like text
+  link principal-id, like text
+  link operation, like text
+  link intent-key, like text
+
+# Persisted idempotency receipt carrying only minimal outcome metadata.
+form stored-receipt
+  link key, like receipt-key
+  link payload-hash, like text
+  link status-code, like number
+  link response-body, like text
+  link created-at-seconds, like number
+  link expires-at-seconds, like number
+
+# Outcome of checking an idempotency receipt before applying a mutation.
+form receipt-claim
+  case receipt-first
+    link payload-hash, like text
+  case receipt-replay
+    link receipt, like stored-receipt
+  case receipt-mismatch
+    link status-code, like number
+    link expected-hash, like text
+    link actual-hash, like text
+
+# Validate that every segment of `key` is non-empty.
+task validate-receipt-key, mark private
+  take key, like receipt-key
+  like void
+
+  fork test, or(is-equal(key.workspace-id, ''), is-equal(key.principal-id, ''))
+    hold
+      halt defect
+        bind thing, 'receipt-key'
+        bind expected, 'non-empty workspace-id and principal-id'
+  fork test, or(is-equal(key.operation, ''), is-equal(key.intent-key, ''))
+    hold
+      halt defect
+        bind thing, 'receipt-key'
+        bind expected, 'non-empty operation and intent-key'
+
+# Compute the deterministic SHA-256 digest of an operation and its canonical
+# serialized request payload.
+task compute-receipt-payload-hash
+  take operation, like text
+  take canonical-payload, like text
+  like text
+
+  back digest-sha256-text('receipt-v1|{operation}|{canonical-payload}')
+
+# Ensure the SQLite `term_idempotency_receipts` table exists.
+task ensure-receipt-table-sqlite
+  take database, like sqlite-db
+  like void
+
+  flex empty, like list, like sql-param
+    make list
+  database.run 'CREATE TABLE IF NOT EXISTS term_idempotency_receipts (workspace_id TEXT NOT NULL, principal_id TEXT NOT NULL, operation TEXT NOT NULL, intent_key TEXT NOT NULL, payload_hash TEXT NOT NULL, status_code INTEGER NOT NULL, response_body TEXT NOT NULL, created_at_seconds INTEGER NOT NULL, expires_at_seconds INTEGER NOT NULL, PRIMARY KEY (workspace_id, principal_id, operation, intent_key))'
+    empty
+
+# Ensure the PostgreSQL `term_idempotency_receipts` table exists.
+task ensure-receipt-table-postgres, mark async
+  take pool, like postgres-pool
+  like void
+
+  flex empty, like list, like sql-param
+    make list
+
+  pool.run 'CREATE TABLE IF NOT EXISTS term_idempotency_receipts (workspace_id TEXT NOT NULL, principal_id TEXT NOT NULL, operation TEXT NOT NULL, intent_key TEXT NOT NULL, payload_hash TEXT NOT NULL, status_code INTEGER NOT NULL, response_body TEXT NOT NULL, created_at_seconds BIGINT NOT NULL, expires_at_seconds BIGINT NOT NULL, PRIMARY KEY (workspace_id, principal_id, operation, intent_key))'
+    empty
+    wait true
+
+# Decode a stored receipt row into a typed `stored-receipt`.
+task decode-stored-receipt
+  mark private
+  take key, like receipt-key
+  take row, like sql-row
+  like stored-receipt
+
+  back
+    make stored-receipt
+      bind key, key
+      bind payload-hash, row.get-text('payload_hash').unwrap-or('')
+      bind status-code, row.get-number('status_code').unwrap-or(200)
+      bind response-body, row.get-text('response_body').unwrap-or('')
+      bind created-at-seconds, row.get-number('created_at_seconds').unwrap-or(0)
+      bind expires-at-seconds, row.get-number('expires_at_seconds').unwrap-or(0)
+
+# Claim an idempotency key on SQLite: returns `receipt-first(payload-hash)` for
+# a new key (or expired key), `receipt-replay(stored)` on exact payload retry,
+# or `receipt-mismatch(409, ...)` when the key is reused with different input.
+task claim-receipt-sqlite
+  take database, like sqlite-db
+  take key, like receipt-key
+  take canonical-payload, like text
+  take now-seconds, like number
+  like receipt-claim
+
+  validate-receipt-key(key)
+  firm payload-hash, compute-receipt-payload-hash(key.operation, canonical-payload)
+
+  flex params, like list, like sql-param
+    make list
+  params.push(sql-text(key.workspace-id))
+  params.push(sql-text(key.principal-id))
+  params.push(sql-text(key.operation))
+  params.push(sql-text(key.intent-key))
+  params.push(sql-number(now-seconds))
+
+  firm found
+    database.query-first 'SELECT payload_hash, status_code, response_body, created_at_seconds, expires_at_seconds FROM term_idempotency_receipts WHERE workspace_id = ? AND principal_id = ? AND operation = ? AND intent_key = ? AND expires_at_seconds > ? LIMIT 1'
+      params
+
+  sift found
+    case none
+      back make receipt-first, bind payload-hash, payload-hash
+    case some
+      link row
+      firm stored, decode-stored-receipt(key, row)
+      fork test, constant-time-match(stored.payload-hash, payload-hash)
+        hold back make receipt-replay, bind receipt, stored
+        miss
+          back
+            make receipt-mismatch
+              bind status-code, 409
+              bind expected-hash, stored.payload-hash
+              bind actual-hash, payload-hash
+
+# Persist a completed idempotency receipt on SQLite (call inside the same
+# transaction as the business mutation).
+task record-receipt-sqlite
+  take database, like sqlite-db
+  take key, like receipt-key
+  take payload-hash, like text
+  take status-code, like number
+  take response-body, like text
+  take now-seconds, like number
+  take lifetime-seconds, like number
+  like stored-receipt
+
+  validate-receipt-key(key)
+  firm expires-at, add(now-seconds, lifetime-seconds)
+
+  flex params, like list, like sql-param
+    make list
+  params.push(sql-text(key.workspace-id))
+  params.push(sql-text(key.principal-id))
+  params.push(sql-text(key.operation))
+  params.push(sql-text(key.intent-key))
+  params.push(sql-text(payload-hash))
+  params.push(sql-number(status-code))
+  params.push(sql-text(response-body))
+  params.push(sql-number(now-seconds))
+  params.push(sql-number(expires-at))
+
+  database.run 'INSERT INTO term_idempotency_receipts (workspace_id, principal_id, operation, intent_key, payload_hash, status_code, response_body, created_at_seconds, expires_at_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (workspace_id, principal_id, operation, intent_key) DO UPDATE SET payload_hash = excluded.payload_hash, status_code = excluded.status_code, response_body = excluded.response_body, created_at_seconds = excluded.created_at_seconds, expires_at_seconds = excluded.expires_at_seconds'
+    params
+
+  back
+    make stored-receipt
+      bind key, key
+      bind payload-hash, payload-hash
+      bind status-code, status-code
+      bind response-body, response-body
+      bind created-at-seconds, now-seconds
+      bind expires-at-seconds, expires-at
+
+# Claim an idempotency key on PostgreSQL (call inside the mutation transaction).
+task claim-receipt-postgres, mark async
+  take pool, like postgres-pool
+  take key, like receipt-key
+  take canonical-payload, like text
+  take now-seconds, like number
+  like receipt-claim
+
+  validate-receipt-key(key)
+
+  firm payload-hash, compute-receipt-payload-hash(key.operation, canonical-payload)
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(key.workspace-id))
+  params.push(sql-text(key.principal-id))
+  params.push(sql-text(key.operation))
+  params.push(sql-text(key.intent-key))
+  params.push(sql-number(now-seconds))
+
+  firm found
+    pool.query-first 'SELECT payload_hash, status_code, response_body, created_at_seconds, expires_at_seconds FROM term_idempotency_receipts WHERE workspace_id = $1 AND principal_id = $2 AND operation = $3 AND intent_key = $4 AND expires_at_seconds > $5 LIMIT 1'
+      params
+      wait true
+
+  sift found
+    case none
+      back make receipt-first, bind payload-hash, payload-hash
+
+    case some
+      link row
+      firm stored, decode-stored-receipt(key, row)
+
+      fork test, constant-time-match(stored.payload-hash, payload-hash)
+        hold back make receipt-replay, bind receipt, stored
+        miss
+          back
+            make receipt-mismatch
+              bind status-code, 409
+              bind expected-hash, stored.payload-hash
+              bind actual-hash, payload-hash
+
+# Persist a completed idempotency receipt on PostgreSQL (call inside the same
+# transaction as the business mutation).
+task record-receipt-postgres, mark async
+  take pool, like postgres-pool
+  take key, like receipt-key
+  take payload-hash, like text
+  take status-code, like number
+  take response-body, like text
+  take now-seconds, like number
+  take lifetime-seconds, like number
+  like stored-receipt
+
+  validate-receipt-key(key)
+
+  firm expires-at, add(now-seconds, lifetime-seconds)
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(key.workspace-id))
+  params.push(sql-text(key.principal-id))
+  params.push(sql-text(key.operation))
+  params.push(sql-text(key.intent-key))
+  params.push(sql-text(payload-hash))
+  params.push(sql-number(status-code))
+  params.push(sql-text(response-body))
+  params.push(sql-number(now-seconds))
+  params.push(sql-number(expires-at))
+  pool.run 'INSERT INTO term_idempotency_receipts (workspace_id, principal_id, operation, intent_key, payload_hash, status_code, response_body, created_at_seconds, expires_at_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (workspace_id, principal_id, operation, intent_key) DO UPDATE SET payload_hash = EXCLUDED.payload_hash, status_code = EXCLUDED.status_code, response_body = EXCLUDED.response_body, created_at_seconds = EXCLUDED.created_at_seconds, expires_at_seconds = EXCLUDED.expires_at_seconds'
+    params
+    wait true
+
+  back
+    make stored-receipt
+      bind key, key
+      bind payload-hash, payload-hash
+      bind status-code, status-code
+      bind response-body, response-body
+      bind created-at-seconds, now-seconds
+      bind expires-at-seconds, expires-at

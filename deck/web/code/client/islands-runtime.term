@@ -1,0 +1,522 @@
+# Lightweight browser activation runtime for partial hydration
+# islands.
+#
+# Supports five declarative activation triggers (`immediate`,
+# `idle`, `visible`, `interaction`, `media`) with deterministic
+# single-activation idempotence so each interactive island
+# mounts inside its own reactive `owner` at most once without
+# attaching duplicate event handlers. Consumed by
+# `lower-views-islands`.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find starts-with
+  find substring
+  find rune-count
+  find to-lower-case
+  find trim
+
+load ../dom/native/{platform}/view
+  find view
+
+load @tree/network/http/escape
+  find escape-html
+
+load @tree/display/view/reactive
+  find owner
+
+load @tree/display/view/render
+  find make-pending-owner
+  find discard-owner
+  find run-in-owner-hydrated
+
+# Declarative activation trigger determining when an SSR island
+# hydrates.
+form island-trigger
+  case immediate
+  case idle
+  case visible
+  case interaction
+  case media
+    link query, like text
+
+# Lifecycle state of one partial hydration island.
+form island-state
+  case dormant
+  case activating
+  case active
+  case island-failed
+    link detail, like text
+  case disposed
+
+# Static descriptor emitted on SSR island boundaries and
+# registered on the client.
+form island-descriptor
+  link island-identifier, like text
+  link component-name, like text
+  link trigger, like island-trigger
+  link props-json, like text
+  link contract-version, like text
+
+# Mutable runtime instance of one partial hydration island.
+form island-instance, mark shared
+  link descriptor, like island-descriptor
+  link state, like island-state
+  link owner-scope, like maybe, like owner
+  link activation-count, like number
+
+# Client registry mapping island component names to typed mount
+# factories and tracking live island instances by
+# `island-identifier`.
+form islands-registry, mark shared
+  link factories
+    like hash
+      like text
+      like task
+        take host, like view
+        take props-json, like text
+        halt exception
+  link instances
+    like hash
+      like text
+      like island-instance
+
+# Parse a serialized `data-term-trigger` attribute (`immediate`,
+# `idle`, `visible`, `interaction`, or `media:<query>`) into an
+# `island-trigger`.
+task parse-island-trigger
+  take raw, like text
+  like island-trigger
+
+  firm trimmed, trim(raw)
+  firm lowered, to-lower-case(trimmed)
+
+  fork test
+    hook test, is-equal(lowered, 'immediate')
+    hold back make immediate
+    hook test, is-equal(lowered, 'idle')
+    hold back make idle
+    hook test, is-equal(lowered, 'visible')
+    hold back make visible
+    hook test, is-equal(lowered, 'interaction')
+    hold back make interaction
+    hook test, starts-with(lowered, 'media:')
+    hold
+      firm query-text, trim(substring(trimmed, 6, rune-count(trimmed)))
+      back make media, bind query, query-text
+
+  back make visible
+
+# Serialize an `island-trigger` to its canonical
+# `data-term-trigger` attribute.
+task format-island-trigger
+  take trigger, like island-trigger
+  like text
+
+  sift trigger
+    case immediate
+      back 'immediate'
+    case idle
+      back 'idle'
+    case visible
+      back 'visible'
+    case interaction
+      back 'interaction'
+    case media
+      link query
+      back 'media:{query}'
+
+# Construct an `island-descriptor`.
+task make-island-descriptor
+  take island-identifier, like text
+  take component-name, like text
+  take trigger, like island-trigger
+  take props-json, like text
+    fall text '\{\}'
+  take contract-version, like text
+    fall text '1'
+  like island-descriptor
+
+  back
+    make island-descriptor
+      bind island-identifier, island-identifier
+      bind component-name, component-name
+      bind trigger, trigger
+      bind props-json, props-json
+      bind contract-version, contract-version
+
+# Emit the SSR HTML wrapper marker for a partial hydration
+# island so the browser islands runtime can discover and hydrate
+# it on demand.
+task render-island-marker
+  take descriptor, like island-descriptor
+  take inner-html, like text
+  like text
+
+  firm component-attr, escape-html(descriptor.component-name)
+  firm identifier-attr, escape-html(descriptor.island-identifier)
+  firm trigger-attr, escape-html(format-island-trigger(descriptor.trigger))
+  firm props-attr, escape-html(descriptor.props-json)
+  firm contract-attr, escape-html(descriptor.contract-version)
+
+  back '<div data-term-island="{component-attr}" data-term-island-id="{identifier-attr}" data-term-trigger="{trigger-attr}" data-term-props="{props-attr}" data-term-contract="{contract-attr}">{inner-html}</div>'
+
+# Create an empty `islands-registry`.
+task make-islands-registry
+  like islands-registry
+
+  flex empty-factories
+    like hash
+      like text
+      like task
+        take host, like view
+        take props-json, like text
+        halt exception
+    make hash
+  flex empty-instances
+    like hash
+      like text
+      like island-instance
+    make hash
+
+  back
+    make islands-registry
+      bind factories, empty-factories
+      bind instances, empty-instances
+
+# Register an island component mount factory by
+# `component-name`.
+task register-island-component
+  take registry, like islands-registry
+  take component-name, like text
+  take mount-component
+    like task
+      take host, like view
+      take props-json, like text
+      halt exception
+  like void
+
+  registry.factories.set(component-name, mount-component)
+
+# Register a dormant island instance from its SSR `descriptor`.
+task register-island-instance
+  take registry, like islands-registry
+  take descriptor, like island-descriptor
+  like island-instance
+
+  firm instance
+    make island-instance
+      bind descriptor, descriptor
+      bind state, make dormant
+      bind owner-scope, make none
+      bind activation-count, 0
+
+  registry.instances.set(descriptor.island-identifier, instance)
+  back instance
+
+# Pure trigger predicate determining whether `event-kind`
+# (`load`, `idle`, `visible`, `interaction`, `media`) activates
+# an island with `trigger`.
+task should-activate-island
+  take trigger, like island-trigger
+  take event-kind, like text
+  take media-matched, like boolean
+    fall false
+  like boolean
+
+  firm normalized, to-lower-case(trim(event-kind))
+
+  sift trigger
+    case immediate
+      back is-equal(normalized, 'load')
+    case idle
+      back
+        or
+          is-equal(normalized, 'idle')
+          is-equal(normalized, 'interaction')
+    case visible
+      back
+        or
+          is-equal(normalized, 'visible')
+          is-equal(normalized, 'interaction')
+    case interaction
+      back is-equal(normalized, 'interaction')
+    case media
+      link query
+      read query
+
+      back
+        and(is-equal(normalized, 'media'), media-matched)
+
+task is-island-dormant, mark private
+  take state, like island-state
+  like boolean
+
+  sift state
+    case dormant
+      back true
+    miss back false
+
+# Idempotently activate and hydrate `island-identifier` into
+# `target` inside a dedicated reactive `owner`. Subsequent calls
+# after activation are no-ops so event handlers are attached
+# exactly once.
+task activate-island
+  take registry, like islands-registry
+  take island-identifier, like text
+  take target, like view
+  like boolean
+
+  fork test
+    hook test, not(registry.instances.has(island-identifier))
+    hold back false
+
+  firm instance, registry.instances.get(island-identifier)
+
+  fork test
+    hook test, not(is-island-dormant(instance.state))
+    hold back false
+
+  firm component-name, instance.descriptor.component-name
+
+  fork test
+    hook test, not(registry.factories.has(component-name))
+    hold
+      save instance.state
+        make island-failed
+          bind detail, 'missing island component factory: {component-name}'
+
+      back false
+
+  firm factory, registry.factories.get(component-name)
+  firm props-json, instance.descriptor.props-json
+  firm island-owner, make-pending-owner()
+  save instance.state, make activating
+  firm built-ok
+    call run-in-owner-hydrated
+      bind target, target
+      bind scope, island-owner
+      bind hydrate, true
+      bind build
+        task mount-island-body
+          take host, like view
+
+          halt exception
+
+          factory(host, props-json)
+
+  fork test
+    hook test, built-ok
+    hold
+      save instance.owner-scope, make some, bind value, island-owner
+      save instance.activation-count, add(instance.activation-count, 1)
+      save instance.state, make active
+
+      back true
+    miss
+      discard-owner(island-owner)
+
+      save instance.state
+        make island-failed, bind detail, 'island mount raised during hydration'
+
+      back false
+
+# Dispatch a lifecycle event (`load`, `idle`, `visible`,
+# `interaction`, `media`) to `island-identifier`, hydrating only
+# when its trigger matches and it is still dormant.
+task dispatch-island-trigger
+  take registry, like islands-registry
+  take island-identifier, like text
+  take event-kind, like text
+  take target, like view
+  take media-matched, like boolean
+    fall false
+  like boolean
+
+  fork test
+    hook test, not(registry.instances.has(island-identifier))
+    hold back false
+
+  firm instance, registry.instances.get(island-identifier)
+
+  fork test
+    hook test
+      not should-activate-island(instance.descriptor.trigger, event-kind, media-matched)
+    hold back false
+
+  back activate-island(registry, island-identifier, target)
+
+# Dispose an active island's reactive `owner` and cleanups
+# cleanly.
+task dispose-island
+  take registry, like islands-registry
+  take island-identifier, like text
+  like boolean
+
+  fork test
+    hook test, not(registry.instances.has(island-identifier))
+    hold back false
+
+  firm instance, registry.instances.get(island-identifier)
+
+  sift instance.owner-scope
+    case some
+      link owned
+      discard-owner(owned)
+
+      save instance.owner-scope, make none
+    case none
+      read island-identifier
+
+  save instance.state, make disposed
+  back true
+
+# Look up an `island-instance` by `island-identifier`.
+task find-island-instance
+  take registry, like islands-registry
+  take island-identifier, like text
+  like maybe, like island-instance
+
+  fork test
+    hook test, registry.instances.has(island-identifier)
+    hold
+      back make some, bind value, registry.instances.get(island-identifier)
+
+  back make none
+
+# Browser-only DOM scanner wiring IntersectionObserver
+# (`visible`), `requestIdleCallback` (`idle`), delegated
+# pointer/focus/keydown events (`interaction`), and `matchMedia`
+# (`media`) for `[data-term-island]` nodes. Safe no-op on
+# non-browser hosts.
+bind host-boot-browser-islands
+  mark private
+  take on-discover
+    like task
+      take island-identifier, like text
+      take component-name, like text
+      take trigger-text, like text
+      take props-json, like text
+      take contract-version, like text
+      take target, like view
+      take event-kind, like text
+      take media-matched, like boolean
+      like void
+  like number
+
+  case browser
+    role typescript
+      ((cb: any): number => {
+        if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+          return 0
+        }
+        const nodes = document.querySelectorAll('[data-term-island]')
+        let count = 0
+        for (let index = 0; index < nodes.length; index++) {
+          const el = nodes[index] as Element
+          const component = el.getAttribute('data-term-island') || ''
+          const id = el.getAttribute('data-term-island-id') || ('island-' + index)
+          const trigger = el.getAttribute('data-term-trigger') || 'visible'
+          const props = el.getAttribute('data-term-props') || '{}'
+          const contract = el.getAttribute('data-term-contract') || '1'
+          const wrapped = { handle: el }
+          count++
+          if (trigger === 'immediate') {
+            cb(id, component, trigger, props, contract, wrapped, 'load', false)
+          } else if (trigger === 'idle') {
+            const schedule = (globalThis as any).requestIdleCallback || ((fn: () => void) => setTimeout(fn, 1))
+            schedule(() => cb(id, component, trigger, props, contract, wrapped, 'idle', false))
+          } else if (trigger === 'visible' && typeof IntersectionObserver !== 'undefined') {
+            const observer = new IntersectionObserver((entries) => {
+              if (entries.some((entry) => entry.isIntersecting)) {
+                observer.disconnect()
+                cb(id, component, trigger, props, contract, wrapped, 'visible', false)
+              }
+            })
+            observer.observe(el)
+          } else if (trigger === 'interaction') {
+            const activate = () => {
+              el.removeEventListener('pointerdown', activate, true)
+              el.removeEventListener('focusin', activate, true)
+              el.removeEventListener('keydown', activate, true)
+              cb(id, component, trigger, props, contract, wrapped, 'interaction', false)
+            }
+            el.addEventListener('pointerdown', activate, true)
+            el.addEventListener('focusin', activate, true)
+            el.addEventListener('keydown', activate, true)
+          } else if (trigger.startsWith('media:') && typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+            const query = trigger.slice(6).trim()
+            const mediaList = window.matchMedia(query)
+            if (mediaList.matches) {
+              cb(id, component, trigger, props, contract, wrapped, 'media', true)
+            } else {
+              const onChange = (ev: MediaQueryListEvent) => {
+                if (ev.matches) {
+                  mediaList.removeEventListener('change', onChange)
+                  cb(id, component, trigger, props, contract, wrapped, 'media', true)
+                }
+              }
+              mediaList.addEventListener('change', onChange)
+            }
+          }
+        }
+        return count
+      })({on-discover})
+  case node
+    text '0'
+  case cloudflare
+    text '0'
+  case rust
+    text '0'
+  case swift
+    text '0'
+  case kotlin
+    text '0'
+
+# Scan the browser document for `[data-term-island]` markers,
+# register dormant instances in `registry`, and attach trigger
+# observers/delegates.
+task boot-browser-islands
+  take registry, like islands-registry
+  like number
+
+  back
+    host-boot-browser-islands
+      task handle-discovered-island
+        take island-identifier, like text
+        take component-name, like text
+        take trigger-text, like text
+        take props-json, like text
+        take contract-version, like text
+        take target, like view
+        take event-kind, like text
+        take media-matched, like boolean
+        like void
+
+        fork test
+          hook test, not(registry.instances.has(island-identifier))
+          hold
+            firm descriptor
+              make-island-descriptor
+                bind island-identifier, island-identifier
+                bind component-name, component-name
+                bind trigger, parse-island-trigger(trigger-text)
+                bind props-json, props-json
+                bind contract-version, contract-version
+
+            register-island-instance(registry, descriptor)
+
+        dispatch-island-trigger registry
+          island-identifier
+          event-kind
+          target
+          media-matched

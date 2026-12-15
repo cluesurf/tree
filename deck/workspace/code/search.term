@@ -1,0 +1,739 @@
+# Versioned search projection and query engine with mandatory
+# live visibility re-verification.
+#
+# Search documents carry workspace, owner, revision, analyzer
+# version, searchable text, and filter metadata. Before
+# returning ANY hit or computing result totals,
+# `execute-authorized-search` re-checks:
+#
+# - live workspace membership in `membership-directory`
+# - resource authorization through `policy-engine`
+# - live source-record existence callback (`is-source-live`)
+#
+# Deleted or revoked private records can NEVER leak through a
+# lagging index.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/text
+  find to-lower-case
+  find contains
+  find trim
+  find split
+  find rune-count
+  find rune-code-at
+  find substring
+
+load @term/base/float
+  find to-decimal, name float-from-number
+  find to-number, name float-to-number
+  find natural-logarithm
+  find round, name float-round
+
+load @term/base/exception
+  find defect
+
+load @tree/identity/authorization/membership
+  find membership-directory
+  find read-membership
+
+load @tree/identity/authorization/policy
+  find policy-engine
+  find actor-context
+  find resource-descriptor
+  find evaluate-policy
+
+# Versioned search document stored in a search index projection.
+form search-document
+  link document-identifier, like text
+  link workspace-identifier, like text
+  link resource-kind, like text
+  link owner-account-identifier, like text
+  link revision, like number
+  link analyzer-version, like number
+  link title, like text
+  link body-text, like text
+  link tags, like list, like text
+
+# Query parameters executed against a `search-index`.
+form search-query
+  link workspace-identifier, like text
+  link resource-kind, like text
+  link action, like text
+  link query-text, like text
+  link required-tag, like maybe, like text
+  link limit, like number
+
+# Authorized search result returned only after live policy and
+# existence checks.
+form search-hit
+  link document-identifier, like text
+  link revision, like number
+  link title, like text
+  link snippet, like text
+  link score, like number
+
+# Search response whose `total-authorized` counts ONLY items
+# visible to `actor` right now (never disclosing inaccessible
+# rows).
+form search-response
+  link index-version, like number
+  link hits, like list, like search-hit
+  link total-authorized, like number
+  link filtered-out-count, like number
+
+# Ranked BM25 hit returned by direct inverted-index queries.
+form bm25-hit
+  link document-identifier, like text
+  link score, like float
+  link revision, like number
+  link title, like text
+
+# Shared versioned BM25 inverted search index (`k1 = 1.5`,
+# `b = 0.75`) maintaining per-term postings maps, per-document
+# token counts, and total indexed tokens for exact IDF + length
+# normalization without linear corpus scans.
+form search-index, mark shared
+  link index-version, like number
+  link documents
+    like hash
+      like text
+      like search-document
+  link document-order, like list, like text
+  link postings
+    like hash
+      like text
+      like hash
+        like text
+        like number
+  link document-terms
+    like hash
+      like text
+      like list, like text
+  link document-lengths
+    like hash
+      like text
+      like number
+  link total-tokens, like number
+  link bm25-k1, like float
+  link bm25-b, like float
+
+  # Index or update a `search-document` in the inverted index.
+  task upsert
+    take self
+    take document, like search-document
+    like boolean
+
+    back index-search-document(self, document)
+
+  # Remove a document and clean up all of its inverted postings.
+  task remove
+    take self
+    take document-identifier, like text
+    like boolean
+
+    back remove-search-document(self, document-identifier)
+
+  # Query the BM25 inverted index directly, returning hits sorted
+  # by descending Okapi BM25 relevance score.
+  task search-bm25
+    take self
+    take query-text, like text
+    take limit, like number
+      fall 20
+    like list, like bm25-hit
+
+    back query-bm25(self, query-text, limit)
+
+  # Execute an authorized workspace search with live membership,
+  # policy, and source-existence verification ranked by BM25.
+  task execute-authorized
+    take self
+    take engine, like policy-engine
+    take directory, like membership-directory
+    take actor, like actor-context
+    take query, like search-query
+    take is-source-live
+      like task
+        take workspace-identifier, like text
+        take document-identifier, like text
+        like boolean
+    like search-response
+
+    back execute-authorized-search(self, engine, directory, actor, query, is-source-live)
+
+  # Number of live documents currently indexed.
+  task document-count
+    take self
+    like number
+
+    back keys(self.documents).length
+
+  # Document frequency (`df`) for `term` in the inverted index.
+  task term-document-frequency
+    take self
+    take term, like text
+    like number
+
+    firm clean, to-lower-case(trim(term))
+    fork test, not(self.postings.has(clean))
+      hold back 0
+    back keys(self.postings.get(clean)).length
+
+# Tokenize `source` into lowercase ASCII alphanumeric words for
+# BM25 indexing and querying.
+task tokenize-search-text
+  take source, like text
+  like list, like text
+
+  firm lowered, to-lower-case(source)
+  firm len, rune-count(lowered)
+  flex tokens, like list, like text
+    make list
+  flex start, subtract(0, 1)
+  flex pos, 0
+
+  walk test
+    hook test, is-below(pos, len)
+    hook hold
+      firm code, rune-code-at(lowered, pos)
+      firm is-word
+        or
+          and(is-minimum(code, 97), is-maximum(code, 122))
+          and(is-minimum(code, 48), is-maximum(code, 57))
+          is-above(code, 127)
+
+      fork test, is-word
+        hold
+          fork test, is-below(start, 0)
+            hold
+              save start, pos
+        miss
+          fork test, is-minimum(start, 0)
+            hold
+              tokens.push(substring(lowered, start, pos))
+              save start, subtract(0, 1)
+
+      save pos, add(pos, 1)
+
+  fork test, is-minimum(start, 0)
+    hold
+      tokens.push(substring(lowered, start, len))
+
+  back tokens
+
+# Remove `document-identifier` from all inverted postings and
+# length counters (called on update and deletion).
+task unindex-document-postings, mark private
+  take index, like search-index
+  take document-identifier, like text
+  like void
+
+  fork test, index.document-lengths.has(document-identifier)
+    hold
+      firm old-len, index.document-lengths.get(document-identifier)
+      save index.total-tokens, subtract(index.total-tokens, old-len)
+      fork test, is-below(index.total-tokens, 0)
+        hold
+          save index.total-tokens, 0
+      index.document-lengths.remove(document-identifier)
+
+  fork test, index.document-terms.has(document-identifier)
+    hold
+      firm old-terms, index.document-terms.get(document-identifier)
+
+      walk old-terms
+        take term
+        fork test, index.postings.has(term)
+          hold
+            firm posting-map, index.postings.get(term)
+            posting-map.remove(document-identifier)
+            fork test, is-equal(keys(posting-map).length, 0)
+              hold
+                index.postings.remove(term)
+
+      index.document-terms.remove(document-identifier)
+
+# Index a document's tokens (title weighted 2x, body 1x) into
+# `index.postings`, `index.document-terms`, and
+# `index.document-lengths`.
+task index-document-postings, mark private
+  take index, like search-index
+  take document, like search-document
+  like void
+
+  firm doc-id, document.document-identifier
+  unindex-document-postings(index, doc-id)
+
+  firm title-tokens, tokenize-search-text(document.title)
+  firm body-tokens, tokenize-search-text(document.body-text)
+  flex term-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex total-doc-tokens, 0
+
+  # Title terms count with 2x term-frequency weight for relevance.
+  walk title-tokens
+    take token
+    flex prev, 0
+    fork test, term-counts.has(token)
+      hold
+        save prev, term-counts.get(token)
+    term-counts.set(token, add(prev, 2))
+    save total-doc-tokens, add(total-doc-tokens, 2)
+
+  walk body-tokens
+    take token
+    flex prev, 0
+    fork test, term-counts.has(token)
+      hold
+        save prev, term-counts.get(token)
+    term-counts.set(token, add(prev, 1))
+    save total-doc-tokens, add(total-doc-tokens, 1)
+
+  firm unique-terms, keys(term-counts)
+
+  walk unique-terms
+    take term
+    firm tf, term-counts.get(term)
+    fork test, not(index.postings.has(term))
+      hold
+        flex fresh
+          like hash
+            like text
+            like number
+          make hash
+        index.postings.set(term, fresh)
+    firm posting-map, index.postings.get(term)
+    posting-map.set(doc-id, tf)
+
+  index.document-terms.set(doc-id, unique-terms)
+  index.document-lengths.set(doc-id, total-doc-tokens)
+  save index.total-tokens, add(index.total-tokens, total-doc-tokens)
+
+# Create an empty BM25 `search-index` tagged with `index-version`.
+task make-search-index
+  take index-version, like number
+    fall 1
+  like search-index
+
+  flex documents
+    like hash
+      like text
+      like search-document
+    make hash
+  flex document-order, like list, like text
+    make list
+  flex postings
+    like hash
+      like text
+      like hash
+        like text
+        like number
+    make hash
+  flex document-terms
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex document-lengths
+    like hash
+      like text
+      like number
+    make hash
+
+  back
+    make search-index
+      bind index-version, index-version
+      bind documents, documents
+      bind document-order, document-order
+      bind postings, postings
+      bind document-terms, document-terms
+      bind document-lengths, document-lengths
+      bind total-tokens, 0
+      bind bm25-k1, 1.5
+      bind bm25-b, 0.75
+
+# Index or update a `search-document`. Rejects stale
+# out-of-order revisions older than an already indexed revision
+# for the same document and updates the BM25 inverted index.
+task index-search-document
+  take index, like search-index
+  take document, like search-document
+  like boolean
+
+  fork test
+    or
+      is-equal(document.document-identifier, '')
+      is-equal(document.workspace-identifier, '')
+    hold
+      halt defect
+        bind thing, 'search-document'
+        bind expected, 'non-empty document-identifier and workspace-identifier'
+
+  fork test, index.documents.has(document.document-identifier)
+    hold
+      firm existing, index.documents.get(document.document-identifier)
+
+      fork test, is-below(document.revision, existing.revision)
+        hold back false
+    miss
+      index.document-order.push(document.document-identifier)
+
+  index.documents.set(document.document-identifier, document)
+  index-document-postings(index, document)
+  back true
+
+# Remove a document from `index` and clean its inverted postings.
+# Returns `true` if present.
+task remove-search-document
+  take index, like search-index
+  take document-identifier, like text
+  like boolean
+
+  fork test, not(index.documents.has(document-identifier))
+    hold back false
+
+  index.documents.remove(document-identifier)
+  unindex-document-postings(index, document-identifier)
+  back true
+
+# Compute Okapi BM25 relevance score (`k1 = 1.5`, `b = 0.75`)
+# for `query-terms` against `document-identifier` using the
+# inverted index postings and corpus IDF statistics.
+task bm25-score-document
+  take index, like search-index
+  take document-identifier, like text
+  take query-terms, like list, like text
+  like float
+
+  firm corpus-size, keys(index.documents).length
+
+  fork test, or(is-equal(corpus-size, 0), is-equal(query-terms.length, 0))
+    hold back 0.0
+
+  firm n-float, float-from-number(corpus-size)
+  flex avgdl, divide(float-from-number(index.total-tokens), n-float)
+
+  fork test, is-maximum(avgdl, 0.0)
+    hold
+      save avgdl, 1.0
+
+  flex dl, 1.0
+  fork test, index.document-lengths.has(document-identifier)
+    hold
+      save dl, float-from-number(index.document-lengths.get(document-identifier))
+
+  firm k1, index.bm25-k1
+  firm b, index.bm25-b
+  flex total-score, 0.0
+
+  walk query-terms
+    take term
+    fork test, index.postings.has(term)
+      hold
+        firm posting-map, index.postings.get(term)
+        fork test, posting-map.has(document-identifier)
+          hold
+            firm tf, float-from-number(posting-map.get(document-identifier))
+            firm df, float-from-number(keys(posting-map).length)
+            firm idf-arg, add(divide(add(subtract(n-float, df), 0.5), add(df, 0.5)), 1.0)
+            firm idf, natural-logarithm(idf-arg)
+            firm norm, add(subtract(1.0, b), multiply(b, divide(dl, avgdl)))
+            firm numerator, multiply(tf, add(k1, 1.0))
+            firm denominator, add(tf, multiply(k1, norm))
+            save total-score, add(total-score, multiply(idf, divide(numerator, denominator)))
+
+  back total-score
+
+# Insert a `bm25-hit` into `ranked` maintaining descending score
+# order (insertion sort for crisp deterministic ranking).
+task insert-bm25-hit-descending, mark private
+  take ranked, like list, like bm25-hit
+  take candidate, like bm25-hit
+  like list, like bm25-hit
+
+  flex out, like list, like bm25-hit
+    make list
+  flex inserted, false
+
+  walk ranked
+    take item
+    fork test, and(not(inserted), is-above(candidate.score, item.score))
+      hold
+        out.push(candidate)
+        save inserted, true
+    out.push(item)
+
+  fork test, not(inserted)
+    hold
+      out.push(candidate)
+
+  back out
+
+# Query the BM25 inverted index directly using postings lookup
+# (touches ONLY candidate documents matching at least one query
+# term instead of linearly scanning the entire corpus).
+task query-bm25
+  take index, like search-index
+  take query-text, like text
+  take limit, like number
+    fall 20
+  like list, like bm25-hit
+
+  firm query-terms, tokenize-search-text(query-text)
+  flex empty, like list, like bm25-hit
+    make list
+
+  fork test, or(is-equal(query-terms.length, 0), is-maximum(limit, 0))
+    hold back empty
+
+  # Gather candidate document identifiers from inverted postings.
+  flex candidate-seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex candidates, like list, like text
+    make list
+
+  walk query-terms
+    take term
+    fork test, index.postings.has(term)
+      hold
+        firm posting-map, index.postings.get(term)
+        walk keys(posting-map)
+          take doc-id
+          fork test, not(candidate-seen.has(doc-id))
+            hold
+              candidate-seen.set(doc-id, true)
+              candidates.push(doc-id)
+
+  flex ranked, like list, like bm25-hit
+    make list
+
+  walk candidates
+    take doc-id
+    fork test, index.documents.has(doc-id)
+      hold
+        firm score, bm25-score-document(index, doc-id, query-terms)
+        fork test, is-above(score, 0.0)
+          hold
+            firm doc, index.documents.get(doc-id)
+            save ranked
+              insert-bm25-hit-descending ranked
+                make bm25-hit
+                  bind document-identifier, doc.document-identifier
+                  bind score, score
+                  bind revision, doc.revision
+                  bind title, doc.title
+
+  fork test, is-above(ranked.length, limit)
+    hold back ranked.slice(0, limit)
+
+  back ranked
+
+# Insert a `search-hit` maintaining descending score order.
+task insert-search-hit-descending, mark private
+  take ranked, like list, like search-hit
+  take candidate, like search-hit
+  like list, like search-hit
+
+  flex out, like list, like search-hit
+    make list
+  flex inserted, false
+
+  walk ranked
+    take item
+    fork test, and(not(inserted), is-above(candidate.score, item.score))
+      hold
+        out.push(candidate)
+        save inserted, true
+    out.push(item)
+
+  fork test, not(inserted)
+    hold
+      out.push(candidate)
+
+  back out
+
+# Score how well `doc` matches all lowercase query terms via
+# BM25 scaled to integer points (preserving positive score when
+# every query term matches and 0 when any term is missing).
+task score-document-match, mark private
+  take index, like search-index
+  take doc, like search-document
+  take query-text, like text
+  like number
+
+  firm cleaned, to-lower-case(trim(query-text))
+
+  fork test, is-equal(cleaned, '')
+    hold back 1
+
+  firm query-terms, tokenize-search-text(cleaned)
+
+  fork test, is-equal(query-terms.length, 0)
+    hold back 1
+
+  firm title-lower, to-lower-case(doc.title)
+  firm body-lower, to-lower-case(doc.body-text)
+
+  # Preserve AND semantics for authorized search: every query term
+  # must appear in the document (via postings or substring match).
+  walk query-terms
+    take term
+    flex has-term, false
+    fork test, index.postings.has(term)
+      hold
+        fork test, index.postings.get(term).has(doc.document-identifier)
+          hold
+            save has-term, true
+    fork test, not(has-term)
+      hold
+        fork test, or(contains(title-lower, term), contains(body-lower, term))
+          hold
+            save has-term, true
+    fork test, not(has-term)
+      hold back 0
+
+  firm raw-bm25, bm25-score-document(index, doc.document-identifier, query-terms)
+  firm scaled, float-to-number(float-round(multiply(raw-bm25, 1000.0)))
+
+  fork test, is-above(scaled, 0)
+    hold back scaled
+
+  back 1
+
+# Execute a search query and strictly re-check live membership,
+# policy authorization, and live source existence
+# (`is-source-live`) for EVERY matched candidate before
+# including it in hits or totals.
+task execute-authorized-search
+  take index, like search-index
+  take engine, like policy-engine
+  take directory, like membership-directory
+  take actor, like actor-context
+  take query, like search-query
+  take is-source-live
+    like task
+      take workspace-identifier, like text
+      take document-identifier, like text
+      like boolean
+  like search-response
+
+  flex hits, like list, like search-hit
+    make list
+
+  fork test, not(actor.is-authenticated)
+    hold
+      back
+        make search-response
+          bind index-version, index.index-version
+          bind hits, hits
+          bind total-authorized, 0
+          bind filtered-out-count, 0
+
+  firm live-membership
+    read-membership(directory, query.workspace-identifier, actor.account-id)
+  flex membership-valid, false
+
+  sift live-membership
+    case none
+      save membership-valid, false
+    case some
+      link membership
+      save membership-valid
+        is-equal(membership.authorization-generation, actor.authorization-generation)
+
+  fork test, not(membership-valid)
+    hold
+      back
+        make search-response
+          bind index-version, index.index-version
+          bind hits, hits
+          bind total-authorized, 0
+          bind filtered-out-count, 0
+
+  flex total-authorized, 0
+  flex filtered-out, 0
+
+  walk index.document-order
+    take document-identifier
+
+    fork test, index.documents.has(document-identifier)
+      hold
+        firm doc, index.documents.get(document-identifier)
+
+        fork test
+          and
+            is-equal(doc.workspace-identifier, query.workspace-identifier)
+            is-equal(doc.resource-kind, query.resource-kind)
+          hold
+            flex tag-ok, true
+
+            sift query.required-tag
+              case some
+                link needed-tag
+                save tag-ok, doc.tags.contains(needed-tag)
+              case none
+                code 0
+
+            fork test, tag-ok
+              hold
+                firm score, score-document-match(index, doc, query.query-text)
+
+                fork test, is-above(score, 0)
+                  hold
+                    firm descriptor
+                      make resource-descriptor
+                        bind kind, doc.resource-kind
+                        bind workspace-id, doc.workspace-identifier
+                        bind resource-id, doc.document-identifier
+                        bind owner-account-id, doc.owner-account-identifier
+                    flex allowed, false
+
+                    sift evaluate-policy(engine, actor, query.action, descriptor)
+                      case policy-allow
+                        save allowed, true
+                      case policy-deny
+                        save allowed, false
+
+                    fork test
+                      and
+                        allowed
+                        is-source-live(doc.workspace-identifier, doc.document-identifier)
+                      hold
+                        save total-authorized, add(total-authorized, 1)
+                        save hits
+                          insert-search-hit-descending hits
+                            make search-hit
+                              bind document-identifier, doc.document-identifier
+                              bind revision, doc.revision
+                              bind title, doc.title
+                              bind snippet, doc.body-text
+                              bind score, score
+                      miss
+                        save filtered-out, add(filtered-out, 1)
+
+  fork test, is-above(hits.length, query.limit)
+    hold
+      save hits, hits.slice(0, query.limit)
+
+  back
+    make search-response
+      bind index-version, index.index-version
+      bind hits, hits
+      bind total-authorized, total-authorized
+      bind filtered-out-count, filtered-out

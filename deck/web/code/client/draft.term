@@ -1,0 +1,448 @@
+# Form draft, idempotent submission, and accessible feedback
+# state machine.
+#
+# Separates confirmed baseline, raw user input (preserving
+# incomplete text such as '-' or partial dates across local
+# rerenders), parsed domain values, touched flags, dirty
+# tracking, structured `field-issue` feedback, and operation-ID
+# submission identity across lost replies and concurrent edits.
+mark stable
+
+load @term/base/hash
+  find hash
+  find get-or
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @tree/network/http/action
+  find field-issue
+  find problem
+
+# Lifecycle state of a single form submission attempt.
+form submission-state
+  case draft-idle
+  case submitting
+  case accepted
+    link revision, like number
+  case rejected
+    link issue, like problem
+  case revision-conflict
+    link server-revision, like number
+  case submission-uncertain
+    link detail, like text
+
+# Recorded form submission preserving idempotency key
+# (`operation-identifier`) and edit generation so post-submit
+# typing is never wiped on response arrival.
+form form-submission
+  link operation-identifier, like text
+  link base-revision, like number
+  link submitted-generation, like number
+  link digest, like text
+  link state, like submission-state
+
+# One accessible validation feedback entry linked to its stable
+# control ID.
+form feedback-item
+  link control-identifier, like text
+  link field-path, like text
+  link code, like text
+  link message, like text
+
+# Accessible form error summary identifying the first invalid
+# control for keyboard focus movement and screen-reader status
+# announcement.
+form accessible-feedback
+  link has-errors, like boolean
+  link first-invalid-control, like text
+  link summary, like list, like feedback-item
+  link announcement, like text
+
+# Mutable client form draft state machine.
+form form-draft, mark shared
+  link base-revision, like number
+  link baseline
+    like hash
+      like text
+      like text
+  link raw-values
+    like hash
+      like text
+      like text
+  link parsed-values
+    like hash
+      like text
+      like text
+  link touched
+    like hash
+      like text
+      like boolean
+  link dirty-fields
+    like hash
+      like text
+      like boolean
+  link field-generations
+    like hash
+      like text
+      like number
+  link issues, like list, like field-issue
+  link edit-generation, like number
+  link next-operation-sequence, like number
+  link active-operation-identifier, like text
+  link active-digest, like text
+  link active-submitted-generation, like number
+  link active-state, like submission-state
+  link submissions, like list, like form-submission
+
+task copy-text-hash, mark private
+  take source
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+
+  walk source.keys()
+    take site, name key-name
+    out.set(key-name, get-or(source, key-name, ''))
+
+  back out
+
+# Create a fresh `form-draft` seeded from a confirmed server
+# `baseline` map and `base-revision`.
+task make-form-draft
+  take base-revision, like number
+  take baseline
+    like hash
+      like text
+      like text
+  like form-draft
+
+  flex empty-touched
+    like hash
+      like text
+      like boolean
+    make hash
+  flex empty-dirty
+    like hash
+      like text
+      like boolean
+    make hash
+  flex empty-generations
+    like hash
+      like text
+      like number
+    make hash
+  flex empty-issues, like list, like field-issue
+    make list
+  flex empty-submissions, like list, like form-submission
+    make list
+
+  back
+    make form-draft
+      bind base-revision, base-revision
+      bind baseline, copy-text-hash(baseline)
+      bind raw-values, copy-text-hash(baseline)
+      bind parsed-values, copy-text-hash(baseline)
+      bind touched, empty-touched
+      bind dirty-fields, empty-dirty
+      bind field-generations, empty-generations
+      bind issues, empty-issues
+      bind edit-generation, 0
+      bind next-operation-sequence, 0
+      bind active-operation-identifier, ''
+      bind active-digest, ''
+      bind active-submitted-generation, 0
+      bind active-state, make draft-idle
+      bind submissions, empty-submissions
+
+# Update raw user input for `field`, preserving incomplete text
+# (such as '-' or partial numbers), updating dirty state against
+# `baseline`, and bumping `edit-generation`.
+task set-draft-raw
+  take draft, like form-draft
+  take field, like text
+  take raw-value, like text
+  like number
+
+  firm next-generation, add(draft.edit-generation, 1)
+  save draft.edit-generation, next-generation
+
+  draft.raw-values.set(field, raw-value)
+  draft.field-generations.set(field, next-generation)
+
+  firm base-value, get-or(draft.baseline, field, '')
+
+  fork test
+    hook test, is-equal(raw-value, base-value)
+    hold
+      draft.dirty-fields.remove(field)
+    miss
+      draft.dirty-fields.set(field, true)
+
+  back next-generation
+
+# Record a successfully parsed canonical representation for
+# `field` without overwriting the user's raw editing text.
+task set-draft-parsed
+  take draft, like form-draft
+  take field, like text
+  take parsed-value, like text
+  like void
+
+  draft.parsed-values.set(field, parsed-value)
+
+# Read the current raw text value for `field`.
+task read-draft-raw
+  take draft, like form-draft
+  take field, like text
+  like text
+
+  back get-or(draft.raw-values, field, '')
+
+# Read the last valid parsed value for `field`.
+task read-draft-parsed
+  take draft, like form-draft
+  take field, like text
+  like text
+
+  back get-or(draft.parsed-values, field, '')
+
+# Mark `field` as touched (typically on blur) so local
+# validation issues display on an intentional user policy rather
+# than mid-keystroke.
+task touch-draft-field
+  take draft, like form-draft
+  take field, like text
+  like void
+
+  draft.touched.set(field, true)
+
+# Return whether `field` has been touched by the user.
+task is-draft-field-touched
+  take draft, like form-draft
+  take field, like text
+  like boolean
+
+  back get-or(draft.touched, field, false)
+
+# Return whether any field in `draft` currently differs from
+# `baseline`.
+task is-draft-dirty
+  take draft, like form-draft
+  like boolean
+
+  back is-above(draft.dirty-fields.keys().length, 0)
+
+# Return the list of dirty field names in `draft`.
+task dirty-field-names
+  take draft, like form-draft
+  like list, like text
+
+  back draft.dirty-fields.keys()
+
+# Replace the active `field-issue` list on `draft`.
+task set-draft-issues
+  take draft, like form-draft
+  take issues, like list, like field-issue
+  like void
+
+  save draft.issues, issues
+
+# Start or retry a form submission for `digest`. While an
+# in-flight or uncertain submission already carries the same
+# `digest`, reuses the exact same `operation-identifier` so
+# submitting twice or retrying a lost reply produces one durable
+# server mutation.
+task begin-draft-submit
+  take draft, like form-draft
+  take digest, like text
+  like form-submission
+
+  flex reuse-operation, false
+
+  fork test
+    hook test
+      and
+        is-unequal(draft.active-operation-identifier, '')
+        is-equal(draft.active-digest, digest)
+    hold
+      sift draft.active-state
+        case submitting
+          save reuse-operation, true
+        case submission-uncertain
+          link detail
+          read detail
+
+          save reuse-operation, true
+        miss save reuse-operation, false
+
+  flex operation-identifier, draft.active-operation-identifier
+
+  fork test
+    hook test, not(reuse-operation)
+    hold
+      firm next-sequence, add(draft.next-operation-sequence, 1)
+      save draft.next-operation-sequence, next-sequence
+      save operation-identifier, 'draft-op-{draft.base-revision}-{next-sequence}'
+
+  firm submitted-generation, draft.edit-generation
+  firm submission
+    make form-submission
+      bind operation-identifier, operation-identifier
+      bind base-revision, draft.base-revision
+      bind submitted-generation, submitted-generation
+      bind digest, digest
+      bind state, make submitting
+
+  save draft.active-operation-identifier, operation-identifier
+  save draft.active-digest, digest
+  save draft.active-submitted-generation, submitted-generation
+  save draft.active-state, make submitting
+
+  draft.submissions.push(submission)
+  back submission
+
+# Apply an accepted server response: advances `base-revision`
+# and `baseline`, clears submission errors, and preserves any
+# newer keystrokes edited after `active-submitted-generation`
+# without resetting in-progress typing.
+task complete-draft-submit-accepted
+  take draft, like form-draft
+  take new-revision, like number
+  take accepted-values
+    like hash
+      like text
+      like text
+  like void
+
+  firm submitted-at, draft.active-submitted-generation
+
+  save draft.base-revision, new-revision
+  save draft.baseline, copy-text-hash(accepted-values)
+  save draft.active-state, make accepted, bind revision, new-revision
+  save draft.active-operation-identifier, ''
+  save draft.active-digest, ''
+  save draft.issues, make list
+
+  walk accepted-values.keys()
+    take site, name field-name
+    firm accepted-value, get-or(accepted-values, field-name, '')
+    firm edited-at, get-or(draft.field-generations, field-name, 0)
+
+    fork test
+      hook test, is-above(edited-at, submitted-at)
+      hold
+        firm live-raw, get-or(draft.raw-values, field-name, '')
+
+        fork test
+          hook test, is-equal(live-raw, accepted-value)
+          hold
+            draft.dirty-fields.remove(field-name)
+          miss
+            draft.dirty-fields.set(field-name, true)
+      miss
+        draft.raw-values.set(field-name, accepted-value)
+        draft.parsed-values.set(field-name, accepted-value)
+        draft.dirty-fields.remove(field-name)
+
+# Record a domain or validation rejection (`problem`), binding
+# its field issues.
+task complete-draft-submit-rejected
+  take draft, like form-draft
+  take issue, like problem
+  like void
+
+  save draft.active-state, make rejected, bind issue, issue
+  save draft.issues, issue.issues
+  save draft.active-operation-identifier, ''
+  save draft.active-digest, ''
+
+# Record an HTTP 412 optimistic concurrency conflict with
+# `server-revision`.
+task complete-draft-submit-conflict
+  take draft, like form-draft
+  take server-revision, like number
+  like void
+
+  save draft.active-state, make revision-conflict, bind server-revision, server-revision
+  save draft.active-operation-identifier, ''
+  save draft.active-digest, ''
+
+# Record an uncertain network/timeout outcome while keeping
+# `active-operation-identifier` and `active-digest` intact for
+# safe idempotent retry.
+task complete-draft-submit-uncertain
+  take draft, like form-draft
+  take detail, like text
+  like void
+
+  save draft.active-state, make submission-uncertain, bind detail, detail
+
+# Build accessible validation feedback linking every
+# `field-issue` to a stable control identifier
+# (`{control-prefix}-{path}`) and identifying the first invalid
+# control for keyboard focus routing.
+task build-accessible-feedback
+  take draft, like form-draft
+  take control-prefix, like text
+    fall text 'field'
+  like accessible-feedback
+
+  flex summary, like list, like feedback-item
+    make list
+  flex first-control, ''
+
+  walk draft.issues
+    take site, name issue
+    firm path-text, issue.path-text()
+    firm control-id, '{control-prefix}-{path-text}'
+
+    fork test
+      hook test, is-equal(first-control, '')
+      hold
+        save first-control, control-id
+
+    summary.push
+      make feedback-item
+        bind control-identifier, control-id
+        bind field-path, path-text
+        bind code, issue.code
+        bind message, issue.message
+
+  firm count, summary.length
+
+  fork test
+    hook test, is-equal(count, 0)
+    hold
+      back
+        make accessible-feedback
+          bind has-errors, false
+          bind first-invalid-control, ''
+          bind summary, summary
+          bind announcement, ''
+
+  flex announcement, '1 validation issue requires attention'
+
+  fork test
+    hook test, is-above(count, 1)
+    hold
+      save announcement, '{count} validation issues require attention'
+
+  back
+    make accessible-feedback
+      bind has-errors, true
+      bind first-invalid-control, first-control
+      bind summary, summary
+      bind announcement, announcement
