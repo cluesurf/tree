@@ -1,0 +1,490 @@
+# PostgreSQL pool lifecycle state machine, single-row query-first SQL preservation,
+# Rust Tokio nested-runtime safety invariants, and SQL dialect placeholder tests.
+
+load @term/base/database/postgres
+  find postgres-pool
+  find postgres-configuration
+  find make-postgres-configuration
+  find connect-postgres
+  find connect-postgres-configuration
+
+load @term/base/database/value
+  find sql-param
+  find sql-text
+  find sql-number
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/file/blocking
+  find read, name read-file
+
+load @term/base/text
+  find contains
+
+load @tree/application/data/query
+  find select-from
+  find filter-query
+  find for-first
+  find for-exactly-one
+  find compile-select
+  find sql-placeholder
+
+# Deterministic Node test harness exercising the live `postgres-pool.dock`
+# state machine across concurrent first calls, close-during-opening races,
+# failed-import retries, repeat close idempotence, checked-out drain, and
+# opaque SQL preservation on `query-first`.
+bind run-node-pool-lifecycle-probe
+  mark async
+  mark private
+  take mode, like text
+  take dock, like dynamic
+  like text
+
+  case node
+    role typescript
+      (async () => {
+        const d = {dock};
+        const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+        if ({mode} === "concurrent-64") {
+          let constructed = 0;
+          let ended = 0;
+          let loaderCalls = 0;
+          d.loader = async () => {
+            loaderCalls += 1;
+            await delay(15);
+            return {
+              Pool: class FakePool {
+                constructor() {
+                  constructed += 1;
+                }
+                async query(sql) {
+                  return { rows: [{ sql }], rowCount: 1 };
+                }
+                async end() {
+                  ended += 1;
+                }
+              },
+            };
+          };
+          const calls = Array.from({ length: 64 }, () => d.runQuery("SELECT 1", []));
+          const results = await Promise.all(calls);
+          const readyState = d.state;
+          await d.closePool();
+          const closedState = d.state;
+          return `${constructed}|${loaderCalls}|${results.length}|${readyState}|${ended}|${closedState}`;
+        }
+
+        if ({mode} === "close-during-opening") {
+          let constructed = 0;
+          let ended = 0;
+          let releaseLoader;
+          const loaderGate = new Promise((r) => {
+            releaseLoader = r;
+          });
+          d.loader = async () => {
+            await loaderGate;
+            return {
+              Pool: class FakePool {
+                constructor() {
+                  constructed += 1;
+                }
+                async query() {
+                  return { rows: [], rowCount: 0 };
+                }
+                async end() {
+                  ended += 1;
+                }
+              },
+            };
+          };
+          const openingCall = d.runQuery("SELECT 1", []);
+          await delay(5);
+          const midState = d.state;
+          const closingCall = d.closePool();
+          releaseLoader();
+          let queryRejected = false;
+          try {
+            await openingCall;
+          } catch {
+            queryRejected = true;
+          }
+          await closingCall;
+          return `${midState}|${queryRejected}|${constructed}|${ended}|${d.state}`;
+        }
+
+        if ({mode} === "close-late-constructed-pool") {
+          let constructed = 0;
+          let ended = 0;
+          d.loader = async () => {
+            return {
+              Pool: class LateClosingPool {
+                constructor() {
+                  constructed += 1;
+                  // Simulate close arriving right as Pool construction finishes.
+                  d.generation += 1;
+                  d.state = "closing";
+                }
+                async end() {
+                  ended += 1;
+                }
+              },
+            };
+          };
+          let rejected = false;
+          try {
+            await d.ensure();
+          } catch {
+            rejected = true;
+          }
+          await d.closePool();
+          return `${rejected}|${constructed}|${ended}|${d.state}`;
+        }
+
+        if ({mode} === "failed-init-retry") {
+          let attempts = 0;
+          let constructed = 0;
+          d.loader = async () => {
+            attempts += 1;
+            if (attempts === 1) {
+              throw new Error("transient pg load failure");
+            }
+            return {
+              Pool: class RetryPool {
+                constructor() {
+                  constructed += 1;
+                }
+                async query() {
+                  return { rows: [{ ok: 1 }], rowCount: 1 };
+                }
+                async end() {}
+              },
+            };
+          };
+          let firstFailed = false;
+          try {
+            await d.runQuery("SELECT 1", []);
+          } catch {
+            firstFailed = true;
+          }
+          const afterFailureState = d.state;
+          const second = await d.runQuery("SELECT 1", []);
+          const readyState = d.state;
+          await d.closePool();
+          return `${firstFailed}|${afterFailureState}|${attempts}|${constructed}|${second.rows.length}|${readyState}`;
+        }
+
+        if ({mode} === "repeat-close-idempotent") {
+          let ended = 0;
+          d.loader = async () => ({
+            Pool: class IdempotentPool {
+              async query() {
+                return { rows: [], rowCount: 0 };
+              }
+              async end() {
+                await delay(10);
+                ended += 1;
+              }
+            },
+          });
+          await d.runQuery("SELECT 1", []);
+          await Promise.all([d.closePool(), d.closePool()]);
+          await d.closePool();
+          let afterCloseRejected = false;
+          try {
+            await d.runQuery("SELECT 1", []);
+          } catch {
+            afterCloseRejected = true;
+          }
+          return `${ended}|${d.state}|${afterCloseRejected}`;
+        }
+
+        if ({mode} === "drain-active-query") {
+          const timeline = [];
+          let releaseQuery;
+          const queryGate = new Promise((r) => {
+            releaseQuery = r;
+          });
+          d.loader = async () => ({
+            Pool: class DrainPool {
+              async query() {
+                timeline.push("query-start");
+                await queryGate;
+                timeline.push("query-end");
+                return { rows: [{ v: 1 }], rowCount: 1 };
+              }
+              async end() {
+                timeline.push("pool-end");
+              }
+            },
+          });
+          const q = d.runQuery("SELECT 1", []);
+          await delay(5);
+          const closing = d.closePool();
+          await delay(5);
+          const stateDuringDrain = d.state;
+          releaseQuery();
+          await Promise.all([q, closing]);
+          return `${stateDuringDrain}|${timeline.join(",")}|${d.state}`;
+        }
+
+        if ({mode} === "drain-checked-out-client") {
+          const timeline = [];
+          let releaseTx;
+          const txGate = new Promise((r) => {
+            releaseTx = r;
+          });
+          d.loader = async () => ({
+            Pool: class DrainClientPool {
+              async connect() {
+                timeline.push("client-checkout");
+                return {
+                  async query(sql) {
+                    timeline.push(`sql:${sql}`);
+                    if (sql === "WORK") {
+                      await txGate;
+                    }
+                    return { rows: [], rowCount: 0 };
+                  },
+                  release(destroy) {
+                    timeline.push(destroy ? "client-discard" : "client-release");
+                  },
+                };
+              }
+              async end() {
+                timeline.push("pool-end");
+              }
+            },
+          });
+          const pool = await d.ensure();
+          d.checkedOutClients += 1;
+          const client = await pool.connect();
+          const workPromise = (async () => {
+            try {
+              await client.query("WORK");
+            } finally {
+              client.release(false);
+              d.checkedOutClients -= 1;
+              d.notifyDrain();
+            }
+          })();
+          await delay(5);
+          const closing = d.closePool();
+          await delay(5);
+          const stateDuringDrain = d.state;
+          releaseTx();
+          await Promise.all([workPromise, closing]);
+          return `${stateDuringDrain}|${timeline.join(",")}|${d.state}`;
+        }
+
+        if ({mode} === "query-first-opaque-sql") {
+          const seenSql = [];
+          d.loader = async () => ({
+            Pool: class SqlRecorderPool {
+              async query(sql) {
+                seenSql.push(sql);
+                return {
+                  rows: [
+                    { id: "first", title: "Alpha" },
+                    { id: "second", title: "Beta" },
+                  ],
+                  rowCount: 2,
+                };
+              }
+              async end() {}
+            },
+          });
+          return "installed";
+        }
+
+        return "unknown";
+      })()
+  case browser
+    role typescript
+      (async () => "skipped-non-node")()
+  case rust
+    role rust
+      async { "skipped-non-node".to_string() }
+  case swift
+    role swift
+      "skipped-non-node"
+  case kotlin
+    role kotlin
+      "skipped-non-node"
+
+bind install-sql-recorder
+  mark private
+  take dock, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      (() => {
+        const seen = [];
+        ({dock}).loader = async () => ({
+          Pool: class SqlRecorderPool {
+            async query(sql) {
+              seen.push(sql);
+              return {
+                rows: [
+                  { id: "first", title: "Alpha" },
+                  { id: "second", title: "Beta" },
+                ],
+                rowCount: 2,
+              };
+            }
+            async end() {}
+          },
+        });
+        return seen;
+      })()
+  case browser
+    role typescript
+      null
+  case rust
+    role rust
+      std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>
+  case swift
+    role swift
+      0 as Any
+  case kotlin
+    role kotlin
+      Unit as Any
+
+bind read-recorded-sql
+  mark private
+  take recorder, like dynamic
+  take index, like number
+  like text
+
+  case node
+    role typescript
+      String(({recorder})[{index}] ?? "")
+  case browser
+    role typescript
+      ""
+  case rust
+    role rust
+      String::new()
+  case swift
+    role swift
+      ""
+  case kotlin
+    role kotlin
+      ""
+
+test '64 concurrent first calls build strictly one PostgreSQL pool and transition unopened -> ready -> closed'
+  flex pool, connect-postgres('postgres://localhost:5432/test_db', 8)
+  want hold, is-equal(pool.pool-state(), 'unopened')
+  flex summary, run-node-pool-lifecycle-probe('concurrent-64', pool.dock)
+  want hold, is-equal(summary, '1|1|64|ready|1|closed')
+
+test 'close during suspended import invalidates stale opening generation and disposes late pool once'
+  flex pool-a, connect-postgres('postgres://localhost:5432/test_db', 4)
+  flex res-a, run-node-pool-lifecycle-probe('close-during-opening', pool-a.dock)
+  want hold, is-equal(res-a, 'opening|true|0|0|closed')
+
+  flex pool-b, connect-postgres('postgres://localhost:5432/test_db', 4)
+  flex res-b, run-node-pool-lifecycle-probe('close-late-constructed-pool', pool-b.dock)
+  want hold, is-equal(res-b, 'true|1|1|closed')
+
+test 'failed driver init resets pool state to unopened so retry succeeds cleanly'
+  flex cfg, make-postgres-configuration('postgres://localhost:5432/test_db', 6, 15000)
+  flex pool, connect-postgres-configuration(cfg)
+  flex summary, run-node-pool-lifecycle-probe('failed-init-retry', pool.dock)
+  want hold, is-equal(summary, 'true|unopened|2|1|1|ready')
+
+test 'repeat close is idempotent and drains active queries before pool.end()'
+  flex pool-a, connect-postgres('postgres://localhost:5432/test_db', 4)
+  flex res-a, run-node-pool-lifecycle-probe('repeat-close-idempotent', pool-a.dock)
+  want hold, is-equal(res-a, '1|closed|true')
+
+  flex pool-b, connect-postgres('postgres://localhost:5432/test_db', 4)
+  flex res-b, run-node-pool-lifecycle-probe('drain-active-query', pool-b.dock)
+  want hold, is-equal(res-b, 'closing|query-start,query-end,pool-end|closed')
+
+  flex pool-c, connect-postgres('postgres://localhost:5432/test_db', 4)
+  flex res-c, run-node-pool-lifecycle-probe('drain-checked-out-client', pool-c.dock)
+  want hold
+    is-equal(res-c, 'closing|client-checkout,sql:WORK,client-release,pool-end|closed')
+
+test 'query-first preserves opaque SQL without mutating comments, semicolons, FOR UPDATE, or RETURNING'
+  flex pool, connect-postgres('postgres://localhost:5432/test_db', 4)
+  flex recorder, install-sql-recorder(pool.dock)
+  flex empty, like list, like sql-param
+    make list
+
+  flex opaque-sql
+    'SELECT id, title FROM notes WHERE id = $1 FOR UPDATE; -- keep intact'
+  flex first-row, pool.query-first(opaque-sql, empty, wait true)
+  want hold, first-row.is-some()
+
+  flex got-id, ''
+  sift first-row
+    case some
+      link row
+      save got-id, row.get-text('id').unwrap-or('')
+    case none
+      save got-id, ''
+  want hold, is-equal(got-id, 'first')
+  want hold, is-equal(read-recorded-sql(recorder, 0), opaque-sql)
+  pool.close(wait true)
+  want hold, is-equal(pool.pool-state(), 'closed')
+
+test 'Rust postgres driver bridges Tokio safely without nested block_on panics and honors bounded pool limits'
+  flex pg-source, read-file('deck/base/code/database/postgres.term')
+  want hold, contains(pg-source, 'tokio::runtime::Handle::try_current()')
+  want hold, contains(pg-source, 'tokio::sync::oneshot::channel()')
+  want hold, contains(pg-source, 'tokio::sync::Semaphore')
+  want hold, contains(pg-source, 'client.query_raw(')
+  want hold, contains(pg-source, 'futures_util::StreamExt::next')
+  want hold, not(contains(pg-source, 'new_current_thread().enable_all().build()'))
+  want hold, not(contains(pg-source, '.expect('))
+
+test 'typed SQL dialect placeholders render $1/$2 on PostgreSQL and ? on SQLite with LIMIT 1 and LIMIT 2 pushdown'
+  flex pg-dialect, make dialect-postgres
+  flex sq-dialect, make dialect-sqlite
+  want hold, is-equal(sql-placeholder(pg-dialect, 1), '$1')
+  want hold, is-equal(sql-placeholder(pg-dialect, 3), '$3')
+  want hold, is-equal(sql-placeholder(sq-dialect, 1), '?')
+  want hold, is-equal(sql-placeholder(sq-dialect, 3), '?')
+
+  flex cols, like list, like text
+    make list
+  cols.push('id')
+  cols.push('title')
+
+  flex allowed, like list, like text
+    make list
+  allowed.push('id')
+  allowed.push('workspace_id')
+  allowed.push('title')
+  allowed.push('revision')
+
+  flex base-query, select-from('notes', cols, allowed)
+  flex filtered
+    filter-query base-query
+      make predicate-compare
+        bind column, 'workspace_id'
+        bind operator, make operator-equal
+        bind value, sql-text('ws-1')
+  save filtered
+    filter-query filtered
+      make predicate-compare
+        bind column, 'revision'
+        bind operator, make operator-greater-or-equal
+        bind value, sql-number(2)
+
+  flex pg-first, compile-select(for-first(filtered), make dialect-postgres)
+  want hold
+    is-equal pg-first.sql
+      'SELECT "id", "title" FROM "notes" WHERE "workspace_id" = $1 AND "revision" >= $2 LIMIT 1'
+  want hold, is-equal(pg-first.parameters.length, 2)
+
+  flex sq-exact, compile-select(for-exactly-one(filtered), make dialect-sqlite)
+  want hold
+    is-equal sq-exact.sql
+      'SELECT "id", "title" FROM "notes" WHERE "workspace_id" = ? AND "revision" >= ? LIMIT 2'
+  want hold, is-equal(sq-exact.parameters.length, 2)

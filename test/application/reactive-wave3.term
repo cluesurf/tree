@@ -1,0 +1,810 @@
+# Glitch-free push-pull reactivity and Cask desktop shell API
+# contract tests
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/clock
+  find sleep
+
+load @term/base/exception
+  find failure
+
+load @tree/application/view/reactive
+  find signal
+  find computed
+  find resource
+  find resource-state
+  find make-signal
+  find make-effect
+  find make-computed
+  find make-resource
+  find make-root
+  find batch
+  find untrack
+
+load @term/native/desktop
+  find menu-item
+  find menu-bar
+  find tray-options
+  find tray-handle
+  find file-filter
+  find open-dialog-options
+  find save-dialog-options
+  find notification-options
+  find make-menu-action
+  find make-menu-separator
+  find make-submenu
+  find make-menu-bar
+  find make-tray-options
+  find make-file-filter
+  find make-open-dialog-options
+  find make-save-dialog-options
+  find make-notification-options
+  find set-app-menu
+  find get-app-menu
+  find create-tray
+  find update-tray-menu
+  find destroy-tray
+  find active-tray-count
+  find show-open-dialog
+  find show-save-dialog
+  find send-notification
+  find sent-notifications
+  find is-valid-accelerator
+  find register-hotkey
+  find unregister-hotkey
+  find has-hotkey
+  find trigger-hotkey
+  find registered-hotkeys
+  find reset-desktop-host
+  find install-test-desktop-driver
+  find clear-test-desktop-driver
+  find set-mock-open-dialog-result
+  find set-mock-save-dialog-result
+
+# ---------------------------------------------------------------------------
+# Helpers for inspecting resource-state<text>
+# ---------------------------------------------------------------------------
+task describe-text-resource
+  take state, like resource-state text
+  like text
+
+  sift state
+    case loading
+      back 'loading'
+    case ready
+      link value
+      back 'ready:{value}'
+    case failed
+      link error
+      back 'failed:{error}'
+
+# ---------------------------------------------------------------------------
+# 1. Diamond glitch-freedom & lazy push-pull computed tests
+# ---------------------------------------------------------------------------
+test 'diamond computed graph propagates glitch-free in a single effect pass'
+  firm source, make-signal(1)
+  flex left-evals, 0
+  flex right-evals, 0
+  flex combined-evals, 0
+  flex effect-runs, 0
+  flex mismatch-count, 0
+  flex last-combined, 0
+  flex left-fn
+    task
+      like number
+
+      save left-evals, add(left-evals, 1)
+      back add(source.read(), 1)
+  flex right-fn
+    task
+      like number
+
+      save right-evals, add(right-evals, 1)
+      back multiply(source.read(), 2)
+  firm left, make-computed(left-fn)
+  firm right, make-computed(right-fn)
+  flex combined-fn
+    task
+      like number
+
+      save combined-evals, add(combined-evals, 1)
+      flex l, left.read()
+      flex r, right.read()
+
+      # Invariant: if source = s, then left = s + 1 and right =
+      # 2 * s, so r == 2 * (l - 1)
+      fork test, is-unequal(r, multiply(subtract(l, 1), 2))
+        hold
+          save mismatch-count, add(mismatch-count, 1)
+
+      back add(l, r)
+  firm combined, make-computed(combined-fn)
+
+  # Lazy check: before any read or effect, zero evaluations have
+  # occurred
+  want hold, is-equal(left-evals, 0)
+  want hold, is-equal(right-evals, 0)
+  want hold, is-equal(combined-evals, 0)
+
+  call make-effect
+    bind run
+      task watch-diamond
+        save last-combined, combined.read()
+        save effect-runs, add(effect-runs, 1)
+
+  # Initial run: source = 1 -> left = 2, right = 2, combined = 4
+  want hold, is-equal(last-combined, 4)
+  want hold, is-equal(effect-runs, 1)
+  want hold, is-equal(left-evals, 1)
+  want hold, is-equal(right-evals, 1)
+  want hold, is-equal(combined-evals, 1)
+  want hold, is-equal(mismatch-count, 0)
+
+  # Update source = 10 -> left = 11, right = 20, combined = 31;
+  # effect runs ONCE more (never 2!)
+  source.write(10)
+
+  want hold, is-equal(last-combined, 31)
+  want hold, is-equal(effect-runs, 2)
+  want hold, is-equal(left-evals, 2)
+  want hold, is-equal(right-evals, 2)
+  want hold, is-equal(combined-evals, 2)
+  want hold, is-equal(mismatch-count, 0)
+
+  # Second update source = 5 -> left = 6, right = 10, combined =
+  # 16
+  source.write(5)
+
+  want hold, is-equal(last-combined, 16)
+  want hold, is-equal(effect-runs, 3)
+  want hold, is-equal(left-evals, 3)
+  want hold, is-equal(right-evals, 3)
+  want hold, is-equal(combined-evals, 3)
+  want hold, is-equal(mismatch-count, 0)
+
+test 'lazy computed defers recomputation across unread writes and caches repeated reads'
+  firm num, make-signal(3)
+  flex evals, 0
+  flex fn
+    task
+      like number
+
+      save evals, add(evals, 1)
+      back multiply(num.read(), 10)
+  firm scaled, make-computed(fn)
+
+  want hold, is-equal(evals, 0)
+  want hold, is-equal(scaled.read(), 30)
+  want hold, is-equal(scaled.read(), 30)
+  want hold, is-equal(evals, 1)
+
+  # Multiple writes while nobody reads `scaled` trigger zero
+  # eager recomputations
+  num.write(4)
+  num.write(5)
+  num.write(6)
+
+  want hold, is-equal(evals, 1)
+
+  # Pulling now recomputes once with the latest value 6
+  want hold, is-equal(scaled.read(), 60)
+  want hold, is-equal(evals, 2)
+
+# ---------------------------------------------------------------------------
+# 2. Equality-cutoff tests
+# ---------------------------------------------------------------------------
+test 'computed equality cutoff suppresses downstream computed and effect runs when derived value is unchanged'
+  firm x, make-signal(1)
+  flex pos-evals, 0
+  flex label-evals, 0
+  flex effect-runs, 0
+  flex last-label, ''
+  flex is-pos-fn
+    task
+      like boolean
+
+      save pos-evals, add(pos-evals, 1)
+      back is-above(x.read(), 0)
+  firm is-pos, make-computed(is-pos-fn)
+  flex label-fn
+    task
+      like text
+
+      save label-evals, add(label-evals, 1)
+
+      fork test, is-pos.read()
+        hold back 'positive'
+        miss back 'non-positive'
+  firm label, make-computed(label-fn)
+
+  call make-effect
+    bind run
+      task watch-pos
+        save last-label, label.read()
+        save effect-runs, add(effect-runs, 1)
+
+  want hold, is-equal(last-label, 'positive')
+  want hold, is-equal(pos-evals, 1)
+  want hold, is-equal(label-evals, 1)
+  want hold, is-equal(effect-runs, 1)
+
+  # x: 1 -> 2 still yields is-above(2, 0) == true; label and
+  # effect MUST NOT re-run
+  x.write(2)
+
+  want hold, is-equal(pos-evals, 2)
+  want hold, is-equal(label-evals, 1)
+  want hold, is-equal(effect-runs, 1)
+  want hold, is-equal(last-label, 'positive')
+
+  # x: 2 -> 99 still true; still no downstream runs
+  x.write(99)
+
+  want hold, is-equal(pos-evals, 3)
+  want hold, is-equal(label-evals, 1)
+  want hold, is-equal(effect-runs, 1)
+
+  # x: 99 -> -4 flips to false; downstream label and effect run
+  # once
+  x.write(-4)
+
+  want hold, is-equal(pos-evals, 4)
+  want hold, is-equal(label-evals, 2)
+  want hold, is-equal(effect-runs, 2)
+  want hold, is-equal(last-label, 'non-positive')
+
+# ---------------------------------------------------------------------------
+# 3. Batching tests (multi-signal & nested batch)
+# ---------------------------------------------------------------------------
+test 'batch coalesces updates across 3 signals into one effect flush with final values'
+  firm a, make-signal(1)
+  firm b, make-signal(2)
+  firm c, make-signal(3)
+  flex runs, 0
+  flex total, 0
+
+  call make-effect
+    bind run
+      task sum-three
+        save total, add(add(a.read(), b.read()), c.read())
+        save runs, add(runs, 1)
+
+  want hold, is-equal(runs, 1)
+  want hold, is-equal(total, 6)
+
+  flex mid-runs, 0
+
+  call batch
+    bind body
+      task outer-batch
+        a.write(10)
+        call batch
+          bind body
+            task inner-batch
+              b.write(20)
+
+        # Inner batch exit must NOT have flushed yet
+        save mid-runs, runs
+
+        c.write(30)
+
+  want hold, is-equal(mid-runs, 1)
+  want hold, is-equal(runs, 2)
+  want hold, is-equal(total, 60)
+
+# ---------------------------------------------------------------------------
+# 4. Untrack tests
+# ---------------------------------------------------------------------------
+test 'untrack reads signals and computeds without creating reactive subscriptions'
+  firm tracked, make-signal(1)
+  firm ignored, make-signal(100)
+  flex derived-fn
+    task
+      like number
+
+      back multiply(ignored.read(), 2)
+  firm ignored-computed, make-computed(derived-fn)
+  flex runs, 0
+  flex seen-tracked, 0
+  flex seen-ignored, 0
+  flex seen-computed, 0
+
+  call make-effect
+    bind run
+      task watch-partial
+        save seen-tracked, tracked.read()
+        flex read-ign
+          task
+            like number
+
+            back ignored.read()
+        flex read-comp
+          task
+            like number
+
+            back ignored-computed.read()
+        save seen-ignored, untrack(read-ign)
+        save seen-computed, untrack(read-comp)
+        save runs, add(runs, 1)
+
+  want hold, is-equal(runs, 1)
+  want hold, is-equal(seen-tracked, 1)
+  want hold, is-equal(seen-ignored, 100)
+  want hold, is-equal(seen-computed, 200)
+
+  # Writing `ignored` must NOT trigger the effect
+  ignored.write(250)
+
+  want hold, is-equal(runs, 1)
+
+  # Writing `tracked` triggers the effect, which observes the
+  # updated untracked values
+  tracked.write(2)
+
+  want hold, is-equal(runs, 2)
+  want hold, is-equal(seen-tracked, 2)
+  want hold, is-equal(seen-ignored, 250)
+  want hold, is-equal(seen-computed, 500)
+
+# ---------------------------------------------------------------------------
+# 5. Async make-resource lifecycle, error handling, and stale-response guard
+# ---------------------------------------------------------------------------
+form resource-driver-box, mark shared
+  link attempt, like number
+  link fail-next, like boolean
+
+task run-resource-lifecycle, mark async
+  like list, like text
+
+  firm out, like list, like text
+    make list
+  firm box
+    make resource-driver-box
+      bind attempt, 0
+      bind fail-next, false
+  firm fetcher
+    task
+      mark async
+      like text
+
+      save box.attempt, add(box.attempt, 1)
+      firm current, box.attempt
+      firm should-fail, box.fail-next
+
+      sleep(15)
+
+      fork test, should-fail
+        hold halt failure, bind thing, 'upstream boom'
+
+      back 'payload-{current}'
+  firm res, make-resource(fetcher)
+
+  # Immediately after creation, fetcher is sleeping -> state is
+  # `loading`
+  out.push(describe-text-resource(res.read()))
+  res.wait()
+  out.push(describe-text-resource(res.read()))
+
+  # Reload succeeds with attempt 2
+  res.reload()
+  out.push(describe-text-resource(res.read()))
+  res.wait()
+  out.push(describe-text-resource(res.read()))
+
+  # Reload fails -> transitions to `failed` with error text
+  save box.fail-next, true
+
+  res.reload()
+  res.wait()
+  out.push(describe-text-resource(res.read()))
+
+  back out
+
+test 'make-resource handles loading, ready, reload, and failed transitions'
+  flex states, run-resource-lifecycle()
+
+  want hold, is-equal(get(states, 0), 'loading')
+  want hold, is-equal(get(states, 1), 'ready:payload-1')
+  want hold, is-equal(get(states, 2), 'loading')
+  want hold, is-equal(get(states, 3), 'ready:payload-2')
+  want hold, is-equal(get(states, 4), 'failed:upstream boom')
+
+form stale-race-box, mark shared
+  link call-num, like number
+  link saw-stale, like boolean
+
+task run-stale-resource-race, mark async
+  like list, like text
+
+  firm race
+    make stale-race-box
+      bind call-num, 0
+      bind saw-stale, false
+  firm fetcher
+    task
+      mark async
+      like text
+
+      save race.call-num, add(race.call-num, 1)
+      firm n, race.call-num
+
+      fork test, is-equal(n, 1)
+        hold
+          # First (stale) request takes much longer than the
+          # second request
+          sleep(70)
+          back 'stale-first'
+        miss
+          # Second (fresh) request resolves quickly
+          sleep(12)
+          back 'fresh-second'
+  firm res, make-resource(fetcher)
+  flex observed, like list, like text
+    make list
+
+  call make-effect
+    bind run
+      task track-states
+        firm label, describe-text-resource(res.read())
+
+        observed.push(label)
+
+        fork test, is-equal(label, 'ready:stale-first')
+          hold
+            save race.saw-stale, true
+
+  # Immediately supersede request #1 with request #2
+  res.reload()
+
+  # Wait well past BOTH the fast (12ms) and slow (70ms) sleeps
+  sleep(110)
+
+  flex summary, like list, like text
+    make list
+
+  summary.push(describe-text-resource(res.read()))
+
+  fork test, race.saw-stale
+    hold
+      summary.push('stale-leaked')
+    miss
+      summary.push('stale-blocked')
+
+  back summary
+
+test 'resource.reload stale-request guard blocks older in-flight resolution from overwriting newer value'
+  flex result, run-stale-resource-race()
+
+  want hold, is-equal(get(result, 0), 'ready:fresh-second')
+  want hold, is-equal(get(result, 1), 'stale-blocked')
+
+test 'owner.close stops effects and runs cleanups idempotently'
+  firm value, make-signal(0)
+  flex runs, 0
+  flex scope
+    make-root
+      task setup
+        call make-effect
+          bind run
+            task watch-value
+              flex seen, value.read()
+
+              read seen
+
+              save runs, add(runs, 1)
+
+  want hold, is-equal(runs, 1)
+
+  value.write(1)
+
+  want hold, is-equal(runs, 2)
+
+  scope.close()
+  scope.close()
+  value.write(2)
+
+  want hold, is-equal(runs, 2)
+
+# ---------------------------------------------------------------------------
+# 6. Cask Desktop Shell API contract tests
+# ---------------------------------------------------------------------------
+test 'desktop menu-bar, submenu, separator, and validation contracts hold'
+  install-test-desktop-driver()
+
+  flex clicked, 0
+  flex on-new
+    task
+      like void
+
+      save clicked, add(clicked, 1)
+  flex file-items, like list, like menu-item
+    make list
+
+  file-items.push make-menu-action('file.new', 'New File', 'CmdOrCtrl+N', true, on-new)
+  file-items.push(make-menu-separator())
+  file-items.push make-menu-action('file.quit', 'Quit', 'CmdOrCtrl+Q', true, on-new)
+
+  flex top-menus, like list, like menu-item
+    make list
+
+  top-menus.push(make-submenu('File', file-items))
+
+  flex bar, make-menu-bar(top-menus)
+
+  set-app-menu(bar)
+
+  flex stored-count, 0
+
+  sift get-app-menu()
+    case some
+      link current
+      save stored-count, current.menus.length
+    case none
+      save stored-count, -1
+
+  want hold, is-equal(stored-count, 1)
+
+  # Reject invalid accelerator inside menu item
+  flex bad-items, like list, like menu-item
+    make list
+
+  bad-items.push(make-menu-action('bad', 'Bad', 'NotAMod+K', true, on-new))
+
+  flex rejected-bad-accel, false
+
+  fork
+    mark unsafe
+    set-app-menu(make-menu-bar(bad-items))
+
+  halt take
+    take err
+    read err
+
+    save rejected-bad-accel, true
+
+  want hold, rejected-bad-accel
+
+  clear-test-desktop-driver()
+
+test 'desktop tray lifecycle creates, updates menu, destroys, and rejects stale updates'
+  install-test-desktop-driver()
+
+  flex noop
+    task
+      like void
+
+      flex x, 0
+
+      read x
+  flex initial-menu, like list, like menu-item
+    make list
+
+  initial-menu.push(make-menu-action('tray.open', 'Open', '', true, noop))
+
+  flex opts
+    make-tray-options('TermApp', 'icons/tray.png', 'Term Desktop', initial-menu)
+  flex tray, create-tray(opts)
+
+  want hold, tray.active
+  want hold, is-equal(active-tray-count(), 1)
+  want hold, is-equal(tray.menu.length, 1)
+
+  flex updated-menu, like list, like menu-item
+    make list
+
+  updated-menu.push(make-menu-action('tray.open', 'Open', '', true, noop))
+  updated-menu.push(make-menu-separator())
+  updated-menu.push make-menu-action('tray.quit', 'Quit', 'CmdOrCtrl+Q', true, noop)
+  update-tray-menu(tray, updated-menu)
+
+  want hold, is-equal(tray.menu.length, 3)
+
+  destroy-tray(tray)
+
+  want hold, not(tray.active)
+  want hold, is-equal(active-tray-count(), 0)
+
+  # Updating a destroyed tray raises failure
+  flex rejected-destroyed, false
+
+  fork
+    mark unsafe
+    update-tray-menu(tray, initial-menu)
+
+  halt take
+    take err
+    read err
+
+    save rejected-destroyed, true
+
+  want hold, rejected-destroyed
+
+  clear-test-desktop-driver()
+
+test 'desktop open and save file dialogs honor options, filters, and deterministic fallback results'
+  install-test-desktop-driver()
+
+  flex exts, like list, like text
+    make list
+
+  exts.push('tree')
+  exts.push('md')
+
+  flex filters, like list, like file-filter
+    make list
+
+  filters.push(make-file-filter('Term Sources', exts))
+
+  flex open-opts, make-open-dialog-options('Open Project', '/tmp', filters, true, false)
+  flex save-opts, make-save-dialog-options('Save As', '/tmp', 'main.tree', filters)
+
+  # Default fallback returns none
+  want hold, show-open-dialog(open-opts).is-none()
+  want hold, show-save-dialog(save-opts).is-none()
+
+  # Configured mock results round-trip cleanly
+  flex picked, like list, like text
+    make list
+
+  picked.push('/tmp/alpha.tree')
+  picked.push('/tmp/beta.tree')
+  set-mock-open-dialog-result make some, picked
+  set-mock-save-dialog-result make some, '/tmp/out.tree'
+
+  flex got-open-count, 0
+
+  sift show-open-dialog(open-opts)
+    case some
+      link paths
+      save got-open-count, paths.length
+    case none
+      save got-open-count, -1
+
+  flex got-save-path, ''
+
+  sift show-save-dialog(save-opts)
+    case some
+      link path
+      save got-save-path, path
+    case none
+      save got-save-path, 'none'
+
+  want hold, is-equal(got-open-count, 2)
+  want hold, is-equal(got-save-path, '/tmp/out.tree')
+
+  # Empty filter extension list is rejected
+  flex empty-exts, like list, like text
+    make list
+  flex bad-filters, like list, like file-filter
+    make list
+
+  bad-filters.push(make-file-filter('Broken', empty-exts))
+
+  flex rejected-filter, false
+
+  fork
+    mark unsafe
+    show-open-dialog make-open-dialog-options('Open', '/tmp', bad-filters, false, false)
+
+  halt take
+    take err
+    read err
+
+    save rejected-filter, true
+
+  want hold, rejected-filter
+
+  clear-test-desktop-driver()
+
+test 'desktop notifications record payload and reject empty title'
+  install-test-desktop-driver()
+
+  flex note
+    make-notification-options('Build Complete', 'All checks passed', 'Term', true)
+
+  send-notification(note)
+
+  want hold, is-equal(sent-notifications().length, 1)
+  want hold, is-equal(get(sent-notifications(), 0).title, 'Build Complete')
+  want hold, get(sent-notifications(), 0).silent
+
+  flex rejected-empty-title, false
+
+  fork
+    mark unsafe
+    send-notification(make-notification-options('   ', 'body', '', false))
+
+  halt take
+    take err
+    read err
+
+    save rejected-empty-title, true
+
+  want hold, rejected-empty-title
+
+  clear-test-desktop-driver()
+
+test 'desktop global hotkeys validate accelerator formats, dispatch handlers, and unregister cleanly'
+  install-test-desktop-driver()
+
+  # Valid accelerators
+  want hold, is-valid-accelerator('CmdOrCtrl+Shift+K')
+  want hold, is-valid-accelerator('CommandOrControl+Alt+S')
+  want hold, is-valid-accelerator('Ctrl+1')
+  want hold, is-valid-accelerator('Alt+F4')
+  want hold, is-valid-accelerator('Super+Space')
+  want hold, is-valid-accelerator('Cmd+Shift+Enter')
+
+  # Invalid accelerators
+  want hold, not(is-valid-accelerator(''))
+  want hold, not(is-valid-accelerator('K'))
+  want hold, not(is-valid-accelerator('CmdOrCtrl+'))
+  want hold, not(is-valid-accelerator('+Shift+K'))
+  want hold, not(is-valid-accelerator('CmdOrCtrl++K'))
+  want hold, not(is-valid-accelerator('CmdOrCtrl+Shift'))
+  want hold, not(is-valid-accelerator('BogusMod+K'))
+  want hold, not(is-valid-accelerator('CmdOrCtrl+Ctrl+K'))
+  want hold, not(is-valid-accelerator('CmdOrCtrl+Shift+Shift+K'))
+  want hold, not(is-valid-accelerator('CmdOrCtrl+F25'))
+  want hold, not(is-valid-accelerator('CmdOrCtrl+UnknownKey'))
+
+  # Registration, trigger, duplicate rejection, and
+  # unregistration
+  flex fired, 0
+  flex handler
+    task
+      like void
+
+      save fired, add(fired, 1)
+
+  register-hotkey('CmdOrCtrl+Shift+K', handler)
+
+  want hold, has-hotkey('CmdOrCtrl+Shift+K')
+  want hold, is-equal(registered-hotkeys().length, 1)
+  want hold, trigger-hotkey('CmdOrCtrl+Shift+K')
+  want hold, is-equal(fired, 1)
+
+  # Duplicate registration is rejected
+  flex rejected-dup, false
+
+  fork
+    mark unsafe
+    register-hotkey('cmdorctrl+shift+k', handler)
+
+  halt take
+    take err
+    read err
+
+    save rejected-dup, true
+
+  want hold, rejected-dup
+
+  # Invalid accelerator registration is rejected
+  flex rejected-invalid, false
+
+  fork
+    mark unsafe
+    register-hotkey('JustAKey', handler)
+
+  halt take
+    take err
+    read err
+
+    save rejected-invalid, true
+
+  want hold, rejected-invalid
+
+  # Unregister stops future dispatch
+  unregister-hotkey('CmdOrCtrl+Shift+K')
+
+  want hold, not(has-hotkey('CmdOrCtrl+Shift+K'))
+  want hold, not(trigger-hotkey('CmdOrCtrl+Shift+K'))
+  want hold, is-equal(fired, 1)
+
+  clear-test-desktop-driver()

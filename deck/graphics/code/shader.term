@@ -1,0 +1,442 @@
+# Shader module representation and static structural validation
+# for WGSL, SPIR-V, and Metal shaders. Uses O(N) byte scanning
+# across every backend.
+mark stable
+
+load @term/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+
+load @term/base/list
+  find get
+  find length, name list-length
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find contains
+  find split
+  find starts-with
+  find trim
+
+load ./descriptor
+  find graphics-error
+  find shader-language
+  find shader-module-descriptor
+
+# Validated shader module registered on a GPU device.
+form shader-module
+  link identifier, like number
+  link label, like text
+  link language, like shader-language
+  link source, like text
+  link entry-points, like list, like text
+  link stages, like list, like text
+  link validated, like boolean
+
+  task has-entry-point
+    take self
+    take entry-name, like text
+    like boolean
+
+    flex index, 0
+    firm total, list-length(self.entry-points)
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        fork test, is-equal(get(self.entry-points, index), entry-name)
+          hold back true
+
+        save index, add(index, 1)
+
+    back false
+
+  task has-stage
+    take self
+    take stage-name, like text
+    like boolean
+
+    flex index, 0
+    firm total, list-length(self.stages)
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        fork test, is-equal(get(self.stages, index), stage-name)
+          hold back true
+
+        save index, add(index, 1)
+
+    back false
+
+# Verify balanced braces, parentheses, and square brackets in
+# shader source code using an O(N) byte pass.
+task has-balanced-delimiters, mark private
+  take source, like text
+  like boolean
+
+  firm raw, from-text(source)
+  firm total, bytes-length(raw)
+
+  flex braces, 0
+  flex parens, 0
+  flex brackets, 0
+  flex index, 0
+  flex in-line-comment, false
+  flex skip-next, false
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm byte, byte-at-or(raw, index, 0)
+
+      fork test, skip-next
+        hold
+          save skip-next, false
+        hook test, in-line-comment
+        hold
+          fork test, is-equal(byte, 10)
+            hold
+              save in-line-comment, false
+        miss
+          fork test
+            hook test
+              and
+                is-equal(byte, 47)
+                is-equal(byte-at-or(raw, add(index, 1), 0), 47)
+            hold
+              save in-line-comment, true
+              save skip-next, true
+            miss
+              fork test, is-equal(byte, 123)
+                hold
+                  save braces, add(braces, 1)
+                hook test, is-equal(byte, 125)
+                hold
+                  save braces, subtract(braces, 1)
+                hook test, is-equal(byte, 40)
+                hold
+                  save parens, add(parens, 1)
+                hook test, is-equal(byte, 41)
+                hold
+                  save parens, subtract(parens, 1)
+                hook test, is-equal(byte, 91)
+                hold
+                  save brackets, add(brackets, 1)
+                hook test, is-equal(byte, 93)
+                hold
+                  save brackets, subtract(brackets, 1)
+
+              fork test
+                hook test
+                  or
+                    is-below(braces, 0)
+                    is-below(parens, 0)
+                    is-below(brackets, 0)
+                hold back false
+
+      save index, add(index, 1)
+
+  back
+    and
+      is-equal(braces, 0)
+      is-equal(parens, 0)
+      is-equal(brackets, 0)
+
+# Push a unique text item into a list.
+task push-unique-text, mark private
+  take items, like list, like text
+  take value, like text
+  like boolean
+
+  fork test, is-equal(value, '')
+    hold back false
+
+  flex index, 0
+  firm total, list-length(items)
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      fork test, is-equal(get(items, index), value)
+        hold back false
+
+      save index, add(index, 1)
+
+  items.push(value)
+  back true
+
+# Extract identifier right before `(` from a declaration token.
+task extract-function-name, mark private
+  take token, like text
+  like text
+
+  firm parts, split(token, '(')
+
+  fork test, is-equal(list-length(parts), 0)
+    hold back ''
+
+  firm head-part, trim(get(parts, 0))
+  firm clean-parts, split(head-part, '<')
+
+  fork test, is-equal(list-length(clean-parts), 0)
+    hold back head-part
+
+  back trim(get(clean-parts, 0))
+
+# Extract WGSL entry points and stages from source text.
+task parse-wgsl-metadata, mark private
+  take source, like text
+  take entry-points, like list, like text
+  take stages, like list, like text
+  like boolean
+
+  firm lines, split(source, '\n')
+  firm line-count, list-length(lines)
+
+  flex line-index, 0
+  flex pending-stage, false
+
+  walk test
+    hook test, is-below(line-index, line-count)
+    hook hold
+      firm line, trim(get(lines, line-index))
+
+      fork test, contains(line, '@vertex')
+        hold
+          push-unique-text(stages, 'vertex')
+
+          save pending-stage, true
+
+      fork test, contains(line, '@fragment')
+        hold
+          push-unique-text(stages, 'fragment')
+
+          save pending-stage, true
+
+      fork test, contains(line, '@compute')
+        hold
+          push-unique-text(stages, 'compute')
+
+          save pending-stage, true
+
+      fork test, and(pending-stage, contains(line, 'fn '))
+        hold
+          firm after-fn, split(line, 'fn ')
+
+          fork test, is-above(list-length(after-fn), 1)
+            hold
+              firm fn-name, extract-function-name(get(after-fn, 1))
+
+              push-unique-text(entry-points, fn-name)
+
+              save pending-stage, false
+
+      save line-index, add(line-index, 1)
+
+  back true
+
+# Extract Metal shader entry points and stages from source text.
+task parse-metal-metadata, mark private
+  take source, like text
+  take entry-points, like list, like text
+  take stages, like list, like text
+  like boolean
+
+  firm lines, split(source, '\n')
+  firm line-count, list-length(lines)
+  flex line-index, 0
+
+  walk test
+    hook test, is-below(line-index, line-count)
+    hook hold
+      firm line, trim(get(lines, line-index))
+      flex matched-stage, false
+
+      fork test, starts-with(line, 'vertex ')
+        hold
+          push-unique-text(stages, 'vertex')
+
+          save matched-stage, true
+        hook test, starts-with(line, 'fragment ')
+        hold
+          push-unique-text(stages, 'fragment')
+
+          save matched-stage, true
+        hook test, starts-with(line, 'kernel ')
+        hold
+          push-unique-text(stages, 'compute')
+
+          save matched-stage, true
+
+      fork test, matched-stage
+        hold
+          firm before-paren, split(line, '(')
+
+          fork test, is-above(list-length(before-paren), 1)
+            hold
+              firm words, split(trim(get(before-paren, 0)), ' ')
+              firm word-count, list-length(words)
+
+              fork test, is-above(word-count, 0)
+                hold
+                  firm candidate, trim(get(words, subtract(word-count, 1)))
+
+                  push-unique-text(entry-points, candidate)
+
+      save line-index, add(line-index, 1)
+
+  back true
+
+# Validate a SPIR-V binary magic header (0x07230203 LE or BE).
+task has-spirv-magic, mark private
+  take binary, like bytes
+  like boolean
+
+  fork test, is-below(bytes-length(binary), 4)
+    hold back false
+
+  firm b0, byte-at-or(binary, 0, 0)
+  firm b1, byte-at-or(binary, 1, 0)
+  firm b2, byte-at-or(binary, 2, 0)
+  firm b3, byte-at-or(binary, 3, 0)
+  firm little-endian
+    and
+      is-equal(b0, 3)
+      is-equal(b1, 2)
+      is-equal(b2, 35)
+      is-equal(b3, 7)
+  firm big-endian
+    and
+      is-equal(b0, 7)
+      is-equal(b1, 35)
+      is-equal(b2, 2)
+      is-equal(b3, 3)
+
+  back or(little-endian, big-endian)
+
+# Validate a shader module descriptor and construct a compiled
+# shader-module record.
+task validate-shader-descriptor
+  take identifier, like number
+  take descriptor, like shader-module-descriptor
+  like result
+    like shader-module
+    like graphics-error
+
+  flex entry-points, make list
+  flex stages, make list
+
+  sift descriptor.language
+    case wgsl
+      firm trimmed, trim(descriptor.source)
+
+      fork test, is-equal(trimmed, '')
+        hold
+          back
+            make error
+              bind value
+                make shader-validation-failed
+                  bind message, 'WGSL shader source cannot be empty'
+      fork test, not(has-balanced-delimiters(descriptor.source))
+        hold
+          back
+            make error
+              bind value
+                make shader-validation-failed
+                  bind message, 'WGSL shader source has unbalanced delimiters'
+
+      parse-wgsl-metadata
+        bind source, descriptor.source
+        bind entry-points, entry-points
+        bind stages, stages
+
+      fork test, is-equal(list-length(entry-points), 0)
+        hold
+          back
+            make error
+              bind value
+                make shader-validation-failed
+                  bind message
+                    'WGSL shader defines no @vertex, @fragment, or @compute entry point'
+
+    case metal
+      firm trimmed, trim(descriptor.source)
+
+      fork test, is-equal(trimmed, '')
+        hold
+          back
+            make error
+              bind value
+                make shader-validation-failed
+                  bind message, 'Metal shader source cannot be empty'
+      fork test, not(has-balanced-delimiters(descriptor.source))
+        hold
+          back
+            make error
+              bind value
+                make shader-validation-failed
+                  bind message, 'Metal shader source has unbalanced delimiters'
+
+      parse-metal-metadata
+        bind source, descriptor.source
+        bind entry-points, entry-points
+        bind stages, stages
+
+      fork test, is-equal(list-length(entry-points), 0)
+        hold
+          back
+            make error
+              bind value
+                make shader-validation-failed
+                  bind message
+                    'Metal shader defines no vertex, fragment, or kernel entry point'
+
+    case spirv
+      sift descriptor.binary
+        case some
+          fork test, not(has-spirv-magic(descriptor.binary.value))
+            hold
+              back
+                make error
+                  bind value
+                    make shader-validation-failed
+                      bind message
+                        'SPIR-V binary does not start with 0x07230203 magic word'
+
+          push-unique-text(entry-points, 'main')
+          push-unique-text(stages, 'compute')
+
+        case none
+          firm trimmed, trim(descriptor.source)
+
+          fork test, not(contains(trimmed, 'OpEntryPoint'))
+            hold
+              back
+                make error
+                  bind value
+                    make shader-validation-failed
+                      bind message
+                        'SPIR-V module requires either a valid binary or OpEntryPoint assembly'
+
+          push-unique-text(entry-points, 'main')
+          push-unique-text(stages, 'compute')
+
+  back
+    make okay
+      bind value
+        make shader-module
+          bind identifier, identifier
+          bind label, descriptor.label
+          bind language, descriptor.language
+          bind source, descriptor.source
+          bind entry-points, entry-points
+          bind stages, stages
+          bind validated, true

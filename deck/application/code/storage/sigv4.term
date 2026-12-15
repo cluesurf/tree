@@ -1,0 +1,1040 @@
+# Real AWS Signature Version 4 (SigV4) request signer, presigned
+# URL generator, S3 / Cloudflare R2 / GCS HTTP client, local-disk
+# object store driver, and portable storage port contracts.
+#
+# Implements the canonical AWS SigV4 specification:
+# - RFC 3986 URI segment encoding and sorted canonical query
+# - Sorted, trimmed lowercase canonical headers and signed headers
+# - SHA-256 payload digest and 4-step HMAC-SHA256 signing key
+# - `Authorization: AWS4-HMAC-SHA256 ...` header and query presigning
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+  find sort
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/bytes
+  find from-text
+  find to-hex
+  find to-byte-list
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/cryptography/hmac
+  find sha256
+
+load @term/base/text
+  find split
+  find trim
+  find to-lower-case
+  find starts-with
+  find ends-with
+  find substring
+  find rune-count
+  find rune-code-at
+  find pad-left
+  find replace-all
+
+load @term/base/text/unicode
+  find from-runes
+
+load @term/base/calendar/civil
+  find civil-from-days
+  find floor-divide
+
+load @term/base/network/http
+  find request
+
+load @term/base/file/blocking
+  find read, name read-file-text
+  find exists, name file-exists
+  find write-path
+
+load @term/base/file/directory
+  find make, name make-directory
+  find walk, name walk-directory
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/exception
+  find defect
+
+load ./storage
+  find normalize-object-key
+
+# Static credentials and endpoint coordinates for an S3,
+# Cloudflare R2, or Google Cloud Storage S3-compatible bucket.
+form sigv4-configuration
+  link access-key-identifier, like text
+  link secret-access-key, like text
+  link region, like text
+  link service-name, like text
+    fall text 's3'
+  link session-token, like maybe, like text
+    fall make none
+
+# Unsigned HTTP request inputs prepared for AWS SigV4 signing.
+form sigv4-request-input
+  link method, like text
+  link host, like text
+  link path, like text
+  link query-parameters
+    like hash
+      like text
+      like text
+  link headers
+    like hash
+      like text
+      like text
+  link payload, like text
+  link amz-date, like text
+
+# Signed AWS SigV4 artifacts ready for HTTP transmission or
+# specification inspection.
+form sigv4-signed-request
+  link canonical-request, like text
+  link string-to-sign, like text
+  link credential-scope, like text
+  link signed-headers, like text
+  link payload-hash, like text
+  link signature, like text
+  link authorization-header, like text
+  link headers
+    like hash
+      like text
+      like text
+
+# Outcome of a remote or disk object store read/write operation.
+form object-transport-result
+  case transport-ok
+    link status-code, like number
+    link body, like text
+    link entity-tag, like text
+  case transport-not-found
+  case transport-failed
+    link status-code, like number
+    link reason, like text
+
+# Capability port for any object store backend (S3, R2, GCS,
+# local disk, or explicit in-memory fake).
+form object-store-port
+  link driver-label, like text
+  link get-object
+    like task
+      take key, like text
+      like maybe, like text
+  link put-object
+    like task
+      take key, like text
+      take payload, like text
+      take content-type, like text
+      like boolean
+  link remove-object
+    like task
+      take key, like text
+      like boolean
+
+# Capability port for any key-value store backend (LRU cache,
+# Redis/Valkey, or persistent store).
+form key-value-store-port
+  link driver-label, like text
+  link get-value
+    like task
+      take key, like text
+      like maybe, like text
+  link set-value
+    like task
+      take key, like text
+      take value, like text
+      take time-to-live-seconds, like maybe, like number
+      like boolean
+  link remove-value
+    like task
+      take key, like text
+      like boolean
+
+# Convert an uppercase hex nibble (0..15) into its ASCII code.
+task sigv4-hex-upper-digit, mark private
+  take nibble, like number
+  like text
+
+  firm digits, '0123456789ABCDEF'
+  back substring(digits, nibble, add(nibble, 1))
+
+# Format one unsigned byte (0..255) as uppercase `%XX`.
+task sigv4-percent-byte, mark private
+  take octet, like number
+  like text
+
+  firm high, divide(octet, 16)
+  firm low, modulo(octet, 16)
+  back '%{sigv4-hex-upper-digit(high)}{sigv4-hex-upper-digit(low)}'
+
+# Whether an ASCII byte is an RFC 3986 unreserved character.
+task sigv4-is-unreserved, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(octet, 65), is-maximum(octet, 90))
+      and(is-minimum(octet, 97), is-maximum(octet, 122))
+      and(is-minimum(octet, 48), is-maximum(octet, 57))
+      is-equal(octet, 45)
+      is-equal(octet, 95)
+      is-equal(octet, 46)
+      is-equal(octet, 126)
+
+# RFC 3986 percent-encoding required by AWS SigV4. When
+# `encode-slash` is `false`, `/` is preserved for canonical URIs.
+task sigv4-uri-encode
+  take value, like text
+  take encode-slash, like boolean
+    fall true
+  like text
+
+  firm octets, to-byte-list(from-text(value))
+  flex parts, like list, like text
+    make list
+
+  walk octets
+    take octet
+
+    fork test
+      or
+        sigv4-is-unreserved(octet)
+        and(not(encode-slash), is-equal(octet, 47))
+      hold
+        flex single, like list, like number
+          make list
+        single.push(octet)
+        parts.push(from-runes(single))
+      miss
+        parts.push(sigv4-percent-byte(octet))
+
+  back parts.join('')
+
+# Collapse consecutive ASCII spaces inside a trimmed header value
+# per AWS SigV4 canonical header rules.
+task sigv4-normalize-header-value, mark private
+  take raw-value, like text
+  like text
+
+  firm trimmed, trim(raw-value)
+  firm len, rune-count(trimmed)
+  flex out, like list, like number
+    make list
+  flex index, 0
+  flex previous-was-space, false
+
+  walk test
+    hook test, is-below(index, len)
+    hook hold
+      firm code, rune-code-at(trimmed, index)
+      firm is-space, or(is-equal(code, 32), is-equal(code, 9))
+
+      fork test, is-space
+        hold
+          fork test, not(previous-was-space)
+            hold
+              out.push(32)
+              save previous-was-space, true
+        miss
+          out.push(code)
+          save previous-was-space, false
+
+      save index, add(index, 1)
+
+  back from-runes(out)
+
+# Format a Unix epoch second timestamp as an AWS SigV4
+# `YYYYMMDDTHHMMSSZ` UTC timestamp using `@term/base/calendar/civil`.
+task format-amz-date
+  take epoch-seconds, like number
+  like text
+
+  firm days, floor-divide(epoch-seconds, 86400)
+  firm seconds-of-day, subtract(epoch-seconds, multiply(days, 86400))
+  firm civil, civil-from-days(days)
+  firm hour, divide(seconds-of-day, 3600)
+  firm minute, divide(modulo(seconds-of-day, 3600), 60)
+  firm second, modulo(seconds-of-day, 60)
+  firm year-text, pad-left('{civil.year}', 4, '0')
+  firm month-text, pad-left('{civil.month}', 2, '0')
+  firm day-text, pad-left('{civil.day}', 2, '0')
+  firm hour-text, pad-left('{hour}', 2, '0')
+  firm minute-text, pad-left('{minute}', 2, '0')
+  firm second-text, pad-left('{second}', 2, '0')
+
+  back '{year-text}{month-text}{day-text}T{hour-text}{minute-text}{second-text}Z'
+
+# Build the sorted RFC 3986 canonical query string from `parameters`.
+task build-canonical-query-string
+  take parameters
+    like hash
+      like text
+      like text
+  like text
+
+  firm raw-keys, keys(parameters)
+
+  fork test, is-equal(raw-keys.length, 0)
+    hold back ''
+
+  flex encoded-pairs, like list, like text
+    make list
+
+  walk raw-keys
+    take raw-key
+    firm encoded-key, sigv4-uri-encode(raw-key, true)
+    firm encoded-val, sigv4-uri-encode(parameters.get(raw-key), true)
+    encoded-pairs.push('{encoded-key}={encoded-val}')
+
+  firm sorted-pairs, sort(encoded-pairs, from-texts)
+  back sorted-pairs.join('&')
+
+# Derive the 4-step AWS SigV4 HMAC-SHA256 signing key:
+# `HMAC(HMAC(HMAC(HMAC("AWS4" + secret, date), region), service), "aws4_request")`.
+task derive-sigv4-signing-key, mark async
+  take secret-access-key, like text
+  take date-stamp, like text
+  take region, like text
+  take service-name, like text
+  like bytes
+
+  firm k-secret, from-text('AWS4{secret-access-key}')
+  firm k-date, sha256(k-secret, from-text(date-stamp), wait true)
+  firm k-region, sha256(k-date, from-text(region), wait true)
+  firm k-service, sha256(k-region, from-text(service-name), wait true)
+  back sha256(k-service, from-text('aws4_request'), wait true)
+
+# Sign an HTTP request using AWS Signature Version 4 (works for
+# AWS S3, Cloudflare R2, Google Cloud Storage S3-interop, and any
+# AWS SigV4 service).
+task sign-sigv4-request, mark async
+  take configuration, like sigv4-configuration
+  take input, like sigv4-request-input
+  like sigv4-signed-request
+
+  fork test
+    or
+      is-equal(configuration.access-key-identifier, '')
+      is-equal(configuration.secret-access-key, '')
+    hold
+      halt defect
+        bind thing, 'sigv4-configuration'
+        bind expected, 'non-empty access-key-identifier and secret-access-key'
+
+  fork test, is-below(rune-count(input.amz-date), 8)
+    hold
+      halt defect
+        bind thing, 'amz-date'
+        bind expected, 'YYYYMMDDTHHMMSSZ timestamp'
+
+  firm date-stamp, substring(input.amz-date, 0, 8)
+  firm method-upper, trim(input.method)
+
+  flex canonical-uri, '/'
+
+  fork test, is-unequal(trim(input.path), '')
+    hold
+      flex raw-path, trim(input.path)
+      fork test, not(starts-with(raw-path, '/'))
+        hold
+          save raw-path, '/{raw-path}'
+      save canonical-uri, sigv4-uri-encode(raw-path, false)
+
+  firm canonical-query, build-canonical-query-string(input.query-parameters)
+  firm payload-hash, digest-sha256-text(input.payload)
+
+  # Build lowercase header map including required `host`,
+  # `x-amz-date`, `x-amz-content-sha256`, and optional
+  # `x-amz-security-token`.
+  flex lowered-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  walk keys(input.headers)
+    take header-name
+    firm clean-name, to-lower-case(trim(header-name))
+    firm clean-value, sigv4-normalize-header-value(input.headers.get(header-name))
+    lowered-headers.set(clean-name, clean-value)
+
+  fork test, not(lowered-headers.has('host'))
+    hold
+      lowered-headers.set('host', trim(input.host))
+
+  fork test, not(lowered-headers.has('x-amz-date'))
+    hold
+      lowered-headers.set('x-amz-date', input.amz-date)
+
+  fork test, not(lowered-headers.has('x-amz-content-sha256'))
+    hold
+      lowered-headers.set('x-amz-content-sha256', payload-hash)
+
+  sift configuration.session-token
+    case some
+      link token
+      fork test, is-unequal(token, '')
+        hold
+          lowered-headers.set('x-amz-security-token', token)
+    case none
+      code 0
+
+  firm sorted-header-names, sort(keys(lowered-headers), from-texts)
+  flex canonical-header-lines, like list, like text
+    make list
+
+  walk sorted-header-names
+    take header-name
+    canonical-header-lines.push('{header-name}:{lowered-headers.get(header-name)}\n')
+
+  firm canonical-headers, canonical-header-lines.join('')
+  firm signed-headers, sorted-header-names.join(';')
+  firm canonical-request
+    '{method-upper}\n{canonical-uri}\n{canonical-query}\n{canonical-headers}\n{signed-headers}\n{payload-hash}'
+  firm credential-scope
+    '{date-stamp}/{configuration.region}/{configuration.service-name}/aws4_request'
+  firm canonical-hash, digest-sha256-text(canonical-request)
+  firm string-to-sign
+    'AWS4-HMAC-SHA256\n{input.amz-date}\n{credential-scope}\n{canonical-hash}'
+  firm signing-key
+    derive-sigv4-signing-key configuration.secret-access-key
+      date-stamp
+      configuration.region
+      configuration.service-name
+      wait true
+  firm signature-bytes, sha256(signing-key, from-text(string-to-sign), wait true)
+  firm signature, to-hex(signature-bytes)
+  firm authorization-header
+    'AWS4-HMAC-SHA256 Credential={configuration.access-key-identifier}/{credential-scope}, SignedHeaders={signed-headers}, Signature={signature}'
+
+  lowered-headers.set('authorization', authorization-header)
+
+  back
+    make sigv4-signed-request
+      bind canonical-request, canonical-request
+      bind string-to-sign, string-to-sign
+      bind credential-scope, credential-scope
+      bind signed-headers, signed-headers
+      bind payload-hash, payload-hash
+      bind signature, signature
+      bind authorization-header, authorization-header
+      bind headers, lowered-headers
+
+# Generate an AWS SigV4 query-string presigned URL (`UNSIGNED-PAYLOAD`)
+# for direct browser/client upload or download against S3, R2, or GCS.
+task presign-sigv4-url, mark async
+  take configuration, like sigv4-configuration
+  take method, like text
+  take scheme, like text
+  take host, like text
+  take path, like text
+  take expires-in-seconds, like number
+  take amz-date, like text
+  like text
+
+  fork test, or(is-maximum(expires-in-seconds, 0), is-above(expires-in-seconds, 604800))
+    hold
+      halt defect
+        bind thing, 'expires-in-seconds'
+        bind expected, 'presign expiry between 1 and 604800 seconds'
+
+  firm date-stamp, substring(amz-date, 0, 8)
+  firm credential-scope
+    '{date-stamp}/{configuration.region}/{configuration.service-name}/aws4_request'
+
+  flex canonical-uri, '/'
+
+  fork test, is-unequal(trim(path), '')
+    hold
+      flex raw-path, trim(path)
+      fork test, not(starts-with(raw-path, '/'))
+        hold
+          save raw-path, '/{raw-path}'
+      save canonical-uri, sigv4-uri-encode(raw-path, false)
+
+  flex query
+    like hash
+      like text
+      like text
+    make hash
+
+  query.set('X-Amz-Algorithm', 'AWS4-HMAC-SHA256')
+  query.set('X-Amz-Credential', '{configuration.access-key-identifier}/{credential-scope}')
+  query.set('X-Amz-Date', amz-date)
+  query.set('X-Amz-Expires', '{expires-in-seconds}')
+  query.set('X-Amz-SignedHeaders', 'host')
+
+  sift configuration.session-token
+    case some
+      link token
+      fork test, is-unequal(token, '')
+        hold
+          query.set('X-Amz-Security-Token', token)
+    case none
+      code 0
+
+  firm canonical-query, build-canonical-query-string(query)
+  firm canonical-headers, 'host:{trim(host)}\n'
+  firm canonical-request
+    '{trim(method)}\n{canonical-uri}\n{canonical-query}\n{canonical-headers}\nhost\nUNSIGNED-PAYLOAD'
+  firm string-to-sign
+    'AWS4-HMAC-SHA256\n{amz-date}\n{credential-scope}\n{digest-sha256-text(canonical-request)}'
+  firm signing-key
+    derive-sigv4-signing-key configuration.secret-access-key
+      date-stamp
+      configuration.region
+      configuration.service-name
+      wait true
+  firm signature, to-hex(sha256(signing-key, from-text(string-to-sign), wait true))
+
+  back '{scheme}://{trim(host)}{canonical-uri}?{canonical-query}&X-Amz-Signature={signature}'
+
+# Strip scheme and trailing slash to extract the `host` header
+# from an endpoint URL such as `https://account.r2.cloudflarestorage.com`.
+task extract-endpoint-host, mark private
+  take endpoint-url, like text
+  like text
+
+  flex rest, trim(endpoint-url)
+
+  fork test, starts-with(rest, 'https://')
+    hold
+      save rest, substring(rest, 8)
+    hook test, starts-with(rest, 'http://')
+    hold
+      save rest, substring(rest, 7)
+
+  firm parts, split(rest, '/')
+  fork test, is-above(parts.length, 0)
+    hold back parts.get(0)
+
+  back rest
+
+# Extract URL scheme (`https` or `http`) from an endpoint URL.
+task extract-endpoint-scheme, mark private
+  take endpoint-url, like text
+  like text
+
+  fork test, starts-with(trim(endpoint-url), 'http://')
+    hold back 'http'
+
+  back 'https'
+
+# Real S3 / Cloudflare R2 / GCS HTTP client using AWS SigV4
+# authentication over `@term/base/network/http`.
+form s3-client
+  link endpoint-url, like text
+  link bucket-name, like text
+  link credentials, like sigv4-configuration
+  link path-style, like boolean
+  link timeout-milliseconds, like number
+
+  # Build the object path (path-style `/<bucket>/<key>` or
+  # virtual-host `/<key>`).
+  task object-path
+    take self
+    take normalized-key, like text
+    like text
+
+    fork test, self.path-style
+      hold back '/{self.bucket-name}/{normalized-key}'
+      miss back '/{normalized-key}'
+
+  # Sign an arbitrary S3/R2/GCS request for `raw-key`.
+  task sign-object-request, mark async
+    take self
+    take method, like text
+    take raw-key, like text
+    take payload, like text
+    take content-type, like text
+    take now-seconds, like number
+    like result
+      like sigv4-signed-request
+      like text
+
+    sift normalize-object-key(raw-key)
+      case key-invalid
+        link reason
+        back make error, bind value, reason
+      case key-valid
+        link normalized-key
+        flex headers
+          like hash
+            like text
+            like text
+          make hash
+
+        fork test, is-unequal(content-type, '')
+          hold
+            headers.set('content-type', content-type)
+
+        flex query
+          like hash
+            like text
+            like text
+          make hash
+
+        firm signed
+          sign-sigv4-request self.credentials
+            make sigv4-request-input
+              bind method, method
+              bind host, extract-endpoint-host(self.endpoint-url)
+              bind path, self.object-path(normalized-key)
+              bind query-parameters, query
+              bind headers, headers
+              bind payload, payload
+              bind amz-date, format-amz-date(now-seconds)
+            wait true
+
+        back make okay, bind value, signed
+
+  # Generate a SigV4 presigned URL for `raw-key`.
+  task presign-url, mark async
+    take self
+    take method, like text
+    take raw-key, like text
+    take expires-in-seconds, like number
+    take now-seconds, like number
+    like result
+      like text
+      like text
+
+    sift normalize-object-key(raw-key)
+      case key-invalid
+        link reason
+        back make error, bind value, reason
+      case key-valid
+        link normalized-key
+        firm signed-url
+          presign-sigv4-url self.credentials
+            method
+            extract-endpoint-scheme(self.endpoint-url)
+            extract-endpoint-host(self.endpoint-url)
+            self.object-path(normalized-key)
+            expires-in-seconds
+            format-amz-date(now-seconds)
+            wait true
+
+        back make okay, bind value, signed-url
+
+  # Upload an object over HTTP PUT with AWS SigV4 headers.
+  task put, mark async
+    take self
+    take raw-key, like text
+    take payload, like text
+    take content-type, like text
+    take now-seconds, like number
+    like object-transport-result
+
+    sift normalize-object-key(raw-key)
+      case key-invalid
+        link reason
+        back
+          make transport-failed
+            bind status-code, 0
+            bind reason, reason
+      case key-valid
+        link normalized-key
+        firm signed-result
+          self.sign-object-request('PUT', normalized-key, payload, content-type, now-seconds, wait true)
+
+        sift signed-result
+          case error
+            link reason
+            back
+              make transport-failed
+                bind status-code, 0
+                bind reason, reason
+          case okay
+            link signed
+            firm target-url
+              '{extract-endpoint-scheme(self.endpoint-url)}://{extract-endpoint-host(self.endpoint-url)}{self.object-path(normalized-key)}'
+            flex answer-status, 0
+            flex answer-body, ''
+            flex answer-etag, ''
+            flex failed-note, ''
+
+            fork
+              mark unsafe
+              firm response
+                request('PUT', target-url, payload, signed.headers, self.timeout-milliseconds, wait true)
+              save answer-status, response.status
+              save answer-body, response.body
+              fork test, response.headers.has('etag')
+                hold
+                  save answer-etag, response.headers.get('etag')
+
+            halt take
+              take problem
+              save failed-note, problem.note
+
+            fork test, is-unequal(failed-note, '')
+              hold
+                back
+                  make transport-failed
+                    bind status-code, 0
+                    bind reason, failed-note
+
+            fork test, and(is-minimum(answer-status, 200), is-below(answer-status, 300))
+              hold
+                back
+                  make transport-ok
+                    bind status-code, answer-status
+                    bind body, answer-body
+                    bind entity-tag, answer-etag
+
+            back
+              make transport-failed
+                bind status-code, answer-status
+                bind reason, answer-body
+
+  # Fetch an object over HTTP GET with AWS SigV4 headers.
+  task get, mark async
+    take self
+    take raw-key, like text
+    take now-seconds, like number
+    like object-transport-result
+
+    sift normalize-object-key(raw-key)
+      case key-invalid
+        link reason
+        back
+          make transport-failed
+            bind status-code, 0
+            bind reason, reason
+      case key-valid
+        link normalized-key
+        firm signed-result
+          self.sign-object-request('GET', normalized-key, '', '', now-seconds, wait true)
+
+        sift signed-result
+          case error
+            link reason
+            back
+              make transport-failed
+                bind status-code, 0
+                bind reason, reason
+          case okay
+            link signed
+            firm target-url
+              '{extract-endpoint-scheme(self.endpoint-url)}://{extract-endpoint-host(self.endpoint-url)}{self.object-path(normalized-key)}'
+            flex answer-status, 0
+            flex answer-body, ''
+            flex answer-etag, ''
+            flex failed-note, ''
+
+            fork
+              mark unsafe
+              firm response
+                request('GET', target-url, '', signed.headers, self.timeout-milliseconds, wait true)
+              save answer-status, response.status
+              save answer-body, response.body
+              fork test, response.headers.has('etag')
+                hold
+                  save answer-etag, response.headers.get('etag')
+
+            halt take
+              take problem
+              save failed-note, problem.note
+
+            fork test, is-unequal(failed-note, '')
+              hold
+                back
+                  make transport-failed
+                    bind status-code, 0
+                    bind reason, failed-note
+
+            fork test, is-equal(answer-status, 404)
+              hold back make transport-not-found
+
+            fork test, and(is-minimum(answer-status, 200), is-below(answer-status, 300))
+              hold
+                back
+                  make transport-ok
+                    bind status-code, answer-status
+                    bind body, answer-body
+                    bind entity-tag, answer-etag
+
+            back
+              make transport-failed
+                bind status-code, answer-status
+                bind reason, answer-body
+
+  # Delete an object over HTTP DELETE with AWS SigV4 headers.
+  task remove, mark async
+    take self
+    take raw-key, like text
+    take now-seconds, like number
+    like object-transport-result
+
+    sift normalize-object-key(raw-key)
+      case key-invalid
+        link reason
+        back
+          make transport-failed
+            bind status-code, 0
+            bind reason, reason
+      case key-valid
+        link normalized-key
+        firm signed-result
+          self.sign-object-request('DELETE', normalized-key, '', '', now-seconds, wait true)
+
+        sift signed-result
+          case error
+            link reason
+            back
+              make transport-failed
+                bind status-code, 0
+                bind reason, reason
+          case okay
+            link signed
+            firm target-url
+              '{extract-endpoint-scheme(self.endpoint-url)}://{extract-endpoint-host(self.endpoint-url)}{self.object-path(normalized-key)}'
+            flex answer-status, 0
+            flex answer-body, ''
+            flex failed-note, ''
+
+            fork
+              mark unsafe
+              firm response
+                request('DELETE', target-url, '', signed.headers, self.timeout-milliseconds, wait true)
+              save answer-status, response.status
+              save answer-body, response.body
+
+            halt take
+              take problem
+              save failed-note, problem.note
+
+            fork test, is-unequal(failed-note, '')
+              hold
+                back
+                  make transport-failed
+                    bind status-code, 0
+                    bind reason, failed-note
+
+            fork test, is-equal(answer-status, 404)
+              hold back make transport-not-found
+
+            fork test, and(is-minimum(answer-status, 200), is-below(answer-status, 300))
+              hold
+                back
+                  make transport-ok
+                    bind status-code, answer-status
+                    bind body, answer-body
+                    bind entity-tag, ''
+
+            back
+              make transport-failed
+                bind status-code, answer-status
+                bind reason, answer-body
+
+# Construct a real S3 / Cloudflare R2 / GCS SigV4 HTTP client.
+task make-s3-client
+  take endpoint-url, like text
+  take bucket-name, like text
+  take credentials, like sigv4-configuration
+  take path-style, like boolean
+    fall true
+  take timeout-milliseconds, like number
+    fall 30000
+  like s3-client
+
+  fork test, or(is-equal(trim(endpoint-url), ''), is-equal(trim(bucket-name), ''))
+    hold
+      halt defect
+        bind thing, 's3-client'
+        bind expected, 'non-empty endpoint-url and bucket-name'
+
+  back
+    make s3-client
+      bind endpoint-url, trim(endpoint-url)
+      bind bucket-name, trim(bucket-name)
+      bind credentials, credentials
+      bind path-style, path-style
+      bind timeout-milliseconds, timeout-milliseconds
+
+# Real local-disk object store driver writing normalized object
+# keys under a confined base directory without ever pretending
+# an in-memory map is durable disk storage.
+form disk-object-store
+  link base-directory, like text
+
+  # Resolve a normalized key to a safe path under `base-directory`.
+  task resolve-path
+    take self
+    take raw-key, like text
+    like result
+      like text
+      like text
+
+    sift normalize-object-key(raw-key)
+      case key-invalid
+        link reason
+        back make error, bind value, reason
+      case key-valid
+        link normalized-key
+        flex base, trim(self.base-directory)
+
+        walk test
+          hook test, and(is-above(rune-count(base), 1), ends-with(base, '/'))
+          hook hold
+            save base, substring(base, 0, subtract(rune-count(base), 1))
+
+        back make okay, bind value, '{base}/{normalized-key}'
+
+  # Write `payload` to local disk under `raw-key`, creating parent
+  # directories safely.
+  task put
+    take self
+    take raw-key, like text
+    take payload, like text
+    like result
+      like text
+      like text
+
+    sift self.resolve-path(raw-key)
+      case error
+        link reason
+        back make error, bind value, reason
+      case okay
+        link full-path
+        firm segments, split(full-path, '/')
+        fork test, is-above(segments.length, 1)
+          hold
+            firm parent-parts, segments.slice(0, subtract(segments.length, 1))
+            firm parent-dir, parent-parts.join('/')
+            fork test, is-unequal(parent-dir, '')
+              hold
+                make-directory(parent-dir)
+
+        firm wrote, write-path(full-path, payload)
+        fork test, wrote
+          hold back make okay, bind value, full-path
+          miss back make error, bind value, 'disk-write-failed'
+
+  # Read `payload` from local disk for `raw-key`.
+  task get
+    take self
+    take raw-key, like text
+    like maybe, like text
+
+    sift self.resolve-path(raw-key)
+      case error
+        link reason
+        read reason
+        back make none
+      case okay
+        link full-path
+        fork test, not(file-exists(full-path))
+          hold back make none
+
+        flex content, ''
+        flex loaded, false
+
+        fork
+          mark unsafe
+          save content, read-file-text(full-path)
+          save loaded, true
+
+        halt take
+          take problem
+          read problem
+
+        fork test, loaded
+          hold back make some, bind value, content
+          miss back make none
+
+  # Delete the file stored at `raw-key` if it exists.
+  task remove
+    take self
+    take raw-key, like text
+    like boolean
+
+    sift self.resolve-path(raw-key)
+      case error
+        link reason
+        read reason
+        back false
+      case okay
+        link full-path
+        fork test, not(file-exists(full-path))
+          hold back false
+
+        flex removed, false
+
+        fork
+          mark unsafe
+          remove-all(full-path)
+          save removed, true
+
+        halt take
+          take problem
+          read problem
+
+        back removed
+
+  # List normalized object keys stored under `base-directory`.
+  task list-keys
+    take self
+    like list, like text
+
+    flex found, like list, like text
+      make list
+
+    fork test, not(file-exists(self.base-directory))
+      hold back found
+
+    flex prefix, trim(self.base-directory)
+
+    walk test
+      hook test, and(is-above(rune-count(prefix), 1), ends-with(prefix, '/'))
+      hook hold
+        save prefix, substring(prefix, 0, subtract(rune-count(prefix), 1))
+
+    firm prefix-slash, '{prefix}/'
+    firm prefix-len, rune-count(prefix-slash)
+    firm entries, walk-directory(prefix)
+
+    walk entries
+      take entry-path
+      firm clean-path, replace-all(entry-path, '\\', '/')
+      fork test, starts-with(clean-path, prefix-slash)
+        hold
+          firm relative, substring(clean-path, prefix-len)
+          fork test, is-unequal(relative, '')
+            hold
+              found.push(relative)
+
+    back sort(found, from-texts)
+
+# Construct a local-disk `disk-object-store` confined to `base-directory`.
+task make-disk-object-store
+  take base-directory, like text
+  like disk-object-store
+
+  fork test, is-equal(trim(base-directory), '')
+    hold
+      halt defect
+        bind thing, 'base-directory'
+        bind expected, 'non-empty local disk storage directory'
+
+  back make disk-object-store, bind base-directory, trim(base-directory)

@@ -1,0 +1,1141 @@
+# Bounded in-memory LRU/TTL cache (`lru-cache`) and Redis /
+# Valkey RESP3 wire-protocol encoder, decoder, and client.
+#
+# - `lru-cache`: enforces `maximum-entries` strict least-recently-used
+#   eviction and per-entry or default TTL expiry with an injectable
+#   clock so tests never sleep.
+# - RESP3 codec: encodes and decodes simple strings (`+`), errors
+#   (`-`), integers (`:`), bulk strings (`$`), nulls (`_`), arrays
+#   (`*`), booleans (`#`), and doubles (`,`) with exact UTF-8 byte
+#   lengths for Redis/Valkey command framing.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/bytes
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find decode-utf8
+
+load @term/base/text
+  find index-of
+  find substring
+  find rune-count
+  find starts-with
+  find trim
+  find to-upper-case
+
+load @term/base/text/number
+  find parse-integer
+  find read-number
+
+load @term/base/exception
+  find defect
+
+# Configuration for a bounded `lru-cache`.
+form cache-options
+  link maximum-entries, like number
+    fall 1000
+  link default-time-to-live-seconds, like maybe, like number
+    fall make none
+
+# Single entry stored inside `lru-cache`.
+form cache-entry
+  link key, like text
+  link value, like text
+  link expires-at-seconds, like maybe, like number
+  link inserted-at-seconds, like number
+
+# Runtime hit/miss/eviction statistics for `lru-cache`.
+form cache-statistics
+  link hits, like number
+  link misses, like number
+  link evictions, like number
+  link expirations, like number
+  link entry-count, like number
+
+# Bounded in-memory LRU + TTL cache with explicit recency list
+# (head = least recently used, tail = most recently used).
+form lru-cache, mark shared
+  link maximum-entries, like number
+  link default-time-to-live-seconds, like maybe, like number
+  link entries
+    like hash
+      like text
+      like cache-entry
+  link recency-order, like list, like text
+  link hits, like number
+  link misses, like number
+  link evictions, like number
+  link expirations, like number
+
+  # Remove `key` from `recency-order` if present.
+  task detach-order, mark private
+    take self
+    take key, like text
+    like void
+
+    flex kept, like list, like text
+      make list
+
+    walk self.recency-order
+      take item
+      fork test, is-unequal(item, key)
+        hold
+          kept.push(item)
+
+    save self.recency-order, kept
+
+  # Move `key` to the most-recently-used tail of `recency-order`.
+  task touch-order, mark private
+    take self
+    take key, like text
+    like void
+
+    self.detach-order(key)
+    self.recency-order.push(key)
+
+  # Remove all entries whose `expires-at-seconds <= now-seconds`.
+  task evict-expired
+    take self
+    take now-seconds, like number
+    like number
+
+    flex removed, 0
+    firm all-keys, keys(self.entries)
+
+    walk all-keys
+      take key
+      firm entry, self.entries.get(key)
+      sift entry.expires-at-seconds
+        case none
+          code 0
+        case some
+          link expires-at
+          fork test, is-minimum(now-seconds, expires-at)
+            hold
+              self.entries.remove(key)
+              self.detach-order(key)
+              save removed, add(removed, 1)
+              save self.expirations, add(self.expirations, 1)
+
+    back removed
+
+  # Store `(key, value)` with optional TTL override, evicting
+  # expired entries first and then the least-recently-used key if
+  # capacity would be exceeded.
+  task set
+    take self
+    take key, like text
+    take value, like text
+    take now-seconds, like number
+    take time-to-live-seconds, like maybe, like number
+      fall make none
+    like void
+
+    flex effective-ttl, self.default-time-to-live-seconds
+
+    sift time-to-live-seconds
+      case some
+        link override-ttl
+        save effective-ttl, make some, bind value, override-ttl
+      case none
+        code 0
+
+    flex expires-at, like maybe, like number
+      make none
+
+    sift effective-ttl
+      case some
+        link ttl
+        fork test, is-maximum(ttl, 0)
+          hold
+            self.remove(key)
+            back
+        save expires-at, make some, bind value, add(now-seconds, ttl)
+      case none
+        code 0
+
+    fork test, not(self.entries.has(key))
+      hold
+        fork test, is-minimum(self.recency-order.length, self.maximum-entries)
+          hold
+            self.evict-expired(now-seconds)
+
+        walk test
+          hook test
+            and
+              is-minimum(self.recency-order.length, self.maximum-entries)
+              is-above(self.recency-order.length, 0)
+          hook hold
+            firm lru-key, self.recency-order.get(0)
+            self.entries.remove(lru-key)
+            save self.recency-order
+              self.recency-order.slice(1, self.recency-order.length)
+            save self.evictions, add(self.evictions, 1)
+
+    firm entry
+      make cache-entry
+        bind key, key
+        bind value, value
+        bind expires-at-seconds, expires-at
+        bind inserted-at-seconds, now-seconds
+
+    self.entries.set(key, entry)
+    self.touch-order(key)
+
+  # Read `key` at `now-seconds`, promoting it to most-recently-used
+  # on hit or lazily expiring it if its TTL elapsed.
+  task get
+    take self
+    take key, like text
+    take now-seconds, like number
+    like maybe, like text
+
+    fork test, not(self.entries.has(key))
+      hold
+        save self.misses, add(self.misses, 1)
+        back make none
+
+    firm entry, self.entries.get(key)
+
+    sift entry.expires-at-seconds
+      case none
+        code 0
+      case some
+        link expires-at
+        fork test, is-minimum(now-seconds, expires-at)
+          hold
+            self.entries.remove(key)
+            self.detach-order(key)
+            save self.expirations, add(self.expirations, 1)
+            save self.misses, add(self.misses, 1)
+            back make none
+
+    self.touch-order(key)
+    save self.hits, add(self.hits, 1)
+    back make some, bind value, entry.value
+
+  # Return whether `key` is live (present and unexpired) without
+  # recording a miss/hit stat.
+  task has
+    take self
+    take key, like text
+    take now-seconds, like number
+    like boolean
+
+    fork test, not(self.entries.has(key))
+      hold back false
+
+    firm entry, self.entries.get(key)
+
+    sift entry.expires-at-seconds
+      case none
+        back true
+      case some
+        link expires-at
+        back is-below(now-seconds, expires-at)
+
+  # Delete `key` from the cache. Returns `true` if present.
+  task remove
+    take self
+    take key, like text
+    like boolean
+
+    fork test, not(self.entries.has(key))
+      hold back false
+
+    self.entries.remove(key)
+    self.detach-order(key)
+    back true
+
+  # Remove every entry from the cache.
+  task clear
+    take self
+    like void
+
+    walk keys(self.entries)
+      take key
+      self.entries.remove(key)
+
+    flex empty-order, like list, like text
+      make list
+    save self.recency-order, empty-order
+
+  # Current live entry count in the cache.
+  task length
+    take self
+    like number
+
+    back self.recency-order.length
+
+  # Snapshot of hit, miss, eviction, and expiration counters.
+  task statistics
+    take self
+    like cache-statistics
+
+    back
+      make cache-statistics
+        bind hits, self.hits
+        bind misses, self.misses
+        bind evictions, self.evictions
+        bind expirations, self.expirations
+        bind entry-count, self.recency-order.length
+
+# Create a bounded `lru-cache` configured by `options`.
+task make-lru-cache
+  take options, like cache-options
+    fall make cache-options
+  like lru-cache
+
+  fork test, is-maximum(options.maximum-entries, 0)
+    hold
+      halt defect
+        bind thing, 'maximum-entries'
+        bind expected, 'positive maximum cache entry count'
+
+  flex entries
+    like hash
+      like text
+      like cache-entry
+    make hash
+  flex recency-order, like list, like text
+    make list
+
+  back
+    make lru-cache
+      bind maximum-entries, options.maximum-entries
+      bind default-time-to-live-seconds, options.default-time-to-live-seconds
+      bind entries, entries
+      bind recency-order, recency-order
+      bind hits, 0
+      bind misses, 0
+      bind evictions, 0
+      bind expirations, 0
+
+# Algebraic RESP3 wire value used by Redis and Valkey clients.
+form resp-value
+  case resp-simple-string
+    link value, like text
+  case resp-error
+    link message, like text
+  case resp-integer
+    link value, like number
+  case resp-bulk-string
+    link value, like text
+  case resp-null
+  case resp-boolean
+    link value, like boolean
+  case resp-double
+    link value, like float
+  case resp-array
+    link items, like list, like resp-value
+
+# Decoded RESP3 value together with the remaining byte offset in
+# the input buffer.
+form resp-decode-outcome
+  link value, like resp-value
+  link next-offset, like number
+
+# Encode a `resp-value` into canonical RESP3 wire bytes (as UTF-8
+# text with `\r\n` terminators).
+task encode-resp3
+  take value, like resp-value
+  like text
+
+  sift value
+    case resp-simple-string
+      link text-value
+      back '+{text-value}\r\n'
+    case resp-error
+      link message
+      back '-{message}\r\n'
+    case resp-integer
+      link int-value
+      back ':{int-value}\r\n'
+    case resp-bulk-string
+      link text-value
+      firm byte-count, bytes-length(from-text(text-value))
+      back '${byte-count}\r\n{text-value}\r\n'
+    case resp-null
+      back '_\r\n'
+    case resp-boolean
+      link flag
+      fork test, flag
+        hold back '#t\r\n'
+        miss back '#f\r\n'
+    case resp-double
+      link number-value
+      back ',{number-value}\r\n'
+    case resp-array
+      link items
+      flex parts, like list, like text
+        make list
+      parts.push('*{items.length}\r\n')
+
+      walk items
+        take item
+        parts.push(encode-resp3(item))
+
+      back parts.join('')
+
+# Encode a Redis/Valkey command (array of bulk strings) in RESP3
+# wire format.
+task encode-redis-command
+  take arguments, like list, like text
+  like text
+
+  flex items, like list, like resp-value
+    make list
+
+  walk arguments
+    take argument
+    items.push(make resp-bulk-string, bind value, argument)
+
+  back encode-resp3(make resp-array, bind items, items)
+
+# Find the byte offset of `\r\n` inside `raw-bytes` starting at
+# `start-offset`, returning `-1` if absent.
+task find-crlf-offset, mark private
+  take wire, like text
+  take start-offset, like number
+  like number
+
+  firm tail, substring(wire, start-offset)
+  firm relative, index-of(tail, '\r\n')
+
+  fork test, is-below(relative, 0)
+    hold back subtract(0, 1)
+
+  back add(start-offset, relative)
+
+# Parse an integer string strictly, returning `error` on failure.
+task parse-resp-int, mark private
+  take raw, like text
+  like result
+    like number
+    like text
+
+  flex parsed, 0
+  flex ok, false
+
+  fork
+    mark unsafe
+    save parsed, parse-integer(trim(raw), 10)
+    save ok, true
+
+  halt take
+    take problem
+    read problem
+
+  fork test, ok
+    hold back make okay, bind value, parsed
+    miss back make error, bind value, 'invalid-resp-integer'
+
+# Internal recursive RESP3 decoder starting at rune `offset`.
+task decode-resp3-at, mark private
+  take wire, like text
+  take offset, like number
+  take depth, like number
+  like result
+    like resp-decode-outcome
+    like text
+
+  fork test, is-above(depth, 32)
+    hold back make error, bind value, 'resp-max-depth-exceeded'
+
+  firm total-len, rune-count(wire)
+
+  fork test, is-minimum(offset, total-len)
+    hold back make error, bind value, 'resp-unexpected-eof'
+
+  firm prefix, substring(wire, offset, add(offset, 1))
+  firm line-end, find-crlf-offset(wire, add(offset, 1))
+
+  fork test, is-below(line-end, 0)
+    hold back make error, bind value, 'resp-missing-crlf'
+
+  firm line-body, substring(wire, add(offset, 1), line-end)
+  firm after-line, add(line-end, 2)
+
+  fork test, is-equal(prefix, '+')
+    hold
+      back
+        make okay
+          bind value
+            make resp-decode-outcome
+              bind value, make resp-simple-string, bind value, line-body
+              bind next-offset, after-line
+
+  fork test, is-equal(prefix, '-')
+    hold
+      back
+        make okay
+          bind value
+            make resp-decode-outcome
+              bind value, make resp-error, bind message, line-body
+              bind next-offset, after-line
+
+  fork test, is-equal(prefix, ':')
+    hold
+      sift parse-resp-int(line-body)
+        case error
+          link reason
+          back make error, bind value, reason
+        case okay
+          link int-value
+          back
+            make okay
+              bind value
+                make resp-decode-outcome
+                  bind value, make resp-integer, bind value, int-value
+                  bind next-offset, after-line
+
+  fork test, is-equal(prefix, '_')
+    hold
+      back
+        make okay
+          bind value
+            make resp-decode-outcome
+              bind value, make resp-null
+              bind next-offset, after-line
+
+  fork test, is-equal(prefix, '#')
+    hold
+      fork test, is-equal(line-body, 't')
+        hold
+          back
+            make okay
+              bind value
+                make resp-decode-outcome
+                  bind value, make resp-boolean, bind value, true
+                  bind next-offset, after-line
+      fork test, is-equal(line-body, 'f')
+        hold
+          back
+            make okay
+              bind value
+                make resp-decode-outcome
+                  bind value, make resp-boolean, bind value, false
+                  bind next-offset, after-line
+      back make error, bind value, 'invalid-resp-boolean'
+
+  fork test, is-equal(prefix, ',')
+    hold
+      sift read-number(line-body)
+        case none
+          back make error, bind value, 'invalid-resp-double'
+        case some
+          link float-value
+          back
+            make okay
+              bind value
+                make resp-decode-outcome
+                  bind value, make resp-double, bind value, float-value
+                  bind next-offset, after-line
+
+  fork test, is-equal(prefix, '$')
+    hold
+      sift parse-resp-int(line-body)
+        case error
+          link reason
+          back make error, bind value, reason
+        case okay
+          link declared-bytes
+          fork test, is-equal(declared-bytes, subtract(0, 1))
+            hold
+              back
+                make okay
+                  bind value
+                    make resp-decode-outcome
+                      bind value, make resp-null
+                      bind next-offset, after-line
+
+          fork test, is-below(declared-bytes, 0)
+            hold back make error, bind value, 'invalid-bulk-length'
+
+          firm tail-bytes, from-text(substring(wire, after-line))
+
+          fork test, is-below(bytes-length(tail-bytes), add(declared-bytes, 2))
+            hold back make error, bind value, 'truncated-bulk-string'
+
+          firm payload-bytes, bytes-slice(tail-bytes, 0, declared-bytes)
+          firm crlf-bytes, bytes-slice(tail-bytes, declared-bytes, add(declared-bytes, 2))
+
+          sift decode-utf8(crlf-bytes)
+            case none
+              back make error, bind value, 'invalid-bulk-terminator'
+            case some
+              link crlf-text
+              fork test, is-unequal(crlf-text, '\r\n')
+                hold back make error, bind value, 'missing-bulk-crlf'
+
+          sift decode-utf8(payload-bytes)
+            case none
+              back make error, bind value, 'invalid-bulk-utf8'
+            case some
+              link payload-text
+              firm consumed-runes, add(rune-count(payload-text), 2)
+              back
+                make okay
+                  bind value
+                    make resp-decode-outcome
+                      bind value, make resp-bulk-string, bind value, payload-text
+                      bind next-offset, add(after-line, consumed-runes)
+
+  fork test, is-equal(prefix, '*')
+    hold
+      sift parse-resp-int(line-body)
+        case error
+          link reason
+          back make error, bind value, reason
+        case okay
+          link count
+          fork test, is-equal(count, subtract(0, 1))
+            hold
+              back
+                make okay
+                  bind value
+                    make resp-decode-outcome
+                      bind value, make resp-null
+                      bind next-offset, after-line
+
+          fork test, is-below(count, 0)
+            hold back make error, bind value, 'invalid-array-length'
+
+          flex items, like list, like resp-value
+            make list
+          flex cursor, after-line
+          flex index, 0
+
+          walk test
+            hook test, is-below(index, count)
+            hook hold
+              sift decode-resp3-at(wire, cursor, add(depth, 1))
+                case error
+                  link reason
+                  back make error, bind value, reason
+                case okay
+                  link decoded
+                  items.push(decoded.value)
+                  save cursor, decoded.next-offset
+                  save index, add(index, 1)
+
+          back
+            make okay
+              bind value
+                make resp-decode-outcome
+                  bind value, make resp-array, bind items, items
+                  bind next-offset, cursor
+
+  back make error, bind value, 'unknown-resp-prefix'
+
+# Decode a single RESP3 frame from `wire`.
+task decode-resp3
+  take wire, like text
+  like result
+    like resp-decode-outcome
+    like text
+
+  back decode-resp3-at(wire, 0, 0)
+
+# Transport seam for sending one encoded RESP3 command frame and
+# receiving the server's RESP3 response frame.
+form redis-transport
+  link label, like text
+  link send-frame
+    like task
+      take encoded-frame, like text
+      like text
+
+# Redis / Valkey client built over RESP3 framing with receiver
+# methods (`command`, `ping`, `get`, `set`, `remove`, `increment`,
+# `expire`, `publish`).
+form redis-client
+  link transport, like redis-transport
+
+  # Execute any raw Redis/Valkey command over RESP3.
+  task command
+    take self
+    take arguments, like list, like text
+    like result
+      like resp-value
+      like text
+
+    firm frame, encode-redis-command(arguments)
+    firm reply-wire, call self.transport.send-frame, frame
+
+    sift decode-resp3(reply-wire)
+      case error
+        link reason
+        back make error, bind value, reason
+      case okay
+        link outcome
+        sift outcome.value
+          case resp-error
+            link message, name error-message
+            back make error, bind value, error-message
+          case resp-simple-string
+            link v
+            back make okay, bind value, make resp-simple-string, bind value, v
+          case resp-integer
+            link v
+            back make okay, bind value, make resp-integer, bind value, v
+          case resp-bulk-string
+            link v
+            back make okay, bind value, make resp-bulk-string, bind value, v
+          case resp-null
+            back make okay, bind value, make resp-null
+          case resp-boolean
+            link v
+            back make okay, bind value, make resp-boolean, bind value, v
+          case resp-double
+            link v
+            back make okay, bind value, make resp-double, bind value, v
+          case resp-array
+            link items
+            back make okay, bind value, make resp-array, bind items, items
+
+  # Send `PING`.
+  task ping
+    take self
+    like result
+      like text
+      like text
+
+    flex args, like list, like text
+      make list
+    args.push('PING')
+
+    sift self.command(args)
+      case error
+        link reason
+        back make error, bind value, reason
+      case okay
+        link reply
+        sift reply
+          case resp-simple-string
+            link v
+            back make okay, bind value, v
+          case resp-bulk-string
+            link v
+            back make okay, bind value, v
+          case resp-error
+            link message, name error-message
+            back make error, bind value, error-message
+          case resp-integer
+            link v
+            back make okay, bind value, '{v}'
+          case resp-null
+            back make okay, bind value, ''
+          case resp-boolean
+            link v
+            back make okay, bind value, '{v}'
+          case resp-double
+            link v
+            back make okay, bind value, '{v}'
+          case resp-array
+            link items
+            read items
+            back make error, bind value, 'unexpected-array-reply'
+
+  # Send `GET <key>`.
+  task get
+    take self
+    take key, like text
+    like result
+      like maybe, like text
+      like text
+
+    flex args, like list, like text
+      make list
+    args.push('GET')
+    args.push(key)
+
+    sift self.command(args)
+      case error
+        link reason
+        back make error, bind value, reason
+      case okay
+        link reply
+        sift reply
+          case resp-null
+            back make okay, bind value, make none
+          case resp-bulk-string
+            link v
+            back make okay, bind value, make some, bind value, v
+          case resp-simple-string
+            link v
+            back make okay, bind value, make some, bind value, v
+          case resp-error
+            link message, name error-message
+            back make error, bind value, error-message
+          case resp-integer
+            link v
+            back make okay, bind value, make some, bind value, '{v}'
+          case resp-boolean
+            link v
+            read v
+            back make error, bind value, 'unexpected-boolean-reply'
+          case resp-double
+            link v
+            read v
+            back make error, bind value, 'unexpected-double-reply'
+          case resp-array
+            link items
+            read items
+            back make error, bind value, 'unexpected-array-reply'
+
+  # Send `SET <key> <value> [EX <seconds>]`.
+  task set
+    take self
+    take key, like text
+    take value, like text
+    take time-to-live-seconds, like maybe, like number
+      fall make none
+    like result
+      like boolean
+      like text
+
+    flex args, like list, like text
+      make list
+    args.push('SET')
+    args.push(key)
+    args.push(value)
+
+    sift time-to-live-seconds
+      case some
+        link ttl
+        args.push('EX')
+        args.push('{ttl}')
+      case none
+        code 0
+
+    sift self.command(args)
+      case error
+        link reason
+        back make error, bind value, reason
+      case okay
+        link reply
+        read reply
+        back make okay, bind value, true
+
+  # Send `DEL <key>`.
+  task remove
+    take self
+    take key, like text
+    like result
+      like number
+      like text
+
+    flex args, like list, like text
+      make list
+    args.push('DEL')
+    args.push(key)
+
+    sift self.command(args)
+      case error
+        link reason
+        back make error, bind value, reason
+      case okay
+        link reply
+        sift reply
+          case resp-integer
+            link count
+            back make okay, bind value, count
+          case resp-simple-string
+            link v
+            read v
+            back make okay, bind value, 0
+          case resp-bulk-string
+            link v
+            read v
+            back make okay, bind value, 0
+          case resp-error
+            link message, name error-message
+            back make error, bind value, error-message
+          case resp-null
+            back make okay, bind value, 0
+          case resp-boolean
+            link v
+            read v
+            back make okay, bind value, 0
+          case resp-double
+            link v
+            read v
+            back make okay, bind value, 0
+          case resp-array
+            link items
+            read items
+            back make okay, bind value, 0
+
+  # Send `INCRBY <key> <delta>`.
+  task increment
+    take self
+    take key, like text
+    take delta, like number
+      fall 1
+    like result
+      like number
+      like text
+
+    flex args, like list, like text
+      make list
+    args.push('INCRBY')
+    args.push(key)
+    args.push('{delta}')
+
+    sift self.command(args)
+      case error
+        link reason
+        back make error, bind value, reason
+      case okay
+        link reply
+        sift reply
+          case resp-integer
+            link next-value
+            back make okay, bind value, next-value
+          case resp-error
+            link message, name error-message
+            back make error, bind value, error-message
+          case resp-simple-string
+            link v
+            read v
+            back make error, bind value, 'expected-integer-reply'
+          case resp-bulk-string
+            link v
+            read v
+            back make error, bind value, 'expected-integer-reply'
+          case resp-null
+            back make error, bind value, 'expected-integer-reply'
+          case resp-boolean
+            link v
+            read v
+            back make error, bind value, 'expected-integer-reply'
+          case resp-double
+            link v
+            read v
+            back make error, bind value, 'expected-integer-reply'
+          case resp-array
+            link items
+            read items
+            back make error, bind value, 'expected-integer-reply'
+
+  # Send `PUBLISH <channel> <message>`.
+  task publish
+    take self
+    take channel, like text
+    take message, like text
+    like result
+      like number
+      like text
+
+    flex args, like list, like text
+      make list
+    args.push('PUBLISH')
+    args.push(channel)
+    args.push(message)
+
+    sift self.command(args)
+      case error
+        link reason
+        back make error, bind value, reason
+      case okay
+        link reply
+        sift reply
+          case resp-integer
+            link delivered
+            back make okay, bind value, delivered
+          case resp-error
+            link message, name error-message
+            back make error, bind value, error-message
+          case resp-simple-string
+            link v
+            read v
+            back make okay, bind value, 0
+          case resp-bulk-string
+            link v
+            read v
+            back make okay, bind value, 0
+          case resp-null
+            back make okay, bind value, 0
+          case resp-boolean
+            link v
+            read v
+            back make okay, bind value, 0
+          case resp-double
+            link v
+            read v
+            back make okay, bind value, 0
+          case resp-array
+            link items
+            read items
+            back make okay, bind value, 0
+
+# Create a `redis-client` backed by `transport`.
+task make-redis-client
+  take transport, like redis-transport
+  like redis-client
+
+  back make redis-client, bind transport, transport
+
+# Explicit in-memory RESP3 loopback transport implementing
+# `PING`, `GET`, `SET`, `DEL`, `INCRBY`, and `PUBLISH` over real
+# RESP3 wire encoding/decoding for deterministic tests.
+task make-memory-redis-transport
+  like redis-transport
+
+  flex data
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make redis-transport
+      bind label, 'memory-resp3'
+      bind send-frame
+        task handle-frame
+          take frame, like text
+          like text
+
+          sift decode-resp3(frame)
+            case error
+              link reason
+              back encode-resp3(make resp-error, bind message, 'ERR {reason}')
+            case okay
+              link decoded
+              sift decoded.value
+                case resp-array
+                  link items
+                  fork test, is-equal(items.length, 0)
+                    hold
+                      back encode-resp3(make resp-error, bind message, 'ERR empty command')
+
+                  flex args, like list, like text
+                    make list
+
+                  walk items
+                    take item
+                    sift item
+                      case resp-bulk-string
+                        link text-value
+                        args.push(text-value)
+                      case resp-simple-string
+                        link text-value
+                        args.push(text-value)
+                      case resp-integer
+                        link int-value
+                        args.push('{int-value}')
+                      case resp-error
+                        link message
+                        args.push(message)
+                      case resp-null
+                        args.push('')
+                      case resp-boolean
+                        link flag
+                        args.push('{flag}')
+                      case resp-double
+                        link d
+                        args.push('{d}')
+                      case resp-array
+                        link nested
+                        read nested
+                        args.push('')
+
+                  firm verb, to-upper-case(args.get(0))
+
+                  fork test, is-equal(verb, 'PING')
+                    hold back encode-resp3(make resp-simple-string, bind value, 'PONG')
+
+                  fork test, and(is-equal(verb, 'GET'), is-minimum(args.length, 2))
+                    hold
+                      firm k, args.get(1)
+                      fork test, data.has(k)
+                        hold
+                          back
+                            encode-resp3
+                              make resp-bulk-string, bind value, data.get(k)
+                        miss back encode-resp3(make resp-null)
+
+                  fork test, and(is-equal(verb, 'SET'), is-minimum(args.length, 3))
+                    hold
+                      data.set(args.get(1), args.get(2))
+                      back encode-resp3(make resp-simple-string, bind value, 'OK')
+
+                  fork test, and(is-equal(verb, 'DEL'), is-minimum(args.length, 2))
+                    hold
+                      firm k, args.get(1)
+                      fork test, data.has(k)
+                        hold
+                          data.remove(k)
+                          back encode-resp3(make resp-integer, bind value, 1)
+                        miss back encode-resp3(make resp-integer, bind value, 0)
+
+                  fork test, and(is-equal(verb, 'INCRBY'), is-minimum(args.length, 3))
+                    hold
+                      firm k, args.get(1)
+                      flex current, 0
+                      fork test, data.has(k)
+                        hold
+                          sift parse-resp-int(data.get(k))
+                            case okay
+                              link n
+                              save current, n
+                            case error
+                              link r
+                              back encode-resp3(make resp-error, bind message, 'ERR {r}')
+
+                      sift parse-resp-int(args.get(2))
+                        case error
+                          link r
+                          back encode-resp3(make resp-error, bind message, 'ERR {r}')
+                        case okay
+                          link delta
+                          firm updated, add(current, delta)
+                          data.set(k, '{updated}')
+                          back encode-resp3(make resp-integer, bind value, updated)
+
+                  fork test, and(is-equal(verb, 'PUBLISH'), is-minimum(args.length, 3))
+                    hold back encode-resp3(make resp-integer, bind value, 1)
+
+                  back encode-resp3(make resp-error, bind message, 'ERR unknown command')
+
+                case resp-simple-string
+                  link v
+                  read v
+                  back encode-resp3(make resp-error, bind message, 'ERR expected array')
+                case resp-error
+                  link v
+                  read v
+                  back encode-resp3(make resp-error, bind message, 'ERR expected array')
+                case resp-integer
+                  link v
+                  read v
+                  back encode-resp3(make resp-error, bind message, 'ERR expected array')
+                case resp-bulk-string
+                  link v
+                  read v
+                  back encode-resp3(make resp-error, bind message, 'ERR expected array')
+                case resp-null
+                  back encode-resp3(make resp-error, bind message, 'ERR expected array')
+                case resp-boolean
+                  link v
+                  read v
+                  back encode-resp3(make resp-error, bind message, 'ERR expected array')
+                case resp-double
+                  link v
+                  read v
+                  back encode-resp3(make resp-error, bind message, 'ERR expected array')

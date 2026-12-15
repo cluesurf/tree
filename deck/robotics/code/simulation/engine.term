@@ -1,0 +1,652 @@
+# Deterministic robotics simulation engine
+# (`@term/robotics/simulation/engine`).
+#
+# Provides repeatable, seed-driven simulation with manual clock
+# stepping, deep `checkpoint`/`restore`, fault injection
+# (`latency`, `dropout`, `bias`, `disconnect`), deterministic
+# state hashing, and isolated ground-truth queries via
+# `simulation-truth-handle`.
+mark stable
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/duration
+  find duration
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load ../base/safety
+  find fault-code
+  find make-clock-mismatch-fault
+  find make-robotics-fault
+  find robotics-fault
+
+load ../base/time
+  find advance-time-stamp
+  find make-invalid-sample
+  find make-time-stamp
+  find make-valid-sample
+  find same-clock-domain
+  find sample
+  find time-stamp
+
+load ../base/units
+  find identity-pose
+  find pose
+  find twist
+  find vector-3
+  find vector-3-add
+  find vector-3-scale
+  find zero-twist
+
+load ../system/seam
+  find ground-truth-snapshot
+  find implementation-mode
+  find make-simulation-truth-handle
+  find simulation-truth-handle
+
+# Injectable fault profiles supported by `simulation-world`.
+form fault-kind
+  case latency
+    link delay-nanoseconds, like number
+  case dropout
+    link drop-rate-percent, like number
+  case bias
+    link offset-value, like float
+  case disconnect
+
+# An active or scheduled fault injected onto a named target
+# (sensor, actuator, or link).
+form injected-fault
+  link identifier, like text
+  link target-identifier, like text
+  link kind, like fault-kind
+  link started-at, like time-stamp
+  link expires-at, like time-stamp
+
+# Deep immutable snapshot of `simulation-world` produced by
+# `checkpoint` and restored cleanly by `restore`.
+form simulation-checkpoint
+  link checkpoint-identifier, like text
+  link scenario-name, like text
+  link seed, like number
+  link step-count, like number
+  link step-duration-nanoseconds, like number
+  link clock-identifier, like text
+  link epoch-identifier, like text
+  link clock-nanoseconds, like number
+  link random-state, like number
+  link next-sample-sequence, like number
+  link next-fault-sequence, like number
+  link world-pose, like pose
+  link world-twist, like twist
+  link scalar-state
+    like hash
+      like text
+      like float
+  link entity-poses
+    like hash
+      like text
+      like pose
+  link active-faults, like list, like injected-fault
+  link state-digest, like text
+
+# Advance a 53-bit-safe Park-Miller deterministic generator
+# (`(state * 48271 + 1) mod 2147483647`), bit-identical on
+# TypeScript, Rust, Swift, and Kotlin.
+task next-deterministic-state, mark private
+  take current, like number
+  like number
+
+  firm normalized, modulo(add(current, 2147483647), 2147483647)
+  firm non-zero, add(normalized, 1)
+
+  back modulo(add(multiply(non-zero, 48271), 1), 2147483647)
+
+# Deep-copy a `hash<text, float>` map.
+task clone-scalar-map, mark private
+  take source
+    like hash
+      like text
+      like float
+  like hash
+    like text
+    like float
+
+  flex copy, make hash
+
+  walk keys(source)
+    take site, name key
+    copy.set(key, source.get(key))
+
+  back copy
+
+# Deep-copy a `hash<text, pose>` map.
+task clone-pose-map, mark private
+  take source
+    like hash
+      like text
+      like pose
+  like hash
+    like text
+    like pose
+
+  flex copy, make hash
+
+  walk keys(source)
+    take site, name key
+    copy.set(key, source.get(key))
+
+  back copy
+
+# Deep-copy a list of `injected-fault` entries.
+task clone-fault-list, mark private
+  take source, like list, like injected-fault
+  like list, like injected-fault
+
+  flex copy, make list
+  walk source
+    take site, name entry
+    copy.push(entry)
+
+  back copy
+
+# Deterministic simulation world supporting manual clock
+# stepping, repeatable seeded evolution, checkpoint/restore,
+# fault injection, and exact SHA-256 state digests.
+form simulation-world, mark shared
+  link scenario-name, like text
+  link seed, like number
+  link step-count, like number
+    fall 0
+  link step-duration-nanoseconds, like number
+    fall 10000000
+  link clock-identifier, like text
+    fall 'simulation-clock'
+  link epoch-identifier, like text
+    fall 'sim-epoch-1'
+  link clock-nanoseconds, like number
+    fall 0
+  link random-state, like number
+    fall 1
+  link next-sample-sequence, like number
+    fall 1
+  link next-fault-sequence, like number
+    fall 1
+  link world-pose, like pose
+  link world-twist, like twist
+  link scalar-state
+    like hash
+      like text
+      like float
+  link entity-poses
+    like hash
+      like text
+      like pose
+  link active-faults, like list, like injected-fault
+
+  # Current simulation timestamp in the world's clock domain.
+  task now
+    take self
+    like time-stamp
+
+    back
+      make-time-stamp self.clock-identifier
+        self.epoch-identifier
+        self.clock-nanoseconds
+
+  # Reset the simulation deterministically to
+  # `(scenario, seed)`.
+  task reset
+    take self
+    take scenario, like text
+    take initial-seed, like number
+    like void
+
+    save self.scenario-name, scenario
+    save self.seed, initial-seed
+    save self.step-count, 0
+    save self.clock-nanoseconds, 0
+    save self.random-state, next-deterministic-state(initial-seed)
+    save self.next-sample-sequence, 1
+    save self.next-fault-sequence, 1
+    save self.world-pose, identity-pose('world')
+    save self.world-twist, zero-twist('world')
+    flex empty-scalars, make hash
+    flex empty-poses, make hash
+    flex empty-faults, make list
+    save self.scalar-state, empty-scalars
+    save self.entity-poses, empty-poses
+    save self.active-faults, empty-faults
+
+  # Set a named physical scalar variable (such as tank mass in
+  # grams, moisture fraction, or temperature in Celsius).
+  task set-scalar
+    take self
+    take name, like text
+    take value, like float
+    like void
+
+    self.scalar-state.set(name, value)
+
+  # Read a named physical scalar variable from ground truth.
+  task get-scalar
+    take self
+    take name, like text
+    take fallback, like float
+    like float
+
+    back self.scalar-state.get-or(name, fallback)
+
+  # Set a named entity's 3D pose in the simulated world.
+  task set-entity-pose
+    take self
+    take entity-identifier, like text
+    take target-pose, like pose
+    like void
+
+    self.entity-poses.set(entity-identifier, target-pose)
+
+  # Set the simulated robot's world twist (used during `step`).
+  task set-world-twist
+    take self
+    take velocity, like twist
+    like void
+
+    save self.world-twist, velocity
+
+  # Advance the manual simulation clock directly by
+  # `delta-nanoseconds` and prune any expired injected faults.
+  task advance-clock
+    take self
+    take delta-nanoseconds, like number
+    like result
+      like time-stamp
+      like robotics-fault
+
+    fork test
+      hook test, is-below(delta-nanoseconds, 0)
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.invalid
+                bind detail, 'manual clock advance delta must be non-negative'
+                bind source-identifier, make some, bind value, self.clock-identifier
+
+    save self.clock-nanoseconds, add(self.clock-nanoseconds, delta-nanoseconds)
+
+    self.prune-expired-faults()
+    back make okay, bind value, self.now()
+
+  # Remove injected faults whose `expires-at` precedes the
+  # current simulation clock.
+  task prune-expired-faults
+    take self
+    like void
+
+    flex retained, make list
+
+    walk self.active-faults
+      take site, name fault
+
+      fork test
+        hook test, is-minimum(fault.expires-at.nanoseconds, self.clock-nanoseconds)
+        hold
+          retained.push(fault)
+
+    save self.active-faults, retained
+
+  # Advance deterministic simulation physics and manual clock by
+  # `count` fixed steps.
+  task step
+    take self
+    take count, like number
+    like result
+      like time-stamp
+      like robotics-fault
+
+    fork test
+      hook test, is-below(count, 0)
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.invalid
+                bind detail, 'simulation step count must be non-negative'
+                bind source-identifier, make some, bind value, self.scenario-name
+
+    firm step-seconds, divide(to-decimal(self.step-duration-nanoseconds), 1000000000.0)
+    flex remaining, count
+
+    walk test
+      hook test, is-above(remaining, 0)
+      hook hold
+        save self.step-count, add(self.step-count, 1)
+        save self.clock-nanoseconds
+          add(self.clock-nanoseconds, self.step-duration-nanoseconds)
+        save self.random-state, next-deterministic-state(self.random-state)
+        firm displacement
+          vector-3-scale(self.world-twist.linear-meters-per-second, step-seconds)
+        firm next-position, vector-3-add(self.world-pose.position-meters, displacement)
+        save self.world-pose
+          make pose
+            bind frame, self.world-pose.frame
+            bind position-meters, next-position
+            bind orientation, self.world-pose.orientation
+        save remaining, subtract(remaining, 1)
+
+    self.prune-expired-faults()
+    back make okay, bind value, self.now()
+
+  # Inject a bounded-duration fault (`latency`, `dropout`,
+  # `bias`, or `disconnect`) onto `target-identifier`.
+  task inject-fault
+    take self
+    take target-identifier, like text
+    take kind, like fault-kind
+    take fault-duration, like duration
+    like injected-fault
+
+    firm fault-sequence, self.next-fault-sequence
+    save self.next-fault-sequence, add(fault-sequence, 1)
+    firm started, self.now()
+    firm expires, advance-time-stamp(started, fault-duration.nanoseconds)
+    firm entry
+      make injected-fault
+        bind identifier, 'fault-{fault-sequence}'
+        bind target-identifier, target-identifier
+        bind kind, kind
+        bind started-at, started
+        bind expires-at, expires
+
+    self.active-faults.push(entry)
+    back entry
+
+  # Clear all injected faults matching `target-identifier`.
+  task clear-faults
+    take self
+    take target-identifier, like text
+    like void
+
+    flex retained, make list
+
+    walk self.active-faults
+      take site, name fault
+
+      fork test
+        hook test, is-unequal(fault.target-identifier, target-identifier)
+        hold
+          retained.push(fault)
+
+    save self.active-faults, retained
+
+  # Sample a scalar sensor reading for `target-identifier`,
+  # applying any active injected faults (`disconnect`,
+  # `dropout`, `bias`, `latency`). Preserves `acquired` vs
+  # `received` timestamp separation and never substitutes `0` on
+  # failure.
+  task sample-scalar
+    take self
+    take target-identifier, like text
+    take true-value, like float
+    take frame, like maybe, like text
+    take calibration-revision, like maybe, like text
+    like sample, like float
+
+    self.prune-expired-faults()
+
+    firm sequence-number, self.next-sample-sequence
+    save self.next-sample-sequence, add(sequence-number, 1)
+    firm acquired, self.now()
+
+    flex received-delay-nanoseconds, 0
+    flex measured-value, true-value
+    flex disconnected, false
+    flex dropped, false
+    flex drop-reason, ''
+
+    walk self.active-faults
+      take site, name fault
+
+      fork test
+        hook test, is-equal(fault.target-identifier, target-identifier)
+        hold
+          sift fault.kind
+            case disconnect
+              save disconnected, true
+              save drop-reason, 'injected disconnect fault'
+            case latency
+              link delay-nanoseconds, name fault-delay
+              save received-delay-nanoseconds
+                add(received-delay-nanoseconds, fault-delay)
+            case bias
+              link offset-value, name fault-bias
+              save measured-value, add(measured-value, fault-bias)
+
+            case dropout
+              link drop-rate-percent, name rate
+              save self.random-state, next-deterministic-state(self.random-state)
+              firm roll, modulo(self.random-state, 100)
+
+              fork test
+                hook test, is-below(roll, rate)
+                hold
+                  save dropped, true
+                  save drop-reason, 'injected dropout fault'
+
+    firm received, advance-time-stamp(acquired, received-delay-nanoseconds)
+    firm no-uncertainty, like maybe, like duration
+      make none
+
+    fork test
+      hook test, or(disconnected, dropped)
+      hold
+        back
+          make-invalid-sample
+            bind source-identifier, target-identifier
+            bind sequence, sequence-number
+            bind acquired, acquired
+            bind received, received
+            bind frame, frame
+            bind calibration-revision, calibration-revision
+            bind timing-uncertainty, no-uncertainty
+            bind reason, drop-reason
+
+    back
+      make-valid-sample
+        bind source-identifier, target-identifier
+        bind sequence, sequence-number
+        bind acquired, acquired
+        bind received, received
+        bind frame, frame
+        bind calibration-revision, calibration-revision
+        bind timing-uncertainty, no-uncertainty
+        bind reading-value, measured-value
+
+  # Compute a deterministic SHA-256 hex digest over the full
+  # simulation state for reproducibility verification.
+  task state-hash
+    take self
+    like text
+
+    flex summary
+      'scenario={self.scenario-name};seed={self.seed};step={self.step-count};clock={self.clock-nanoseconds};rng={self.random-state};pose={self.world-pose.position-meters.x},{self.world-pose.position-meters.y},{self.world-pose.position-meters.z};faults={self.active-faults.length}'
+
+    walk keys(self.scalar-state)
+      take site, name key
+      firm scalar-value, self.scalar-state.get(key)
+      save summary, '{summary};s:{key}={scalar-value}'
+
+    walk keys(self.entity-poses)
+      take site, name entity-key
+      firm entity-pose, self.entity-poses.get(entity-key)
+      save summary
+        '{summary};p:{entity-key}={entity-pose.position-meters.x},{entity-pose.position-meters.y},{entity-pose.position-meters.z}'
+
+    back digest-sha256-text(summary)
+
+  # Capture a deep checkpoint of the current simulation state.
+  task checkpoint
+    take self
+    take checkpoint-identifier, like text
+    like simulation-checkpoint
+
+    back
+      make simulation-checkpoint
+        bind checkpoint-identifier, checkpoint-identifier
+        bind scenario-name, self.scenario-name
+        bind seed, self.seed
+        bind step-count, self.step-count
+        bind step-duration-nanoseconds, self.step-duration-nanoseconds
+        bind clock-identifier, self.clock-identifier
+        bind epoch-identifier, self.epoch-identifier
+        bind clock-nanoseconds, self.clock-nanoseconds
+        bind random-state, self.random-state
+        bind next-sample-sequence, self.next-sample-sequence
+        bind next-fault-sequence, self.next-fault-sequence
+        bind world-pose, self.world-pose
+        bind world-twist, self.world-twist
+        bind scalar-state, clone-scalar-map(self.scalar-state)
+        bind entity-poses, clone-pose-map(self.entity-poses)
+        bind active-faults, clone-fault-list(self.active-faults)
+        bind state-digest, self.state-hash()
+
+  # Restore the simulation world to a previously captured
+  # `simulation-checkpoint`, verifying its integrity digest.
+  task restore
+    take self
+    take saved, like simulation-checkpoint
+    like result
+      like boolean
+      like robotics-fault
+
+    save self.scenario-name, saved.scenario-name
+    save self.seed, saved.seed
+    save self.step-count, saved.step-count
+    save self.step-duration-nanoseconds, saved.step-duration-nanoseconds
+    save self.clock-identifier, saved.clock-identifier
+    save self.epoch-identifier, saved.epoch-identifier
+    save self.clock-nanoseconds, saved.clock-nanoseconds
+    save self.random-state, saved.random-state
+    save self.next-sample-sequence, saved.next-sample-sequence
+    save self.next-fault-sequence, saved.next-fault-sequence
+    save self.world-pose, saved.world-pose
+    save self.world-twist, saved.world-twist
+    save self.scalar-state, clone-scalar-map(saved.scalar-state)
+    save self.entity-poses, clone-pose-map(saved.entity-poses)
+    save self.active-faults, clone-fault-list(saved.active-faults)
+    firm recomputed, self.state-hash()
+
+    fork test
+      hook test, is-unequal(recomputed, saved.state-digest)
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.internal
+                bind detail, 'restored simulation checkpoint state digest mismatch'
+                bind source-identifier
+                  make some, bind value, saved.checkpoint-identifier
+
+    back make okay, bind value, true
+
+  # Snapshot exact simulated ground truth at `at`. Intended only
+  # for `simulation-truth-handle`, never production code.
+  task snapshot-truth-at
+    take self
+    take at, like time-stamp
+    like result
+      like ground-truth-snapshot
+      like robotics-fault
+
+    firm current-time, self.now()
+
+    fork test
+      hook test, not(same-clock-domain(at, current-time))
+      hold
+        back
+          make error
+            bind value
+              make-clock-mismatch-fault 'ground truth query clock does not match simulation clock domain'
+
+    back
+      make okay
+        bind value
+          make ground-truth-snapshot
+            bind at, at
+            bind world-pose, self.world-pose
+            bind world-twist, self.world-twist
+            bind entity-poses, clone-pose-map(self.entity-poses)
+            bind scalar-values, clone-scalar-map(self.scalar-state)
+            bind active-fault-count, self.active-faults.length
+
+# Create a fresh deterministic `simulation-world` initialized
+# with `(scenario-name, seed, step-duration-nanoseconds)`.
+task make-simulation-world
+  take scenario-name, like text
+  take seed, like number
+  take step-duration-nanoseconds, like number, fall 10000000
+  like simulation-world
+
+  flex empty-scalars, make hash
+  flex empty-poses, make hash
+  flex empty-faults, make list
+
+  back
+    make simulation-world
+      bind scenario-name, scenario-name
+      bind seed, seed
+      bind step-count, 0
+      bind step-duration-nanoseconds, step-duration-nanoseconds
+      bind clock-identifier, 'simulation-clock'
+      bind epoch-identifier, 'sim-epoch-1'
+      bind clock-nanoseconds, 0
+      bind random-state, next-deterministic-state(seed)
+      bind next-sample-sequence, 1
+      bind next-fault-sequence, 1
+      bind world-pose, identity-pose('world')
+      bind world-twist, zero-twist('world')
+      bind scalar-state, empty-scalars
+      bind entity-poses, empty-poses
+      bind active-faults, empty-faults
+
+# Construct the isolated `simulation-truth-handle` bound to a
+# `simulation-world`. Never attach this handle to a production
+# `robot-handle`.
+task open-simulation-truth
+  take world, like simulation-world
+  like result
+    like simulation-truth-handle
+    like robotics-fault
+
+  back
+    make-simulation-truth-handle
+      bind scenario-name, world.scenario-name
+      bind mode, make implementation-mode.simulated
+      bind reader
+        task read-truth
+          take at, like time-stamp
+          like result
+            like ground-truth-snapshot
+            like robotics-fault
+
+          back world.snapshot-truth-at(at)

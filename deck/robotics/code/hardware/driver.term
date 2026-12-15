@@ -1,0 +1,306 @@
+# Hardware driver lifecycle contracts and mandatory deadman
+# enforcement (`@term/robotics/hardware/driver`).
+#
+# Every hardware driver follows a uniform synchronous lifecycle
+# (`configure`, `activate`, `deactivate`, `diagnose`, `close`),
+# and every `actuator-driver` MUST implement `on-deadline-miss`
+# so expired setpoints deterministically transition the actuator
+# to a safe fallback (`hold-position`, `coast-zero-effort`,
+# `engage-brake`, or `safe-idle`).
+mark stable
+
+load @term/base/duration
+  find duration
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load ../base/safety
+  find fault-code
+  find make-clock-mismatch-fault
+  find make-robotics-fault
+  find robotics-fault
+
+load ../base/time
+  find advance-time-stamp
+  find is-past-deadline
+  find sample
+  find time-stamp
+
+load ../system/seam
+  find lifecycle-state
+
+# Diagnostic snapshot returned by `driver.diagnose`.
+form driver-diagnostic
+  link driver-identifier, like text
+  link healthy, like boolean
+  link lifecycle, like lifecycle-state
+  link error-count, like number
+  link missed-deadline-count, like number
+  link detail, like text
+
+# Safe physical fallback executed by
+# `actuator-driver.on-deadline-miss` when a setpoint expires or
+# the control loop misses its deadline.
+form deadman-action
+  case hold-position
+  case coast-zero-effort
+  case engage-brake
+  case safe-idle
+
+# Policy configuring deadman timeout bounds and safe fallback
+# behavior for an actuator driver.
+form deadman-policy
+  link maximum-command-age, like duration
+  link fallback-action, like deadman-action
+
+# Uniform synchronous lifecycle mask for every local hardware
+# driver (sensor, actuator, or fieldbus bridge).
+mask driver
+  suit configuration
+  task configure
+    take self
+    take configuration, like configuration
+    like result
+      like boolean
+      like robotics-fault
+  task activate
+    take self
+    like result
+      like boolean
+      like robotics-fault
+  task deactivate
+    take self
+    like result
+      like boolean
+      like robotics-fault
+  task diagnose
+    take self
+    like result
+      like driver-diagnostic
+      like robotics-fault
+  task close
+    take self
+    like result
+      like boolean
+      like robotics-fault
+
+# Deterministic local polling driver for a physical sensor.
+mask sensor-driver
+  suit item
+  suit configuration
+  task configure
+    take self
+    take configuration, like configuration
+    like result
+      like boolean
+      like robotics-fault
+  task activate
+    take self
+    like result
+      like boolean
+      like robotics-fault
+  task deactivate
+    take self
+    like result
+      like boolean
+      like robotics-fault
+  task diagnose
+    take self
+    like result
+      like driver-diagnostic
+      like robotics-fault
+  task close
+    take self
+    like result
+      like boolean
+      like robotics-fault
+  task sample
+    take self
+    take at, like time-stamp
+    like result
+      like sample, head item
+      like robotics-fault
+
+# Safe deadman-checked local driver for a physical actuator.
+# Every setpoint carries a `valid-until` deadline; exceeding it
+# triggers mandatory `on-deadline-miss`.
+mask actuator-driver
+  suit state
+  suit setpoint
+  suit configuration
+  task configure
+    take self
+    take configuration, like configuration
+    like result
+      like boolean
+      like robotics-fault
+  task activate
+    take self
+    like result
+      like boolean
+      like robotics-fault
+  task deactivate
+    take self
+    like result
+      like boolean
+      like robotics-fault
+  task diagnose
+    take self
+    like result
+      like driver-diagnostic
+      like robotics-fault
+  task close
+    take self
+    like result
+      like boolean
+      like robotics-fault
+  task read
+    take self
+    take at, like time-stamp
+    like result
+      like sample, head state
+      like robotics-fault
+  task write
+    take self
+    take target, like setpoint
+    take valid-until, like time-stamp
+    like result
+      like boolean
+      like robotics-fault
+  task on-deadline-miss
+    take self
+    take at, like time-stamp
+    like result
+      like deadman-action
+      like robotics-fault
+
+# Deterministic deadman watchdog tracking actuator setpoint
+# expiry and enforcing `deadman-policy` on deadline miss.
+form deadman-watchdog, mark shared
+  link actuator-identifier, like text
+  link policy, like deadman-policy
+  link valid-until, like maybe, like time-stamp
+    fall make none
+  link engaged-fallback, like maybe, like deadman-action
+    fall make none
+  link missed-deadline-count, like number
+    fall 0
+
+  # Refresh the watchdog deadline when a fresh setpoint arrives,
+  # clamping `valid-until` to
+  # `now + policy.maximum-command-age`.
+  task feed
+    take self
+    take now, like time-stamp
+    take requested-valid-until, like time-stamp
+    like result
+      like time-stamp
+      like robotics-fault
+
+    firm already-expired, is-past-deadline(now, requested-valid-until)
+
+    sift already-expired
+      case error
+        link value, name clock-message
+        back make error, bind value, make-clock-mismatch-fault(clock-message)
+
+      case okay
+        link value, name is-expired
+
+        fork test
+          hook test, is-expired
+          hold
+            back
+              make error
+                bind value
+                  make-robotics-fault
+                    bind code, make fault-code.expired
+                    bind detail, 'actuator setpoint valid-until already expired'
+                    bind source-identifier
+                      make some, bind value, self.actuator-identifier
+
+    firm maximum-allowed
+      advance-time-stamp(now, self.policy.maximum-command-age.nanoseconds)
+    flex effective-deadline, requested-valid-until
+
+    fork test
+      hook test
+        is-above(requested-valid-until.nanoseconds, maximum-allowed.nanoseconds)
+      hold
+        save effective-deadline, maximum-allowed
+
+    save self.valid-until, make some, bind value, effective-deadline
+    firm cleared-fallback, like maybe, like deadman-action
+      make none
+    save self.engaged-fallback, cleared-fallback
+
+    back make okay, bind value, effective-deadline
+
+  # Evaluate the watchdog at `now`. Returns
+  # `some(deadman-action)` if no command is armed or the armed
+  # deadline has passed.
+  task check-at
+    take self
+    take now, like time-stamp
+    like result
+      like maybe, like deadman-action
+      like robotics-fault
+
+    sift self.valid-until
+      case none
+        save self.missed-deadline-count, add(self.missed-deadline-count, 1)
+        save self.engaged-fallback, make some, bind value, self.policy.fallback-action
+
+        back make okay, bind value, make some, bind value, self.policy.fallback-action
+
+      case some
+        link value, name armed-deadline
+        firm past-result, is-past-deadline(now, armed-deadline)
+
+        sift past-result
+          case error
+            link value, name clock-message
+            back make error, bind value, make-clock-mismatch-fault(clock-message)
+
+          case okay
+            link value, name has-missed
+
+            fork test
+              hook test, has-missed
+              hold
+                save self.missed-deadline-count, add(self.missed-deadline-count, 1)
+                save self.engaged-fallback
+                  make some, bind value, self.policy.fallback-action
+
+                back
+                  make okay
+                    bind value, make some, bind value, self.policy.fallback-action
+              miss
+                firm no-fallback, like maybe, like deadman-action
+                  make none
+
+                back make okay, bind value, no-fallback
+
+# Construct a fresh `deadman-watchdog` for
+# `actuator-identifier`.
+task make-deadman-watchdog
+  take actuator-identifier, like text
+  take policy, like deadman-policy
+  like deadman-watchdog
+
+  firm no-deadline, like maybe, like time-stamp
+    make none
+  firm no-fallback, like maybe, like deadman-action
+    make none
+
+  back
+    make deadman-watchdog
+      bind actuator-identifier, actuator-identifier
+      bind policy, policy
+      bind valid-until, no-deadline
+      bind engaged-fallback, no-fallback
+      bind missed-deadline-count, 0

@@ -1,0 +1,338 @@
+# Deterministic token-bucket and sliding-window rate limiters
+# with exact `Retry-After` computation and strict
+# workspace/IP/bucket key isolation.
+#
+# Every quota key is isolated by
+# `(bucket-name, workspace-identifier,
+# principal-key)` so one noisy tenant or IP address can never exhaust another
+# tenant's capacity.
+mark unstable
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find rune-count
+
+load @term/base/exception
+  find defect
+
+# Admission decision returned by token-bucket or sliding-window
+# limiters.
+form traffic-decision
+  case traffic-admitted
+    link remaining-tokens, like number
+    link limit, like number
+  case traffic-limited
+    link retry-after-seconds, like number
+    link limit, like number
+    link reason, like text
+
+# Configuration for a deterministic integer token-bucket rate
+# limiter. Uses milli-tokens internally so fractional refills
+# stay exact with integer math.
+form token-bucket-policy
+  link capacity, like number
+  link refill-tokens-per-second, like number
+
+# Mutable bucket state for one isolated traffic key.
+form token-bucket-state
+  link milli-tokens, like number
+  link last-refill-seconds, like number
+
+# Shared token-bucket limiter tracking per-key bucket states.
+form token-bucket-limiter, mark shared
+  link policy, like token-bucket-policy
+  link buckets
+    like hash
+      like text
+      like token-bucket-state
+
+  # Admit `cost-tokens` from the isolated bucket at `now-seconds`.
+  task admit
+    take self
+    take bucket-name, like text
+    take workspace-identifier, like text
+    take principal-key, like text
+    take cost-tokens, like number
+    take now-seconds, like number
+    like traffic-decision
+
+    back
+      admit-token-bucket self
+        bucket-name
+        workspace-identifier
+        principal-key
+        cost-tokens
+        now-seconds
+
+# Configuration for a sliding-window counter limiter.
+form sliding-window-policy
+  link maximum-requests, like number
+  link window-seconds, like number
+
+# Shared sliding-window limiter tracking exact request
+# timestamps per key.
+form sliding-window-limiter, mark shared
+  link policy, like sliding-window-policy
+  link timestamps
+    like hash
+      like text
+      like list, like number
+
+  # Admit `weight` requests into the rolling window at `now-seconds`.
+  task admit
+    take self
+    take bucket-name, like text
+    take workspace-identifier, like text
+    take principal-key, like text
+    take weight, like number
+    take now-seconds, like number
+    like traffic-decision
+
+    back
+      admit-sliding-window self
+        bucket-name
+        workspace-identifier
+        principal-key
+        weight
+        now-seconds
+
+# Build an unambiguously length-prefixed isolation key from
+# `(bucket-name, workspace-identifier, principal-or-ip)`.
+task make-traffic-key
+  take bucket-name, like text
+  take workspace-identifier, like text
+  take principal-key, like text
+  like text
+
+  back '{rune-count(bucket-name)}:{bucket-name}|{rune-count(workspace-identifier)}:{workspace-identifier}|{principal-key}'
+
+# Create a `token-bucket-limiter` with validated positive
+# `capacity` and `refill-tokens-per-second`.
+task make-token-bucket-limiter
+  take capacity, like number
+  take refill-tokens-per-second, like number
+  like token-bucket-limiter
+
+  fork test, is-maximum(capacity, 0)
+    hold
+      halt defect
+        bind thing, 'capacity'
+        bind expected, 'positive token bucket capacity'
+  fork test, is-maximum(refill-tokens-per-second, 0)
+    hold
+      halt defect
+        bind thing, 'refill-tokens-per-second'
+        bind expected, 'positive refill rate in tokens per second'
+
+  flex buckets
+    like hash
+      like text
+      like token-bucket-state
+    make hash
+
+  back
+    make token-bucket-limiter
+      bind policy
+        make token-bucket-policy
+          bind capacity, capacity
+          bind refill-tokens-per-second, refill-tokens-per-second
+      bind buckets, buckets
+
+# Admit `cost-tokens` from the token bucket for `(bucket-name,
+# workspace-identifier,
+# principal-key)` at `now-seconds`. Computes exact ceiling
+# `retry-after-seconds` when denied.
+task admit-token-bucket
+  take limiter, like token-bucket-limiter
+  take bucket-name, like text
+  take workspace-identifier, like text
+  take principal-key, like text
+  take cost-tokens, like number
+  take now-seconds, like number
+  like traffic-decision
+
+  fork test, is-maximum(cost-tokens, 0)
+    hold
+      halt defect
+        bind thing, 'cost-tokens'
+        bind expected, 'positive token cost'
+
+  firm max-milli, multiply(limiter.policy.capacity, 1000)
+  firm cost-milli, multiply(cost-tokens, 1000)
+  firm rate-milli-per-sec, multiply(limiter.policy.refill-tokens-per-second, 1000)
+
+  fork test, is-above(cost-milli, max-milli)
+    hold
+      back
+        make traffic-limited
+          bind retry-after-seconds, 1
+          bind limit, limiter.policy.capacity
+          bind reason, 'cost-exceeds-bucket-capacity'
+
+  firm key, make-traffic-key(bucket-name, workspace-identifier, principal-key)
+
+  flex available-milli, max-milli
+  flex last-refill, now-seconds
+
+  fork test, limiter.buckets.has(key)
+    hold
+      firm prev, limiter.buckets.get(key)
+      flex elapsed, subtract(now-seconds, prev.last-refill-seconds)
+
+      fork test, is-below(elapsed, 0)
+        hold
+          save elapsed, 0
+
+      firm refilled, add(prev.milli-tokens, multiply(elapsed, rate-milli-per-sec))
+      save available-milli, refilled
+
+      fork test, is-above(available-milli, max-milli)
+        hold
+          save available-milli, max-milli
+
+      save last-refill, now-seconds
+
+  fork test, is-minimum(available-milli, cost-milli)
+    hold
+      firm remaining-milli, subtract(available-milli, cost-milli)
+
+      limiter.buckets.set key
+        make token-bucket-state
+          bind milli-tokens, remaining-milli
+          bind last-refill-seconds, last-refill
+
+      back
+        make traffic-admitted
+          bind remaining-tokens, divide(remaining-milli, 1000)
+          bind limit, limiter.policy.capacity
+    miss
+      limiter.buckets.set key
+        make token-bucket-state
+          bind milli-tokens, available-milli
+          bind last-refill-seconds, last-refill
+
+      firm deficit-milli, subtract(cost-milli, available-milli)
+      flex retry-after
+        divide(add(deficit-milli, subtract(rate-milli-per-sec, 1)), rate-milli-per-sec)
+
+      fork test, is-maximum(retry-after, 0)
+        hold
+          save retry-after, 1
+
+      back
+        make traffic-limited
+          bind retry-after-seconds, retry-after
+          bind limit, limiter.policy.capacity
+          bind reason, 'token-bucket-exhausted'
+
+# Create a `sliding-window-limiter` allowing up to
+# `maximum-requests` inside any rolling `window-seconds`
+# interval.
+task make-sliding-window-limiter
+  take maximum-requests, like number
+  take window-seconds, like number
+  like sliding-window-limiter
+
+  fork test, is-maximum(maximum-requests, 0)
+    hold
+      halt defect
+        bind thing, 'maximum-requests'
+        bind expected, 'positive maximum requests per window'
+  fork test, is-maximum(window-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'window-seconds'
+        bind expected, 'positive sliding window duration in seconds'
+
+  flex timestamps
+    like hash
+      like text
+      like list, like number
+    make hash
+
+  back
+    make sliding-window-limiter
+      bind policy
+        make sliding-window-policy
+          bind maximum-requests, maximum-requests
+          bind window-seconds, window-seconds
+      bind timestamps, timestamps
+
+# Admit `weight` requests into the rolling sliding window for
+# `(bucket-name, workspace-identifier,
+# principal-key)` at `now-seconds`, returning exact
+# `retry-after-seconds` derived from the oldest active timestamp
+# when full.
+task admit-sliding-window
+  take limiter, like sliding-window-limiter
+  take bucket-name, like text
+  take workspace-identifier, like text
+  take principal-key, like text
+  take weight, like number
+  take now-seconds, like number
+  like traffic-decision
+
+  fork test, is-maximum(weight, 0)
+    hold
+      halt defect
+        bind thing, 'weight'
+        bind expected, 'positive request weight'
+
+  firm key, make-traffic-key(bucket-name, workspace-identifier, principal-key)
+  firm cutoff, subtract(now-seconds, limiter.policy.window-seconds)
+  flex active, like list, like number
+    make list
+
+  fork test, limiter.timestamps.has(key)
+    hold
+      firm stored, limiter.timestamps.get(key)
+
+      walk stored
+        take timestamp
+
+        fork test, is-above(timestamp, cutoff)
+          hold
+            active.push(timestamp)
+
+  fork test, is-above(add(active.length, weight), limiter.policy.maximum-requests)
+    hold
+      limiter.timestamps.set(key, active)
+
+      flex retry-after, limiter.policy.window-seconds
+
+      fork test, is-above(active.length, 0)
+        hold
+          firm oldest, active.get(0)
+          save retry-after
+            subtract(add(oldest, limiter.policy.window-seconds), now-seconds)
+
+          fork test, is-maximum(retry-after, 0)
+            hold
+              save retry-after, 1
+
+      back
+        make traffic-limited
+          bind retry-after-seconds, retry-after
+          bind limit, limiter.policy.maximum-requests
+          bind reason, 'sliding-window-limit-exceeded'
+
+  flex added, 0
+
+  walk test
+    hook test, is-below(added, weight)
+    hook hold
+      active.push(now-seconds)
+
+      save added, add(added, 1)
+
+  limiter.timestamps.set(key, active)
+
+  back
+    make traffic-admitted
+      bind remaining-tokens, subtract(limiter.policy.maximum-requests, active.length)
+      bind limit, limiter.policy.maximum-requests

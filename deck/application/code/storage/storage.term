@@ -1,0 +1,482 @@
+# Unified object storage abstraction for R2, S3, local disk, and
+# in-memory drivers with key normalization, content-type
+# allowlists, conditional writes, SHA-256 digests, and
+# HMAC-SHA256 signed download URLs.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/bytes
+  find from-text
+  find to-hex
+
+load @term/base/cryptography/hmac
+  find sha256
+
+load @term/base/text
+  find split
+  find trim
+  find to-lower-case
+  find contains
+  find starts-with
+  find replace-all
+  find rune-count
+
+load @term/base/exception
+  find defect
+
+load ../http/session
+  find hash-session-token
+  find constant-time-match
+
+# Supported backing object storage drivers.
+form storage-driver-kind
+  case driver-cloudflare-r2
+  case driver-amazon-s3
+  case driver-local-disk
+  case driver-memory
+
+# Write precondition for atomic conditional puts detecting
+# concurrent races.
+form put-object-condition
+  case put-unconditional
+  case put-if-absent
+  case put-if-version-matches
+    link expected-version, like number
+
+# Storage bucket policy controlling allowed MIME types and
+# payload size cap.
+form storage-bucket-policy
+  link bucket-name, like text
+  link driver, like storage-driver-kind
+  link allowed-content-types, like list, like text
+  link maximum-bytes, like number
+  link base-url, like text
+
+# Stored object metadata and immutable payload version.
+form stored-object
+  link object-key, like text
+  link bucket-name, like text
+  link workspace-identifier, like text
+  link content-type, like text
+  link content-digest, like text
+  link byte-size, like number
+  link version, like number
+  link payload, like text
+  link created-at-seconds, like number
+
+# Outcome of attempting a conditional or unconditional
+# `put-object`.
+form storage-put-result
+  case storage-put-stored
+    link object, like stored-object
+  case storage-put-precondition-failed
+    link reason, like text
+    link current-version, like number
+  case storage-put-rejected
+    link reason, like text
+
+# Outcome of normalizing and validating an object key.
+form key-normalization-result
+  case key-valid
+    link normalized-key, like text
+  case key-invalid
+    link reason, like text
+
+# Signed download URL carrying expiry and HMAC-SHA256 signature.
+form signed-object-url
+  link url, like text
+  link object-key, like text
+  link expires-at-seconds, like number
+  link signature, like text
+
+# Typed input form for putting an object into an `object-store`.
+form put-object-input
+  link workspace-identifier, like text
+  link object-key, like text
+  link content-type, like text
+  link payload, like text
+  link byte-size, like number
+  link condition, like put-object-condition
+    fall make put-unconditional
+  link now-seconds, like number
+    fall 0
+
+# Shared in-memory object store implementing the unified storage
+# contract (explicitly in-memory; use `s3-client` or
+# `disk-object-store` in `sigv4.term` for durable S3/R2/GCS or
+# local filesystem storage).
+form object-store, mark shared
+  link policy, like storage-bucket-policy
+  link objects
+    like hash
+      like text
+      like stored-object
+  link versions
+    like hash
+      like text
+      like number
+
+  # Store an object using a typed `put-object-input` record.
+  task put
+    take self
+    take input, like put-object-input
+    like storage-put-result
+
+    back
+      put-object self
+        input.workspace-identifier
+        input.object-key
+        input.content-type
+        input.payload
+        input.byte-size
+        input.condition
+        input.now-seconds
+
+  # Read a stored object by normalized key.
+  task get
+    take self
+    take raw-key, like text
+    like maybe, like stored-object
+
+    back get-object(self, raw-key)
+
+  # Remove an object by normalized key.
+  task remove
+    take self
+    take raw-key, like text
+    like boolean
+
+    back delete-object(self, raw-key)
+
+  # List all normalized keys currently stored.
+  task list-keys
+    take self
+    like list, like text
+
+    back list-object-keys(self)
+
+  # Generate an expiring HMAC-SHA256 signed download URL.
+  task sign-url, mark async
+    take self
+    take raw-key, like text
+    take signing-secret, like text
+    take lifetime-seconds, like number
+    take now-seconds, like number
+    like maybe, like signed-object-url
+
+    back sign-object-url(self, raw-key, signing-secret, lifetime-seconds, now-seconds, wait true)
+
+# Explicit constructor for an in-memory `object-store` (for tests
+# and local development; never masquerades as S3/R2).
+task make-memory-object-store
+  take policy, like storage-bucket-policy
+  like object-store
+
+  back make-object-store(policy)
+
+# Create an `object-store` configured with `policy`.
+task make-object-store
+  take policy, like storage-bucket-policy
+  like object-store
+
+  fork test, is-equal(policy.bucket-name, '')
+    hold
+      halt defect
+        bind thing, 'bucket-name'
+        bind expected, 'non-empty storage bucket name'
+  fork test, is-maximum(policy.maximum-bytes, 0)
+    hold
+      halt defect
+        bind thing, 'maximum-bytes'
+        bind expected, 'positive maximum object byte size'
+
+  flex objects
+    like hash
+      like text
+      like stored-object
+    make hash
+  flex versions
+    like hash
+      like text
+      like number
+    make hash
+
+  back
+    make object-store
+      bind policy, policy
+      bind objects, objects
+      bind versions, versions
+
+# Normalize an object key and reject path traversal (`..`, `.`),
+# backslashes, control characters, empty segments, or leading
+# slashes.
+task normalize-object-key
+  take raw-key, like text
+  like key-normalization-result
+
+  firm trimmed, trim(raw-key)
+
+  fork test, is-equal(trimmed, '')
+    hold back make key-invalid, bind reason, 'empty-key'
+  fork test
+    or
+      contains(trimmed, '\\')
+      contains(trimmed, '\r')
+      contains(trimmed, '\n')
+    hold
+      back make key-invalid, bind reason, 'illegal-key-character'
+  fork test, starts-with(trimmed, '/')
+    hold
+      back make key-invalid, bind reason, 'leading-slash-forbidden'
+
+  firm segments, split(trimmed, '/')
+  flex clean-segments, like list, like text
+    make list
+
+  walk segments
+    take segment
+
+    fork test
+      or
+        is-equal(segment, '')
+        is-equal(segment, '.')
+        is-equal(segment, '..')
+      hold
+        back make key-invalid, bind reason, 'path-traversal-segment'
+
+    clean-segments.push(segment)
+
+  back make key-valid, bind normalized-key, clean-segments.join('/')
+
+# Return whether `content-type` is permitted by
+# `allowed-content-types` (ignoring parameters after `;` and
+# comparing case-insensitively).
+task is-content-type-allowed
+  take allowed-content-types, like list, like text
+  take content-type, like text
+  like boolean
+
+  fork test, is-equal(allowed-content-types.length, 0)
+    hold back false
+
+  firm parts, split(to-lower-case(trim(content-type)), ';')
+
+  fork test, is-equal(parts.length, 0)
+    hold back false
+
+  firm media-type, trim(parts.get(0))
+
+  walk allowed-content-types
+    take allowed
+    firm normalized-allowed, to-lower-case(trim(allowed))
+    fork test, is-equal(normalized-allowed, media-type)
+      hold back true
+
+  back false
+
+# Store an object with content-type allowlist, size limit, key
+# normalization, SHA-256 digest computation, and conditional
+# write verification.
+task put-object
+  take store, like object-store
+  take workspace-identifier, like text
+  take raw-key, like text
+  take content-type, like text
+  take payload, like text
+  take byte-size, like number
+  take condition, like put-object-condition
+  take now-seconds, like number
+  like storage-put-result
+
+  fork test, is-equal(workspace-identifier, '')
+    hold
+      back make storage-put-rejected, bind reason, 'missing-workspace-identifier'
+
+  flex clean-key, ''
+  flex key-ok, false
+  flex key-error, ''
+
+  sift normalize-object-key(raw-key)
+    case key-valid
+      link normalized-key
+      save clean-key, normalized-key
+      save key-ok, true
+    case key-invalid
+      link reason
+      save key-error, reason
+
+  fork test, not(key-ok)
+    hold back make storage-put-rejected, bind reason, key-error
+  fork test
+    not(is-content-type-allowed(store.policy.allowed-content-types, content-type))
+    hold
+      back make storage-put-rejected, bind reason, 'content-type-not-allowed'
+  fork test, or(is-below(byte-size, 0), is-above(byte-size, store.policy.maximum-bytes))
+    hold
+      back make storage-put-rejected, bind reason, 'byte-size-exceeds-limit'
+
+  flex existing-version, 0
+
+  fork test, store.versions.has(clean-key)
+    hold
+      save existing-version, store.versions.get(clean-key)
+
+  firm exists-now, store.objects.has(clean-key)
+
+  sift condition
+    case put-unconditional
+      code 0
+
+    case put-if-absent
+      fork test, exists-now
+        hold
+          back
+            make storage-put-precondition-failed
+              bind reason, 'object-already-exists'
+              bind current-version, existing-version
+
+    case put-if-version-matches
+      link expected-version
+
+      fork test, or(not(exists-now), is-unequal(existing-version, expected-version))
+        hold
+          back
+            make storage-put-precondition-failed
+              bind reason, 'version-mismatch'
+              bind current-version, existing-version
+
+  firm next-version, add(existing-version, 1)
+  firm digest, hash-session-token(payload)
+  firm record
+    make stored-object
+      bind object-key, clean-key
+      bind bucket-name, store.policy.bucket-name
+      bind workspace-identifier, workspace-identifier
+      bind content-type, to-lower-case(trim(content-type))
+      bind content-digest, digest
+      bind byte-size, byte-size
+      bind version, next-version
+      bind payload, payload
+      bind created-at-seconds, now-seconds
+
+  store.objects.set(clean-key, record)
+  store.versions.set(clean-key, next-version)
+
+  back make storage-put-stored, bind object, record
+
+# Read a stored object by normalized key, if present.
+task get-object
+  take store, like object-store
+  take raw-key, like text
+  like maybe, like stored-object
+
+  sift normalize-object-key(raw-key)
+    case key-invalid
+      back make none
+
+    case key-valid
+      link normalized-key
+
+      fork test, store.objects.has(normalized-key)
+        hold
+          back make some, bind value, store.objects.get(normalized-key)
+        miss back make none
+
+# Delete an object by key if present, returning `true` when
+# deleted.
+task delete-object
+  take store, like object-store
+  take raw-key, like text
+  like boolean
+
+  sift normalize-object-key(raw-key)
+    case key-invalid
+      back false
+
+    case key-valid
+      link normalized-key
+
+      fork test, not(store.objects.has(normalized-key))
+        hold back false
+
+      store.objects.remove(normalized-key)
+      back true
+
+# List all stored object keys currently present in `store`.
+task list-object-keys
+  take store, like object-store
+  like list, like text
+
+  back keys(store.objects)
+
+# Generate an expiring HMAC-SHA256 signed download URL for
+# `raw-key`.
+task sign-object-url, mark async
+  take store, like object-store
+  take raw-key, like text
+  take signing-secret, like text
+  take lifetime-seconds, like number
+  take now-seconds, like number
+  like maybe, like signed-object-url
+
+  fork test, or(is-equal(signing-secret, ''), is-maximum(lifetime-seconds, 0))
+    hold back make none
+
+  sift normalize-object-key(raw-key)
+    case key-invalid
+      back make none
+
+    case key-valid
+      link normalized-key
+      firm expires-at, add(now-seconds, lifetime-seconds)
+      firm canonical, 'url-v1|{store.policy.bucket-name}|{normalized-key}|{expires-at}'
+      firm mac, sha256(from-text(signing-secret), from-text(canonical), wait true)
+      firm signature, to-hex(mac)
+      firm url
+        '{store.policy.base-url}/{store.policy.bucket-name}/{normalized-key}?expires={expires-at}&sig={signature}'
+
+      back
+        make some
+          bind value
+            make signed-object-url
+              bind url, url
+              bind object-key, normalized-key
+              bind expires-at-seconds, expires-at
+              bind signature, signature
+
+# Verify an expiring HMAC-SHA256 signed download URL in constant
+# time.
+task verify-signed-object-url, mark async
+  take store, like object-store
+  take raw-key, like text
+  take expires-at-seconds, like number
+  take signature, like text
+  take signing-secret, like text
+  take now-seconds, like number
+  like boolean
+
+  fork test
+    or(is-equal(signing-secret, ''), is-minimum(now-seconds, expires-at-seconds))
+    hold back false
+
+  sift normalize-object-key(raw-key)
+    case key-invalid
+      back false
+
+    case key-valid
+      link normalized-key
+      firm canonical
+        'url-v1|{store.policy.bucket-name}|{normalized-key}|{expires-at-seconds}'
+      firm mac, sha256(from-text(signing-secret), from-text(canonical), wait true)
+      firm expected-sig, to-hex(mac)
+
+      back constant-time-match(expected-sig, signature)

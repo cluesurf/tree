@@ -1,0 +1,597 @@
+# Startup settings schema validation, environment/map loading,
+# and mandatory secret redaction for logs and diagnostic output.
+#
+# Validates every declared setting before an application accepts
+# traffic, collects all missing or malformed fields in a single
+# pass, and never includes secret field values in error messages
+# or log summaries.
+mark stable
+
+load @term/base/environment
+  find has-variable
+  find variable
+
+load @term/base/float
+  find to-number
+
+load @term/base/hash
+  find hash
+  find has
+  find get-or
+  find keys
+
+load @term/base/list
+  find list
+  find sort
+  find join
+
+load @term/base/log/redact
+  find redact-text
+  find redacted-marker
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find starts-with
+  find to-lower-case
+  find trim
+
+load @term/base/text/number
+  find read-number
+
+# Expected scalar type for a startup setting.
+form setting-kind
+  case text-value
+  case number-value
+  case boolean-value
+  case url-value
+
+# Schema declaration for one startup setting.
+form setting-field
+  link setting-name, like text
+  link source-key, like text
+  link kind, like setting-kind
+  link required, like boolean
+  link secret, like boolean
+  link default-value, like maybe, like text
+  link minimum-number, like maybe, like number
+  link maximum-number, like maybe, like number
+
+# Immutable startup settings schema describing all process
+# configuration keys.
+form settings-schema
+  link schema-name, like text
+  link fields, like list, like setting-field
+
+# One redacted startup configuration validation failure.
+form setting-issue
+  link setting-name, like text
+  link source-key, like text
+  link issue-code, like text
+  link message, like text
+
+# Validated immutable startup settings plus the declared list of
+# secret setting names for safe log redaction.
+form loaded-settings
+  link schema-name, like text
+  link values
+    like hash
+      like text
+      like text
+  link secret-names, like list, like text
+
+  # Read a validated text setting by `setting-name`, or
+  # `fallback` when absent.
+  task read-text
+    take self
+    take setting-name, like text
+    take fallback, like text
+      fall text ''
+    like text
+
+    back get-or(self.values, setting-name, fallback)
+
+  # Read a validated integer setting by `setting-name`, or
+  # `fallback` when absent.
+  task read-number
+    take self
+    take setting-name, like text
+    take fallback, like number
+      fall 0
+    like number
+
+    firm raw, get-or(self.values, setting-name, '')
+
+    fork test
+      hook test, is-equal(raw, '')
+      hold back fallback
+
+    sift read-number(trim(raw))
+      case some
+        link parsed
+        back to-number(parsed)
+      case none
+        back fallback
+
+  # Read a validated boolean setting by `setting-name`, or
+  # `fallback` when absent.
+  task read-boolean
+    take self
+    take setting-name, like text
+    take fallback, like boolean
+      fall false
+    like boolean
+
+    firm lowered, to-lower-case(trim(get-or(self.values, setting-name, '')))
+
+    fork test
+      hook test
+        or
+          is-equal(lowered, 'true')
+          or(is-equal(lowered, '1'), is-equal(lowered, 'yes'))
+      hold back true
+      hook test
+        or
+          is-equal(lowered, 'false')
+          or(is-equal(lowered, '0'), is-equal(lowered, 'no'))
+      hold back false
+
+    back fallback
+
+  # Return whether `setting-name` was declared as a secret
+  # setting.
+  task is-secret
+    take self
+    take setting-name, like text
+    like boolean
+
+    back self.secret-names.contains(setting-name)
+
+  # Produce a log-safe map where every secret setting is
+  # replaced by `[REDACTED]` and non-secret values are scrubbed
+  # for inline credentials.
+  task redacted-summary
+    take self
+    like hash
+      like text
+      like text
+
+    flex out
+      like hash
+        like text
+        like text
+      make hash
+
+    walk keys(self.values)
+      take site, name key-name
+
+      fork test
+        hook test, self.is-secret(key-name)
+        hold
+          out.set(key-name, redacted-marker)
+        miss
+          out.set(key-name, redact-text(get-or(self.values, key-name, '')))
+
+    back out
+
+  # Format all validated settings in deterministic key order
+  # with every secret redacted so startup logs never leak
+  # credentials.
+  task format-redacted-log
+    take self
+    like text
+
+    firm summary, self.redacted-summary()
+    firm sorted-keys, sort(keys(summary), from-texts)
+    flex parts, like list, like text
+      make list
+
+    walk sorted-keys
+      take site, name key-name
+      firm safe-value, get-or(summary, key-name, '')
+
+      parts.push('{key-name}={safe-value}')
+
+    back join(parts, ' ')
+
+# Create an empty `settings-schema`.
+task make-settings-schema
+  take schema-name, like text
+  like settings-schema
+
+  flex empty, like list, like setting-field
+    make list
+
+  back
+    make settings-schema
+      bind schema-name, schema-name
+      bind fields, empty
+
+# Return a new `settings-schema` with `entry` appended (or
+# replacing an existing field with the same `setting-name`).
+task add-setting
+  take schema, like settings-schema
+  take entry, like setting-field
+  like settings-schema
+
+  flex updated, like list, like setting-field
+    make list
+  flex replaced, false
+
+  walk schema.fields
+    take site, name existing
+
+    fork test
+      hook test, is-equal(existing.setting-name, entry.setting-name)
+      hold
+        save replaced, true
+
+        updated.push(entry)
+      miss
+        updated.push(existing)
+
+  fork test
+    hook test, not(replaced)
+    hold
+      updated.push(entry)
+
+  back
+    make settings-schema
+      bind schema-name, schema.schema-name
+      bind fields, updated
+
+# Declare a plain text setting.
+task text-setting
+  take setting-name, like text
+  take source-key, like text
+  take required, like boolean
+    fall true
+  take secret, like boolean
+    fall false
+  take default-value, like maybe, like text
+    fall make none
+  like setting-field
+
+  back
+    make setting-field
+      bind setting-name, setting-name
+      bind source-key, source-key
+      bind kind, make text-value
+      bind required, required
+      bind secret, secret
+      bind default-value, default-value
+      bind minimum-number, make none
+      bind maximum-number, make none
+
+# Declare a required secret text setting whose value is always
+# redacted in logs and validation errors.
+task secret-setting
+  take setting-name, like text
+  take source-key, like text
+  take required, like boolean
+    fall true
+  like setting-field
+
+  back
+    make setting-field
+      bind setting-name, setting-name
+      bind source-key, source-key
+      bind kind, make text-value
+      bind required, required
+      bind secret, true
+      bind default-value, make none
+      bind minimum-number, make none
+      bind maximum-number, make none
+
+# Declare an integer setting with optional inclusive
+# minimum/maximum bounds.
+task number-setting
+  take setting-name, like text
+  take source-key, like text
+  take required, like boolean
+    fall true
+  take default-value, like maybe, like text
+    fall make none
+  take minimum-number, like maybe, like number
+    fall make none
+  take maximum-number, like maybe, like number
+    fall make none
+  like setting-field
+
+  back
+    make setting-field
+      bind setting-name, setting-name
+      bind source-key, source-key
+      bind kind, make number-value
+      bind required, required
+      bind secret, false
+      bind default-value, default-value
+      bind minimum-number, minimum-number
+      bind maximum-number, maximum-number
+
+# Declare a boolean setting accepting
+# `true`/`false`/`1`/`0`/`yes`/`no`.
+task boolean-setting
+  take setting-name, like text
+  take source-key, like text
+  take required, like boolean
+    fall true
+  take default-value, like maybe, like text
+    fall make none
+  like setting-field
+
+  back
+    make setting-field
+      bind setting-name, setting-name
+      bind source-key, source-key
+      bind kind, make boolean-value
+      bind required, required
+      bind secret, false
+      bind default-value, default-value
+      bind minimum-number, make none
+      bind maximum-number, make none
+
+# Declare a URL setting requiring an explicit scheme (`http://`,
+# `https://`, `postgres://`, `postgresql://`, `ws://`, `wss://`,
+# or `redis://`), optionally marked secret when carrying
+# embedded credentials.
+task url-setting
+  take setting-name, like text
+  take source-key, like text
+  take required, like boolean
+    fall true
+  take secret, like boolean
+    fall false
+  take default-value, like maybe, like text
+    fall make none
+  like setting-field
+
+  back
+    make setting-field
+      bind setting-name, setting-name
+      bind source-key, source-key
+      bind kind, make url-value
+      bind required, required
+      bind secret, secret
+      bind default-value, default-value
+      bind minimum-number, make none
+      bind maximum-number, make none
+
+task is-valid-setting-url, mark private
+  take raw, like text
+  like boolean
+
+  firm lowered, to-lower-case(trim(raw))
+
+  back
+    or
+      starts-with(lowered, 'http://')
+      starts-with(lowered, 'https://')
+      starts-with(lowered, 'postgres://')
+      starts-with(lowered, 'postgresql://')
+      starts-with(lowered, 'ws://')
+      starts-with(lowered, 'wss://')
+      starts-with(lowered, 'redis://')
+
+task is-valid-setting-boolean, mark private
+  take raw, like text
+  like boolean
+
+  firm lowered, to-lower-case(trim(raw))
+
+  back
+    or
+      is-equal(lowered, 'true')
+      is-equal(lowered, 'false')
+      is-equal(lowered, '1')
+      is-equal(lowered, '0')
+      is-equal(lowered, 'yes')
+      is-equal(lowered, 'no')
+
+# Validate all fields in `schema` against `source` in a single
+# pass, returning either immutable `loaded-settings` or every
+# redacted `setting-issue`.
+task load-settings-from-map
+  take schema, like settings-schema
+  take source
+    like hash
+      like text
+      like text
+  like result
+    like loaded-settings
+    like list, like setting-issue
+
+  flex resolved
+    like hash
+      like text
+      like text
+    make hash
+  flex secrets, like list, like text
+    make list
+  flex issues, like list, like setting-issue
+    make list
+
+  walk schema.fields
+    take site, name entry
+
+    fork test
+      hook test, entry.secret
+      hold
+        secrets.push(entry.setting-name)
+
+    flex raw-value, ''
+    flex present, false
+
+    fork test
+      hook test, has(source, entry.source-key)
+      hold
+        save raw-value, get-or(source, entry.source-key, '')
+        save present, is-unequal(trim(raw-value), '')
+
+    fork test
+      hook test, not(present)
+      hold
+        sift entry.default-value
+          case some
+            link fallback-text
+            save raw-value, fallback-text
+            save present, true
+
+          case none
+            fork test
+              hook test, entry.required
+              hold
+                issues.push
+                  make setting-issue
+                    bind setting-name, entry.setting-name
+                    bind source-key, entry.source-key
+                    bind issue-code, 'missing_required'
+                    bind message
+                      'missing required setting {entry.setting-name} ({entry.source-key})'
+
+            turn next
+
+    firm trimmed, trim(raw-value)
+
+    sift entry.kind
+      case text-value
+        resolved.set(entry.setting-name, raw-value)
+
+      case number-value
+        sift read-number(trimmed)
+          case some
+            link parsed-float
+            firm parsed-int, to-number(parsed-float)
+            flex range-ok, true
+
+            sift entry.minimum-number
+              case some
+                link low
+
+                fork test
+                  hook test, is-below(parsed-int, low)
+                  hold
+                    save range-ok, false
+
+                    issues.push
+                      make setting-issue
+                        bind setting-name, entry.setting-name
+                        bind source-key, entry.source-key
+                        bind issue-code, 'out_of_range'
+                        bind message
+                          'setting {entry.setting-name} must be at least {low}'
+
+              case none
+                read parsed-int
+
+            sift entry.maximum-number
+              case some
+                link high
+
+                fork test
+                  hook test, is-above(parsed-int, high)
+                  hold
+                    save range-ok, false
+
+                    issues.push
+                      make setting-issue
+                        bind setting-name, entry.setting-name
+                        bind source-key, entry.source-key
+                        bind issue-code, 'out_of_range'
+                        bind message
+                          'setting {entry.setting-name} must be at most {high}'
+
+              case none
+                read parsed-int
+
+            fork test
+              hook test, range-ok
+              hold
+                resolved.set(entry.setting-name, '{parsed-int}')
+
+          case none
+            issues.push
+              make setting-issue
+                bind setting-name, entry.setting-name
+                bind source-key, entry.source-key
+                bind issue-code, 'invalid_number'
+                bind message
+                  'setting {entry.setting-name} ({entry.source-key}) must be a valid number'
+
+      case boolean-value
+        fork test
+          hook test, is-valid-setting-boolean(trimmed)
+          hold
+            resolved.set(entry.setting-name, to-lower-case(trimmed))
+          miss
+            issues.push
+              make setting-issue
+                bind setting-name, entry.setting-name
+                bind source-key, entry.source-key
+                bind issue-code, 'invalid_boolean'
+                bind message
+                  'setting {entry.setting-name} ({entry.source-key}) must be true or false'
+
+      case url-value
+        fork test
+          hook test, is-valid-setting-url(trimmed)
+          hold
+            resolved.set(entry.setting-name, trimmed)
+          miss
+            issues.push
+              make setting-issue
+                bind setting-name, entry.setting-name
+                bind source-key, entry.source-key
+                bind issue-code, 'invalid_url'
+                bind message
+                  'setting {entry.setting-name} ({entry.source-key}) must be a valid url'
+
+  fork test
+    hook test, is-above(issues.length, 0)
+    hold back make error, bind value, issues
+
+  back
+    make okay
+      bind value
+        make loaded-settings
+          bind schema-name, schema.schema-name
+          bind values, resolved
+          bind secret-names, secrets
+
+# Read every declared key in `schema` from the host process
+# environment and validate them in one pass with secret
+# redaction.
+task load-settings-from-environment
+  take schema, like settings-schema
+  like result
+    like loaded-settings
+    like list, like setting-issue
+
+  flex source
+    like hash
+      like text
+      like text
+    make hash
+
+  walk schema.fields
+    take site, name entry
+
+    fork
+      mark unsafe
+      fork test
+        hook test, has-variable(entry.source-key)
+        hold
+          source.set(entry.source-key, variable(entry.source-key))
+
+    halt take
+      take problem
+      read problem
+
+  back load-settings-from-map(schema, source)

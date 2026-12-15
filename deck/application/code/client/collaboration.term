@@ -1,0 +1,784 @@
+# Opt-in deterministic state-based CRDTs for collaborative
+# editing.
+#
+# Every data structure in this module forms a join-semilattice
+# with total deterministic tie-breaking so `merge` is
+# associative, commutative, and idempotent across arbitrary
+# delivery order and duplicate replay:
+#
+# - `lww-register`: last-writer-wins register with `(timestamp, replica)` order.
+# - `pn-counter`: grow-and-decrement counter with per-replica pointwise maximum.
+# - `lww-element-set`: element set with per-element add/remove LWW timestamps.
+# - `rga-sequence`: replicated growable array ordered text sequence with
+#   tombstones and canonical causal-tree DFS traversal.
+mark stable
+
+load @term/base/hash
+  find hash
+  find get-or
+
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+
+# Total-order logical stamp `(timestamp, replica-identifier)`.
+form lww-stamp
+  link timestamp, like number
+  link replica-identifier, like text
+
+# Last-Writer-Wins Register.
+form lww-register
+  link value, like text
+  link stamp, like lww-stamp
+
+# Positive-Negative Counter storing monotone per-replica
+# increments and decrements.
+form pn-counter
+  link positive
+    like hash
+      like text
+      like number
+  link negative
+    like hash
+      like text
+      like number
+
+# Last-Writer-Wins Element Set tracking per-element add and
+# remove stamps.
+form lww-element-set
+  link adds
+    like hash
+      like text
+      like lww-stamp
+  link removes
+    like hash
+      like text
+      like lww-stamp
+
+# One causal character/fragment node in an ordered RGA text
+# sequence.
+form rga-node
+  link identifier, like text
+  link clock, like number
+  link replica-identifier, like text
+  link origin-identifier, like text
+  link content, like text
+  link tombstone, like boolean
+
+# Deterministic Replicated Growable Array (RGA) sequence storing
+# causal nodes keyed by unique node identifier
+# (`{clock}@{replica}`) plus a monotone tombstone set so
+# out-of-order deletes commute and merge associatively.
+form rga-sequence
+  link nodes
+    like hash
+      like text
+      like rga-node
+  link tombstones
+    like hash
+      like text
+      like boolean
+
+# Compare two `lww-stamp` values under a strict total order
+# where higher `timestamp` wins and ties break deterministically
+# by UTF-8 code-point order on `replica-identifier`.
+task compare-lww-stamps
+  take left, like lww-stamp
+  take right, like lww-stamp
+  like ordering
+
+  fork test
+    hook test, is-above(left.timestamp, right.timestamp)
+    hold back make greater
+    hook test, is-below(left.timestamp, right.timestamp)
+    hold back make less
+
+  back from-texts(left.replica-identifier, right.replica-identifier)
+
+task stamp-strictly-greater, mark private
+  take left, like lww-stamp
+  take right, like lww-stamp
+  like boolean
+
+  back compare-lww-stamps(left, right).is-greater()
+
+# ---- LWW-Register ----
+
+# Create an `lww-register` carrying `value`, `timestamp`, and
+# `replica-identifier`.
+task make-lww-register
+  take value, like text
+  take timestamp, like number
+  take replica-identifier, like text
+  like lww-register
+
+  back
+    make lww-register
+      bind value, value
+      bind stamp
+        make lww-stamp
+          bind timestamp, timestamp
+          bind replica-identifier, replica-identifier
+
+# Merge two `lww-register` states deterministically. When
+# timestamps and replicas are equal, breaks value ties
+# lexicographically to guarantee strict commutativity even under
+# conflicting misuse of the same `(timestamp, replica)`.
+task merge-lww-register
+  take left, like lww-register
+  take right, like lww-register
+  like lww-register
+
+  firm order, compare-lww-stamps(left.stamp, right.stamp)
+
+  fork test
+    hook test, order.is-greater()
+    hold back left
+    hook test, order.is-less()
+    hold back right
+
+  fork test
+    hook test, from-texts(left.value, right.value).is-greater()
+    hold back left
+
+  back right
+
+# Apply a local write to `register` via semilattice merge.
+task update-lww-register
+  take register, like lww-register
+  take next-value, like text
+  take next-timestamp, like number
+  take replica-identifier, like text
+  like lww-register
+
+  back
+    merge-lww-register register
+      make-lww-register(next-value, next-timestamp, replica-identifier)
+
+# ---- PN-Counter ----
+
+task copy-number-hash, mark private
+  take source
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  flex out
+    like hash
+      like text
+      like number
+    make hash
+
+  walk source.keys()
+    take site, name key-name
+    out.set(key-name, get-or(source, key-name, 0))
+
+  back out
+
+# Create a zero-initialized `pn-counter`.
+task make-pn-counter
+  like pn-counter
+
+  flex positive-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex negative-counts
+    like hash
+      like text
+      like number
+    make hash
+
+  back
+    make pn-counter
+      bind positive, positive-counts
+      bind negative, negative-counts
+
+# Increment `counter` for `replica-identifier` by non-negative
+# `amount`.
+task increment-pn-counter
+  take counter, like pn-counter
+  take replica-identifier, like text
+  take amount, like number
+    fall 1
+  like pn-counter
+
+  firm positive-counts, copy-number-hash(counter.positive)
+  firm negative-counts, copy-number-hash(counter.negative)
+
+  fork test
+    hook test, is-above(amount, 0)
+    hold
+      firm current, get-or(positive-counts, replica-identifier, 0)
+
+      positive-counts.set(replica-identifier, add(current, amount))
+
+  back
+    make pn-counter
+      bind positive, positive-counts
+      bind negative, negative-counts
+
+# Decrement `counter` for `replica-identifier` by non-negative
+# `amount`.
+task decrement-pn-counter
+  take counter, like pn-counter
+  take replica-identifier, like text
+  take amount, like number
+    fall 1
+  like pn-counter
+
+  firm positive-counts, copy-number-hash(counter.positive)
+  firm negative-counts, copy-number-hash(counter.negative)
+
+  fork test
+    hook test, is-above(amount, 0)
+    hold
+      firm current, get-or(negative-counts, replica-identifier, 0)
+
+      negative-counts.set(replica-identifier, add(current, amount))
+
+  back
+    make pn-counter
+      bind positive, positive-counts
+      bind negative, negative-counts
+
+# Read the current signed total
+# (`sum(positive) - sum(negative)`) of `counter`.
+task value-of-pn-counter
+  take counter, like pn-counter
+  like number
+
+  flex total, 0
+
+  walk counter.positive.keys()
+    take site, name replica
+    save total, add(total, get-or(counter.positive, replica, 0))
+
+  walk counter.negative.keys()
+    take site, name replica
+    save total, subtract(total, get-or(counter.negative, replica, 0))
+
+  back total
+
+task merge-maximum-number-maps, mark private
+  take left
+    like hash
+      like text
+      like number
+  take right
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  firm out, copy-number-hash(left)
+
+  walk right.keys()
+    take site, name key-name
+    firm right-value, get-or(right, key-name, 0)
+    firm left-value, get-or(out, key-name, 0)
+
+    fork test
+      hook test
+        or
+          not(out.has(key-name))
+          is-above(right-value, left-value)
+      hold
+        out.set(key-name, right-value)
+
+  back out
+
+# Merge two `pn-counter` states via pointwise per-replica
+# maximum.
+task merge-pn-counter
+  take left, like pn-counter
+  take right, like pn-counter
+  like pn-counter
+
+  back
+    make pn-counter
+      bind positive, merge-maximum-number-maps(left.positive, right.positive)
+      bind negative, merge-maximum-number-maps(left.negative, right.negative)
+
+# ---- LWW-Element-Set ----
+
+task copy-stamp-hash, mark private
+  take source
+    like hash
+      like text
+      like lww-stamp
+  like hash
+    like text
+    like lww-stamp
+
+  flex out
+    like hash
+      like text
+      like lww-stamp
+    make hash
+
+  walk source.keys()
+    take site, name key-name
+    out.set(key-name, source.get(key-name))
+
+  back out
+
+task merge-stamp-maps, mark private
+  take left
+    like hash
+      like text
+      like lww-stamp
+  take right
+    like hash
+      like text
+      like lww-stamp
+  like hash
+    like text
+    like lww-stamp
+
+  firm out, copy-stamp-hash(left)
+
+  walk right.keys()
+    take site, name key-name
+    firm right-stamp, right.get(key-name)
+    fork test
+      hook test, out.has(key-name)
+      hold
+        firm left-stamp, out.get(key-name)
+
+        fork test
+          hook test, stamp-strictly-greater(right-stamp, left-stamp)
+          hold
+            out.set(key-name, right-stamp)
+      miss
+        out.set(key-name, right-stamp)
+
+  back out
+
+# Create an empty `lww-element-set`.
+task make-lww-element-set
+  like lww-element-set
+
+  flex adds
+    like hash
+      like text
+      like lww-stamp
+    make hash
+  flex removes
+    like hash
+      like text
+      like lww-stamp
+    make hash
+
+  back
+    make lww-element-set
+      bind adds, adds
+      bind removes, removes
+
+# Record an element addition at
+# `(timestamp, replica-identifier)`.
+task add-lww-element
+  take element-set, like lww-element-set
+  take element, like text
+  take timestamp, like number
+  take replica-identifier, like text
+  like lww-element-set
+
+  firm next-adds, copy-stamp-hash(element-set.adds)
+  firm candidate
+    make lww-stamp
+      bind timestamp, timestamp
+      bind replica-identifier, replica-identifier
+
+  fork test
+    hook test, next-adds.has(element)
+    hold
+      fork test
+        hook test, stamp-strictly-greater(candidate, next-adds.get(element))
+        hold
+          next-adds.set(element, candidate)
+    miss
+      next-adds.set(element, candidate)
+
+  back
+    make lww-element-set
+      bind adds, next-adds
+      bind removes, copy-stamp-hash(element-set.removes)
+
+# Record an element removal at
+# `(timestamp, replica-identifier)`.
+task remove-lww-element
+  take element-set, like lww-element-set
+  take element, like text
+  take timestamp, like number
+  take replica-identifier, like text
+  like lww-element-set
+
+  firm next-removes, copy-stamp-hash(element-set.removes)
+  firm candidate
+    make lww-stamp
+      bind timestamp, timestamp
+      bind replica-identifier, replica-identifier
+
+  fork test
+    hook test, next-removes.has(element)
+    hold
+      fork test
+        hook test, stamp-strictly-greater(candidate, next-removes.get(element))
+        hold
+          next-removes.set(element, candidate)
+    miss
+      next-removes.set(element, candidate)
+
+  back
+    make lww-element-set
+      bind adds, copy-stamp-hash(element-set.adds)
+      bind removes, next-removes
+
+# Return whether `element` is currently present in `element-set`
+# (add stamp strictly greater than remove stamp, with remove
+# winning on equal stamp).
+task contains-lww-element
+  take element-set, like lww-element-set
+  take element, like text
+  like boolean
+
+  fork test
+    hook test, not(element-set.adds.has(element))
+    hold back false
+  fork test
+    hook test, not(element-set.removes.has(element))
+    hold back true
+
+  back
+    stamp-strictly-greater element-set.adds.get(element)
+      element-set.removes.get(element)
+
+# Return the deterministically sorted list of live elements in
+# `element-set`.
+task elements-of-lww-set
+  take element-set, like lww-element-set
+  like list, like text
+
+  flex present, like list, like text
+    make list
+
+  walk element-set.adds.keys()
+    take site, name element
+
+    fork test
+      hook test, contains-lww-element(element-set, element)
+      hold
+        present.push(element)
+
+  back sort(present, from-texts)
+
+# Merge two `lww-element-set` replicas deterministically.
+task merge-lww-element-set
+  take left, like lww-element-set
+  take right, like lww-element-set
+  like lww-element-set
+
+  back
+    make lww-element-set
+      bind adds, merge-stamp-maps(left.adds, right.adds)
+      bind removes, merge-stamp-maps(left.removes, right.removes)
+
+# ---- Ordered RGA Text Sequence ----
+
+# Sentinel origin identifier representing the start of an RGA
+# sequence.
+firm rga-origin-head, ''
+
+# Build the canonical unique node identifier for
+# `(clock, replica-identifier)`.
+task format-rga-identifier
+  take clock, like number
+  take replica-identifier, like text
+  like text
+
+  back '{clock}@{replica-identifier}'
+
+# Create an empty `rga-sequence`.
+task make-rga-sequence
+  like rga-sequence
+
+  flex empty
+    like hash
+      like text
+      like rga-node
+    make hash
+  flex empty-tombstones
+    like hash
+      like text
+      like boolean
+    make hash
+
+  back
+    make rga-sequence
+      bind nodes, empty
+      bind tombstones, empty-tombstones
+
+task copy-rga-nodes, mark private
+  take source
+    like hash
+      like text
+      like rga-node
+  like hash
+    like text
+    like rga-node
+
+  flex out
+    like hash
+      like text
+      like rga-node
+    make hash
+
+  walk source.keys()
+    take site, name key-name
+    out.set(key-name, source.get(key-name))
+
+  back out
+
+task copy-tombstone-set, mark private
+  take source
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex out
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk source.keys()
+    take site, name key-name
+    out.set(key-name, source.get(key-name))
+
+  back out
+
+# Insert a text fragment after `origin-identifier` (`''` inserts
+# at the start) tagged with Lamport
+# `(clock, replica-identifier)`.
+task rga-insert-after
+  take sequence, like rga-sequence
+  take origin-identifier, like text
+  take clock, like number
+  take replica-identifier, like text
+  take content, like text
+  like rga-sequence
+
+  firm next-nodes, copy-rga-nodes(sequence.nodes)
+  firm next-tombstones, copy-tombstone-set(sequence.tombstones)
+  firm node-id, format-rga-identifier(clock, replica-identifier)
+  flex already-tombstoned, next-tombstones.has(node-id)
+
+  fork test
+    hook test, next-nodes.has(node-id)
+    hold
+      save already-tombstoned
+        or
+          already-tombstoned
+          next-nodes.get(node-id).tombstone
+
+  next-nodes.set node-id
+    make rga-node
+      bind identifier, node-id
+      bind clock, clock
+      bind replica-identifier, replica-identifier
+      bind origin-identifier, origin-identifier
+      bind content, content
+      bind tombstone, already-tombstoned
+
+  back
+    make rga-sequence
+      bind nodes, next-nodes
+      bind tombstones, next-tombstones
+
+# Tombstone (delete) the RGA node identified by
+# `node-identifier`. Records the tombstone even if the insert
+# has not arrived yet so out-of-order deletes remain associative
+# and commutative.
+task rga-delete
+  take sequence, like rga-sequence
+  take node-identifier, like text
+  like rga-sequence
+
+  firm next-nodes, copy-rga-nodes(sequence.nodes)
+  firm next-tombstones, copy-tombstone-set(sequence.tombstones)
+
+  next-tombstones.set(node-identifier, true)
+
+  fork test
+    hook test, next-nodes.has(node-identifier)
+    hold
+      firm existing, next-nodes.get(node-identifier)
+
+      next-nodes.set node-identifier
+        make rga-node
+          bind identifier, existing.identifier
+          bind clock, existing.clock
+          bind replica-identifier, existing.replica-identifier
+          bind origin-identifier, existing.origin-identifier
+          bind content, existing.content
+          bind tombstone, true
+
+  back
+    make rga-sequence
+      bind nodes, next-nodes
+      bind tombstones, next-tombstones
+
+# Merge two `rga-sequence` replicas by taking the union of nodes
+# and logical OR of tombstones (strictly associative,
+# commutative, and idempotent).
+task merge-rga-sequences
+  take left, like rga-sequence
+  take right, like rga-sequence
+  like rga-sequence
+
+  firm merged, copy-rga-nodes(left.nodes)
+  firm merged-tombstones, copy-tombstone-set(left.tombstones)
+
+  walk right.tombstones.keys()
+    take site, name dead-id
+    merged-tombstones.set(dead-id, true)
+
+  walk right.nodes.keys()
+    take site, name node-id
+    firm right-node, right.nodes.get(node-id)
+    firm dead-from-set, merged-tombstones.has(node-id)
+
+    fork test
+      hook test, merged.has(node-id)
+      hold
+        firm left-node, merged.get(node-id)
+        firm tombstoned
+          or
+            dead-from-set
+            left-node.tombstone
+            right-node.tombstone
+
+        merged.set node-id
+          make rga-node
+            bind identifier, left-node.identifier
+            bind clock, left-node.clock
+            bind replica-identifier, left-node.replica-identifier
+            bind origin-identifier, left-node.origin-identifier
+            bind content, left-node.content
+            bind tombstone, tombstoned
+      miss
+        merged.set node-id
+          make rga-node
+            bind identifier, right-node.identifier
+            bind clock, right-node.clock
+            bind replica-identifier, right-node.replica-identifier
+            bind origin-identifier, right-node.origin-identifier
+            bind content, right-node.content
+            bind tombstone, or(dead-from-set, right-node.tombstone)
+
+  walk merged-tombstones.keys()
+    take site, name dead-id
+
+    fork test
+      hook test, merged.has(dead-id)
+      hold
+        firm existing, merged.get(dead-id)
+
+        fork test
+          hook test, not(existing.tombstone)
+          hold
+            merged.set dead-id
+              make rga-node
+                bind identifier, existing.identifier
+                bind clock, existing.clock
+                bind replica-identifier, existing.replica-identifier
+                bind origin-identifier, existing.origin-identifier
+                bind content, existing.content
+                bind tombstone, true
+
+  back
+    make rga-sequence
+      bind nodes, merged
+      bind tombstones, merged-tombstones
+
+# Canonical RGA sibling comparator: higher
+# `(clock, replica-identifier)` sorts first so concurrent
+# insertions after the same origin converge identically.
+task compare-rga-siblings, mark private
+  take left, like rga-node
+  take right, like rga-node
+  like ordering
+
+  fork test
+    hook test, is-above(left.clock, right.clock)
+    hold back make less
+    hook test, is-below(left.clock, right.clock)
+    hold back make greater
+
+  firm replica-order, from-texts(left.replica-identifier, right.replica-identifier)
+
+  fork test
+    hook test, replica-order.is-greater()
+    hold back make less
+    hook test, replica-order.is-less()
+    hold back make greater
+
+  back from-texts(left.identifier, right.identifier)
+
+task walk-rga-children, mark private
+  take sequence, like rga-sequence
+  take parent-identifier, like text
+  take output, like list, like text
+  like void
+
+  flex children, like list, like rga-node
+    make list
+
+  walk sequence.nodes.keys()
+    take site, name node-id
+    firm candidate, sequence.nodes.get(node-id)
+    fork test
+      hook test, is-equal(candidate.origin-identifier, parent-identifier)
+      hold
+        children.push(candidate)
+
+  firm ordered, sort(children, compare-rga-siblings)
+
+  walk ordered
+    take site, name child
+
+    fork test
+      hook test, not(child.tombstone)
+      hold
+        output.push(child.content)
+
+    walk-rga-children(sequence, child.identifier, output)
+
+# Materialize the canonical visible text of an `rga-sequence`
+# via deterministic pre-order DFS traversal over causal
+# insertion origins.
+task rga-visible-text
+  take sequence, like rga-sequence
+  like text
+
+  flex pieces, like list, like text
+    make list
+
+  walk-rga-children(sequence, rga-origin-head, pieces)
+  back join(pieces, '')

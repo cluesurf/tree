@@ -1,0 +1,253 @@
+# Versioned Service Worker precache manifest,
+# stale-while-revalidate asset routing policy, private/mutation
+# network-only isolation, and cache-version purge generator.
+mark stable
+
+load @term/base/json
+  find format
+  find from-text
+  find make-array
+  find push-item
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find rune-count
+  find starts-with
+  find to-upper-case
+  find trim
+
+# Caching policy applied to one HTTP request route in the
+# offline shell.
+form asset-cache-strategy
+  case precache-immutable
+  case stale-while-revalidate
+  case network-only
+
+# One content-hashed asset bundled into the versioned Service
+# Worker precache.
+form precache-asset
+  link url, like text
+  link integrity-hash, like text
+  link byte-length, like number
+
+# Prefix-based asset routing rule inside the offline shell.
+form route-cache-rule
+  link path-prefix, like text
+  link strategy, like asset-cache-strategy
+  link public-only, like boolean
+
+# Versioned Service Worker precache and routing manifest tied to
+# one build ID.
+form offline-shell-manifest
+  link build-identifier, like text
+  link cache-namespace, like text
+  link assets, like list, like precache-asset
+  link rules, like list, like route-cache-rule
+  link offline-fallback-url, like text
+
+# Prefix shared by every Term-managed Service Worker cache
+# namespace.
+firm cache-namespace-prefix, 'term-shell-'
+
+# Construct an `offline-shell-manifest` scoped to
+# `build-identifier`.
+task make-offline-shell-manifest
+  take build-identifier, like text
+  take offline-fallback-url, like text
+    fall text '/offline'
+  like offline-shell-manifest
+
+  flex empty-assets, like list, like precache-asset
+    make list
+  flex empty-rules, like list, like route-cache-rule
+    make list
+
+  back
+    make offline-shell-manifest
+      bind build-identifier, build-identifier
+      bind cache-namespace, '{cache-namespace-prefix}{build-identifier}'
+      bind assets, empty-assets
+      bind rules, empty-rules
+      bind offline-fallback-url, offline-fallback-url
+
+# Return a new `offline-shell-manifest` with `url` added to the
+# precache list.
+task add-precache-asset
+  take manifest, like offline-shell-manifest
+  take url, like text
+  take integrity-hash, like text
+  take byte-length, like number
+  like offline-shell-manifest
+
+  flex next-assets, like list, like precache-asset
+    make list
+
+  walk manifest.assets
+    take site, name existing
+    next-assets.push(existing)
+
+  next-assets.push
+    make precache-asset
+      bind url, url
+      bind integrity-hash, integrity-hash
+      bind byte-length, byte-length
+
+  back
+    make offline-shell-manifest
+      bind build-identifier, manifest.build-identifier
+      bind cache-namespace, manifest.cache-namespace
+      bind assets, next-assets
+      bind rules, manifest.rules
+      bind offline-fallback-url, manifest.offline-fallback-url
+
+# Return a new `offline-shell-manifest` with a prefix routing
+# rule appended.
+task add-cache-rule
+  take manifest, like offline-shell-manifest
+  take path-prefix, like text
+  take strategy, like asset-cache-strategy
+  take public-only, like boolean
+    fall true
+  like offline-shell-manifest
+
+  flex next-rules, like list, like route-cache-rule
+    make list
+
+  walk manifest.rules
+    take site, name existing
+    next-rules.push(existing)
+
+  next-rules.push
+    make route-cache-rule
+      bind path-prefix, path-prefix
+      bind strategy, strategy
+      bind public-only, public-only
+
+  back
+    make offline-shell-manifest
+      bind build-identifier, manifest.build-identifier
+      bind cache-namespace, manifest.cache-namespace
+      bind assets, manifest.assets
+      bind rules, next-rules
+      bind offline-fallback-url, manifest.offline-fallback-url
+
+# Resolve the cache strategy for
+# `(method, url, is-private-audience)`.
+#
+# - Any non-GET method always resolves to `network-only`.
+# - Any private/authenticated audience resolves to `network-only` unless an
+#   explicit rule opts out of `public-only`.
+# - Otherwise selects the longest matching `path-prefix` rule, defaulting to
+#   `precache-immutable` for precached assets and `network-only` elsewhere.
+task resolve-asset-strategy
+  take manifest, like offline-shell-manifest
+  take method, like text
+  take url, like text
+  take is-private-audience, like boolean
+  like asset-cache-strategy
+
+  firm normalized-method, to-upper-case(trim(method))
+
+  fork test
+    hook test, is-unequal(normalized-method, 'GET')
+    hold back make network-only
+
+  walk manifest.assets
+    take site, name asset
+
+    fork test
+      hook test
+        and
+          is-equal(asset.url, url)
+          not(is-private-audience)
+      hold back make precache-immutable
+
+  flex best-length, subtract(0, 1)
+  flex best-strategy, like asset-cache-strategy
+    make network-only
+
+  walk manifest.rules
+    take site, name rule
+
+    fork test
+      hook test, starts-with(url, rule.path-prefix)
+      hold
+        fork test
+          hook test, and(is-private-audience, rule.public-only)
+          hold
+            firm prefix-length, rune-count(rule.path-prefix)
+
+            fork test
+              hook test, is-above(prefix-length, best-length)
+              hold
+                save best-length, prefix-length
+                save best-strategy, make network-only
+          miss
+            firm prefix-length, rune-count(rule.path-prefix)
+
+            fork test
+              hook test, is-above(prefix-length, best-length)
+              hold
+                save best-length, prefix-length
+                save best-strategy, rule.strategy
+
+  back best-strategy
+
+# Return every outdated Term shell cache namespace in
+# `existing-namespaces` that must be purged upon Service Worker
+# activation (never touching unrelated third-party caches or the
+# active `manifest.cache-namespace`).
+task caches-to-purge
+  take manifest, like offline-shell-manifest
+  take existing-namespaces, like list, like text
+  like list, like text
+
+  flex outdated, like list, like text
+    make list
+
+  walk existing-namespaces
+    take site, name namespace-name
+
+    fork test
+      hook test
+        and
+          starts-with(namespace-name, cache-namespace-prefix)
+          is-unequal(namespace-name, manifest.cache-namespace)
+      hold
+        outdated.push(namespace-name)
+
+  back outdated
+
+# Generate a deterministic Service Worker script implementing
+# versioned precache installation, stale-while-revalidate
+# routing, mutation/private network-only bypass, and
+# old-namespace purge on activate.
+task render-service-worker-script
+  take manifest, like offline-shell-manifest
+  like text
+
+  firm asset-urls, make-array()
+
+  walk manifest.assets
+    take site, name entry
+    push-item(asset-urls, from-text(entry.url))
+
+  firm swr-prefixes, make-array()
+
+  walk manifest.rules
+    take site, name rule
+
+    sift rule.strategy
+      case stale-while-revalidate
+        push-item(swr-prefixes, from-text(rule.path-prefix))
+      miss read rule.path-prefix
+
+  firm namespace-json, format(from-text(manifest.cache-namespace))
+  firm prefix-json, format(from-text(cache-namespace-prefix))
+  firm fallback-json, format(from-text(manifest.offline-fallback-url))
+  firm assets-json, format(asset-urls)
+  firm swr-json, format(swr-prefixes)
+
+  back 'const CACHE_NAME = {namespace-json};\nconst CACHE_PREFIX = {prefix-json};\nconst OFFLINE_FALLBACK = {fallback-json};\nconst PRECACHE_URLS = {assets-json};\nconst SWR_PREFIXES = {swr-json};\nself.addEventListener("install", (event) => \{\n  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS)));\n\});\nself.addEventListener("activate", (event) => \{\n  event.waitUntil(caches.keys().then((names) => Promise.all(names.filter((name) => name.startsWith(CACHE_PREFIX) && name !== CACHE_NAME).map((name) => caches.delete(name)))));\n\});\nself.addEventListener("fetch", (event) => \{\n  const request = event.request;\n  if (request.method !== "GET") return;\n  if (request.headers.get("authorization")) return;\n  const pathname = new URL(request.url).pathname;\n  if (PRECACHE_URLS.includes(pathname)) \{\n    event.respondWith(caches.match(request).then((hit) => hit || fetch(request)));\n    return;\n  \}\n  if (SWR_PREFIXES.some((prefix) => pathname.startsWith(prefix))) \{\n    event.respondWith(caches.open(CACHE_NAME).then((cache) => cache.match(request).then((cached) => \{\n      const network = fetch(request).then((reply) => \{ if (reply && reply.ok && !reply.headers.get("cache-control")?.includes("private")) cache.put(request, reply.clone()); return reply; \}).catch(() => cached || caches.match(OFFLINE_FALLBACK));\n      return cached || network;\n    \})));\n  \}\n\});\n'

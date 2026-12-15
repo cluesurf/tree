@@ -1,0 +1,669 @@
+# Allowlist-only rich HTML & URL sanitizer (DOMPurify-style
+# defensive tokenizer) and cross-OS secret vault / keychain
+# interface.
+#
+# HTML sanitizer guarantees:
+# - Strips dangerous raw-text elements (`script`, `style`,
+#   `iframe`, `object`, `embed`, `noscript`) INCLUDING their
+#   inner contents.
+# - Strips HTML comments, processing instructions, all `on*`
+#   event handler attributes, and any tag or attribute not
+#   present in the explicit allowlist.
+# - Decodes numeric decimal/hex HTML entities inside `href`/`src`
+#   URLs before validating the URL scheme so obfuscated payloads
+#   like `j&#x61;vascript:alert(1)` or `&#106;avascript:` are
+#   unconditionally rejected.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/text
+  find trim
+  find to-lower-case
+  find starts-with
+  find index-of
+  find substring
+  find rune-count
+  find rune-code-at
+  find replace-all
+
+load @term/base/text/unicode
+  find from-runes
+
+load @term/base/text/number
+  find parse-integer
+
+# Allowlist policy governing `sanitize-html`.
+form html-sanitize-options
+  link allowed-tags, like list, like text
+  link allowed-attributes
+    like hash
+      like text
+      like list, like text
+  link allowed-url-schemes, like list, like text
+
+# Default safe rich-text allowlist policy (`p`, `br`, `b`, `i`,
+# `em`, `strong`, `code`, `pre`, `ul`, `ol`, `li`, `blockquote`,
+# `h1`..`h4`, `a[href,title]`, `span`).
+task default-rich-text-policy
+  like html-sanitize-options
+
+  flex tags, like list, like text
+    make list
+  tags.push('p')
+  tags.push('br')
+  tags.push('b')
+  tags.push('i')
+  tags.push('em')
+  tags.push('strong')
+  tags.push('code')
+  tags.push('pre')
+  tags.push('ul')
+  tags.push('ol')
+  tags.push('li')
+  tags.push('blockquote')
+  tags.push('h1')
+  tags.push('h2')
+  tags.push('h3')
+  tags.push('h4')
+  tags.push('a')
+  tags.push('span')
+
+  flex attrs
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex anchor-attrs, like list, like text
+    make list
+  anchor-attrs.push('href')
+  anchor-attrs.push('title')
+  attrs.set('a', anchor-attrs)
+
+  flex schemes, like list, like text
+    make list
+  schemes.push('https')
+  schemes.push('http')
+  schemes.push('mailto')
+
+  back
+    make html-sanitize-options
+      bind allowed-tags, tags
+      bind allowed-attributes, attrs
+      bind allowed-url-schemes, schemes
+
+# Escape HTML special characters for safe text or attribute
+# output.
+task escape-html-value, mark private
+  take raw, like text
+  like text
+
+  flex out, replace-all(raw, '&', '&amp;')
+  save out, replace-all(out, '<', '&lt;')
+  save out, replace-all(out, '>', '&gt;')
+  save out, replace-all(out, '"', '&quot;')
+  save out, replace-all(out, '\'', '&#39;')
+  back out
+
+# Decode basic HTML numeric/named entities in a URL string before
+# scheme inspection so entity-obfuscated `javascript:` URLs can
+# never slip through.
+task decode-url-entities, mark private
+  take raw, like text
+  like text
+
+  firm len, rune-count(raw)
+  flex out, like list, like number
+    make list
+  flex pos, 0
+
+  walk test
+    hook test, is-below(pos, len)
+    hook hold
+      firm code, rune-code-at(raw, pos)
+
+      fork test, is-equal(code, 38)
+        hold
+          firm tail, substring(raw, pos)
+          firm semi, index-of(tail, ';')
+          flex decoded, false
+
+          fork test, and(is-above(semi, 2), is-maximum(semi, 10))
+            hold
+              firm entity, to-lower-case(substring(tail, 1, semi))
+
+              fork test, starts-with(entity, '#x')
+                hold
+                  flex cp, 0
+                  flex ok, false
+                  fork
+                    mark unsafe
+                    save cp, parse-integer(substring(entity, 2), 16)
+                    save ok, true
+                  halt take
+                    take problem
+                    read problem
+                  fork test, and(ok, is-above(cp, 0), is-maximum(cp, 1114111))
+                    hold
+                      out.push(cp)
+                      save pos, add(pos, add(semi, 1))
+                      save decoded, true
+                hook test, starts-with(entity, '#')
+                hold
+                  flex cp, 0
+                  flex ok, false
+                  fork
+                    mark unsafe
+                    save cp, parse-integer(substring(entity, 1), 10)
+                    save ok, true
+                  halt take
+                    take problem
+                    read problem
+                  fork test, and(ok, is-above(cp, 0), is-maximum(cp, 1114111))
+                    hold
+                      out.push(cp)
+                      save pos, add(pos, add(semi, 1))
+                      save decoded, true
+                hook test, is-equal(entity, 'colon')
+                hold
+                  out.push(58)
+                  save pos, add(pos, add(semi, 1))
+                  save decoded, true
+                hook test, is-equal(entity, 'tab')
+                hold
+                  out.push(9)
+                  save pos, add(pos, add(semi, 1))
+                  save decoded, true
+                hook test, is-equal(entity, 'newline')
+                hold
+                  out.push(10)
+                  save pos, add(pos, add(semi, 1))
+                  save decoded, true
+
+          fork test, not(decoded)
+            hold
+              out.push(code)
+              save pos, add(pos, 1)
+        miss
+          out.push(code)
+          save pos, add(pos, 1)
+
+  back from-runes(out)
+
+# Strip ASCII control characters and whitespace from a decoded
+# URL before checking scheme prefix (browsers ignore embedded
+# tabs/newlines inside `java\tscript:`).
+task strip-url-control-chars, mark private
+  take raw, like text
+  like text
+
+  firm len, rune-count(raw)
+  flex out, like list, like number
+    make list
+  flex pos, 0
+
+  walk test
+    hook test, is-below(pos, len)
+    hook hold
+      firm code, rune-code-at(raw, pos)
+      fork test, is-above(code, 32)
+        hold
+          out.push(code)
+      save pos, add(pos, 1)
+
+  back from-runes(out)
+
+# Validate a URL against `allowed-schemes`, permitting relative
+# URLs (`/path`, `#anchor`, `./page`) while blocking protocol-
+# relative `//evil.com`, control characters, and dangerous
+# schemes (`javascript:`, `vbscript:`, `data:`).
+task sanitize-url
+  take unsafe-url, like text
+  take allowed-schemes, like list, like text
+    fall default-rich-text-policy().allowed-url-schemes
+  like maybe, like text
+
+  firm trimmed, trim(unsafe-url)
+
+  fork test, is-equal(trimmed, '')
+    hold back make none
+
+  firm decoded, decode-url-entities(trimmed)
+  firm compact-lower, to-lower-case(strip-url-control-chars(decoded))
+
+  fork test, is-equal(compact-lower, '')
+    hold back make none
+
+  # Block protocol-relative URLs (`//evil.com`).
+  fork test, starts-with(compact-lower, '//')
+    hold back make none
+
+  firm colon-pos, index-of(compact-lower, ':')
+  firm slash-pos, index-of(compact-lower, '/')
+  firm query-pos, index-of(compact-lower, '?')
+  firm hash-pos, index-of(compact-lower, '#')
+
+  # Relative path/query/fragment without a scheme before `/`, `?`, `#`.
+  flex has-scheme, is-minimum(colon-pos, 0)
+
+  fork test, and(has-scheme, is-minimum(slash-pos, 0), is-below(slash-pos, colon-pos))
+    hold
+      save has-scheme, false
+  fork test, and(has-scheme, is-minimum(query-pos, 0), is-below(query-pos, colon-pos))
+    hold
+      save has-scheme, false
+  fork test, and(has-scheme, is-minimum(hash-pos, 0), is-below(hash-pos, colon-pos))
+    hold
+      save has-scheme, false
+
+  fork test, not(has-scheme)
+    hold back make some, bind value, trimmed
+
+  firm scheme, substring(compact-lower, 0, colon-pos)
+
+  walk allowed-schemes
+    take allowed
+    fork test, is-equal(to-lower-case(trim(allowed)), scheme)
+      hold back make some, bind value, trimmed
+
+  back make none
+
+# Whether a tag name is a raw-text / executable container whose
+# entire inner body must be dropped when not allowlisted.
+task is-drop-content-tag, mark private
+  take tag-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(tag-name, 'script')
+      is-equal(tag-name, 'style')
+      is-equal(tag-name, 'iframe')
+      is-equal(tag-name, 'object')
+      is-equal(tag-name, 'embed')
+      is-equal(tag-name, 'noscript')
+
+# Whether an HTML tag is a void element that carries no closing tag.
+task is-void-html-tag, mark private
+  take tag-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(tag-name, 'br')
+      is-equal(tag-name, 'hr')
+      is-equal(tag-name, 'img')
+
+# Whether a rune code is ASCII whitespace.
+task is-html-space, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-equal(code, 32)
+      is-equal(code, 9)
+      is-equal(code, 10)
+      is-equal(code, 13)
+      is-equal(code, 12)
+
+# Parse and sanitize attributes inside an opening tag body
+# (after the tag name), emitting only allowlisted attributes with
+# sanitized URLs on `href`/`src` and properly escaped values.
+task sanitize-tag-attributes, mark private
+  take tag-name, like text
+  take raw-attrs, like text
+  take options, like html-sanitize-options
+  like text
+
+  fork test, not(options.allowed-attributes.has(tag-name))
+    hold back ''
+
+  firm permitted, options.allowed-attributes.get(tag-name)
+  firm len, rune-count(raw-attrs)
+  flex out, like list, like text
+    make list
+  flex pos, 0
+
+  walk test
+    hook test, is-below(pos, len)
+    hook hold
+      walk test
+        hook test, and(is-below(pos, len), is-html-space(rune-code-at(raw-attrs, pos)))
+        hook hold
+          save pos, add(pos, 1)
+
+      fork test, is-minimum(pos, len)
+        hold
+          save pos, len
+        miss
+          firm name-start, pos
+          walk test
+            hook test
+              and
+                is-below(pos, len)
+                not(is-html-space(rune-code-at(raw-attrs, pos)))
+                is-unequal(rune-code-at(raw-attrs, pos), 61)
+                is-unequal(rune-code-at(raw-attrs, pos), 47)
+            hook hold
+              save pos, add(pos, 1)
+
+          firm attr-name, to-lower-case(substring(raw-attrs, name-start, pos))
+
+          walk test
+            hook test, and(is-below(pos, len), is-html-space(rune-code-at(raw-attrs, pos)))
+            hook hold
+              save pos, add(pos, 1)
+
+          flex attr-value, ''
+          fork test, and(is-below(pos, len), is-equal(rune-code-at(raw-attrs, pos), 61))
+            hold
+              save pos, add(pos, 1)
+              walk test
+                hook test, and(is-below(pos, len), is-html-space(rune-code-at(raw-attrs, pos)))
+                hook hold
+                  save pos, add(pos, 1)
+
+              fork test, is-below(pos, len)
+                hold
+                  firm quote-code, rune-code-at(raw-attrs, pos)
+                  fork test, or(is-equal(quote-code, 34), is-equal(quote-code, 39))
+                    hold
+                      save pos, add(pos, 1)
+                      firm val-start, pos
+                      walk test
+                        hook test
+                          and
+                            is-below(pos, len)
+                            is-unequal(rune-code-at(raw-attrs, pos), quote-code)
+                        hook hold
+                          save pos, add(pos, 1)
+                      save attr-value, substring(raw-attrs, val-start, pos)
+                      fork test, is-below(pos, len)
+                        hold
+                          save pos, add(pos, 1)
+                    miss
+                      firm val-start, pos
+                      walk test
+                        hook test
+                          and
+                            is-below(pos, len)
+                            not(is-html-space(rune-code-at(raw-attrs, pos)))
+                        hook hold
+                          save pos, add(pos, 1)
+                      save attr-value, substring(raw-attrs, val-start, pos)
+
+          fork test, and(is-unequal(attr-name, ''), not(starts-with(attr-name, 'on')), permitted.contains(attr-name))
+            hold
+              fork test, or(is-equal(attr-name, 'href'), is-equal(attr-name, 'src'))
+                hold
+                  sift sanitize-url(attr-value, options.allowed-url-schemes)
+                    case some
+                      link safe-url
+                      out.push(' {attr-name}="{escape-html-value(safe-url)}"')
+                    case none
+                      code 0
+                miss
+                  out.push(' {attr-name}="{escape-html-value(attr-value)}"')
+
+          fork test, is-equal(pos, name-start)
+            hold
+              save pos, add(pos, 1)
+
+  back out.join('')
+
+# Sanitize untrusted HTML strictly against `options`, stripping
+# executable tags/contents, comments, event handlers, and unsafe
+# URLs while preserving safe allowlisted markup.
+task sanitize-html
+  take unsafe-html, like text
+  take options, like html-sanitize-options
+    fall default-rich-text-policy()
+  like text
+
+  firm len, rune-count(unsafe-html)
+  flex output, like list, like text
+    make list
+  flex pos, 0
+  flex drop-tag, ''
+
+  walk test
+    hook test, is-below(pos, len)
+    hook hold
+      firm tail, substring(unsafe-html, pos)
+      firm lt, index-of(tail, '<')
+
+      fork test, is-below(lt, 0)
+        hold
+          fork test, is-equal(drop-tag, '')
+            hold
+              output.push(escape-html-value(tail))
+          save pos, len
+        miss
+          fork test, and(is-above(lt, 0), is-equal(drop-tag, ''))
+            hold
+              output.push(escape-html-value(substring(tail, 0, lt)))
+
+          firm tag-start, add(pos, lt)
+          firm after-lt, substring(unsafe-html, add(tag-start, 1))
+
+          # Strip HTML comments `<!-- ... -->`.
+          fork test, starts-with(after-lt, '!--')
+            hold
+              firm comment-end, index-of(after-lt, '-->')
+              fork test, is-below(comment-end, 0)
+                hold
+                  save pos, len
+                miss
+                  save pos, add(add(tag-start, 1), add(comment-end, 3))
+            miss
+              firm gt, index-of(after-lt, '>')
+              fork test, is-below(gt, 0)
+                hold
+                  save pos, len
+                miss
+                  firm raw-inside, trim(substring(after-lt, 0, gt))
+                  save pos, add(add(tag-start, 1), add(gt, 1))
+
+                  fork test, is-unequal(raw-inside, '')
+                    hold
+                      firm is-closing, starts-with(raw-inside, '/')
+                      flex body, raw-inside
+                      fork test, is-closing
+                        hold
+                          save body, trim(substring(raw-inside, 1))
+
+                      # Split tag name from attribute text.
+                      flex name-end, 0
+                      firm body-len, rune-count(body)
+                      walk test
+                        hook test
+                          and
+                            is-below(name-end, body-len)
+                            not(is-html-space(rune-code-at(body, name-end)))
+                            is-unequal(rune-code-at(body, name-end), 47)
+                        hook hold
+                          save name-end, add(name-end, 1)
+
+                      firm tag-name, to-lower-case(substring(body, 0, name-end))
+                      firm attr-part, substring(body, name-end)
+
+                      fork test, is-unequal(drop-tag, '')
+                        hold
+                          fork test, and(is-closing, is-equal(tag-name, drop-tag))
+                            hold
+                              save drop-tag, ''
+                        miss
+                          fork test, and(not(is-closing), is-drop-content-tag(tag-name), not(options.allowed-tags.contains(tag-name)))
+                            hold
+                              save drop-tag, tag-name
+                            miss
+                              fork test, options.allowed-tags.contains(tag-name)
+                                hold
+                                  fork test, is-closing
+                                    hold
+                                      fork test, not(is-void-html-tag(tag-name))
+                                        hold
+                                          output.push('</{tag-name}>')
+                                    miss
+                                      firm clean-attrs, sanitize-tag-attributes(tag-name, attr-part, options)
+                                      output.push('<{tag-name}{clean-attrs}>')
+
+  back output.join('')
+
+# Supported operating-system secret vault / keychain providers.
+form vault-backend-kind
+  case vault-macos-keychain
+  case vault-linux-secret-service
+  case vault-windows-credential-locker
+  case vault-memory
+
+# Failure returned by secret vault operations.
+form vault-error
+  case vault-unavailable
+    link reason, like text
+  case vault-access-denied
+    link reason, like text
+  case vault-invalid-key
+    link reason, like text
+
+# Cross-OS secret vault handle wrapping OS keychain/credential
+# stores or an explicit in-memory test vault behind uniform
+# receiver methods (`get`, `set`, `remove`, `has`).
+form secret-vault, mark shared
+  link backend, like vault-backend-kind
+  link read-secret
+    like task
+      take service, like text
+      take account, like text
+      like result
+        like maybe, like bytes
+        like vault-error
+  link write-secret
+    like task
+      take service, like text
+      take account, like text
+      take secret, like bytes
+      like result
+        like boolean
+        like vault-error
+  link delete-secret
+    like task
+      take service, like text
+      take account, like text
+      like result
+        like boolean
+        like vault-error
+
+  # Fetch a secret for `(service, account)`.
+  task get
+    take self
+    take service, like text
+    take account, like text
+    like result
+      like maybe, like bytes
+      like vault-error
+
+    fork test, or(is-equal(trim(service), ''), is-equal(trim(account), ''))
+      hold back make error, bind value, make vault-invalid-key, bind reason, 'empty-service-or-account'
+
+    back call self.read-secret, trim(service), trim(account)
+
+  # Store or overwrite a secret for `(service, account)`.
+  task set
+    take self
+    take service, like text
+    take account, like text
+    take secret, like bytes
+    like result
+      like boolean
+      like vault-error
+
+    fork test, or(is-equal(trim(service), ''), is-equal(trim(account), ''))
+      hold back make error, bind value, make vault-invalid-key, bind reason, 'empty-service-or-account'
+
+    back call self.write-secret, trim(service), trim(account), secret
+
+  # Delete a secret for `(service, account)`.
+  task remove
+    take self
+    take service, like text
+    take account, like text
+    like result
+      like boolean
+      like vault-error
+
+    fork test, or(is-equal(trim(service), ''), is-equal(trim(account), ''))
+      hold back make error, bind value, make vault-invalid-key, bind reason, 'empty-service-or-account'
+
+    back call self.delete-secret, trim(service), trim(account)
+
+# Composite vault key preventing service/account boundary collisions.
+task vault-composite-key, mark private
+  take service, like text
+  take account, like text
+  like text
+
+  back '{rune-count(service)}:{service}|{account}'
+
+# Create an explicit in-memory `secret-vault` for tests and local
+# development.
+task make-memory-secret-vault
+  like secret-vault
+
+  flex entries
+    like hash
+      like text
+      like bytes
+    make hash
+
+  back
+    make secret-vault
+      bind backend, make vault-memory
+      bind read-secret
+        task read-mem
+          take service, like text
+          take account, like text
+          like result
+            like maybe, like bytes
+            like vault-error
+
+          firm k, vault-composite-key(service, account)
+          fork test, entries.has(k)
+            hold back make okay, bind value, make some, bind value, entries.get(k)
+            miss back make okay, bind value, make none
+      bind write-secret
+        task write-mem
+          take service, like text
+          take account, like text
+          take secret, like bytes
+          like result
+            like boolean
+            like vault-error
+
+          entries.set(vault-composite-key(service, account), secret)
+          back make okay, bind value, true
+      bind delete-secret
+        task delete-mem
+          take service, like text
+          take account, like text
+          like result
+            like boolean
+            like vault-error
+
+          firm k, vault-composite-key(service, account)
+          fork test, not(entries.has(k))
+            hold back make okay, bind value, false
+          entries.remove(k)
+          back make okay, bind value, true

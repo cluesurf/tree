@@ -1,0 +1,407 @@
+# Behavior trees and human-in-the-loop mission checkpoints for
+# @term/robotics: sequence, selector, parallel, guard, retry, and
+# timeout combinators, explicit running/success/failure status,
+# halt propagation, and operator intervention checkpoints.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+# Three-valued execution status returned by every behavior tree node.
+form behavior-status
+  case running
+  case success
+  case failure
+
+# Operator review decision at a human-in-the-loop checkpoint.
+form intervention-decision
+  case pending
+  case allow
+  case deny
+
+# Shared mutable execution context and blackboard passed to each tree tick.
+form behavior-context, mark shared
+  link clock-nanoseconds, like number
+  link tick-count, like number
+  link halted, like boolean
+  link flags
+    like hash
+      like text
+      like boolean
+  link counters
+    like hash
+      like text
+      like number
+  link interventions
+    like hash
+      like text
+      like intervention-decision
+  link trace-log, like list, like text
+
+# Composable behavior tree node variants.
+form behavior-node
+  case condition-flag
+    link name, like text
+    link flag-key, like text
+    link expected, like boolean
+  case action-set-flag
+    link name, like text
+    link flag-key, like text
+    link value, like boolean
+  case action-increment
+    link name, like text
+    link counter-key, like text
+    link target-count, like number
+  case sequence
+    link name, like text
+    link children, like list, like behavior-node
+  case selector
+    link name, like text
+    link children, like list, like behavior-node
+  case parallel
+    link name, like text
+    link success-threshold, like number
+    link children, like list, like behavior-node
+  case guard
+    link name, like text
+    link predicate, like behavior-node
+    link child, like behavior-node
+  case retry
+    link name, like text
+    link maximum-attempts, like number
+    link child, like behavior-node
+  case timeout
+    link name, like text
+    link deadline-nanoseconds, like number
+    link child, like behavior-node
+  case human-checkpoint
+    link name, like text
+    link intervention-identifier, like text
+    link prompt, like text
+
+# High-level mission lifecycle state.
+form mission-state
+  case queued
+  case running
+  case paused
+  case awaiting-intervention
+  case succeeded
+  case failed
+
+# Managed mission record with pause/continue checkpoints and tree root.
+form mission-record, mark shared
+  link mission-identifier, like text
+  link state, like mission-state
+  link root-node, like behavior-node
+  link context, like behavior-context
+  link pause-reason, like maybe, like text
+
+# Create a fresh behavior tree execution context at a starting clock timestamp.
+task make-behavior-context
+  take initial-clock-nanoseconds, like number
+  like behavior-context
+
+  flex flags, make hash
+  flex counters, make hash
+  flex interventions, make hash
+  flex trace-log, make list
+
+  back
+    make behavior-context
+      bind clock-nanoseconds, initial-clock-nanoseconds
+      bind tick-count, 0
+      bind halted, false
+      bind flags, flags
+      bind counters, counters
+      bind interventions, interventions
+      bind trace-log, trace-log
+
+# Compare two behavior statuses for equality.
+task status-equals
+  take left, like behavior-status
+  take right, like behavior-status
+  like boolean
+
+  sift left
+    case running
+      sift right
+        case running
+          back true
+        miss
+          back false
+    case success
+      sift right
+        case success
+          back true
+        miss
+          back false
+    case failure
+      sift right
+        case failure
+          back true
+        miss
+          back false
+    miss
+      back false
+
+# Halt a behavior tree execution context cleanly.
+task halt-behavior-context
+  take context, like behavior-context
+  like void
+
+  save context.halted, true
+  context.trace-log.push('halt@{context.clock-nanoseconds}')
+
+# Evaluate one synchronous tick of a behavior tree node against `context`.
+task tick-behavior-node
+  take node, like behavior-node
+  take context, like behavior-context
+  like behavior-status
+
+  fork test, context.halted
+    hold back make behavior-status.failure
+
+  save context.tick-count, add(context.tick-count, 1)
+
+  sift node
+    case condition-flag
+      firm current, context.flags.get-or(node.flag-key, false)
+
+      context.trace-log.push('condition:{node.name}')
+
+      fork test, is-equal(current, node.expected)
+        hold back make behavior-status.success
+        miss back make behavior-status.failure
+
+    case action-set-flag
+      context.flags.set(node.flag-key, node.value)
+      context.trace-log.push('set-flag:{node.name}')
+      back make behavior-status.success
+
+    case action-increment
+      firm next-value, add(context.counters.get-or(node.counter-key, 0), 1)
+
+      context.counters.set(node.counter-key, next-value)
+      context.trace-log.push('increment:{node.name}:{next-value}')
+
+      fork test, is-minimum(next-value, node.target-count)
+        hold back make behavior-status.success
+        miss back make behavior-status.running
+
+    case sequence
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, node.children.length)
+        hook hold
+          firm child-status, tick-behavior-node(get(node.children, index), context)
+
+          sift child-status
+            case failure
+              back make behavior-status.failure
+            case running
+              back make behavior-status.running
+            miss
+              save index, add(index, 1)
+
+      back make behavior-status.success
+
+    case selector
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, node.children.length)
+        hook hold
+          firm child-status, tick-behavior-node(get(node.children, index), context)
+
+          sift child-status
+            case success
+              back make behavior-status.success
+            case running
+              back make behavior-status.running
+            miss
+              save index, add(index, 1)
+
+      back make behavior-status.failure
+
+    case parallel
+      flex successes, 0
+      flex failures, 0
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, node.children.length)
+        hook hold
+          firm child-status, tick-behavior-node(get(node.children, index), context)
+
+          sift child-status
+            case success
+              save successes, add(successes, 1)
+            case failure
+              save failures, add(failures, 1)
+            miss
+              save failures, failures
+
+          save index, add(index, 1)
+
+      fork test, is-minimum(successes, node.success-threshold)
+        hold back make behavior-status.success
+
+      firm maximum-possible-successes, subtract(node.children.length, failures)
+
+      fork test, is-below(maximum-possible-successes, node.success-threshold)
+        hold back make behavior-status.failure
+
+      back make behavior-status.running
+
+    case guard
+      firm predicate-status, tick-behavior-node(node.predicate, context)
+
+      sift predicate-status
+        case success
+          back tick-behavior-node(node.child, context)
+        case running
+          back make behavior-status.running
+        miss
+          back make behavior-status.failure
+
+    case retry
+      flex attempt, 0
+
+      walk test
+        hook test, is-below(attempt, node.maximum-attempts)
+        hook hold
+          firm child-status, tick-behavior-node(node.child, context)
+
+          sift child-status
+            case success
+              back make behavior-status.success
+            case running
+              back make behavior-status.running
+            miss
+              save attempt, add(attempt, 1)
+
+      back make behavior-status.failure
+
+    case timeout
+      fork test, is-above(context.clock-nanoseconds, node.deadline-nanoseconds)
+        hold
+          context.trace-log.push('timeout:{node.name}')
+          back make behavior-status.failure
+
+      back tick-behavior-node(node.child, context)
+
+    case human-checkpoint
+      fork test, context.interventions.has(node.intervention-identifier)
+        hold
+          firm decision, context.interventions.get(node.intervention-identifier)
+
+          sift decision
+            case allow
+              context.trace-log.push('checkpoint-allow:{node.intervention-identifier}')
+              back make behavior-status.success
+            case deny
+              context.trace-log.push('checkpoint-deny:{node.intervention-identifier}')
+              back make behavior-status.failure
+            miss
+              back make behavior-status.running
+        miss
+          context.interventions.set(node.intervention-identifier, make intervention-decision.pending)
+          context.trace-log.push('checkpoint-requested:{node.intervention-identifier}')
+          back make behavior-status.running
+
+    miss
+      back make behavior-status.failure
+
+# Submit a new mission backed by a behavior tree root node.
+task submit-mission
+  take mission-identifier, like text
+  take root-node, like behavior-node
+  take initial-clock-nanoseconds, like number
+  like mission-record
+
+  firm no-reason, like maybe, like text
+    make none
+
+  back
+    make mission-record
+      bind mission-identifier, mission-identifier
+      bind state, make mission-state.queued
+      bind root-node, root-node
+      bind context, make-behavior-context(initial-clock-nanoseconds)
+      bind pause-reason, no-reason
+
+# Pause an active mission with an explicit operator reason.
+task pause-mission
+  take mission, like mission-record
+  take reason, like text
+  like mission-state
+
+  save mission.state, make mission-state.paused
+  save mission.pause-reason, make some, bind value, reason
+  mission.context.trace-log.push('mission-paused:{reason}')
+  back mission.state
+
+# Resume a paused mission back to running state.
+task continue-mission
+  take mission, like mission-record
+  like mission-state
+
+  firm no-reason, like maybe, like text
+    make none
+
+  save mission.pause-reason, no-reason
+  save mission.state, make mission-state.running
+  mission.context.trace-log.push('mission-continued')
+  back mission.state
+
+# Record an operator's allow or deny resolution for a pending intervention checkpoint.
+task resolve-intervention
+  take mission, like mission-record
+  take intervention-identifier, like text
+  take decision, like intervention-decision
+  like result
+    like boolean
+    like text
+
+  fork test, not(mission.context.interventions.has(intervention-identifier))
+    hold back make error, bind value, 'unknown intervention identifier'
+
+  mission.context.interventions.set(intervention-identifier, decision)
+  mission.context.trace-log.push('intervention-resolved:{intervention-identifier}')
+  back make okay, bind value, true
+
+# Step a mission forward by one tick at `clock-nanoseconds` if not paused.
+task step-mission
+  take mission, like mission-record
+  take clock-nanoseconds, like number
+  like behavior-status
+
+  sift mission.state
+    case paused
+      back make behavior-status.running
+    miss
+      save mission.context.clock-nanoseconds, clock-nanoseconds
+      save mission.state, make mission-state.running
+
+      firm outcome, tick-behavior-node(mission.root-node, mission.context)
+
+      sift outcome
+        case success
+          save mission.state, make mission-state.succeeded
+        case failure
+          save mission.state, make mission-state.failed
+        miss
+          save mission.state, make mission-state.running
+
+      back outcome

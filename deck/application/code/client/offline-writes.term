@@ -1,0 +1,372 @@
+# Account-partitioned durable offline write queue with
+# operation-ID idempotency and reconnect reconciliation.
+#
+# Every queued intent records its explicit `account-identifier`
+# and `workspace-identifier`. Signing out or switching accounts
+# NEVER replays Account A's queued offline mutations under
+# Account B's session.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+# Delivery and reconciliation state of one queued offline
+# mutation intent.
+form offline-intent-status
+  case write-pending
+  case syncing
+  case synced
+    link server-revision, like number
+  case write-conflicted
+    link detail, like text
+  case write-rejected
+    link detail, like text
+
+# One durable offline write intent carrying explicit account
+# ownership, idempotency operation identifier, schema version,
+# and expected base revision.
+form offline-write-intent
+  link operation-identifier, like text
+  link account-identifier, like text
+  link workspace-identifier, like text
+  link resource-key, like text
+  link base-revision, like number
+  link schema-version, like number
+  link payload-json, like text
+  link created-milliseconds, like number
+  link attempts, like number
+  link status, like offline-intent-status
+
+# Outcome returned by a caller-supplied transport when replaying
+# one intent.
+form offline-replay-outcome
+  case write-accepted
+    link server-revision, like number
+  case write-conflict
+    link detail, like text
+  case permanent-rejection
+    link detail, like text
+  case transient-offline
+    link detail, like text
+
+# Summary returned by `drain-offline-writes` after reconnecting.
+form offline-drain-report
+  link session-account-identifier, like text
+  link synced-count, like number
+  link skipped-foreign-account-count, like number
+  link conflicted-count, like number
+  link rejected-count, like number
+  link remaining-pending-count, like number
+
+# Account-partitioned durable offline intent queue.
+form offline-write-queue, mark shared
+  link active-account-identifier, like text
+  link intents, like list, like offline-write-intent
+  link seen-operations
+    like hash
+      like text
+      like boolean
+
+# Construct an `offline-write-intent` in `pending` state.
+task make-offline-write-intent
+  take operation-identifier, like text
+  take account-identifier, like text
+  take workspace-identifier, like text
+  take resource-key, like text
+  take base-revision, like number
+  take schema-version, like number
+  take payload-json, like text
+  take created-milliseconds, like number
+  like offline-write-intent
+
+  back
+    make offline-write-intent
+      bind operation-identifier, operation-identifier
+      bind account-identifier, account-identifier
+      bind workspace-identifier, workspace-identifier
+      bind resource-key, resource-key
+      bind base-revision, base-revision
+      bind schema-version, schema-version
+      bind payload-json, payload-json
+      bind created-milliseconds, created-milliseconds
+      bind attempts, 0
+      bind status, make write-pending
+
+# Create an empty `offline-write-queue` for
+# `active-account-identifier`.
+task make-offline-write-queue
+  take active-account-identifier, like text
+  like offline-write-queue
+
+  flex empty-intents, like list, like offline-write-intent
+    make list
+  flex empty-seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  back
+    make offline-write-queue
+      bind active-account-identifier, active-account-identifier
+      bind intents, empty-intents
+      bind seen-operations, empty-seen
+
+task operation-partition-key, mark private
+  take account-identifier, like text
+  take operation-identifier, like text
+  like text
+
+  back '{account-identifier}|{operation-identifier}'
+
+task is-intent-pending, mark private
+  take status, like offline-intent-status
+  like boolean
+
+  sift status
+    case write-pending
+      back true
+    miss back false
+
+# Enqueue `intent` into `queue` partitioned by
+# `intent.account-identifier`. Deduplicates repeated enqueues
+# sharing the same `(account-identifier,
+# operation-identifier)` idempotency key, returning `true` if newly queued and
+# `false` if already present.
+task enqueue-offline-write
+  take queue, like offline-write-queue
+  take intent, like offline-write-intent
+  like boolean
+
+  fork test
+    hook test
+      or
+        is-equal(intent.account-identifier, '')
+        is-equal(intent.operation-identifier, '')
+    hold back false
+
+  firm partition-key
+    operation-partition-key(intent.account-identifier, intent.operation-identifier)
+
+  fork test
+    hook test, queue.seen-operations.has(partition-key)
+    hold back false
+
+  queue.seen-operations.set(partition-key, true)
+  queue.intents.push(intent)
+
+  back true
+
+# Switch the active account on `queue`. When
+# `purge-previous-account` is `true` (for example on explicit
+# sign-out on a shared device), removes the previous account's
+# queued private writes. Otherwise retains them strictly
+# isolated so the next account can never read or drain them.
+task switch-offline-account
+  take queue, like offline-write-queue
+  take next-account-identifier, like text
+  take purge-previous-account, like boolean
+    fall false
+  like number
+
+  firm previous-account, queue.active-account-identifier
+  save queue.active-account-identifier, next-account-identifier
+
+  fork test
+    hook test, not(purge-previous-account)
+    hold back 0
+
+  flex kept, like list, like offline-write-intent
+    make list
+  flex removed, 0
+
+  walk queue.intents
+    take site, name entry
+
+    fork test
+      hook test, is-equal(entry.account-identifier, previous-account)
+      hold
+        firm partition-key
+          operation-partition-key(entry.account-identifier, entry.operation-identifier)
+
+        queue.seen-operations.remove(partition-key)
+
+        save removed, add(removed, 1)
+      miss
+        kept.push(entry)
+
+  save queue.intents, kept
+  back removed
+
+# Return only the pending intents owned by `account-identifier`.
+task pending-writes-for-account
+  take queue, like offline-write-queue
+  take account-identifier, like text
+  like list, like offline-write-intent
+
+  flex matching, like list, like offline-write-intent
+    make list
+
+  walk queue.intents
+    take site, name entry
+
+    fork test
+      hook test
+        and
+          is-equal(entry.account-identifier, account-identifier)
+          is-intent-pending(entry.status)
+      hold
+        matching.push(entry)
+
+  back matching
+
+# Drain pending offline intents ONLY for
+# `session-account-identifier`. Any queued intent owned by a
+# different account is strictly skipped without calling `sender`
+# (counted in `skipped-foreign-account-count`), guaranteeing
+# zero cross-account replay after account switches.
+task drain-offline-writes
+  take queue, like offline-write-queue
+  take session-account-identifier, like text
+  take sender
+    like task
+      take intent, like offline-write-intent
+      like offline-replay-outcome
+  like offline-drain-report
+
+  flex updated, like list, like offline-write-intent
+    make list
+  flex synced-count, 0
+  flex skipped-foreign, 0
+  flex conflicted-count, 0
+  flex rejected-count, 0
+  flex remaining-pending, 0
+
+  walk queue.intents
+    take site, name entry
+
+    fork test
+      hook test, not(is-intent-pending(entry.status))
+      hold
+        updated.push(entry)
+      miss
+        fork test
+          hook test
+            or
+              is-equal(session-account-identifier, '')
+              is-unequal(entry.account-identifier, session-account-identifier)
+          hold
+            save skipped-foreign, add(skipped-foreign, 1)
+
+            updated.push(entry)
+          miss
+            firm next-attempts, add(entry.attempts, 1)
+            firm outcome, sender(entry)
+
+            sift outcome
+              case write-accepted
+                link server-revision
+                save synced-count, add(synced-count, 1)
+
+                updated.push
+                  make offline-write-intent
+                    bind operation-identifier, entry.operation-identifier
+                    bind account-identifier, entry.account-identifier
+                    bind workspace-identifier, entry.workspace-identifier
+                    bind resource-key, entry.resource-key
+                    bind base-revision, entry.base-revision
+                    bind schema-version, entry.schema-version
+                    bind payload-json, entry.payload-json
+                    bind created-milliseconds, entry.created-milliseconds
+                    bind attempts, next-attempts
+                    bind status, make synced, bind server-revision, server-revision
+
+              case write-conflict
+                link detail
+                save conflicted-count, add(conflicted-count, 1)
+
+                updated.push
+                  make offline-write-intent
+                    bind operation-identifier, entry.operation-identifier
+                    bind account-identifier, entry.account-identifier
+                    bind workspace-identifier, entry.workspace-identifier
+                    bind resource-key, entry.resource-key
+                    bind base-revision, entry.base-revision
+                    bind schema-version, entry.schema-version
+                    bind payload-json, entry.payload-json
+                    bind created-milliseconds, entry.created-milliseconds
+                    bind attempts, next-attempts
+                    bind status, make write-conflicted, bind detail, detail
+
+              case permanent-rejection
+                link detail
+                save rejected-count, add(rejected-count, 1)
+
+                updated.push
+                  make offline-write-intent
+                    bind operation-identifier, entry.operation-identifier
+                    bind account-identifier, entry.account-identifier
+                    bind workspace-identifier, entry.workspace-identifier
+                    bind resource-key, entry.resource-key
+                    bind base-revision, entry.base-revision
+                    bind schema-version, entry.schema-version
+                    bind payload-json, entry.payload-json
+                    bind created-milliseconds, entry.created-milliseconds
+                    bind attempts, next-attempts
+                    bind status, make write-rejected, bind detail, detail
+
+              case transient-offline
+                link detail
+                read detail
+
+                save remaining-pending, add(remaining-pending, 1)
+
+                updated.push
+                  make offline-write-intent
+                    bind operation-identifier, entry.operation-identifier
+                    bind account-identifier, entry.account-identifier
+                    bind workspace-identifier, entry.workspace-identifier
+                    bind resource-key, entry.resource-key
+                    bind base-revision, entry.base-revision
+                    bind schema-version, entry.schema-version
+                    bind payload-json, entry.payload-json
+                    bind created-milliseconds, entry.created-milliseconds
+                    bind attempts, next-attempts
+                    bind status, make write-pending
+
+  save queue.intents, updated
+
+  back
+    make offline-drain-report
+      bind session-account-identifier, session-account-identifier
+      bind synced-count, synced-count
+      bind skipped-foreign-account-count, skipped-foreign
+      bind conflicted-count, conflicted-count
+      bind rejected-count, rejected-count
+      bind remaining-pending-count, remaining-pending
+
+# Look up an intent by
+# `(account-identifier, operation-identifier)`.
+task find-offline-write
+  take queue, like offline-write-queue
+  take account-identifier, like text
+  take operation-identifier, like text
+  like maybe, like offline-write-intent
+
+  walk queue.intents
+    take site, name entry
+
+    fork test
+      hook test
+        and
+          is-equal(entry.account-identifier, account-identifier)
+          is-equal(entry.operation-identifier, operation-identifier)
+      hold back make some, bind value, entry
+
+  back make none

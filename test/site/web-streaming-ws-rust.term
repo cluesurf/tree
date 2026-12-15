@@ -1,0 +1,1005 @@
+# Streaming HTTP/SSE, streaming SSR with out-of-order Suspense +
+# XSS safety, multi-stylesheet + EventSource HMR, cross-runtime
+# WebSocket server, and native Rust SSR + Postgres verification
+
+load @tree/application/http/http
+  find request
+  find response
+  find stream-writer
+  find stream-producer
+  find buffer-stream
+  find make-stream-response
+  find is-streaming-response
+  find make-upstream-response
+  find is-upstream-response
+  find make-buffer-stream
+  find make-bounded-buffer-stream
+  find disconnect-buffer-stream
+  find set-header
+  find append-header
+  find stream-write
+  find stream-write-async
+  find stream-flush
+  find stream-close
+  find stream-on-close
+
+load @tree/application/http/stream
+  find sse-event
+  find sse-channel
+  find make-sse-event
+  find sse-stream
+  find sse-stream-events
+  find sse-send
+  find sse-send-async
+  find sse-send-data
+  find sse-send-data-async
+  find sse-send-comment
+  find sse-send-heartbeat
+  find sse-send-retry
+  find sse-is-open
+  find sse-on-close
+  find sse-close
+  find start-sse-heartbeat
+
+load @tree/application/http/websocket
+  find websocket-socket
+  find websocket-handler
+  find websocket-hub
+  find make-websocket-socket
+  find websocket-upgrade
+  find on-open
+  find on-message
+  find on-binary
+  find on-close
+  find on-error
+  find websocket-send
+  find websocket-close
+  find websocket-is-open
+  find dispatch-websocket-open
+  find dispatch-websocket-message
+  find dispatch-websocket-binary
+  find dispatch-websocket-close
+  find dispatch-websocket-error
+  find is-websocket-upgrade-request
+  find websocket-path-matches
+  find find-websocket-handler
+  find make-websocket-hub
+  find hub-join
+  find hub-leave
+  find hub-broadcast
+  find hub-count
+
+load @tree/application/dom/dom
+  find view
+  find create-element
+  find create-text
+  find append
+
+load @tree/application/dom/native/node/html
+  find with-render-scope
+  find register-stylesheet
+  find clear-registered-stylesheets
+  find add-stylesheet
+  find set-stylesheets
+  find document-shell-head
+  find document-shell-tail
+  find hmr-client-script
+  find dev-reload-script
+  find sanitize-template-html
+  find suspense-placeholder
+  find suspense-swap-chunk
+  find register-suspense-view
+  find stream-gate
+
+load @tree/application/view/native/node/host
+  find render-page-stream
+
+load @term/base/hash
+  find hash
+  find set
+  find get-or
+
+load @term/base/list
+  find list
+  find length
+  find push
+  find get
+
+load @term/base/maybe
+  find maybe
+  find is-some
+  find is-none
+  find unwrap-or
+
+load @term/base/text
+  find contains
+
+load @term/base/clock
+  find sleep
+
+load @term/base/bytes
+  find from-text
+  find length, name bytes-length
+
+load @term/base/file
+  find read, name read-file
+
+load @term/base/exception
+  find failure
+
+# ---- Helpers ----
+form counter-box, mark shared
+  link count, like number
+
+form text-box, mark shared
+  link value, like text
+
+task run-response-stream, mark async
+  take res, like response
+  take buf, like buffer-stream
+  like void
+
+  sift res.stream
+    case some
+      link producer
+      producer.start buf.writer, wait true
+    case none
+      read res
+
+task find-chunk-index
+  take chunks, like list, like text
+  take needle, like text
+  like number
+
+  flex index, 0
+  firm total, length(chunks)
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm item, get(chunks, index)
+
+      fork test
+        hook test, contains(item, needle)
+        hold back index
+
+      save index, add(index, 1)
+
+  back -1
+
+task make-text-element
+  take tag, like text
+  take content, like text
+  like view
+
+  firm node, create-element(tag)
+  firm child, create-text(content)
+
+  append(node, child)
+  back node
+
+# ---- 1. Streaming Chunked HTTP + Live SSE ----
+test 'http: make-stream-response preserves stream across set-header and append-header'
+  flex plain
+    make response
+      bind status, 200
+      bind body, 'plain'
+
+  want hold, not(is-streaming-response(plain))
+
+  flex headers, make hash
+
+  set(headers, 'Content-Type', 'text/plain; charset=utf-8')
+
+  flex streamed
+    call make-stream-response
+      bind status, 200
+      bind headers, headers
+      bind on-stream
+        task emit-two, mark async
+          take writer, like stream-writer
+          like void
+
+          stream-write(writer, 'chunk-1|')
+          stream-flush(writer)
+          stream-write(writer, 'chunk-2')
+          stream-flush(writer)
+          stream-close(writer)
+
+  want hold, is-streaming-response(streamed)
+
+  flex updated, set-header(streamed, 'X-Mode', 'live')
+  flex appended, append-header(updated, 'Set-Cookie', 's=1; Path=/')
+
+  want hold, is-streaming-response(appended)
+  want hold, is-equal(get-or(appended.headers, 'X-Mode', ''), 'live')
+  want hold, is-equal(length(appended.extra-headers), 1)
+
+  flex buf, make-buffer-stream()
+
+  call run-response-stream
+    bind res, appended
+    bind buf, buf
+
+  want hold, is-equal(length(buf.chunks), 2)
+  want hold, is-equal(get(buf.chunks, 0), 'chunk-1|')
+  want hold, is-equal(get(buf.chunks, 1), 'chunk-2')
+  want hold, is-equal(buf.flush-count, 2)
+  want hold, buf.writer.closed
+
+test 'sse: live sse-stream delivers incremental framed chunks and runs disconnect cleanup'
+  flex cleaned, make counter-box, bind count, 0
+  flex wrote-after-close, make counter-box, bind count, 0
+  flex ok-checks, make counter-box, bind count, 0
+  flex res
+    call sse-stream
+      bind on-open
+        task stream-live, mark async
+          take channel, like sse-channel
+          like void
+
+          call sse-on-close
+            bind channel, channel
+            bind handler
+              task mark-clean
+                like void
+
+                save cleaned.count, add(cleaned.count, 1)
+
+          fork test
+            hook test, sse-is-open(channel)
+            hold
+              save ok-checks.count, add(ok-checks.count, 1)
+
+          flex s1, sse-send-retry(channel, 3000)
+
+          fork test
+            hook test, s1
+            hold
+              save ok-checks.count, add(ok-checks.count, 1)
+
+          flex s2
+            call sse-send-data
+              bind channel, channel
+              bind data, 'line-a\nline-b'
+              bind event, make some, bind value, 'metric\r\nInjected: bad'
+              bind id, make some, bind value, 'evt-42'
+
+          fork test
+            hook test, s2
+            hold
+              save ok-checks.count, add(ok-checks.count, 1)
+
+          flex s3, sse-send-heartbeat(channel, 'alive')
+
+          fork test
+            hook test, s3
+            hold
+              save ok-checks.count, add(ok-checks.count, 1)
+
+          sse-close(channel)
+
+          fork test
+            hook test, not(sse-is-open(channel))
+            hold
+              save ok-checks.count, add(ok-checks.count, 1)
+
+          flex after-closed
+            call sse-send-data
+              bind channel, channel
+              bind data, 'should-not-send'
+
+          fork test
+            hook test, after-closed
+            hold
+              save wrote-after-close.count, 1
+
+  want hold, is-streaming-response(res)
+  want hold
+    is-equal get-or(res.headers, 'Content-Type', ''), 'text/event-stream; charset=utf-8'
+  want hold
+    is-equal get-or(res.headers, 'Cache-Control', ''), 'no-cache, no-transform'
+  want hold, is-equal(get-or(res.headers, 'Connection', ''), 'keep-alive')
+  want hold, is-equal(get-or(res.headers, 'X-Accel-Buffering', ''), 'no')
+
+  flex buf, make-buffer-stream()
+
+  call run-response-stream
+    bind res, res
+    bind buf, buf
+
+  want hold, is-equal(ok-checks.count, 5)
+  want hold, is-equal(length(buf.chunks), 3)
+  want hold, is-equal(get(buf.chunks, 0), 'retry: 3000\n\n')
+
+  flex frame, get(buf.chunks, 1)
+
+  want hold, contains(frame, 'event: metricInjected: bad\n')
+  want hold, contains(frame, 'id: evt-42\n')
+  want hold, contains(frame, 'data: line-a\ndata: line-b\n\n')
+  want hold, is-equal(get(buf.chunks, 2), ': alive\n\n')
+  want hold, is-equal(cleaned.count, 1)
+  want hold, is-equal(wrote-after-close.count, 0)
+
+test 'sse: client disconnect stops keepalive heartbeat and fires cleanup immediately'
+  flex cleaned, make counter-box, bind count, 0
+  flex buf, make-buffer-stream()
+  flex res
+    call sse-stream
+      bind on-open
+        task stream-with-heartbeat, mark async
+          take channel, like sse-channel
+          like void
+
+          call sse-on-close
+            bind channel, channel
+            bind handler
+              task mark-drop
+                like void
+
+                save cleaned.count, add(cleaned.count, 1)
+          call start-sse-heartbeat
+            bind channel, channel
+            bind interval-ms, 15
+            bind label, 'hb'
+          sleep 45, wait true
+          disconnect-buffer-stream(buf)
+          sleep 35, wait true
+
+  call run-response-stream
+    bind res, res
+    bind buf, buf
+
+  flex count-at-disconnect, length(buf.chunks)
+
+  want hold, is-above(count-at-disconnect, 0)
+  want hold, is-equal(cleaned.count, 1)
+  want hold, buf.writer.closed
+
+  sleep 35, wait true
+
+  want hold, is-equal(length(buf.chunks), count-at-disconnect)
+
+test 'sse: sse-stream-events emits each event as an individual flushed chunk'
+  flex items, like list, like sse-event
+    make list
+
+  call push
+    bind list, items
+    bind item
+      call make-sse-event
+        bind data, 'first'
+        bind event, make some, bind value, 'tick'
+  call push
+    bind list, items
+    bind item
+      call make-sse-event
+        bind data, 'second'
+        bind id, make some, bind value, '2'
+
+  flex res, sse-stream-events(items)
+  flex buf, make-buffer-stream()
+
+  call run-response-stream
+    bind res, res
+    bind buf, buf
+
+  want hold, is-equal(length(buf.chunks), 2)
+  want hold, contains(get(buf.chunks, 0), 'event: tick\ndata: first\n\n')
+  want hold, contains(get(buf.chunks, 1), 'id: 2\ndata: second\n\n')
+  want hold, buf.writer.closed
+
+# ---- 2. Streaming SSR + Out-of-Order Suspense Flush + XSS Safety ----
+test 'ssr: render-page-stream flushes shell first, streams out-of-order Suspense swaps, and escapes XSS'
+  clear-registered-stylesheets()
+
+  flex page-route
+    task draw-dashboard, mark async
+      take host, like view
+      take req, like request
+      like maybe, like response
+
+      read req
+      append(host, make-text-element('h1', 'Live Dashboard'))
+
+      # Ready stream-gate renders synchronously with zero
+      # Suspense placeholder.
+      call stream-gate
+        bind host, read host
+        bind status
+          task ready-status
+            like text
+
+            back 'ready'
+        bind pending
+          task unused-pending
+            like view
+
+            back make-text-element('p', 'never-pending')
+        bind failed
+          task unused-failed
+            like view
+
+            back make-text-element('p', 'never-failed')
+        bind ready
+          task sync-ready
+            like view
+
+            back make-text-element('p', 'Sync Ready Block')
+        bind await-ready
+          task noop-ready, mark async
+            like void
+
+            code 0
+
+      # Boundary 1 (slow: 55ms) with XSS-hostile text payload.
+      flex slow-slot
+        call register-suspense-view
+          bind fallback-view, make-text-element('span', 'Loading slow panel...')
+          bind resolve-view
+            task resolve-slow, mark async
+              like view
+
+              sleep 55, wait true
+
+              back
+                make-text-element 'section'
+                  'Slow Done </template><script>alert(1)</script>'
+          bind failed-view
+            task fail-slow
+              take message, like text
+              like view
+
+              back make-text-element('p', message)
+
+      append(host, slow-slot)
+
+      # Boundary 2 (fast: 8ms) resolves BEFORE Boundary 1
+      # (out-of-order flush!).
+      flex fast-slot
+        call register-suspense-view
+          bind fallback-view, make-text-element('span', 'Loading fast panel...')
+          bind resolve-view
+            task resolve-fast, mark async
+              like view
+
+              sleep 8, wait true
+
+              back
+                make-text-element 'section'
+                  'Fast Done </script><SCRIPT>evil()</SCRIPT>'
+          bind failed-view
+            task fail-fast
+              take message, like text
+              like view
+
+              back make-text-element('p', message)
+
+      append(host, fast-slot)
+
+      # Boundary 3 (error fallback) exercises on-error recovery
+      # inside stream.
+      flex err-slot
+        call register-suspense-view
+          bind fallback-view, make-text-element('span', 'Loading flaky panel...')
+          bind resolve-view
+            task resolve-err, mark async
+              like view
+
+              sleep 20, wait true
+
+              halt failure, bind thing, 'upstream boom'
+          bind failed-view
+            task fail-err
+              take message, like text
+              like view
+
+              back make-text-element('p', 'Fallback: {message}')
+
+      append(host, err-slot)
+      back make none
+  flex req
+    make request
+      bind method, 'GET'
+      bind path, '/dashboard'
+      bind body, ''
+      bind headers, make hash
+  flex res
+    call render-page-stream
+      bind route, page-route
+      bind request, req
+      wait true
+
+  want hold, is-equal(res.status, 200)
+  want hold, is-streaming-response(res)
+  want hold
+    is-equal get-or(res.headers, 'Content-Type', ''), 'text/html; charset=utf-8'
+
+  flex buf, make-buffer-stream()
+
+  call run-response-stream
+    bind res, res
+    bind buf, buf
+
+  # Expect: Chunk 0 (head + initial shell), 3 Suspense swap
+  # chunks, final tail chunk.
+  want hold, is-equal(length(buf.chunks), 5)
+
+  flex first-chunk, get(buf.chunks, 0)
+
+  want hold, contains(first-chunk, '<!doctype html>')
+  want hold, contains(first-chunk, '<body data-term-ssr="1">')
+  want hold, contains(first-chunk, 'Live Dashboard')
+  want hold, contains(first-chunk, 'Sync Ready Block')
+  want hold, contains(first-chunk, '<template id="term-s-1"></template>')
+  want hold, contains(first-chunk, '<div id="term-b-1" data-term-suspense="pending">')
+  want hold, contains(first-chunk, 'Loading slow panel...')
+  want hold, contains(first-chunk, '<template id="term-s-2"></template>')
+  want hold, contains(first-chunk, 'Loading fast panel...')
+  want hold, not(contains(first-chunk, '</body>'))
+
+  # Out-of-order proof: fast boundary (#2) flushes strictly
+  # before slow boundary (#1).
+  flex idx-fast, find-chunk-index(buf.chunks, 'id="term-r-2"')
+  flex idx-slow, find-chunk-index(buf.chunks, 'id="term-r-1"')
+  flex idx-err, find-chunk-index(buf.chunks, 'id="term-r-3"')
+
+  want hold, is-above(idx-fast, 0)
+  want hold, is-above(idx-slow, idx-fast)
+  want hold, is-above(idx-err, 0)
+
+  # Verify resolved content & error recovery.
+  flex fast-chunk, get(buf.chunks, idx-fast)
+  flex slow-chunk, get(buf.chunks, idx-slow)
+  flex err-chunk, get(buf.chunks, idx-err)
+
+  want hold, contains(fast-chunk, 'Fast Done')
+  want hold, contains(slow-chunk, 'Slow Done')
+  want hold, contains(err-chunk, 'Fallback: Something went wrong')
+  want hold, contains(fast-chunk, 'document.getElementById("term-r-2")')
+  want hold, contains(slow-chunk, 'document.getElementById("term-r-1")')
+
+  # XSS check on raw HTML injection through
+  # `suspense-swap-chunk` + `sanitize-template-html`.
+  flex hostile
+    suspense-swap-chunk 99
+      '<p>Hi</p></template><script>alert(9)</script></ScRiPt><SCRIPT src=x>'
+
+  want hold, contains(hostile, '<template id="term-r-99">')
+  want hold, contains(hostile, '&lt;/template')
+  want hold, contains(hostile, '&lt;script')
+  want hold, contains(hostile, '&lt;/script')
+  want hold, not(contains(hostile, '</template><script>alert(9)'))
+  want hold, not(contains(hostile, '<SCRIPT src=x>'))
+  want hold
+    is-equal sanitize-template-html('</template><script>x</script>')
+      '&lt;/template>&lt;script>x&lt;/script>'
+
+  # Placeholder helper check.
+  flex ph, suspense-placeholder(7, '<span>Wait</span>')
+
+  want hold, contains(ph, '<template id="term-s-7"></template>')
+  want hold
+    contains ph
+      '<div id="term-b-7" data-term-suspense="pending"><span>Wait</span></div>'
+
+  # Final chunk closes the document and stream.
+  flex tail-chunk, get(buf.chunks, 4)
+
+  want hold, contains(tail-chunk, '</body>')
+  want hold, contains(tail-chunk, '</html>')
+  want hold, buf.writer.closed
+
+# ---- 3. Multi-Stylesheet HTML Head + Event-Driven EventSource('/__hmr') Hook ----
+test 'html: multi-stylesheet head defaults to look.css, deduplicates, escapes, and isolates per request'
+  clear-registered-stylesheets()
+
+  flex default-head, document-shell-head('Home')
+
+  want hold, contains(default-head, '<link rel="stylesheet" href="/base/style/look.css')
+
+  register-stylesheet('/css/reset.css')
+  register-stylesheet('theme/app.css')
+
+  flex multi-head
+    with-render-scope
+      task render-multi, mark async
+        like text
+
+        add-stylesheet('/css/page.css')
+        add-stylesheet('/css/reset.css')
+        add-stylesheet('/css/x"quoted.css')
+
+        back document-shell-head('Multi')
+      wait true
+
+  want hold, contains(multi-head, '<link rel="stylesheet" href="/css/reset.css">')
+  want hold, contains(multi-head, '<link rel="stylesheet" href="/base/theme/app.css')
+  want hold, contains(multi-head, '<link rel="stylesheet" href="/css/page.css">')
+  want hold
+    contains(multi-head, '<link rel="stylesheet" href="/css/x&quot;quoted.css">')
+  want hold, not(contains(multi-head, '/base/style/look.css'))
+
+  # Per-request sheets do not leak into subsequent scopes.
+  flex next-head
+    with-render-scope
+      task render-next, mark async
+        like text
+
+        back document-shell-head('Next')
+      wait true
+
+  want hold, contains(next-head, '/css/reset.css')
+  want hold, not(contains(next-head, '/css/page.css'))
+
+  # `set-stylesheets` overrides per-request list cleanly.
+  flex custom-head
+    with-render-scope
+      task render-custom, mark async
+        like text
+
+        flex only, like list, like text
+          make list
+
+        push(only, '/css/only.css')
+        set-stylesheets(only)
+
+        back document-shell-head('Only')
+      wait true
+
+  want hold, contains(custom-head, '<link rel="stylesheet" href="/css/only.css">')
+
+  clear-registered-stylesheets()
+
+test 'html: HMR dev hook uses EventSource(/__hmr) with css-update/error/reload and zero polling'
+  flex hmr, hmr-client-script()
+
+  want hold, contains(hmr, 'new EventSource("/__hmr")')
+  want hold, contains(hmr, 'css-update')
+  want hold, contains(hmr, 'clear-error')
+  want hold, contains(hmr, 'reload')
+  want hold, contains(hmr, 'location.reload()')
+  want hold, not(contains(hmr, 'setInterval'))
+  want hold, not(contains(hmr, '/base/__id'))
+
+  flex dev-script, dev-reload-script()
+
+  want hold, not(contains(dev-script, '/base/__id'))
+  want hold, not(contains(dev-script, 'setInterval'))
+
+# ---- 4. Cross-Runtime WebSocket Server & Broadcast Hub ----
+bind mock-ws-dock
+  like dynamic
+
+  case node
+    text 'null'
+
+test 'websocket: upgrade detection, route matching, echo/broadcast hub, binary, error, and close cleanup'
+  # Upgrade detection
+  flex ws-headers, make hash
+
+  set(ws-headers, 'Upgrade', 'websocket')
+  set(ws-headers, 'Connection', 'keep-alive, Upgrade')
+
+  flex ws-req
+    make request
+      bind method, 'GET'
+      bind path, '/ws/rooms/general'
+      bind body, ''
+      bind headers, ws-headers
+
+  want hold, is-websocket-upgrade-request(ws-req)
+
+  flex plain-req
+    make request
+      bind method, 'GET'
+      bind path, '/ws/rooms/general'
+      bind body, ''
+      bind headers, make hash
+
+  want hold, not(is-websocket-upgrade-request(plain-req))
+
+  # Route pattern matching (static, :param, /**)
+  want hold, websocket-path-matches('/ws/chat', '/ws/chat')
+  want hold, websocket-path-matches('/ws/rooms/:id', '/ws/rooms/general')
+  want hold, websocket-path-matches('/ws/**', '/ws/a/b/c')
+  want hold, not(websocket-path-matches('/ws/rooms/:id', '/ws/rooms/a/b'))
+
+  # Handler wiring + echo/broadcast hub
+  flex hub, make-websocket-hub()
+  flex last-bin-len, make counter-box, bind count, 0
+  flex last-err, make text-box, bind value, ''
+  flex closed-count, make counter-box, bind count, 0
+  flex handler
+    call websocket-upgrade
+      bind path, '/ws/rooms/:id'
+      bind handler
+        task handle-open
+          take sock, like websocket-socket
+          take req, like request
+          like void
+
+          hub-join(hub, sock)
+          websocket-send(sock, 'welcome:{req.path}')
+          call on-message
+            bind socket, sock
+            bind handler
+              task handle-msg
+                take msg, like text
+                like void
+
+                hub-broadcast(hub, '{sock.id}:{msg}')
+          call on-binary
+            bind socket, sock
+            bind handler
+              task handle-bin
+                take payload, like bytes
+                like void
+
+                save last-bin-len.count, bytes-length(payload)
+          call on-close
+            bind socket, sock
+            bind handler
+              task handle-close
+                take close-code, like number
+                take reason, like text
+                like void
+
+                read close-code
+                read reason
+
+                save closed-count.count, add(closed-count.count, 1)
+          call on-error
+            bind socket, sock
+            bind handler
+              task handle-err
+                take message, like text
+                like void
+
+                save last-err.value, message
+  flex handlers, like list, like websocket-handler
+    make list
+
+  push(handlers, handler)
+
+  flex matched, find-websocket-handler(handlers, '/ws/rooms/general')
+
+  want hold, is-some(matched)
+
+  # Create two sockets (`alice`, `bob`) recording sent messages.
+  flex alice-inbox, like list, like text
+    make list
+  flex bob-inbox, like list, like text
+    make list
+  flex alice
+    call make-websocket-socket
+      bind path, '/ws/rooms/general'
+      bind dock, mock-ws-dock()
+      bind send-text-fn
+        task send-alice
+          take payload, like text
+          like void
+
+          push(alice-inbox, payload)
+      bind send-bytes-fn
+        task send-alice-bin
+          take payload, like bytes
+          like void
+
+          read payload
+      bind close-fn
+        task close-alice
+          take close-code, like number
+          take reason, like text
+          like void
+
+          read close-code
+          read reason
+  flex bob
+    call make-websocket-socket
+      bind path, '/ws/rooms/general'
+      bind dock, mock-ws-dock()
+      bind send-text-fn
+        task send-bob
+          take payload, like text
+          like void
+
+          push(bob-inbox, payload)
+      bind send-bytes-fn
+        task send-bob-bin
+          take payload, like bytes
+          like void
+
+          read payload
+      bind close-fn
+        task close-bob
+          take close-code, like number
+          take reason, like text
+          like void
+
+          read close-code
+          read reason
+
+  dispatch-websocket-open(handler, alice, ws-req)
+  dispatch-websocket-open(handler, bob, ws-req)
+
+  want hold, is-equal(hub-count(hub), 2)
+  want hold, is-equal(get(alice-inbox, 0), 'welcome:/ws/rooms/general')
+  want hold, is-equal(get(bob-inbox, 0), 'welcome:/ws/rooms/general')
+
+  # Alice broadcasts -> both Alice and Bob receive the framed
+  # message.
+  call dispatch-websocket-message(alice, 'hello room')
+
+  want hold, is-equal(length(alice-inbox), 2)
+  want hold, is-equal(length(bob-inbox), 2)
+  want hold, contains(get(bob-inbox, 1), ':hello room')
+
+  # Binary frame + error dispatch.
+  flex bin-bytes, from-text('bytes!')
+
+  dispatch-websocket-binary(alice, bin-bytes)
+
+  want hold, is-equal(last-bin-len.count, 6)
+
+  dispatch-websocket-error(alice, 'boom-err')
+
+  want hold, is-equal(last-err.value, 'boom-err')
+
+  # Close cleanup auto-leaves hub via `hub-join` and blocks
+  # further sends on closed socket.
+  call websocket-close
+    bind socket, alice
+    bind code, 1000
+    bind reason, 'bye'
+  call dispatch-websocket-close
+    bind socket, alice
+    bind code, 1000
+    bind reason, 'bye'
+
+  want hold, not(websocket-is-open(alice))
+  want hold, is-equal(hub-count(hub), 1)
+  want hold, is-equal(closed-count.count, 1)
+
+  websocket-send(alice, 'late')
+
+  want hold, is-equal(length(alice-inbox), 2)
+
+# ---- 5. Cross-Runtime Transport & Native Rust SSR + Postgres Verification ----
+test 'backends: Rust SSR host, Rust Postgres (tokio-postgres), Rust streaming/WS, and Node/CF WebSockets wrap standard libraries'
+  flex rust-html, read-file('deck/application/code/dom/native/rust/html.term')
+
+  want hold, contains(rust-html, 'tokio::task_local!')
+  want hold, contains(rust-html, 'LocalKey')
+  want hold, contains(rust-html, 'new EventSource("/__hmr")')
+  want hold, contains(rust-html, 'term-s-')
+  want hold, contains(rust-html, 'term-r-')
+
+  flex rust-host, read-file('deck/application/code/view/native/rust/host.term')
+
+  want hold, contains(rust-host, 'task host-http')
+  want hold, contains(rust-host, 'task host-terminal')
+  want hold, contains(rust-host, 'task render-page-stream')
+  want hold, contains(rust-host, 'dom/native/rust/html')
+
+  flex rust-pg, read-file('deck/application/code/base/native/rust/postgres.term')
+
+  want hold, contains(rust-pg, 'tokio_postgres::connect')
+  want hold, contains(rust-pg, 'tokio_postgres::NoTls')
+  want hold, contains(rust-pg, 'tokio::task_local!')
+  want hold, contains(rust-pg, 'BEGIN')
+  want hold, contains(rust-pg, 'COMMIT')
+  want hold, contains(rust-pg, 'ROLLBACK')
+  want hold, not(contains(rust-pg, 'global:sqlite'))
+
+  flex rust-serve, read-file('deck/application/code/http/native/rust/serve.term')
+
+  want hold, contains(rust-serve, 'tokio::sync::mpsc::channel')
+  want hold, contains(rust-serve, 'tokio::sync::Semaphore')
+  want hold, contains(rust-serve, 'OwnedSemaphorePermit')
+  want hold, not(contains(rust-serve, 'unbounded_channel'))
+  want hold, contains(rust-serve, 'PAYLOAD_TOO_LARGE')
+  want hold, contains(rust-serve, 'fetch-rust-upstream')
+  want hold, contains(rust-serve, 'http_body_util::StreamBody')
+  want hold, contains(rust-serve, 'with_upgrades()')
+  want hold, contains(rust-serve, 'hyper::upgrade::on')
+  want hold, contains(rust-serve, 'tokio_tungstenite::WebSocketStream::from_raw_socket')
+  want hold, not(contains(rust-serve, 'axum'))
+  want hold, not(contains(rust-host, 'bind status, 1'))
+  want hold, contains(rust-host, 'make-upstream-response')
+
+  flex node-ws, read-file('deck/application/code/http/native/node/websocket.term')
+
+  want hold, contains(node-ws, 'WebSocketServer')
+  want hold, contains(node-ws, 'noServer: true')
+  want hold, contains(node-ws, 'upgrade')
+
+  flex cf-ws, read-file('deck/application/code/http/native/cloudflare/websocket.term')
+
+  want hold, contains(cf-ws, 'WebSocketPair')
+  want hold, contains(cf-ws, 'status: 101')
+  want hold, contains(cf-ws, 'server.accept()')
+
+  flex node-serve, read-file('deck/application/code/http/native/node/serve.term')
+
+  want hold, contains(node-serve, 'flushHeaders')
+  want hold, contains(node-serve, 'serve-with-websockets')
+  want hold, contains(node-serve, 'incoming.complete')
+  want hold, contains(node-serve, 'node-read-body-bounded')
+  want hold, contains(node-serve, 'node-write-upstream')
+  want hold, contains(node-serve, 'node-url-query-pairs')
+
+  flex cf-serve, read-file('deck/application/code/http/native/cloudflare/serve.term')
+
+  want hold, contains(cf-serve, 'ReadableStream')
+  want hold, contains(cf-serve, 'serve-with-websockets')
+  want hold, contains(cf-serve, 'pull()')
+  want hold, contains(cf-serve, 'cloud-read-body-bounded')
+  want hold, contains(cf-serve, 'cloud-fetch-upstream')
+  want hold, contains(cf-serve, 'cloud-url-query-pairs')
+  want hold, not(contains(cf-serve, 'save method, \'GET\''))
+
+# ---- 6. WR-05 & WR-06: Bounded backpressure writes, once-only cleanup, and typed upstream fetch ----
+test 'http: WR-05 stream-write-async respects bounded caps and double disconnect fires cleanup once'
+  flex cleaned, make counter-box, bind count, 0
+  flex bounded, make-bounded-buffer-stream(16)
+
+  call stream-on-close
+    bind writer, bounded.writer
+    bind handler
+      task count-clean
+        like void
+
+        save cleaned.count, add(cleaned.count, 1)
+
+  flex ok-one, stream-write-async(bounded.writer, '12345678', wait true)
+
+  want hold, ok-one
+
+  flex ok-two, stream-write-async(bounded.writer, '12345678', wait true)
+
+  want hold, ok-two
+
+  # Third write exceeds 16-byte cap -> returns false, marks
+  # overflowed + closed, fires cleanup once
+  flex ok-three, stream-write-async(bounded.writer, 'overflow', wait true)
+
+  want hold, not(ok-three)
+  want hold, bounded.overflowed
+  want hold, bounded.writer.closed
+  want hold, is-equal(length(bounded.chunks), 2)
+  want hold, is-equal(cleaned.count, 1)
+
+  # Repeated disconnect calls never fire cleanup a second time
+  disconnect-buffer-stream(bounded)
+  disconnect-buffer-stream(bounded)
+
+  want hold, is-equal(cleaned.count, 1)
+
+test 'http: WR-06 make-upstream-response carries typed upstream fetch metadata across header updates'
+  flex proxy, make-upstream-response('https://origin.example.test/doc.pdf', 'GET', 7500)
+
+  want hold, is-upstream-response(proxy)
+  want hold, is-unequal(proxy.status, 1)
+
+  flex with-hdr, set-header(proxy, 'X-Edge', '1')
+  flex with-cookie, append-header(with-hdr, 'Set-Cookie', 'a=1; Path=/')
+
+  want hold, is-upstream-response(with-cookie)
+
+  flex spec-url, ''
+  flex spec-method, ''
+  flex spec-timeout, 0
+
+  sift with-cookie.upstream
+    case some
+      link spec
+      save spec-url, spec.url
+      save spec-method, spec.method
+      save spec-timeout, spec.timeout-milliseconds
+    case none
+      code 0
+
+  want hold, is-equal(spec-url, 'https://origin.example.test/doc.pdf')
+  want hold, is-equal(spec-method, 'GET')
+  want hold, is-equal(spec-timeout, 7500)

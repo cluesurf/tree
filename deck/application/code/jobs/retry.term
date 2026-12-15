@@ -1,0 +1,278 @@
+# Bounded exponential backoff with deterministic jitter and
+# error-class gating.
+#
+# Retries only transient or rate-limited failures within
+# explicit attempt and remaining-budget bounds. Permanent
+# rejections stop immediately and route to dead-letter operator
+# review. Deterministic SHA-256 jitter avoids synchronized retry
+# herds without requiring non-deterministic randomness in tests.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find rune-code-at
+  find rune-count
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/exception
+  find defect
+
+# Classification of a failure used to decide whether retrying is
+# safe.
+form failure-class
+  case failure-transient
+  case failure-rate-limited
+    link retry-after-milliseconds, like number
+  case failure-permanent
+
+# Bounded retry configuration for a job, webhook, or outbound
+# operation.
+form retry-policy
+  link maximum-attempts, like number
+  link base-delay-milliseconds, like number
+  link maximum-delay-milliseconds, like number
+  link jitter-percent, like number
+  link allow-non-idempotent-retry, like boolean
+
+# Decision produced by `evaluate-retry` for one failed attempt.
+form retry-decision
+  case retry-scheduled
+    link next-attempt, like number
+    link delay-milliseconds, like number
+  case retry-stop-permanent
+    link reason, like text
+  case retry-stop-exhausted
+    link attempts-used, like number
+    link reason, like text
+
+# Construct a sensible default bounded retry policy (5 attempts,
+# 1s base, 60s cap, 25% deterministic jitter, idempotent
+# operations only).
+task default-retry-policy
+  like retry-policy
+
+  back
+    make retry-policy
+      bind maximum-attempts, 5
+      bind base-delay-milliseconds, 1000
+      bind maximum-delay-milliseconds, 60000
+      bind jitter-percent, 25
+      bind allow-non-idempotent-retry, false
+
+# Construct an explicit `retry-policy` with validated positive
+# bounds.
+task make-retry-policy
+  take maximum-attempts, like number
+  take base-delay-milliseconds, like number
+  take maximum-delay-milliseconds, like number
+  take jitter-percent, like number
+  take allow-non-idempotent-retry, like boolean
+    fall false
+  like retry-policy
+
+  fork test, is-maximum(maximum-attempts, 0)
+    hold
+      halt defect
+        bind thing, 'maximum-attempts'
+        bind expected, 'positive maximum attempt count'
+  fork test, is-maximum(base-delay-milliseconds, 0)
+    hold
+      halt defect
+        bind thing, 'base-delay-milliseconds'
+        bind expected, 'positive base delay in milliseconds'
+  fork test, is-below(maximum-delay-milliseconds, base-delay-milliseconds)
+    hold
+      halt defect
+        bind thing, 'maximum-delay-milliseconds'
+        bind expected, 'maximum delay greater than or equal to base delay'
+  fork test, or(is-below(jitter-percent, 0), is-above(jitter-percent, 100))
+    hold
+      halt defect
+        bind thing, 'jitter-percent'
+        bind expected, 'jitter percentage between 0 and 100'
+
+  back
+    make retry-policy
+      bind maximum-attempts, maximum-attempts
+      bind base-delay-milliseconds, base-delay-milliseconds
+      bind maximum-delay-milliseconds, maximum-delay-milliseconds
+      bind jitter-percent, jitter-percent
+      bind allow-non-idempotent-retry, allow-non-idempotent-retry
+
+# Convert one lowercase hex character code into 0..15.
+task hex-nibble-value, mark private
+  take code, like number
+  like number
+
+  fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+    hold back subtract(code, 48)
+  fork test, and(is-minimum(code, 97), is-maximum(code, 102))
+    hold back add(subtract(code, 97), 10)
+
+  back 0
+
+# Compute a deterministic 0..9999 basis-point value derived from
+# SHA-256 of `(operation-key, attempt-number)`.
+task deterministic-jitter-basis
+  take operation-key, like text
+  take attempt-number, like number
+  like number
+
+  firm digest, digest-sha256-text('retry-jitter-v1|{operation-key}|{attempt-number}')
+
+  flex total, 0
+  flex index, 0
+  firm limit, rune-count(digest)
+
+  walk test
+    hook test, and(is-below(index, 4), is-below(index, limit))
+    hook hold
+      firm nibble, hex-nibble-value(rune-code-at(digest, index))
+      save total, add(multiply(total, 16), nibble)
+      save index, add(index, 1)
+
+  back modulo(total, 10000)
+
+# Compute the capped exponential backoff with deterministic
+# jitter for `attempt-number` (1-indexed: attempt 1 -> base
+# delay, attempt 2 -> 2x, etc.).
+task compute-backoff-milliseconds
+  take policy, like retry-policy
+  take operation-key, like text
+  take attempt-number, like number
+  like number
+
+  flex clamped-attempt, attempt-number
+
+  fork test, is-below(clamped-attempt, 1)
+    hold
+      save clamped-attempt, 1
+
+  flex exponent, subtract(clamped-attempt, 1)
+
+  fork test, is-above(exponent, 20)
+    hold
+      save exponent, 20
+
+  flex delay, policy.base-delay-milliseconds
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, exponent)
+    hook hold
+      save delay, multiply(delay, 2)
+
+      fork test, is-minimum(delay, policy.maximum-delay-milliseconds)
+        hold
+          save delay, policy.maximum-delay-milliseconds
+          save step, exponent
+        miss
+          save step, add(step, 1)
+
+  fork test, is-equal(policy.jitter-percent, 0)
+    hold back delay
+
+  # Deterministic jitter in [-jitter-percent%, +jitter-percent%]
+  # clamped to [base, maximum].
+  firm basis, deterministic-jitter-basis(operation-key, clamped-attempt)
+  firm max-spread, divide(multiply(delay, policy.jitter-percent), 100)
+  firm signed-offset
+    subtract(divide(multiply(multiply(max-spread, 2), basis), 10000), max-spread)
+  flex adjusted, add(delay, signed-offset)
+
+  fork test, is-below(adjusted, policy.base-delay-milliseconds)
+    hold
+      save adjusted, policy.base-delay-milliseconds
+
+  fork test, is-above(adjusted, policy.maximum-delay-milliseconds)
+    hold
+      save adjusted, policy.maximum-delay-milliseconds
+
+  back adjusted
+
+# Decide whether a failed operation should be retried, delayed,
+# or stopped. Respects `failure-class`, `is-operation-safe`,
+# attempt cap, and optional `remaining-budget-milliseconds`
+# (`-1` means unbounded).
+task evaluate-retry
+  take policy, like retry-policy
+  take operation-key, like text
+  take classification, like failure-class
+  take attempt-number, like number
+  take is-operation-safe, like boolean
+  take remaining-budget-milliseconds, like number
+    fall -1
+  like retry-decision
+
+  fork test, and(not(is-operation-safe), not(policy.allow-non-idempotent-retry))
+    hold
+      back make retry-stop-permanent, bind reason, 'unsafe-non-idempotent-operation'
+
+  sift classification
+    case failure-permanent
+      back make retry-stop-permanent, bind reason, 'permanent-failure'
+
+    case failure-transient
+      fork test, is-minimum(attempt-number, policy.maximum-attempts)
+        hold
+          back
+            make retry-stop-exhausted
+              bind attempts-used, attempt-number
+              bind reason, 'maximum-attempts-reached'
+
+      firm delay, compute-backoff-milliseconds(policy, operation-key, attempt-number)
+
+      fork test
+        and
+          is-minimum(remaining-budget-milliseconds, 0)
+          is-above(delay, remaining-budget-milliseconds)
+        hold
+          back
+            make retry-stop-exhausted
+              bind attempts-used, attempt-number
+              bind reason, 'budget-exceeded'
+
+      back
+        make retry-scheduled
+          bind next-attempt, add(attempt-number, 1)
+          bind delay-milliseconds, delay
+
+    case failure-rate-limited
+      link retry-after-milliseconds
+
+      fork test, is-minimum(attempt-number, policy.maximum-attempts)
+        hold
+          back
+            make retry-stop-exhausted
+              bind attempts-used, attempt-number
+              bind reason, 'maximum-attempts-reached'
+
+      firm backoff, compute-backoff-milliseconds(policy, operation-key, attempt-number)
+      flex delay, backoff
+
+      fork test, is-above(retry-after-milliseconds, delay)
+        hold
+          save delay, retry-after-milliseconds
+
+      fork test, is-above(delay, policy.maximum-delay-milliseconds)
+        hold
+          save delay, policy.maximum-delay-milliseconds
+
+      fork test
+        and
+          is-minimum(remaining-budget-milliseconds, 0)
+          is-above(delay, remaining-budget-milliseconds)
+        hold
+          back
+            make retry-stop-exhausted
+              bind attempts-used, attempt-number
+              bind reason, 'budget-exceeded'
+
+      back
+        make retry-scheduled
+          bind next-attempt, add(attempt-number, 1)
+          bind delay-milliseconds, delay

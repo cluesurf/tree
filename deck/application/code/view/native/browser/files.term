@@ -1,0 +1,179 @@
+# User-mediated browser file pick and export, strictly separate
+# from OPFS origin-private storage
+# (`@term/base/native/browser/file`).
+#
+# Uses the universal `<input type="file">` baseline (and
+# feature-detected File System Access
+# `window.showOpenFilePicker` / `window.showSaveFilePicker` when
+# available) inside a browser document. Inside Workers or SSR
+# where no `window`/`document` exists, every operation fails
+# closed with `'unavailable'`.
+load ./page-host
+  find page-has-document
+  find page-has-window
+
+# Identify the storage boundary so user-mediated document picks
+# are never confused with Origin Private File System (OPFS)
+# files.
+task browser-storage-boundary
+  like text
+
+  back 'user-mediated-picker'
+
+# Map Term file picker kinds to standard browser `accept` filter
+# strings.
+task browser-accept-filter
+  take kind, like text
+  like text
+
+  fork test, is-equal(kind, 'audio')
+    hold back 'audio/*'
+  fork test, is-equal(kind, 'json')
+    hold back 'application/json,.json'
+  fork test, is-equal(kind, 'image')
+    hold back 'image/*'
+  fork test, is-equal(kind, 'pdf')
+    hold back 'application/pdf,.pdf'
+
+  back ''
+
+# User-mediated document picker in a browser page using
+# `<input type="file">` baseline with optional
+# `showOpenFilePicker` enhancement. Returns
+# `file blob-pick://<token>/<display-name>`, `cancelled`, or
+# `unavailable`.
+bind browser-pick-document
+  mark async
+  take accept-filter, like text
+  like text
+
+  case browser
+    role typescript
+      await (async (accept: string): Promise<string> => {
+        if (typeof window === 'undefined' || typeof document === 'undefined') {
+          return 'unavailable'
+        }
+        const host = window as unknown as {
+          showOpenFilePicker?: (options?: {
+            multiple?: boolean
+            excludeAcceptAllOption?: boolean
+          }) => Promise<Array<{ getFile: () => Promise<File> }>>
+          __termPickedFiles?: Map<string, File>
+        }
+        if (!host.__termPickedFiles) {
+          host.__termPickedFiles = new Map<string, File>()
+        }
+        const registerFile = (picked: File): string => {
+          const token = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+          const handle = `blob-pick://${token}/${picked.name}`
+          host.__termPickedFiles?.set(handle, picked)
+          return `file ${handle}`
+        }
+        if (typeof host.showOpenFilePicker === 'function') {
+          try {
+            const handles = await host.showOpenFilePicker({ multiple: false })
+            if (!handles || handles.length === 0) return 'cancelled'
+            const picked = await handles[0].getFile()
+            return registerFile(picked)
+          } catch (error: unknown) {
+            const name = String((error as { name?: unknown } | null)?.name ?? '')
+            if (name === 'AbortError') return 'cancelled'
+          }
+        }
+        return await new Promise<string>((resolve) => {
+          const input = document.createElement('input')
+          input.type = 'file'
+          if (accept !== '') input.accept = accept
+          let settled = false
+          const finish = (outcome: string): void => {
+            if (settled) return
+            settled = true
+            resolve(outcome)
+          }
+          input.addEventListener('change', () => {
+            const picked = input.files?.[0]
+            if (!picked) {
+              finish('cancelled')
+              return
+            }
+            finish(registerFile(picked))
+          }, { once: true })
+          input.addEventListener('cancel', () => finish('cancelled'), { once: true })
+          input.click()
+        })
+      })({accept-filter})
+
+# User-mediated browser file export (`showSaveFilePicker` with
+# `<a download>` baseline), completely separate from OPFS
+# private storage.
+bind browser-export-document
+  mark async
+  take file-name, like text
+  take media-type, like text
+  take content, like text
+  like text
+
+  case browser
+    role typescript
+      await (async (name: string, mime: string, body: string): Promise<string> => {
+        if (typeof window === 'undefined' || typeof document === 'undefined' || typeof Blob === 'undefined') {
+          return 'unavailable'
+        }
+        const blob = new Blob([body], { type: mime || 'application/octet-stream' })
+        const host = window as unknown as {
+          showSaveFilePicker?: (options?: { suggestedName?: string }) => Promise<{
+            createWritable: () => Promise<{
+              write: (data: Blob) => Promise<void>
+              close: () => Promise<void>
+            }>
+          }>
+        }
+        if (typeof host.showSaveFilePicker === 'function') {
+          try {
+            const handle = await host.showSaveFilePicker({ suggestedName: name })
+            const writable = await handle.createWritable()
+            await writable.write(blob)
+            await writable.close()
+            return `exported ${name}`
+          } catch (error: unknown) {
+            const errorName = String((error as { name?: unknown } | null)?.name ?? '')
+            if (errorName === 'AbortError') return 'cancelled'
+          }
+        }
+        const objectUrl = URL.createObjectURL(blob)
+        try {
+          const anchor = document.createElement('a')
+          anchor.href = objectUrl
+          anchor.download = name
+          anchor.click()
+          return `exported ${name}`
+        } finally {
+          URL.revokeObjectURL(objectUrl)
+        }
+      })({file-name}, {media-type}, {content})
+
+# Conforms to `../files.term`: pick a user-selected document on
+# a browser page.
+task choose-file, mark async
+  take kind, like text
+  like text
+
+  fork test, or(not(page-has-window()), not(page-has-document()))
+    hold back 'unavailable'
+
+  back browser-pick-document(browser-accept-filter(kind))
+
+# Export text content via a user-mediated save/download flow
+# separate from OPFS.
+task export-user-file, mark async
+  take file-name, like text
+  take media-type, like text
+  take content, like text
+  like text
+
+  fork test, or(not(page-has-window()), not(page-has-document()))
+    hold back 'unavailable'
+
+  back browser-export-document(file-name, media-type, content)

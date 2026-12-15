@@ -1,0 +1,223 @@
+# Atomic optimistic-concurrency updates enforcing tenant scope and revision
+# checks in a single SQL `UPDATE` predicate:
+# `WHERE "workspace_id" = $1 AND "id" = $2 AND "revision" = $3`.
+#
+# Resolves zero-row results without leaking cross-workspace existence:
+# returns `update-applied` on 1 changed row, `update-conflict(412, current)`
+# when the record exists in scope at a different revision, and
+# `update-missing(404)` when absent or outside scope.
+mark unstable
+
+load @term/base/list
+  find list
+  find join
+
+load @term/base/exception
+  find defect
+
+load @term/base/database/value
+  find sql-param
+  find sql-text
+  find sql-number
+
+load @term/base/database/sqlite
+  find sqlite-db
+
+load @term/base/database/postgres
+  find postgres-pool
+
+load ./query
+  find sql-dialect
+  find compiled-sql
+  find sql-placeholder
+  find quote-sql-identifier
+  find select-from
+  find filter-query
+  find run-first-sqlite
+  find run-first-postgres
+
+# One column mutation inside a conditional update.
+form column-assignment
+  link column, like text
+  link value, like sql-param
+
+# Scoped optimistic-concurrency update request.
+form conditional-update-request
+  link table, like text
+  link workspace-column, like text
+  link workspace-id, like text
+  link id-column, like text
+  link id, like text
+  link revision-column, like text
+  link expected-revision, like number
+  link assignments, like list, like column-assignment
+
+# Outcome of executing an atomic conditional update.
+form conditional-update-outcome
+  case update-applied
+    link id, like text
+    link new-revision, like number
+  case update-conflict
+    link status-code, like number
+    link current-revision, like number
+  case update-missing
+    link status-code, like number
+
+# Compile a `conditional-update-request` into strictly parameterized SQL for
+# `dialect` (`UPDATE ... SET ..., "revision" = "revision" + 1 WHERE ...`).
+task compile-conditional-update
+  take request, like conditional-update-request
+  take dialect, like sql-dialect
+  like compiled-sql
+
+  fork test, is-equal(request.assignments.length, 0)
+    hold
+      halt defect
+        bind thing, 'assignments'
+        bind expected, 'at least one column assignment'
+
+  firm table-sql, quote-sql-identifier(request.table)
+  firm workspace-col-sql, quote-sql-identifier(request.workspace-column)
+  firm id-col-sql, quote-sql-identifier(request.id-column)
+  firm rev-col-sql, quote-sql-identifier(request.revision-column)
+
+  flex parameters, like list, like sql-param
+    make list
+  flex set-parts, like list, like text
+    make list
+
+  walk request.assignments
+    take item
+    firm col-sql, quote-sql-identifier(item.column)
+    parameters.push(item.value)
+    set-parts.push('{col-sql} = {sql-placeholder(dialect, parameters.length)}')
+
+  set-parts.push('{rev-col-sql} = {rev-col-sql} + 1')
+
+  parameters.push(sql-text(request.workspace-id))
+  firm ws-placeholder, sql-placeholder(dialect, parameters.length)
+
+  parameters.push(sql-text(request.id))
+  firm id-placeholder, sql-placeholder(dialect, parameters.length)
+
+  parameters.push(sql-number(request.expected-revision))
+  firm rev-placeholder, sql-placeholder(dialect, parameters.length)
+
+  firm joined-sets, join(set-parts, ', ')
+  firm sql
+    'UPDATE {table-sql} SET {joined-sets} WHERE {workspace-col-sql} = {ws-placeholder} AND {id-col-sql} = {id-placeholder} AND {rev-col-sql} = {rev-placeholder}'
+
+  back
+    make compiled-sql
+      bind sql, sql
+      bind parameters, parameters
+      bind dialect, dialect
+
+# Execute an atomic optimistic-concurrency update against SQLite, returning
+# `update-applied`, `update-conflict(412, current-revision)`, or
+# `update-missing(404)`.
+task execute-conditional-update-sqlite
+  take database, like sqlite-db
+  take request, like conditional-update-request
+  like conditional-update-outcome
+
+  firm compiled, compile-conditional-update(request, make dialect-sqlite)
+  firm change, database.run(compiled.sql, compiled.parameters)
+
+  fork test, is-equal(change.changes, 1)
+    hold
+      back
+        make update-applied
+          bind id, request.id
+          bind new-revision, add(request.expected-revision, 1)
+
+  flex projection, like list, like text
+    make list
+  projection.push(request.revision-column)
+
+  flex allowed, like list, like text
+    make list
+  allowed.push(request.workspace-column)
+  allowed.push(request.id-column)
+  allowed.push(request.revision-column)
+
+  flex lookup, select-from(request.table, projection, allowed)
+  save lookup
+    filter-query lookup
+      make predicate-compare
+        bind column, request.workspace-column
+        bind operator, make operator-equal
+        bind value, sql-text(request.workspace-id)
+  save lookup
+    filter-query lookup
+      make predicate-compare
+        bind column, request.id-column
+        bind operator, make operator-equal
+        bind value, sql-text(request.id)
+
+  firm found, run-first-sqlite(database, lookup)
+
+  sift found
+    case some
+      link row
+      back
+        make update-conflict
+          bind status-code, 412
+          bind current-revision, row.get-number(request.revision-column).unwrap-or(0)
+    case none
+      back make update-missing, bind status-code, 404
+
+# Execute an atomic optimistic-concurrency update against PostgreSQL, returning
+# `update-applied`, `update-conflict(412, current-revision)`, or
+# `update-missing(404)`.
+task execute-conditional-update-postgres
+  mark async
+  take pool, like postgres-pool
+  take request, like conditional-update-request
+  like conditional-update-outcome
+
+  firm compiled, compile-conditional-update(request, make dialect-postgres)
+  firm change, pool.run(compiled.sql, compiled.parameters, wait true)
+
+  fork test, is-equal(change.changes, 1)
+    hold
+      back
+        make update-applied
+          bind id, request.id
+          bind new-revision, add(request.expected-revision, 1)
+
+  flex projection, like list, like text
+    make list
+  projection.push(request.revision-column)
+
+  flex allowed, like list, like text
+    make list
+  allowed.push(request.workspace-column)
+  allowed.push(request.id-column)
+  allowed.push(request.revision-column)
+
+  flex lookup, select-from(request.table, projection, allowed)
+  save lookup
+    filter-query lookup
+      make predicate-compare
+        bind column, request.workspace-column
+        bind operator, make operator-equal
+        bind value, sql-text(request.workspace-id)
+  save lookup
+    filter-query lookup
+      make predicate-compare
+        bind column, request.id-column
+        bind operator, make operator-equal
+        bind value, sql-text(request.id)
+
+  firm found, run-first-postgres(pool, lookup, wait true)
+
+  sift found
+    case some
+      link row
+      back
+        make update-conflict
+          bind status-code, 412
+          bind current-revision, row.get-number(request.revision-column).unwrap-or(0)
+    case none
+      back make update-missing, bind status-code, 404

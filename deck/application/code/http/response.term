@@ -1,0 +1,266 @@
+# Canonical HTTP response builders for `@tree/application/http`.
+#
+# Unifies text, HTML, JSON, binary bytes, streaming responses,
+# Server-Sent Events (SSE), safe redirects, and RFC 9457
+# `application/problem+json` error responses with consistent
+# `(value, status)` parameter ordering and explicit safe
+# `content-type` headers.
+load @term/base/list
+  find list
+  find join
+
+load @term/base/hash
+  find hash
+  find set
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/bytes
+  find bytes
+  find to-base64
+
+load @term/base/json
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+  find format, name format-json
+
+load @term/base/float
+  find to-decimal
+
+load @term/data/base
+  find data
+
+load @term/data/json
+  find to-json
+
+load ./http
+  find response
+  find stream-producer
+
+load ./native/security
+  find is-safe-redirect-location
+
+load ../validation/schema
+  find validation-issue
+
+# RFC 9457 Problem Details payload rendered with
+# `application/problem+json`.
+form http-problem
+  link status, like u16
+  link title, like text
+  link detail, like text, fall ''
+  link type-uri, like text, fall 'about:blank'
+  link instance, like maybe, like text
+    fall make none
+  link issues, like list, like validation-issue
+    fall make list
+
+task single-content-type, mark private
+  take content-type, like text
+  like hash
+    like text
+    like text
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  set(headers, 'content-type', content-type)
+  back headers
+
+# Build a plain UTF-8 text response (`text/plain; charset=utf-8`).
+task text
+  take body, like text
+  take status, like u16, fall 200
+  like response
+
+  back
+    make response
+      bind status, status
+      bind body, body
+      bind headers, single-content-type('text/plain; charset=utf-8')
+
+# Build an HTML document response (`text/html; charset=utf-8`).
+task html
+  take body, like text
+  take status, like u16, fall 200
+  like response
+
+  back
+    make response
+      bind status, status
+      bind body, body
+      bind headers, single-content-type('text/html; charset=utf-8')
+
+# Build a JSON response from Term `data` (`application/json; charset=utf-8`).
+task json, mark roam
+  take value, like data
+  take status, like u16, fall 200
+  like response
+
+  back
+    make response
+      bind status, status
+      bind body, to-json(value)
+      bind headers, single-content-type('application/json; charset=utf-8')
+
+# Build a JSON response from already-serialized JSON text.
+task json-text
+  take raw-json, like text
+  take status, like u16, fall 200
+  like response
+
+  back
+    make response
+      bind status, status
+      bind body, raw-json
+      bind headers, single-content-type('application/json; charset=utf-8')
+
+# Build a binary response with an explicit `content-type`.
+task bytes
+  take payload, like bytes
+  take content-type, like text, fall 'application/octet-stream'
+  take status, like u16, fall 200
+  like response
+
+  flex headers, single-content-type(content-type)
+  set(headers, 'x-term-body-encoding', 'base64')
+
+  back
+    make response
+      bind status, status
+      bind body, to-base64(payload)
+      bind headers, headers
+
+# Build a chunked streaming response backed by `producer`.
+task stream
+  take producer, like stream-producer
+  take content-type, like text, fall 'application/octet-stream'
+  take status, like u16, fall 200
+  like response
+
+  back
+    make response
+      bind status, status
+      bind body, ''
+      bind headers, single-content-type(content-type)
+      bind stream, make some, bind value, producer
+
+# Build an event-driven Server-Sent Events (`text/event-stream`)
+# response with caching disabled.
+task events
+  take producer, like stream-producer
+  take status, like u16, fall 200
+  like response
+
+  flex headers, single-content-type('text/event-stream; charset=utf-8')
+  set(headers, 'cache-control', 'no-cache')
+  set(headers, 'connection', 'keep-alive')
+
+  back
+    make response
+      bind status, status
+      bind body, ''
+      bind headers, headers
+      bind stream, make some, bind value, producer
+
+# Build an HTTP redirect response (`303 See Other` by default).
+# Refuses unsafe open-redirect or CRLF locations with HTTP 400.
+task redirect
+  take location, like text
+  take status, like u16, fall 303
+  like response
+
+  fork test, not(is-safe-redirect-location(location))
+    hold
+      back
+        problem
+          make http-problem
+            bind status, 400
+            bind title, 'Invalid Redirect Location'
+            bind detail, 'Redirect target failed safety validation.'
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  set(headers, 'location', location)
+
+  back
+    make response
+      bind status, status
+      bind body, ''
+      bind headers, headers
+
+# Build an RFC 9457 `application/problem+json` response.
+task problem
+  take details, like http-problem
+  like response
+
+  firm payload, make-object()
+
+  set-field(payload, 'type', from-text(details.type-uri))
+  set-field(payload, 'title', from-text(details.title))
+  set-field(payload, 'status', from-number(to-decimal(details.status)))
+
+  fork test, is-unequal(details.detail, '')
+    hold
+      set-field(payload, 'detail', from-text(details.detail))
+
+  sift details.instance
+    case some
+      link uri
+      set-field(payload, 'instance', from-text(uri))
+    case none
+      void
+
+  fork test, is-above(details.issues.length, 0)
+    hold
+      firm issues-json, make-array()
+
+      walk details.issues
+        take issue
+        firm entry, make-object()
+        firm path-json, make-array()
+
+        walk issue.path
+          take segment
+          push-item(path-json, from-text(segment))
+
+        set-field(entry, 'path', path-json)
+        set-field(entry, 'code', from-text(issue.code))
+        set-field(entry, 'message', from-text(issue.message))
+        push-item(issues-json, entry)
+
+      set-field(payload, 'issues', issues-json)
+
+  back
+    make response
+      bind status, details.status
+      bind body, format-json(payload)
+      bind headers, single-content-type('application/problem+json; charset=utf-8')
+
+# Convert schema `validation-issue` errors directly into an
+# HTTP 422 RFC 9457 `application/problem+json` response.
+task problem-from-validation
+  take issues, like list, like validation-issue
+  take detail, like text, fall 'Request payload failed schema validation.'
+  like response
+
+  back
+    problem
+      make http-problem
+        bind status, 422
+        bind title, 'Validation Failed'
+        bind detail, detail
+        bind type-uri, 'urn:term:problem:validation-failed'
+        bind issues, issues

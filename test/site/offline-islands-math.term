@@ -1,0 +1,543 @@
+# Wave J6 offline writes, offline Service Worker shell,
+# deterministic CRDT collaboration, partial hydration islands
+# runtime, accessibility focus/ARIA controller, and reactive
+# interactive `math()` rendering verification suite.
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @tree/application/dom/native/node/dom
+  find create-element
+  find create-text
+  find append, name dom-append
+  find get-attribute
+  find serialize
+
+load @tree/application/dom/native/node/view
+  find view
+
+load @tree/application/view/reactive
+  find on-cleanup
+
+load @tree/application/view/render
+  find make-element
+  find make-text
+  find append, name render-append
+  find attach-event
+
+load @tree/application/client/offline-writes
+  find offline-write-intent
+  find offline-replay-outcome
+  find make-offline-write-intent
+  find make-offline-write-queue
+  find enqueue-offline-write
+  find switch-offline-account
+  find pending-writes-for-account
+  find drain-offline-writes
+
+load @tree/application/client/offline-shell
+  find asset-cache-strategy
+  find make-offline-shell-manifest
+  find add-precache-asset
+  find add-cache-rule
+  find resolve-asset-strategy
+  find caches-to-purge
+  find render-service-worker-script
+
+load @tree/application/client/collaboration
+  find make-lww-register
+  find merge-lww-register
+  find make-pn-counter
+  find increment-pn-counter
+  find decrement-pn-counter
+  find value-of-pn-counter
+  find merge-pn-counter
+  find make-lww-element-set
+  find add-lww-element
+  find remove-lww-element
+  find contains-lww-element
+  find elements-of-lww-set
+  find merge-lww-element-set
+  find rga-origin-head
+  find format-rga-identifier
+  find make-rga-sequence
+  find rga-insert-after
+  find rga-delete
+  find merge-rga-sequences
+  find rga-visible-text
+
+load @tree/application/client/islands-runtime
+  find parse-island-trigger
+  find format-island-trigger
+  find make-island-descriptor
+  find render-island-marker
+  find make-islands-registry
+  find register-island-component
+  find register-island-instance
+  find dispatch-island-trigger
+  find dispose-island
+  find find-island-instance
+
+load @tree/application/client/accessibility
+  find make-accessibility-controller
+  find announce-route-change
+  find announce-status
+  find render-skip-link-html
+  find render-live-region-html
+  find activate-focus-trap
+  find step-focus-trap
+  find deactivate-focus-trap
+
+load @term/grammar/text/math/read
+  find parse-math
+
+load @term/grammar/text/math/render
+  find render-math-reactive
+  find collect-math-variables
+  find collect-math-slots
+
+load @tree/interface/component/math-view
+  find make-math-view-controller
+  find update-math-parameter
+  find inspect-math-variable
+  find copy-math-latex
+  find mount-math-view
+
+# ---- 1. Account-partitioned offline write queue ----
+
+test 'offline-writes strictly partitions queued intents by account and prevents cross-account replay'
+  firm queue, make-offline-write-queue('acct-alice')
+  firm intent-a
+    make-offline-write-intent
+      bind operation-identifier, 'op-alice-1'
+      bind account-identifier, 'acct-alice'
+      bind workspace-identifier, 'ws-alpha'
+      bind resource-key, 'note:10'
+      bind base-revision, 3
+      bind schema-version, 1
+      bind payload-json, '\{"title":"Offline edit by Alice"\}'
+      bind created-milliseconds, 1000
+
+  want hold, enqueue-offline-write(queue, intent-a)
+
+  # Duplicate operation ID for the same account is idempotently
+  # deduplicated.
+  want hold, not(enqueue-offline-write(queue, intent-a))
+
+  # Switch to Account B without purging Account A: draining
+  # under Account B MUST NOT send Account A's intent!
+  switch-offline-account(queue, 'acct-bob', false)
+
+  firm intent-b
+    make-offline-write-intent
+      bind operation-identifier, 'op-bob-1'
+      bind account-identifier, 'acct-bob'
+      bind workspace-identifier, 'ws-beta'
+      bind resource-key, 'note:99'
+      bind base-revision, 1
+      bind schema-version, 1
+      bind payload-json, '\{"title":"Offline edit by Bob"\}'
+      bind created-milliseconds, 2000
+
+  want hold, enqueue-offline-write(queue, intent-b)
+
+  flex sent-accounts, like list, like text
+    make list
+  firm bob-report
+    drain-offline-writes queue, 'acct-bob'
+      task send-as-bob
+        take intent, like offline-write-intent
+        like offline-replay-outcome
+
+        sent-accounts.push(intent.account-identifier)
+        back make write-accepted, bind server-revision, 2
+
+  want hold, is-equal(bob-report.synced-count, 1)
+  want hold, is-equal(bob-report.skipped-foreign-account-count, 1)
+  want hold, is-equal(sent-accounts.length, 1)
+  want hold, is-equal(get(sent-accounts, 0), 'acct-bob')
+  want hold, is-equal(pending-writes-for-account(queue, 'acct-alice').length, 1)
+
+  # When Account A signs back in, Account A's intent drains
+  # cleanly.
+  switch-offline-account(queue, 'acct-alice', false)
+
+  firm alice-report
+    drain-offline-writes queue, 'acct-alice'
+      task send-as-alice
+        take intent, like offline-write-intent
+        like offline-replay-outcome
+
+        read intent
+        back make write-accepted, bind server-revision, 4
+
+  want hold, is-equal(alice-report.synced-count, 1)
+  want hold, is-equal(alice-report.skipped-foreign-account-count, 0)
+  want hold, is-equal(pending-writes-for-account(queue, 'acct-alice').length, 0)
+
+# ---- 2. Offline Service Worker shell manifest & cache-version purge ----
+
+test 'offline-shell versions precache namespaces, enforces network-only for mutations/private routes, and purges old shell caches'
+  flex manifest, make-offline-shell-manifest('build-2026-12', '/offline')
+  save manifest
+    add-precache-asset(manifest, '/base/boot.abc123.js', 'sha256-abc', 14200)
+  save manifest
+    add-precache-asset(manifest, '/base/look.def456.css', 'sha256-def', 4100)
+  firm swr-strategy, make stale-while-revalidate
+  firm network-strategy, make network-only
+  save manifest, add-cache-rule(manifest, '/guides/', swr-strategy, true)
+  save manifest, add-cache-rule(manifest, '/api/', network-strategy, true)
+
+  want hold, is-equal(manifest.cache-namespace, 'term-shell-build-2026-12')
+
+  # Precached public asset -> precache-immutable
+  flex asset-is-precache, false
+
+  sift resolve-asset-strategy(manifest, 'GET', '/base/boot.abc123.js', false)
+    case precache-immutable
+      save asset-is-precache, true
+    miss save asset-is-precache, false
+
+  want hold, asset-is-precache
+
+  # Public guide -> stale-while-revalidate
+  flex guide-is-swr, false
+
+  sift resolve-asset-strategy(manifest, 'GET', '/guides/routing', false)
+    case stale-while-revalidate
+      save guide-is-swr, true
+    miss save guide-is-swr, false
+
+  want hold, guide-is-swr
+
+  # Private audience or POST -> network-only
+  flex private-is-network, false
+
+  sift resolve-asset-strategy(manifest, 'GET', '/guides/routing', true)
+    case network-only
+      save private-is-network, true
+    miss save private-is-network, false
+
+  want hold, private-is-network
+
+  flex post-is-network, false
+
+  sift resolve-asset-strategy(manifest, 'POST', '/guides/routing', false)
+    case network-only
+      save post-is-network, true
+    miss save post-is-network, false
+
+  want hold, post-is-network
+
+  # Purge only outdated `term-shell-*` namespaces, preserving
+  # active and unrelated caches.
+  firm purge-list
+    caches-to-purge manifest
+      make list
+        'term-shell-build-2026-11'
+        'term-shell-build-2026-12'
+        'user-media-cache'
+
+  want hold, is-equal(purge-list.length, 1)
+  want hold, is-equal(get(purge-list, 0), 'term-shell-build-2026-11')
+
+  firm worker-script, render-service-worker-script(manifest)
+
+  want hold, contains(worker-script, 'term-shell-build-2026-12')
+  want hold, contains(worker-script, '/base/boot.abc123.js')
+  want hold, contains(worker-script, 'request.method !== "GET"')
+  want hold, contains(worker-script, 'caches.delete(name)')
+
+# ---- 3. Deterministic CRDT laws: associativity, commutativity, idempotence ----
+
+test 'CRDT LWW-Register, PN-Counter, LWW-Element-Set, and RGA sequence satisfy associativity, commutativity, and idempotence'
+  # LWW-Register with equal timestamp tie-break across three
+  # replicas.
+  firm reg-a, make-lww-register('alpha', 10, 'replica-a')
+  firm reg-b, make-lww-register('beta', 10, 'replica-b')
+  firm reg-c, make-lww-register('gamma', 12, 'replica-c')
+
+  # Commutativity
+  want hold
+    is-equal merge-lww-register(reg-a, reg-b).value
+      merge-lww-register(reg-b, reg-a).value
+  want hold, is-equal(merge-lww-register(reg-a, reg-b).value, 'beta')
+
+  # Associativity
+  want hold
+    is-equal merge-lww-register(merge-lww-register(reg-a, reg-b), reg-c).value
+      merge-lww-register(reg-a, merge-lww-register(reg-b, reg-c)).value
+
+  # Idempotence
+  want hold, is-equal(merge-lww-register(reg-b, reg-b).value, reg-b.value)
+
+  # PN-Counter
+  firm cnt-a, increment-pn-counter(make-pn-counter(), 'r1', 5)
+  firm cnt-b
+    decrement-pn-counter(increment-pn-counter(make-pn-counter(), 'r2', 3), 'r1', 2)
+  firm cnt-c, increment-pn-counter(make-pn-counter(), 'r3', 4)
+
+  want hold
+    is-equal value-of-pn-counter(merge-pn-counter(cnt-a, cnt-b))
+      value-of-pn-counter(merge-pn-counter(cnt-b, cnt-a))
+  want hold, is-equal(value-of-pn-counter(merge-pn-counter(cnt-a, cnt-b)), 6)
+  want hold
+    is-equal
+      value-of-pn-counter(merge-pn-counter(merge-pn-counter(cnt-a, cnt-b), cnt-c))
+      value-of-pn-counter(merge-pn-counter(cnt-a, merge-pn-counter(cnt-b, cnt-c)))
+  want hold
+    is-equal value-of-pn-counter(merge-pn-counter(cnt-b, cnt-b))
+      value-of-pn-counter(cnt-b)
+
+  # LWW-Element-Set
+  firm set-a
+    add-lww-element(add-lww-element(make-lww-element-set(), 'x', 1, 'r1'), 'y', 2, 'r1')
+  firm set-b
+    remove-lww-element add-lww-element(make-lww-element-set(), 'z', 3, 'r2')
+      'x'
+      4
+      'r2'
+  firm set-c, add-lww-element(make-lww-element-set(), 'w', 5, 'r3')
+  firm set-ab, merge-lww-element-set(set-a, set-b)
+  firm set-ba, merge-lww-element-set(set-b, set-a)
+
+  want hold
+    is-equal join(elements-of-lww-set(set-ab), ',')
+      join(elements-of-lww-set(set-ba), ',')
+  want hold, not(contains-lww-element(set-ab, 'x'))
+  want hold, contains-lww-element(set-ab, 'y')
+  want hold, contains-lww-element(set-ab, 'z')
+  want hold
+    is-equal join(elements-of-lww-set(merge-lww-element-set(set-ab, set-c)), ',')
+      join(elements-of-lww-set(merge-lww-element-set(set-a, merge-lww-element-set(set-b, set-c))), ',')
+  want hold
+    is-equal join(elements-of-lww-set(merge-lww-element-set(set-ab, set-ab)), ',')
+      join(elements-of-lww-set(set-ab), ',')
+
+  # Ordered RGA text sequence with concurrent insertions and
+  # tombstone deletion.
+  firm base-rga, rga-insert-after(make-rga-sequence(), rga-origin-head, 1, 'r1', 'H')
+  firm id-h, format-rga-identifier(1, 'r1')
+  firm rga-a, rga-insert-after(base-rga, id-h, 2, 'r1', 'i')
+  firm rga-b, rga-insert-after(base-rga, id-h, 2, 'r2', 'o')
+  firm rga-c
+    rga-delete rga-insert-after(base-rga, id-h, 3, 'r3', '!')
+      format-rga-identifier(2, 'r1')
+  firm rga-ab, merge-rga-sequences(rga-a, rga-b)
+  firm rga-ba, merge-rga-sequences(rga-b, rga-a)
+
+  want hold, is-equal(rga-visible-text(rga-ab), rga-visible-text(rga-ba))
+  want hold, is-equal(rga-visible-text(rga-ab), 'Hoi')
+
+  firm rga-assoc-left, merge-rga-sequences(merge-rga-sequences(rga-a, rga-b), rga-c)
+  firm rga-assoc-right, merge-rga-sequences(rga-a, merge-rga-sequences(rga-b, rga-c))
+
+  want hold
+    is-equal(rga-visible-text(rga-assoc-left), rga-visible-text(rga-assoc-right))
+  want hold, is-equal(rga-visible-text(rga-assoc-left), 'H!o')
+  want hold
+    is-equal rga-visible-text(merge-rga-sequences(rga-assoc-left, rga-assoc-left))
+      'H!o'
+
+# ---- 4. Partial hydration islands runtime ----
+
+test 'islands runtime parses triggers, emits SSR markers, hydrates once idempotently, and disposes cleanly'
+  want hold
+    is-equal format-island-trigger(parse-island-trigger('media:(min-width: 768px)'))
+      'media:(min-width: 768px)'
+  want hold
+    is-equal(format-island-trigger(parse-island-trigger('interaction')), 'interaction')
+
+  firm descriptor
+    make-island-descriptor
+      bind island-identifier, 'counter-1'
+      bind component-name, 'CounterIsland'
+      bind trigger, parse-island-trigger('visible')
+      bind props-json, '\{"start":5\}'
+      bind contract-version, '2'
+  firm marker, render-island-marker(descriptor, '<button>5</button>')
+
+  want hold, contains(marker, 'data-term-island="CounterIsland"')
+  want hold, contains(marker, 'data-term-trigger="visible"')
+  want hold, contains(marker, 'data-term-contract="2"')
+
+  firm registry, make-islands-registry()
+  flex mount-count, 0
+  flex cleanup-count, 0
+  flex received-props, ''
+
+  register-island-component registry, 'CounterIsland'
+    task mount-counter-island
+      take host, like view
+      take props-json, like text
+
+      save mount-count, add(mount-count, 1)
+      save received-props, props-json
+
+      on-cleanup
+        task clean-counter
+          save cleanup-count, add(cleanup-count, 1)
+
+      firm button-element, make-element('button')
+
+      render-append(button-element, make-text('5'))
+      render-append(host, button-element)
+  register-island-instance(registry, descriptor)
+
+  firm ssr-island, create-element('div')
+  firm server-button, create-element('button')
+
+  dom-append(server-button, create-text('5'))
+  dom-append(ssr-island, server-button)
+
+  # Wrong trigger (`load`) does NOT activate a `visible` island.
+  want hold
+    not(dispatch-island-trigger(registry, 'counter-1', 'load', ssr-island, false))
+  want hold, is-equal(mount-count, 0)
+
+  # Matching trigger (`visible`) activates ONCE, and a second
+  # trigger is idempotently ignored.
+  want hold
+    dispatch-island-trigger(registry, 'counter-1', 'visible', ssr-island, false)
+  want hold
+    not(dispatch-island-trigger(registry, 'counter-1', 'visible', ssr-island, false))
+  want hold, is-equal(mount-count, 1)
+  want hold, is-equal(received-props, '\{"start":5\}')
+
+  flex active-count, 0
+
+  sift find-island-instance(registry, 'counter-1')
+    case some
+      link instance
+      save active-count, instance.activation-count
+    case none
+      save active-count, 0
+
+  want hold, is-equal(active-count, 1)
+
+  # Disposing the island runs its reactive owner cleanup once.
+  want hold, dispose-island(registry, 'counter-1')
+  want hold, is-equal(cleanup-count, 1)
+
+# ---- 5. Accessibility route focus, ARIA live region, skip link & focus trap ----
+
+test 'accessibility controller manages route-change focus, ARIA announcements, skip link, and modal focus trap wrap'
+  firm accessibility-state, make-accessibility-controller('main-content', true)
+  firm skip-html, render-skip-link-html('main-content', 'Skip to main')
+
+  want hold, contains(skip-html, 'href="#main-content"')
+  want hold, contains(skip-html, 'Skip to main')
+
+  firm navigation-notice
+    announce-route-change(accessibility-state, 'Settings', 'settings-heading')
+
+  want hold, is-equal(accessibility-state.focused-identifier.read(), 'settings-heading')
+  want hold, is-equal(navigation-notice.message, 'Navigated to Settings')
+  want hold
+    contains(render-live-region-html(accessibility-state), 'aria-live="polite"')
+
+  announce-status(accessibility-state, 'Save failed', make assertive)
+
+  want hold
+    contains(render-live-region-html(accessibility-state), 'aria-live="assertive"')
+  want hold, contains(render-live-region-html(accessibility-state), 'Save failed')
+
+  # Modal focus trap wraps forward (Tab) and backward
+  # (Shift+Tab) and restores focus on close.
+  firm trap-controls, make list, 'button-cancel', 'button-confirm'
+
+  activate-focus-trap accessibility-state
+    'confirm-modal'
+    trap-controls
+    'open-modal-button'
+
+  want hold, is-equal(accessibility-state.focused-identifier.read(), 'button-cancel')
+  want hold, is-equal(step-focus-trap(accessibility-state, false), 'button-confirm')
+  want hold, is-equal(step-focus-trap(accessibility-state, false), 'button-cancel')
+  want hold, is-equal(step-focus-trap(accessibility-state, true), 'button-confirm')
+  want hold, is-equal(deactivate-focus-trap(accessibility-state), 'open-modal-button')
+  want hold
+    is-equal(accessibility-state.focused-identifier.read(), 'open-modal-button')
+
+# ---- 6. Reactive interactive `math()` rendering & `math-view` component ----
+
+test 'render-math-reactive and math-view interpolate live reactive signals into MathML, ARIA, SVG, variable inspection, and copy-LaTeX'
+  firm parsed, parse-math('f(x) = \{a\} x^2 + \{b\}')
+
+  want hold, parsed.ok
+
+  firm slots, collect-math-slots(parsed)
+
+  want hold, slots.contains('a')
+  want hold, slots.contains('b')
+
+  firm variables, collect-math-variables(parsed)
+
+  want hold, variables.contains('x')
+  want hold, variables.contains('a')
+
+  flex initial-bindings
+    like hash
+      like text
+      like text
+    make hash
+
+  initial-bindings.set('a', '3')
+  initial-bindings.set('b', '7')
+
+  firm rendered-direct, render-math-reactive(parsed, initial-bindings, true)
+
+  want hold, contains(rendered-direct.mathml, '<mn>3</mn>')
+  want hold, contains(rendered-direct.mathml, '<mn>7</mn>')
+  want hold, contains(rendered-direct.mathml, 'role="math"')
+  want hold, contains(rendered-direct.aria-label, 'x squared')
+  want hold, contains(rendered-direct.aria-label, 'plus 7')
+  want hold, contains(rendered-direct.svg, '<svg')
+
+  # Interactive `math-view` controller and DOM mount update
+  # reactively on signal writes.
+  firm controller, make-math-view-controller(parsed, initial-bindings, true)
+  firm host, create-element('div')
+  firm widget, mount-math-view(host, controller, 'block')
+
+  want hold, is-equal(get-attribute(widget, 'data-slot'), 'math-view')
+  want hold, is-equal(get-attribute(widget, 'role'), 'math')
+  want hold, contains(get-attribute(widget, 'aria-label'), '3 x squared plus 7')
+  want hold, contains(get-attribute(widget, 'data-mathml'), '<mn>3</mn>')
+  want hold, contains(serialize(host), 'data-slot="math-formula"')
+
+  # Updating reactive parameter `a` from 3 to 9 updates DOM
+  # aria-label, MathML, and LaTeX automatically.
+  update-math-parameter(controller, 'a', '9')
+
+  want hold, contains(get-attribute(widget, 'aria-label'), '9 x squared plus 7')
+  want hold, contains(get-attribute(widget, 'data-mathml'), '<mn>9</mn>')
+  want hold, contains(get-attribute(widget, 'data-latex'), '9')
+
+  # Variable inspection tracks selection, current value, slot
+  # membership, and occurrence count.
+  firm inspected-a, inspect-math-variable(controller, 'a')
+
+  want hold, is-equal(inspected-a.variable-name, 'a')
+  want hold, is-equal(inspected-a.current-value, '9')
+  want hold, inspected-a.is-bound-slot
+  want hold, is-equal(inspected-a.occurrences, 1)
+  want hold, is-equal(get-attribute(widget, 'data-selected-variable'), 'a')
+
+  # Copy-LaTeX hook captures live interpolated LaTeX output.
+  firm copied, copy-math-latex(controller)
+
+  want hold, contains(copied, '9')
+  want hold, contains(copied, '7')
+  want hold, is-equal(controller.copied-latex.read(), copied)

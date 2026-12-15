@@ -1,0 +1,471 @@
+# Four-dimension cooperative cancellation, monotonic commit
+# generation guards, and external-write operation reconciliation
+# for Term applications.
+#
+# Cancellation separates four independently observable facts:
+#
+# - `caller-released`: the caller has stopped waiting for the operation
+# - `work-stopped`: the underlying task acknowledged cancellation at a checkpoint
+# - `commit-guarded`: late completions are blocked by a monotonic generation guard
+# - `resources-released`: registered cleanups and owned handles have finished
+#
+# Because browser promises and already-accepted remote I/O
+# cannot be preemptively unwound, combining `cancellation-token`
+# with `commit-guard` and operation-ID reconciliation prevents
+# stale local commits and makes remote write outcomes explicit.
+mark stable
+
+load @term/base/boolean
+  find not
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+# Structured reason explaining why a cancellation token was
+# cancelled.
+form cancellation-reason
+  case none
+  case caller-cancelled
+    link detail, like text
+  case deadline-exceeded
+    link elapsed-milliseconds, like number
+    link limit-milliseconds, like number
+  case parent-cancelled
+    link detail, like text
+  case server-draining
+    link detail, like text
+  case superseded
+    link generation, like number
+
+# Immutable snapshot of all four observable cancellation
+# dimensions plus the current monotonic commit generation.
+form cancellation-dimensions
+  link cancelled, like boolean
+  link caller-released, like boolean
+  link work-stopped, like boolean
+  link commit-guarded, like boolean
+  link resources-released, like boolean
+  link generation, like number
+
+# Reconciliation state of an external write that may outlive
+# local cancellation.
+form reconciliation-status
+  case pending
+  case committed
+    link detail, like text
+  case aborted
+    link detail, like text
+  case uncertain
+    link detail, like text
+
+# Recorded external write linked to an operation identifier and
+# commit generation so callers can reconcile remote effects
+# after a local timeout or cancellation.
+form external-write-record
+  link operation-identifier, like text
+  link generation, like number
+  link target, like text
+  link status, like reconciliation-status
+
+# Snapshot guard captured before starting an asynchronous
+# operation. Calling `can-commit` or `try-commit` prevents stale
+# completions from writing state after cancellation or
+# supersession.
+form commit-guard
+  link generation, like number
+  link scope-token, like cancellation-token
+
+  # True only while the owning token is neither cancelled nor
+  # superseded past this guard's captured generation.
+  task can-commit
+    take self
+    like boolean
+
+    back
+      and
+        not(self.scope-token.is-cancelled())
+        and
+          self.scope-token.commit-guarded
+          is-equal(self.generation, self.scope-token.current-generation())
+
+  # Execute `commit-action` only if this guard is still current,
+  # returning `true` when the commit ran and `false` when a
+  # stale write was blocked.
+  task try-commit
+    take self
+    take commit-action, like task, like void
+    like boolean
+
+    fork test
+      hook test, not(self.can-commit())
+      hold back false
+
+    commit-action()
+    back true
+
+# Shared cooperative cancellation controller tracking all four
+# observable dimensions, monotonic commit generations, linked
+# child tokens, and external write reconciliation hooks.
+form cancellation-token, mark shared
+  link cancelled, like boolean
+  link reason, like cancellation-reason
+  link caller-released, like boolean
+  link work-stopped, like boolean
+  link commit-guarded, like boolean
+  link resources-released, like boolean
+  link generation, like number
+  link listeners
+    like list
+      like task
+        take reason, like cancellation-reason
+        like void
+  link children, like list, like cancellation-token
+  link external-writes, like list, like external-write-record
+
+  # Whether cancellation has been requested on this token.
+  task is-cancelled
+    take self
+    like boolean
+
+    back self.cancelled
+
+  # Current monotonic commit generation. Increments on every
+  # `cancel` and `supersede` call.
+  task current-generation
+    take self
+    like number
+
+    back self.generation
+
+  # Return an immutable snapshot of all four observable
+  # cancellation dimensions.
+  task snapshot
+    take self
+    like cancellation-dimensions
+
+    back
+      make cancellation-dimensions
+        bind cancelled, self.cancelled
+        bind caller-released, self.caller-released
+        bind work-stopped, self.work-stopped
+        bind commit-guarded, self.commit-guarded
+        bind resources-released, self.resources-released
+        bind generation, self.generation
+
+  # Request cancellation with `reason`, releasing callers,
+  # bumping the commit generation to invalidate prior commit
+  # guards, invoking listeners once, and cascading
+  # `parent-cancelled` to linked child tokens.
+  task cancel
+    take self
+    take reason, like cancellation-reason
+    like void
+
+    fork test
+      hook test, self.cancelled
+      hold back
+
+    save self.cancelled, true
+    save self.caller-released, true
+    save self.reason, reason
+    save self.generation, add(self.generation, 1)
+    firm pending-listeners, self.listeners
+
+    flex empty-listeners
+      like list
+        like task
+          take reason, like cancellation-reason
+          like void
+      make list
+    save self.listeners, empty-listeners
+
+    walk pending-listeners
+      take site, name listener
+
+      fork
+        mark unsafe
+        listener(reason)
+
+      halt take
+        take problem
+        read problem
+
+    firm child-reason, make parent-cancelled, bind detail, 'parent scope cancelled'
+
+    walk self.children
+      take site, name child-token
+      child-token.cancel(child-reason)
+
+  # Advance the commit generation without cancelling the scope
+  # itself, blocking earlier in-flight operations (such as
+  # superseded searches, route loads, or editor revisions) from
+  # committing late results.
+  task supersede
+    take self
+    like number
+
+    firm next-generation, add(self.generation, 1)
+    save self.generation, next-generation
+
+    back next-generation
+
+  # Record that the caller has stopped waiting for this
+  # operation.
+  task mark-caller-released
+    take self
+    like void
+
+    save self.caller-released, true
+
+  # Record that underlying work observed cancellation and
+  # stopped executing.
+  task mark-work-stopped
+    take self
+    like void
+
+    save self.work-stopped, true
+
+  # Record that all owned resources and cleanups finished
+  # releasing.
+  task mark-resources-released
+    take self
+    like void
+
+    save self.resources-released, true
+
+  # Register a cancellation callback. If the token is already
+  # cancelled, the callback runs immediately once.
+  task on-cancel
+    take self
+    take listener
+      like task
+        take reason, like cancellation-reason
+        like void
+    like void
+
+    fork test
+      hook test, self.cancelled
+      hold
+        fork
+          mark unsafe
+          listener(self.reason)
+
+        halt take
+          take problem
+          read problem
+
+        back
+
+    self.listeners.push(listener)
+
+  # Create a linked child token that cancels automatically when
+  # this parent cancels, while allowing the child to cancel
+  # independently without cancelling the parent.
+  task child
+    take self
+    like cancellation-token
+
+    firm created, make-cancellation-token()
+
+    fork test
+      hook test, self.cancelled
+      hold
+        firm already-reason
+          make parent-cancelled, bind detail, 'parent scope already cancelled'
+
+        created.cancel(already-reason)
+      miss
+        self.children.push(created)
+
+    back created
+
+  # Issue a monotonic `commit-guard` pinned to the current
+  # generation.
+  task issue-commit-guard
+    take self
+    like commit-guard
+
+    back
+      make commit-guard
+        bind generation, self.generation
+        bind scope-token, self
+
+  # Register an external write keyed by `operation-identifier`
+  # so reconciliation can determine whether a remote mutation
+  # committed after local cancellation.
+  task register-external-write
+    take self
+    take operation-identifier, like text
+    take target, like text
+    like external-write-record
+
+    firm entry
+      make external-write-record
+        bind operation-identifier, operation-identifier
+        bind generation, self.generation
+        bind target, target
+        bind status, make pending
+
+    self.external-writes.push(entry)
+    back entry
+
+  # Update the reconciliation outcome of a previously registered
+  # external write.
+  task reconcile-external-write
+    take self
+    take operation-identifier, like text
+    take next-status, like reconciliation-status
+    like boolean
+
+    flex updated, like list, like external-write-record
+      make list
+    flex matched, false
+    flex position, 0
+    firm total, self.external-writes.length
+
+    walk test
+      hook test, is-below(position, total)
+      hook hold
+        firm entry, get(self.external-writes, position)
+
+        fork test
+          hook test, is-equal(entry.operation-identifier, operation-identifier)
+          hold
+            save matched, true
+
+            updated.push
+              make external-write-record
+                bind operation-identifier, entry.operation-identifier
+                bind generation, entry.generation
+                bind target, entry.target
+                bind status, next-status
+          miss
+            updated.push(entry)
+
+        save position, add(position, 1)
+
+    save self.external-writes, updated
+    back matched
+
+  # Look up an external write reconciliation record by
+  # `operation-identifier`.
+  task find-external-write
+    take self
+    take operation-identifier, like text
+    like maybe, like external-write-record
+
+    walk self.external-writes
+      take site, name entry
+
+      fork test
+        hook test, is-equal(entry.operation-identifier, operation-identifier)
+        hold back make some, bind value, entry
+
+    back make none
+
+# Create a fresh active `cancellation-token` starting at
+# generation 1 with commit guarding enabled.
+task make-cancellation-token
+  like cancellation-token
+
+  flex empty-listeners
+    like list
+      like task
+        take reason, like cancellation-reason
+        like void
+    make list
+  flex empty-children, like list, like cancellation-token
+    make list
+  flex empty-writes, like list, like external-write-record
+    make list
+
+  back
+    make cancellation-token
+      bind cancelled, false
+      bind reason, make none
+      bind caller-released, false
+      bind work-stopped, false
+      bind commit-guarded, true
+      bind resources-released, false
+      bind generation, 1
+      bind listeners, empty-listeners
+      bind children, empty-children
+      bind external-writes, empty-writes
+
+# Create a linked child cancellation token derived from
+# `parent`.
+task make-child-cancellation
+  take parent, like cancellation-token
+  like cancellation-token
+
+  back parent.child()
+
+# Request caller-initiated cancellation on `token`.
+task cancel-token
+  take token, like cancellation-token
+  take detail, like text
+    fall text ''
+  like void
+
+  firm reason, make caller-cancelled, bind detail, detail
+
+  token.cancel(reason)
+
+# Request deadline-exceeded cancellation on `token`.
+task cancel-for-deadline
+  take token, like cancellation-token
+  take elapsed-milliseconds, like number
+  take limit-milliseconds, like number
+  like void
+
+  firm reason
+    make deadline-exceeded
+      bind elapsed-milliseconds, elapsed-milliseconds
+      bind limit-milliseconds, limit-milliseconds
+
+  token.cancel(reason)
+
+# Request graceful server-drain cancellation on `token`.
+task cancel-for-drain
+  take token, like cancellation-token
+  take detail, like text
+    fall text 'server draining'
+  like void
+
+  firm reason, make server-draining, bind detail, detail
+
+  token.cancel(reason)
+
+# Return whether `guard` is still permitted to commit state
+# changes.
+task is-commit-current
+  take guard, like commit-guard
+  like boolean
+
+  back guard.can-commit()
+
+# Capture an immutable four-dimension snapshot of `token`.
+task cancellation-snapshot
+  take token, like cancellation-token
+  like cancellation-dimensions
+
+  back token.snapshot()
+
+# Cooperative checkpoint inside long-running Term work: returns
+# `true` while active; when cancelled, records `work-stopped`
+# and returns `false`.
+task check-cancellation-checkpoint
+  take token, like cancellation-token
+  like boolean
+
+  fork test
+    hook test, token.is-cancelled()
+    hold
+      token.mark-work-stopped()
+      back false
+
+  back true

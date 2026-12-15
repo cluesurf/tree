@@ -1,0 +1,502 @@
+# Audience-keyed shared query cache with in-flight read
+# deduplication, post-commit tag and revision invalidation, and
+# account purge on logout.
+#
+# Every cache entry is partitioned strictly by
+# `(audience, account-identifier, workspace-identifier,
+# resource-key, parameters-hash)` so public, authenticated, and
+# cross-account views never mix. Post-commit invalidation raises
+# per-tag revision floors so slow pre-write fetches can never
+# repopulate stale values.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../scope/audience
+  find audience
+  find audience-name
+
+# Composite cache key isolating reads by audience, account,
+# workspace, resource, and canonical parameter digest.
+form cache-key
+  link viewer-audience, like audience
+  link account-identifier, like text
+  link workspace-identifier, like text
+  link resource-key, like text
+  link parameters-hash, like text
+
+# Mutable entry held inside `server-state-cache`.
+form cache-entry, mark shared
+  suit t
+  link key, like cache-key
+  link value, like maybe, like t
+  link revision, like number
+  link minimum-revision, like number
+  link generation, like number
+  link tags, like list, like text
+  link stale-at-milliseconds, like number
+  link evict-at-milliseconds, like number
+  link subscribers, like number
+  link in-flight-active, like boolean
+  link in-flight-generation, like number
+
+# Outcome of attempting to read an entry from
+# `server-state-cache`.
+form cache-read-outcome
+  suit t
+  case hit
+    link value, like t
+    link revision, like number
+    link fresh, like boolean
+  case miss
+  case rejected-stale
+    link entry-revision, like number
+    link minimum-revision, like number
+
+# Ticket returned by `begin-cache-fetch` telling the caller
+# whether to perform a network read or share an already
+# in-flight read for the same composite key.
+form fetch-ticket
+  link cache-key-text, like text
+  link should-fetch, like boolean
+  link captured-revision, like number
+  link captured-generation, like number
+
+# Summary returned by `invalidate-tags` after a mutation
+# commits.
+form invalidation-report
+  link invalidated-keys, like list, like text
+  link new-revision-floor, like number
+  link affected-tags, like list, like text
+
+# Audience-partitioned shared query cache.
+form server-state-cache, mark shared
+  suit t
+  link entries
+    like hash
+      like text
+      like cache-entry, like t
+  link tag-floors
+    like hash
+      like text
+      like number
+  link global-revision, like number
+  link in-flight-count, like number
+
+# Construct a composite `cache-key`.
+task make-cache-key
+  take viewer-audience, like audience
+  take account-identifier, like text
+  take workspace-identifier, like text
+  take resource-key, like text
+  take parameters-hash, like text
+  like cache-key
+
+  back
+    make cache-key
+      bind viewer-audience, viewer-audience
+      bind account-identifier, account-identifier
+      bind workspace-identifier, workspace-identifier
+      bind resource-key, resource-key
+      bind parameters-hash, parameters-hash
+
+# Serialize a `cache-key` into its canonical collision-free
+# storage key.
+task format-cache-key
+  take key, like cache-key
+  like text
+
+  firm level, audience-name(key.viewer-audience)
+  back '{level}|{key.account-identifier}|{key.workspace-identifier}|{key.resource-key}|{key.parameters-hash}'
+
+# Create an empty `server-state-cache`.
+task make-server-state-cache
+  suit t
+  like server-state-cache, like t
+
+  flex empty-entries
+    like hash
+      like text
+      like cache-entry, like t
+    make hash
+  flex empty-floors
+    like hash
+      like text
+      like number
+    make hash
+
+  back
+    make server-state-cache
+      bind entries, empty-entries
+      bind tag-floors, empty-floors
+      bind global-revision, 1
+      bind in-flight-count, 0
+
+task maximum-tag-floor, mark private
+  suit t
+  take cache, like server-state-cache, like t
+  take tags, like list, like text
+  like number
+
+  flex floor-value, 0
+
+  walk tags
+    take site, name tag-name
+
+    fork test
+      hook test, cache.tag-floors.has(tag-name)
+      hold
+        firm tag-floor, cache.tag-floors.get(tag-name)
+
+        fork test
+          hook test, is-above(tag-floor, floor-value)
+          hold
+            save floor-value, tag-floor
+
+  back floor-value
+
+task entry-has-any-tag, mark private
+  take entry-tags, like list, like text
+  take target-tags, like list, like text
+  like boolean
+
+  walk target-tags
+    take site, name target
+
+    fork test
+      hook test, entry-tags.contains(target)
+      hold back true
+
+  back false
+
+task ensure-cache-entry, mark private
+  suit t
+  take cache, like server-state-cache, like t
+  take key, like cache-key
+  take tags, like list, like text
+  like cache-entry, like t
+
+  firm formatted, format-cache-key(key)
+
+  fork test
+    hook test, cache.entries.has(formatted)
+    hold
+      firm existing, cache.entries.get(formatted)
+
+      walk tags
+        take site, name tag-name
+
+        fork test
+          hook test, not(existing.tags.contains(tag-name))
+          hold
+            existing.tags.push(tag-name)
+
+      back existing
+
+  flex copy-tags, like list, like text
+    make list
+
+  walk tags
+    take site, name tag-name
+    copy-tags.push(tag-name)
+
+  firm floor-value, maximum-tag-floor(cache, copy-tags)
+  firm created
+    make cache-entry
+      bind key, key
+      bind value, make none
+      bind revision, 0
+      bind minimum-revision, floor-value
+      bind generation, 0
+      bind tags, copy-tags
+      bind stale-at-milliseconds, 0
+      bind evict-at-milliseconds, 0
+      bind subscribers, 0
+      bind in-flight-active, false
+      bind in-flight-generation, 0
+
+  cache.entries.set(formatted, created)
+  back created
+
+# Read a cached value for `key` at `now-milliseconds`. Evicted
+# entries return `miss`, and entries older than any invalidated
+# tag floor return `rejected-stale`.
+task read-cached
+  suit t
+  take cache, like server-state-cache, like t
+  take key, like cache-key
+  take now-milliseconds, like number
+  like cache-read-outcome, like t
+
+  firm formatted, format-cache-key(key)
+
+  fork test
+    hook test, not(cache.entries.has(formatted))
+    hold back make miss
+
+  firm entry, cache.entries.get(formatted)
+
+  fork test
+    hook test
+      and
+        is-above(entry.evict-at-milliseconds, 0)
+        is-minimum(now-milliseconds, entry.evict-at-milliseconds)
+    hold
+      cache.entries.remove(formatted)
+      back make miss
+
+  firm tag-floor, maximum-tag-floor(cache, entry.tags)
+  flex required-floor, entry.minimum-revision
+
+  fork test
+    hook test, is-above(tag-floor, required-floor)
+    hold
+      save required-floor, tag-floor
+
+  sift entry.value
+    case some
+      link held
+
+      fork test
+        hook test, is-below(entry.revision, required-floor)
+        hold
+          back
+            make rejected-stale
+              bind entry-revision, entry.revision
+              bind minimum-revision, required-floor
+
+      firm fresh
+        or
+          is-equal(entry.stale-at-milliseconds, 0)
+          is-below(now-milliseconds, entry.stale-at-milliseconds)
+
+      back
+        make hit
+          bind value, held
+          bind revision, entry.revision
+          bind fresh, fresh
+
+    case none
+      back make miss
+
+# Increment subscriber count for `key` so shared reads remain
+# retained while at least one view subscribes.
+task subscribe-cache-entry
+  suit t
+  take cache, like server-state-cache, like t
+  take key, like cache-key
+  take tags, like list, like text
+  like number
+
+  firm entry, ensure-cache-entry(cache, key, tags)
+  save entry.subscribers, add(entry.subscribers, 1)
+
+  back entry.subscribers
+
+# Decrement subscriber count for `key`. One subscriber leaving
+# never cancels or evicts the entry while another subscriber
+# remains attached.
+task unsubscribe-cache-entry
+  suit t
+  take cache, like server-state-cache, like t
+  take key, like cache-key
+  like number
+
+  firm formatted, format-cache-key(key)
+
+  fork test
+    hook test, not(cache.entries.has(formatted))
+    hold back 0
+
+  firm entry, cache.entries.get(formatted)
+
+  fork test
+    hook test, is-above(entry.subscribers, 0)
+    hold
+      save entry.subscribers, subtract(entry.subscribers, 1)
+
+  back entry.subscribers
+
+# Request an in-flight fetch slot for `key`. When a compatible
+# read for the exact same
+# `(audience, account, workspace, resource, parameters)` is
+# already running, returns `should-fetch = false` so two
+# subscribers share one underlying fetch.
+task begin-cache-fetch
+  suit t
+  take cache, like server-state-cache, like t
+  take key, like cache-key
+  take tags, like list, like text
+  like fetch-ticket
+
+  firm formatted, format-cache-key(key)
+  firm entry, ensure-cache-entry(cache, key, tags)
+
+  fork test
+    hook test, entry.in-flight-active
+    hold
+      back
+        make fetch-ticket
+          bind cache-key-text, formatted
+          bind should-fetch, false
+          bind captured-revision, cache.global-revision
+          bind captured-generation, entry.in-flight-generation
+
+  firm next-generation, add(entry.generation, 1)
+
+  save entry.generation, next-generation
+  save entry.in-flight-active, true
+  save entry.in-flight-generation, next-generation
+  save cache.in-flight-count, add(cache.in-flight-count, 1)
+
+  back
+    make fetch-ticket
+      bind cache-key-text, formatted
+      bind should-fetch, true
+      bind captured-revision, cache.global-revision
+      bind captured-generation, next-generation
+
+# Commit a fetched value into `cache` only if its generation is
+# still current and no post-commit invalidation raised any tag
+# revision floor above `captured-revision`. Returns `true` when
+# committed and `false` when rejected.
+task commit-cache-value
+  suit t
+  take cache, like server-state-cache, like t
+  take key, like cache-key
+  take value, like t
+  take tags, like list, like text
+  take captured-revision, like number
+  take captured-generation, like number
+  take now-milliseconds, like number
+  take stale-milliseconds, like number
+  take evict-milliseconds, like number
+  like boolean
+
+  firm entry, ensure-cache-entry(cache, key, tags)
+
+  fork test
+    hook test
+      and
+        entry.in-flight-active
+        is-equal(entry.in-flight-generation, captured-generation)
+    hold
+      save entry.in-flight-active, false
+
+      fork test
+        hook test, is-above(cache.in-flight-count, 0)
+        hold
+          save cache.in-flight-count, subtract(cache.in-flight-count, 1)
+
+  fork test
+    hook test, is-below(captured-generation, entry.generation)
+    hold back false
+
+  firm tag-floor, maximum-tag-floor(cache, entry.tags)
+  flex required-floor, entry.minimum-revision
+
+  fork test
+    hook test, is-above(tag-floor, required-floor)
+    hold
+      save required-floor, tag-floor
+
+  fork test
+    hook test, is-below(captured-revision, required-floor)
+    hold back false
+
+  save entry.value, make some, bind value, value
+  save entry.revision, captured-revision
+
+  fork test
+    hook test, is-above(stale-milliseconds, 0)
+    hold
+      save entry.stale-at-milliseconds, add(now-milliseconds, stale-milliseconds)
+    miss
+      save entry.stale-at-milliseconds, 0
+
+  fork test
+    hook test, is-above(evict-milliseconds, 0)
+    hold
+      save entry.evict-at-milliseconds, add(now-milliseconds, evict-milliseconds)
+    miss
+      save entry.evict-at-milliseconds, 0
+
+  back true
+
+# Advance the global revision floor and tag floors after a write
+# commits, invalidating every matching cache entry so older
+# pre-write reads can never repopulate stale data.
+task invalidate-tags
+  suit t
+  take cache, like server-state-cache, like t
+  take tags, like list, like text
+  like invalidation-report
+
+  firm next-floor, add(cache.global-revision, 1)
+
+  save cache.global-revision, next-floor
+  flex affected, like list, like text
+    make list
+
+  walk tags
+    take site, name tag-name
+    cache.tag-floors.set(tag-name, next-floor)
+    affected.push(tag-name)
+
+  flex invalidated, like list, like text
+    make list
+
+  walk cache.entries.keys()
+    take site, name entry-key
+    firm entry, cache.entries.get(entry-key)
+    fork test
+      hook test, entry-has-any-tag(entry.tags, affected)
+      hold
+        save entry.minimum-revision, next-floor
+        save entry.stale-at-milliseconds, 0
+
+        invalidated.push(entry-key)
+
+  back
+    make invalidation-report
+      bind invalidated-keys, invalidated
+      bind new-revision-floor, next-floor
+      bind affected-tags, affected
+
+# Remove every cache entry belonging to `account-identifier`
+# (called on sign-out or account switch to prevent post-logout
+# cross-account leaks).
+task purge-account-cache
+  suit t
+  take cache, like server-state-cache, like t
+  take account-identifier, like text
+  like number
+
+  flex removed, 0
+  flex keys-to-drop, like list, like text
+    make list
+
+  walk cache.entries.keys()
+    take site, name entry-key
+    firm entry, cache.entries.get(entry-key)
+    fork test
+      hook test, is-equal(entry.key.account-identifier, account-identifier)
+      hold
+        keys-to-drop.push(entry-key)
+
+  walk keys-to-drop
+    take site, name drop-key
+    firm dropped, cache.entries.remove(drop-key)
+    fork test
+      hook test, dropped
+      hold
+        save removed, add(removed, 1)
+
+  back removed

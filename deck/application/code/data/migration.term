@@ -1,0 +1,399 @@
+# SHA-256 checksummed, lock-guarded schema migration runner for SQLite and
+# PostgreSQL.
+#
+# Records every applied migration in `term_schema_migrations` alongside its
+# deterministic SHA-256 checksum. Guards execution with `BEGIN IMMEDIATE` on
+# SQLite and `pg_advisory_xact_lock($1)` on PostgreSQL, and refuses to proceed
+# (with zero writes) whenever an already-applied version's checksum has drifted.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+  find join
+
+load @term/base/hash
+  find hash
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/exception
+  find defect
+
+load @term/base/database/value
+  find sql-param
+  find sql-row
+  find sql-text
+  find sql-number
+  find transaction-decision
+  find transaction-outcome
+
+load @term/base/database/sqlite
+  find sqlite-db
+
+load @term/base/database/postgres
+  find postgres-pool
+
+# One immutable schema migration step paired with its SHA-256 checksum.
+form migration-step
+  link version, like text
+  link name, like text
+  link statements, like list, like text
+  link checksum, like text
+
+# One persisted row from `term_schema_migrations`.
+form applied-migration
+  link version, like text
+  link name, like text
+  link checksum, like text
+  link applied-at-seconds, like number
+
+# Outcome of executing a migration plan.
+form migration-run-outcome
+  case migration-completed
+    link applied-versions, like list, like text
+    link skipped-versions, like list, like text
+  case migration-checksum-drift
+    link version, like text
+    link expected-checksum, like text
+    link actual-checksum, like text
+  case migration-failed
+    link version, like text
+    link reason, like text
+
+# Compute the deterministic SHA-256 checksum for a migration step.
+task compute-migration-checksum
+  take version, like text
+  take name, like text
+  take statements, like list, like text
+  like text
+
+  firm body, join(statements, '\n;\n')
+  back digest-sha256-text('v1|{version}|{name}|{body}')
+
+# Construct a `migration-step` with its SHA-256 checksum computed automatically.
+task make-migration-step
+  take version, like text
+  take name, like text
+  take statements, like list, like text
+  like migration-step
+
+  fork test, is-equal(version, '')
+    hold
+      halt defect
+        bind thing, 'version'
+        bind expected, 'non-empty migration version'
+  fork test, is-equal(name, '')
+    hold
+      halt defect
+        bind thing, 'name'
+        bind expected, 'non-empty migration name'
+  fork test, is-equal(statements.length, 0)
+    hold
+      halt defect
+        bind thing, 'statements'
+        bind expected, 'at least one SQL statement'
+
+  back
+    make migration-step
+      bind version, version
+      bind name, name
+      bind statements, statements.copy()
+      bind checksum, compute-migration-checksum(version, name, statements)
+
+# Compare incoming `steps` against `applied` ledger rows. Rejects any checksum
+# mismatch with `migration-checksum-drift` and returns only unapplied pending
+# steps on success.
+task verify-migration-plan
+  take steps, like list, like migration-step
+  take applied, like list, like applied-migration
+  like result
+    like list, like migration-step
+    like migration-run-outcome
+
+  flex applied-by-version
+    like hash
+      like text
+      like applied-migration
+    make hash
+
+  walk applied
+    take row
+    applied-by-version.set(row.version, row)
+
+  flex pending, like list, like migration-step
+    make list
+
+  walk steps
+    take step
+    fork test, applied-by-version.has(step.version)
+      hold
+        firm existing, applied-by-version.get(step.version)
+        fork test, is-unequal(existing.checksum, step.checksum)
+          hold
+            back
+              make error
+                bind value
+                  make migration-checksum-drift
+                    bind version, step.version
+                    bind expected-checksum, existing.checksum
+                    bind actual-checksum, step.checksum
+      miss
+        pending.push(step)
+
+  back make okay, bind value, pending
+
+# Decode ledger rows into typed `applied-migration` records.
+task decode-applied-migrations
+  mark private
+  take rows, like list, like sql-row
+  like list, like applied-migration
+
+  flex out, like list, like applied-migration
+    make list
+
+  walk rows
+    take row
+    out.push
+      make applied-migration
+        bind version, row.get-text('version').unwrap-or('')
+        bind name, row.get-text('name').unwrap-or('')
+        bind checksum, row.get-text('checksum').unwrap-or('')
+        bind applied-at-seconds, row.get-number('applied_at_seconds').unwrap-or(0)
+
+  back out
+
+# Return all migrations currently recorded in SQLite `term_schema_migrations`.
+task list-applied-migrations-sqlite
+  take database, like sqlite-db
+  like list, like applied-migration
+
+  flex empty, like list, like sql-param
+    make list
+  database.run 'CREATE TABLE IF NOT EXISTS term_schema_migrations (version TEXT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at_seconds INTEGER NOT NULL)'
+    empty
+
+  firm rows
+    database.query-all 'SELECT version, name, checksum, applied_at_seconds FROM term_schema_migrations ORDER BY version ASC'
+      empty
+  back decode-applied-migrations(rows)
+
+# Run checksummed schema migrations against SQLite inside a `BEGIN IMMEDIATE`
+# transaction (`with-immediate-transaction-decision`), refusing any drifted
+# checksum with zero committed changes.
+task run-migrations-sqlite
+  take database, like sqlite-db
+  take steps, like list, like migration-step
+  take now-seconds, like number
+  like migration-run-outcome
+
+  flex empty, like list, like sql-param
+    make list
+  database.run 'CREATE TABLE IF NOT EXISTS term_schema_migrations (version TEXT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at_seconds INTEGER NOT NULL)'
+    empty
+
+  firm outcome
+    database.with-immediate-transaction-decision
+      task apply-batch
+        like transaction-decision
+          like migration-run-outcome
+          like migration-run-outcome
+
+        firm existing-rows
+          database.query-all 'SELECT version, name, checksum, applied_at_seconds FROM term_schema_migrations ORDER BY version ASC'
+            empty
+        firm applied, decode-applied-migrations(existing-rows)
+        firm plan, verify-migration-plan(steps, applied)
+
+        sift plan
+          case error
+            link drift
+            back make reject, bind reason, drift
+          case okay
+            link pending
+            flex applied-versions, like list, like text
+              make list
+            flex skipped-versions, like list, like text
+              make list
+            flex pending-map
+              like hash
+                like text
+                like boolean
+              make hash
+
+            walk pending
+              take p
+              pending-map.set(p.version, true)
+
+            walk steps
+              take step
+              fork test, not(pending-map.has(step.version))
+                hold
+                  skipped-versions.push(step.version)
+
+            walk pending
+              take step
+              walk step.statements
+                take statement
+                database.run(statement, empty)
+              flex insert-params, like list, like sql-param
+                make list
+              insert-params.push(sql-text(step.version))
+              insert-params.push(sql-text(step.name))
+              insert-params.push(sql-text(step.checksum))
+              insert-params.push(sql-number(now-seconds))
+              database.run 'INSERT INTO term_schema_migrations (version, name, checksum, applied_at_seconds) VALUES (?, ?, ?, ?)'
+                insert-params
+              applied-versions.push(step.version)
+
+            back
+              make commit
+                bind value
+                  make migration-completed
+                    bind applied-versions, applied-versions
+                    bind skipped-versions, skipped-versions
+
+  sift outcome
+    case committed
+      link value
+      back value
+    case rejected
+      link reason
+      back reason
+    case uncertain
+      link note
+      back
+        make migration-failed
+          bind version, ''
+          bind reason, note
+
+# Return all migrations currently recorded in PostgreSQL `term_schema_migrations`.
+task list-applied-migrations-postgres, mark async
+  take pool, like postgres-pool
+  like list, like applied-migration
+
+  flex empty, like list, like sql-param
+    make list
+
+  pool.run 'CREATE TABLE IF NOT EXISTS term_schema_migrations (version TEXT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at_seconds BIGINT NOT NULL)'
+    empty
+    wait true
+
+  firm rows
+    pool.query-all 'SELECT version, name, checksum, applied_at_seconds FROM term_schema_migrations ORDER BY version ASC'
+      empty
+      wait true
+
+  back decode-applied-migrations(rows)
+
+# Run checksummed schema migrations against PostgreSQL guarded by
+# `pg_advisory_xact_lock($1)` inside `with-transaction-decision`, rolling back
+# with zero writes if any checksum has drifted.
+task run-migrations-postgres, mark async
+  take pool, like postgres-pool
+  take steps, like list, like migration-step
+  take advisory-lock-key, like number
+  take now-seconds, like number
+  like migration-run-outcome
+
+  flex empty, like list, like sql-param
+    make list
+  firm outcome
+    pool.with-transaction-decision
+      task apply-postgres-batch, mark async
+        take transaction, like postgres-pool
+        like transaction-decision
+          like migration-run-outcome
+          like migration-run-outcome
+
+        flex lock-params, like list, like sql-param
+          make list
+
+        lock-params.push(sql-number(advisory-lock-key))
+        transaction.query-all 'SELECT pg_advisory_xact_lock($1)', lock-params, wait true
+        transaction.run 'CREATE TABLE IF NOT EXISTS term_schema_migrations (version TEXT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at_seconds BIGINT NOT NULL)'
+          empty
+          wait true
+
+        firm existing-rows
+          transaction.query-all 'SELECT version, name, checksum, applied_at_seconds FROM term_schema_migrations ORDER BY version ASC'
+            empty
+            wait true
+        firm applied, decode-applied-migrations(existing-rows)
+        firm plan, verify-migration-plan(steps, applied)
+
+        sift plan
+          case error
+            link drift
+            back make reject, bind reason, drift
+
+          case okay
+            link pending
+            flex applied-versions, like list, like text
+              make list
+            flex skipped-versions, like list, like text
+              make list
+            flex pending-map
+              like hash
+                like text
+                like boolean
+              make hash
+
+            walk pending
+              take p
+              pending-map.set(p.version, true)
+
+            walk steps
+              take step
+
+              fork test, not(pending-map.has(step.version))
+                hold
+                  skipped-versions.push(step.version)
+
+            walk pending
+              take step
+
+              walk step.statements
+                take statement
+                transaction.run(statement, empty, wait true)
+
+              flex insert-params, like list, like sql-param
+                make list
+
+              insert-params.push(sql-text(step.version))
+              insert-params.push(sql-text(step.name))
+              insert-params.push(sql-text(step.checksum))
+              insert-params.push(sql-number(now-seconds))
+              transaction.run 'INSERT INTO term_schema_migrations (version, name, checksum, applied_at_seconds) VALUES ($1, $2, $3, $4)'
+                insert-params
+                wait true
+              applied-versions.push(step.version)
+
+            back
+              make commit
+                bind value
+                  make migration-completed
+                    bind applied-versions, applied-versions
+                    bind skipped-versions, skipped-versions
+      wait true
+
+  sift outcome
+    case committed
+      link value
+      back value
+    case rejected
+      link reason
+      back reason
+
+    case uncertain
+      link note
+      back
+        make migration-failed
+          bind version, ''
+          bind reason, note

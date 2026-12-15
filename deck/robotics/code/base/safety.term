@@ -1,0 +1,655 @@
+# Safety, durable command identity, monotonic fencing,
+# physical-uncertainty interlocks, and stop-authority separation
+# (`@term/robotics/base/safety`).
+#
+# Enforces hard safety and network-boundary laws:
+#
+# - Every state-changing write or action carries an idempotency
+#   `identifier`, `lease-identifier`, monotonic `fence`,
+#   authority-clock `deadline`, `payload-digest`, and optional
+#   `expected-revision`.
+# - Re-submitting the same `identifier` with an identical
+#   canonical payload digest returns `duplicate-existing`. A
+#   different payload digest returns `fault-code.conflict`.
+# - `run-outcome` has a mandatory fourth state `uncertain` with
+#   a `reconciliation-identifier`. Entering `uncertain` locks
+#   conflicting actions behind `fault-code.interlock` until
+#   explicitly reconciled.
+# - `operational-stop` is strictly separated from independent
+#   hardware `emergency-stop` circuits.
+mark stable
+
+load @term/base/duration
+  find duration
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load ./time
+  find is-past-deadline
+  find same-clock-domain
+  find time-stamp
+
+# Canonical typed fault categories across `@term/robotics`.
+form fault-code
+  case invalid
+  case unsupported
+  case denied
+  case busy
+  case stale
+  case expired
+  case unavailable
+  case conflict
+  case missing
+  case unreachable
+  case clock-mismatch
+  case interlock
+  case internal
+
+# Structured physical and protocol fault value.
+form robotics-fault
+  link code, like fault-code
+  link detail, like text
+  link source-identifier, like maybe, like text
+    fall make none
+  link reconciliation-identifier, like maybe, like text
+    fall make none
+
+# Exclusive authority lease with monotonic fencing token.
+form lease
+  link identifier, like text
+  link owner-identifier, like text
+  link resources, like list, like text
+  link expires, like time-stamp
+  link fence, like number
+
+# Durable, fenced, idempotent command envelope attached to every
+# state-changing write or action.
+form command-envelope
+  link identifier, like text
+  link resource-identifier, like text
+  link lease-identifier, like text
+  link fence, like number
+  link deadline, like time-stamp
+  link payload-digest, like text
+  link expected-revision, like maybe, like text
+    fall make none
+
+# Result of checking a `command-envelope` against the durable
+# `command-journal`.
+form idempotency-decision
+  case accepted
+  case duplicate-existing
+
+# Active physical-uncertainty interlock locking a resource until
+# explicit human or physical reconciliation completes.
+form interlock-record
+  link resource-identifier, like text
+  link reconciliation-identifier, like text
+  link reason, like text
+  link locked-at, like time-stamp
+
+# Explicit record of a completed interlock reconciliation.
+form reconciliation-record
+  link resource-identifier, like text
+  link reconciliation-identifier, like text
+  link operator-identifier, like text
+  link resolution-note, like text
+  link reconciled-at, like time-stamp
+
+# Operational stop request issued over the software API. Never
+# substitutes for hardware safety circuits or energy isolation.
+form operational-stop-request
+  link resource-identifier, like text
+  link reason, like text
+  link requested-at, like time-stamp
+  link command, like command-envelope
+
+# Acknowledgement of an operational stop request.
+form operational-stop-acknowledgement
+  case stop-requested
+  case already-stopped
+
+# Read-only observation of an independent safety-rated hardware
+# emergency-stop circuit. Cannot be cleared or bypassed over a
+# remote software API.
+form hardware-emergency-stop-status
+  link engaged, like boolean
+  link circuit-identifier, like text
+  link energy-isolated, like boolean
+  link observed-at, like time-stamp
+  link reason, like maybe, like text
+    fall make none
+
+# Combined motion-permission gate derived from hardware
+# emergency-stop status and active uncertainty interlocks.
+form protection-state
+  link motion-permitted, like boolean
+  link hardware-emergency-stop-engaged, like boolean
+  link active-interlocks, like list, like text
+  link reasons, like list, like text
+
+# Active phase of a long-running physical action.
+form run-phase
+  case accepted
+  case running
+  case canceling
+
+# Terminal outcome of a physical action, with mandatory fourth
+# state `uncertain` carrying a `reconciliation-identifier`.
+form run-outcome
+  suit output
+  case succeeded
+    link value, like output
+    link evidence-identifiers, like list, like text
+  case aborted
+    link reason, like text
+    link partial, like maybe, like output
+      fall make none
+  case canceled
+    link reason, like text
+    link partial, like maybe, like output
+      fall make none
+  case uncertain
+    link reason, like text
+    link reconciliation-identifier, like text
+
+# Current snapshot of an action run (in-flight or terminal).
+form run-status
+  suit output
+  case active
+    link phase, like run-phase
+  case terminal
+    link outcome, like run-outcome, like output
+
+# Acknowledgement returned by `action-run.cancel`. Requesting
+# cancellation never implies the physical actuator has stopped.
+form cancel-acknowledgement
+  case requested
+  case already-terminal
+
+# Deterministic timing context for a local real-time control
+# cycle.
+form control-tick
+  link at, like time-stamp
+  link step, like duration
+  link deadline, like time-stamp
+
+# Construct a general `robotics-fault`.
+task make-robotics-fault
+  take code, like fault-code
+  take detail, like text
+  take source-identifier, like maybe, like text
+  like robotics-fault
+
+  firm empty-reconciliation, like maybe, like text
+    make none
+
+  back
+    make robotics-fault
+      bind code, code
+      bind detail, detail
+      bind source-identifier, source-identifier
+      bind reconciliation-identifier, empty-reconciliation
+
+# Construct a `fault-code.interlock` fault tied to a
+# `reconciliation-identifier`.
+task make-interlock-fault
+  take resource-identifier, like text
+  take reconciliation-identifier, like text
+  take detail, like text
+  like robotics-fault
+
+  back
+    make robotics-fault
+      bind code, make fault-code.interlock
+      bind detail, detail
+      bind source-identifier, make some, bind value, resource-identifier
+      bind reconciliation-identifier, make some, bind value, reconciliation-identifier
+
+# Construct a `fault-code.conflict` fault.
+task make-conflict-fault
+  take resource-identifier, like text
+  take detail, like text
+  like robotics-fault
+
+  firm empty-reconciliation, like maybe, like text
+    make none
+
+  back
+    make robotics-fault
+      bind code, make fault-code.conflict
+      bind detail, detail
+      bind source-identifier, make some, bind value, resource-identifier
+      bind reconciliation-identifier, empty-reconciliation
+
+# Construct a `fault-code.clock-mismatch` fault.
+task make-clock-mismatch-fault
+  take detail, like text
+  like robotics-fault
+
+  firm empty-source, like maybe, like text
+    make none
+  firm empty-reconciliation, like maybe, like text
+    make none
+
+  back
+    make robotics-fault
+      bind code, make fault-code.clock-mismatch
+      bind detail, detail
+      bind source-identifier, empty-source
+      bind reconciliation-identifier, empty-reconciliation
+
+# Render a human-readable diagnostic summary of `fault`.
+task describe-fault
+  take fault, like robotics-fault
+  like text
+
+  firm label, fault-code-label(fault.code)
+  back '{label}: {fault.detail}'
+
+# Stable kebab-case label for a `fault-code`.
+task fault-code-label
+  take code, like fault-code
+  like text
+
+  sift code
+    case invalid
+      back 'invalid'
+    case unsupported
+      back 'unsupported'
+    case denied
+      back 'denied'
+    case busy
+      back 'busy'
+    case stale
+      back 'stale'
+    case expired
+      back 'expired'
+    case unavailable
+      back 'unavailable'
+    case conflict
+      back 'conflict'
+    case missing
+      back 'missing'
+    case unreachable
+      back 'unreachable'
+    case clock-mismatch
+      back 'clock-mismatch'
+    case interlock
+      back 'interlock'
+    case internal
+      back 'internal'
+
+# True when `active-lease` grants authority over
+# `resource-identifier`.
+task lease-covers-resource
+  take active-lease, like lease
+  take resource-identifier, like text
+  like boolean
+
+  flex found, false
+
+  walk active-lease.resources
+    take site, name covered
+
+    fork test
+      hook test, is-equal(covered, resource-identifier)
+      hold
+        save found, true
+
+  back found
+
+# Verify that `active-lease` is unexpired at `now` inside the
+# same clock domain.
+task lease-is-valid-at
+  take active-lease, like lease
+  take now, like time-stamp
+  like result
+    like boolean
+    like robotics-fault
+
+  firm past-result, is-past-deadline(now, active-lease.expires)
+
+  sift past-result
+    case error
+      back make error, bind value, make-clock-mismatch-fault(past-result.value)
+    case okay
+      back make okay, bind value, not(past-result.value)
+
+# Evaluate whether motion is permitted given the read-only
+# hardware emergency-stop status and any active uncertainty
+# interlocks.
+task evaluate-protection-state
+  take emergency-stop, like hardware-emergency-stop-status
+  take active-interlocks, like list, like text
+  like protection-state
+
+  flex reasons, make list
+
+  fork test
+    hook test, emergency-stop.engaged
+    hold
+      reasons.push('hardware emergency stop engaged')
+
+  fork test
+    hook test, emergency-stop.energy-isolated
+    hold
+      reasons.push('hardware actuator energy isolated')
+
+  fork test
+    hook test, is-above(active-interlocks.length, 0)
+    hold
+      reasons.push('active physical-uncertainty interlock requires reconciliation')
+
+  firm permitted
+    and
+      not(emergency-stop.engaged)
+      not(emergency-stop.energy-isolated)
+      is-equal(active-interlocks.length, 0)
+
+  back
+    make protection-state
+      bind motion-permitted, permitted
+      bind hardware-emergency-stop-engaged, emergency-stop.engaged
+      bind active-interlocks, active-interlocks
+      bind reasons, reasons
+
+# Durable in-memory command journal enforcing idempotent
+# retries, monotonic fencing tokens, revision checks, and
+# physical-uncertainty interlocks.
+form command-journal, mark shared
+  link seen-payload-digests
+    like hash
+      like text
+      like text
+  link highest-fence-by-resource
+    like hash
+      like text
+      like number
+  link interlocks-by-resource
+    like hash
+      like text
+      like interlock-record
+  link reconciliations, like list, like reconciliation-record
+
+  # Check whether `resource-identifier` is currently locked by
+  # an unreconciled uncertainty interlock.
+  task is-interlocked
+    take self
+    take resource-identifier, like text
+    like boolean
+
+    back self.interlocks-by-resource.has(resource-identifier)
+
+  # List all currently interlocked resource identifiers.
+  task interlocked-resources
+    take self
+    like list, like text
+
+    back keys(self.interlocks-by-resource)
+
+  # Lock `resource-identifier` behind an uncertainty interlock
+  # so conflicting actions fail with `fault-code.interlock`
+  # until reconciled.
+  task lock-interlock
+    take self
+    take resource-identifier, like text
+    take reconciliation-identifier, like text
+    take reason, like text
+    take locked-at, like time-stamp
+    like interlock-record
+
+    firm record
+      make interlock-record
+        bind resource-identifier, resource-identifier
+        bind reconciliation-identifier, reconciliation-identifier
+        bind reason, reason
+        bind locked-at, locked-at
+
+    self.interlocks-by-resource.set(resource-identifier, record)
+    back record
+
+  # Clear an uncertainty interlock after operator/physical
+  # review with matching `reconciliation-identifier`.
+  task reconcile-interlock
+    take self
+    take resource-identifier, like text
+    take reconciliation-identifier, like text
+    take operator-identifier, like text
+    take resolution-note, like text
+    take reconciled-at, like time-stamp
+    like result
+      like reconciliation-record
+      like robotics-fault
+
+    fork test
+      hook test
+        or
+          is-equal(operator-identifier, '')
+          is-equal(resolution-note, '')
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.invalid
+                bind detail
+                  'reconciliation requires operator identifier and resolution note'
+                bind source-identifier, make some, bind value, resource-identifier
+    fork test
+      hook test, not(self.interlocks-by-resource.has(resource-identifier))
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.missing
+                bind detail, 'no active interlock on resource'
+                bind source-identifier, make some, bind value, resource-identifier
+
+    firm existing, self.interlocks-by-resource.get(resource-identifier)
+
+    fork test
+      hook test
+        is-unequal(existing.reconciliation-identifier, reconciliation-identifier)
+      hold
+        back
+          make error
+            bind value
+              make-conflict-fault
+                bind resource-identifier, resource-identifier
+                bind detail, 'reconciliation identifier does not match active interlock'
+
+    self.interlocks-by-resource.remove(resource-identifier)
+
+    firm record
+      make reconciliation-record
+        bind resource-identifier, resource-identifier
+        bind reconciliation-identifier, reconciliation-identifier
+        bind operator-identifier, operator-identifier
+        bind resolution-note, resolution-note
+        bind reconciled-at, reconciled-at
+
+    self.reconciliations.push(record)
+    back make okay, bind value, record
+
+  # Validate and record a `command-envelope` against active
+  # interlocks, idempotency history, lease validity, monotonic
+  # fencing, authority deadline, and optional revision match.
+  task validate-command
+    take self
+    take envelope, like command-envelope
+    take now, like time-stamp
+    take active-lease, like lease
+    take current-revision, like text
+    like result
+      like idempotency-decision
+      like robotics-fault
+
+    firm resource, envelope.resource-identifier
+
+    # 1. Active uncertainty interlock blocks conflicting actions.
+    fork test
+      hook test, self.interlocks-by-resource.has(resource)
+      hold
+        firm locked, self.interlocks-by-resource.get(resource)
+
+        back
+          make error
+            bind value
+              make-interlock-fault
+                bind resource-identifier, resource
+                bind reconciliation-identifier, locked.reconciliation-identifier
+                bind detail, locked.reason
+
+    # 2. Idempotency check on command identifier.
+    fork test
+      hook test, self.seen-payload-digests.has(envelope.identifier)
+      hold
+        firm prior-digest, self.seen-payload-digests.get(envelope.identifier)
+
+        fork test
+          hook test, is-equal(prior-digest, envelope.payload-digest)
+          hold
+            back make okay, bind value, make idempotency-decision.duplicate-existing
+          miss
+            back
+              make error
+                bind value
+                  make-conflict-fault
+                    bind resource-identifier, resource
+                    bind detail
+                      'command identifier reused with different payload digest'
+
+    # 3. Lease binding, resource scope, and expiry check.
+    fork test
+      hook test, is-unequal(envelope.lease-identifier, active-lease.identifier)
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.denied
+                bind detail, 'command lease identifier does not match active lease'
+                bind source-identifier, make some, bind value, resource
+    fork test
+      hook test, not(lease-covers-resource(active-lease, resource))
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.denied
+                bind detail, 'active lease does not cover target resource'
+                bind source-identifier, make some, bind value, resource
+
+    firm lease-valid, lease-is-valid-at(active-lease, now)
+
+    sift lease-valid
+      case error
+        back make error, bind value, lease-valid.value
+
+      case okay
+        fork test
+          hook test, not(lease-valid.value)
+          hold
+            back
+              make error
+                bind value
+                  make-robotics-fault
+                    bind code, make fault-code.expired
+                    bind detail, 'authority lease expired before command execution'
+                    bind source-identifier, make some, bind value, resource
+
+    # 4. Monotonic fence check (must match lease and never regress).
+    fork test
+      hook test, is-unequal(envelope.fence, active-lease.fence)
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.stale
+                bind detail, 'command fence does not match active lease fence'
+                bind source-identifier, make some, bind value, resource
+
+    firm highest-fence, self.highest-fence-by-resource.get-or(resource, 0)
+
+    fork test
+      hook test, is-below(envelope.fence, highest-fence)
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.stale
+                bind detail, 'monotonic fence regressed below highest accepted fence'
+                bind source-identifier, make some, bind value, resource
+
+    # 5. Command deadline check in authority clock domain.
+    firm deadline-passed, is-past-deadline(now, envelope.deadline)
+
+    sift deadline-passed
+      case error
+        back make error, bind value, make-clock-mismatch-fault(deadline-passed.value)
+
+      case okay
+        fork test
+          hook test, deadline-passed.value
+          hold
+            back
+              make error
+                bind value
+                  make-robotics-fault
+                    bind code, make fault-code.expired
+                    bind detail, 'command deadline expired before execution'
+                    bind source-identifier, make some, bind value, resource
+
+    # 6. Optional optimistic concurrency revision check.
+    sift envelope.expected-revision
+      case some
+        fork test
+          hook test, is-unequal(envelope.expected-revision.value, current-revision)
+          hold
+            back
+              make error
+                bind value
+                  make-conflict-fault
+                    bind resource-identifier, resource
+                    bind detail
+                      'expected revision does not match current resource revision'
+
+      case none
+
+    # Record idempotency digest and advance high-water fence.
+    self.seen-payload-digests.set(envelope.identifier, envelope.payload-digest)
+    self.highest-fence-by-resource.set(resource, envelope.fence)
+
+    back make okay, bind value, make idempotency-decision.accepted
+
+# Create an empty `command-journal`.
+task make-command-journal
+  like command-journal
+
+  flex digests, make hash
+  flex fences, make hash
+  flex interlocks, make hash
+  flex reconciliations, make list
+
+  back
+    make command-journal
+      bind seen-payload-digests, digests
+      bind highest-fence-by-resource, fences
+      bind interlocks-by-resource, interlocks
+      bind reconciliations, reconciliations

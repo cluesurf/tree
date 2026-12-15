@@ -1,0 +1,402 @@
+# Node database impl: Postgres-backed, conforming to the
+# abstract API in ../../postgres. node:module is docked straight
+# and the `pg` driver's calls are declarative bindings, one host
+# expression each, inlined at the use site, so no runtime shim
+# is linked and the driver and its connection plumbing never
+# appear in userland.
+#
+# `pg` is required when a program CONNECTS, not when the module
+# loads: a program whose imports reach the db module only for a
+# form (the blog's `post`, drawn in a terminal with a store that
+# keeps nothing) never touches a database, and requiring the
+# driver at load made it fail where `pg` is not installed
+# (terminal-target-0005, 2026-10-03).
+dock load
+  load 'node:module', name node-module
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load ../postgres
+  find row
+
+bind module-address
+  like text
+
+  case node
+    text 'import.meta.url'
+
+# the one pool a program connects, kept in the module's own cell
+# alongside an AsyncLocalStorage for active transactions
+bind make-cell
+  like dynamic
+
+  case node
+    text '(\{ pool: null as any, tx: new (process.getBuiltinModule(\'node:async_hooks\') as typeof import(\'node:async_hooks\')).AsyncLocalStorage<any>() \})'
+
+bind cell-pool
+  take cell, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      ({cell}).pool
+
+# active transaction client when inside `with-transaction`,
+# otherwise the shared pool
+bind cell-runner
+  take cell, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      (({cell}).tx.getStore() ?? ({cell}).pool)
+
+bind put-cell-pool
+  take cell, like dynamic
+  take pool, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      (({cell}).pool = {pool})
+
+bind require-driver
+  take require, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      ({require})("pg")
+
+bind open-pool
+  take driver, like dynamic
+  take config, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      new ({driver}).Pool({config})
+
+bind url-config
+  take url, like text
+  like dynamic
+
+  case node
+    role typescript
+      ({ connectionString: {url} })
+
+bind empty-config
+  like dynamic
+
+  case node
+    text '(\{\})'
+
+bind pool-query
+  take pool, like dynamic
+  take sql, like text
+  take params, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      ({pool}).query({sql}, {params})
+
+bind result-rows
+  take result, like dynamic
+  like list
+
+  case node
+    role typescript
+      ({result}).rows
+
+bind host-field
+  take row, like dynamic
+  take name, like text
+  like dynamic
+
+  case node
+    role typescript
+      ({row})?.[{name}]
+
+bind is-host-null
+  take value, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      ({value} == null)
+
+bind host-text
+  take value, like dynamic
+  like text
+
+  case node
+    role typescript
+      String({value})
+
+bind host-is-number
+  take value, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      ((v: unknown): boolean => typeof v === 'number' ? Number.isFinite(v) : typeof v === 'bigint' ? true : typeof v === 'string' ? v.trim() !== '' && Number.isFinite(Number(v)) : false)({value})
+
+bind host-number
+  take value, like dynamic
+  like number
+
+  case node
+    role typescript
+      Number({value})
+
+bind host-is-boolean
+  take value, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      ((v: unknown): boolean => typeof v === 'boolean' || v === 1 || v === 0 || v === 'true' || v === 'false' || v === 't' || v === 'f')({value})
+
+bind host-boolean
+  take value, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      ((v: unknown): boolean => v === true || v === 1 || v === 'true' || v === 't')({value})
+
+bind pool-with-transaction
+  mark async
+  take cell, like dynamic
+  take work, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      (async (cell: {
+        pool: any;
+        tx: any
+      }, work: () => Promise<any>): Promise<any> => {
+        const client = await cell.pool.connect();
+        try {
+          return await cell.tx.run(client, async () => {
+            await client.query('BEGIN');
+            try {
+              const out = await work();
+              await client.query('COMMIT');
+              return out
+            } catch (err) {
+              try {
+                await client.query('ROLLBACK')
+              } catch (rollbackError) {
+                const primary = err instanceof Error ? err.message : String(err);
+                const secondary = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+                throw new Error(`${primary} (rollback failed: ${secondary})`)
+              }
+              throw err
+            }
+          })
+        } finally { client.release() }
+      })({cell}, {work})
+
+bind pool-with-transaction-decision
+  mark async
+  take cell, like dynamic
+  take work, like dynamic
+  take should-commit, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      (async (cell: {
+        pool: any;
+        tx: any
+      }, work: () => Promise<any>, shouldCommit: (outcome: any) => boolean): Promise<any> => {
+        const client = await cell.pool.connect();
+        try {
+          return await cell.tx.run(client, async () => {
+            await client.query('BEGIN');
+            let outcome: any;
+            try {
+              outcome = await work();
+            } catch (err) {
+              try {
+                await client.query('ROLLBACK')
+              } catch (rollbackError) {
+                const primary = err instanceof Error ? err.message : String(err);
+                const secondary = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+                throw new Error(`${primary} (rollback failed: ${secondary})`)
+              }
+              throw err
+            }
+            if (shouldCommit(outcome)) {
+              await client.query('COMMIT')
+            } else {
+              await client.query('ROLLBACK')
+            }
+            return outcome
+          })
+        } finally { client.release() }
+      })({cell}, {work}, {should-commit})
+
+firm connection, make-cell()
+
+task connect, mark async
+  take url, like text
+
+  firm driver, require-driver(node-module.create-require(module-address()))
+  flex config, empty-config()
+
+  fork test
+    hook test, is-unequal(url, '')
+    hold
+      save config, url-config(url)
+
+  put-cell-pool(connection, open-pool(driver, config))
+
+task query, mark async
+  take sql, like text
+  take params, like list, like unknown
+  like list
+
+  firm result, pool-query(cell-runner(connection), sql, params, wait true)
+  back result-rows(result)
+
+task run, mark async
+  take sql, like text
+  take params, like list, like unknown
+
+  pool-query cell-runner(connection), sql, params, wait true
+
+# a field as text, empty when the row has none
+task field, mark async
+  take row, like row
+  take name, like text
+  like text
+
+  firm value, host-field(row, read name)
+
+  fork test
+    hook test, is-host-null(value)
+    hold back ''
+
+  back host-text(value)
+
+# NULL-safe text decoder: returns `none` for SQL NULL or missing
+# column instead of coercing to empty text
+task field-maybe, mark async
+  take row, like row
+  take name, like text
+  like maybe, like text
+
+  firm value, host-field(row, read name)
+
+  fork test
+    hook test, is-host-null(value)
+    hold back make none
+
+  firm decoded, host-text(value)
+  back make some, bind value, decoded
+
+# NULL-safe numeric decoder: returns `some(number)` for finite
+# numbers/numeric strings, or `none` for NULL/missing/invalid
+task field-number, mark async
+  take row, like row
+  take name, like text
+  like maybe, like number
+
+  firm value, host-field(row, read name)
+
+  fork test
+    hook test
+      or
+        is-host-null(value)
+        not(host-is-number(value))
+    hold back make none
+
+  firm decoded, host-number(value)
+  back make some, bind value, decoded
+
+# NULL-safe boolean decoder: returns `some(boolean)` for
+# Postgres booleans (`true`/`false`/`t`/`f`/1/0), or `none` for
+# NULL/missing/invalid
+task field-boolean, mark async
+  take row, like row
+  take name, like text
+  like maybe, like boolean
+
+  firm value, host-field(row, read name)
+
+  fork test
+    hook test
+      or
+        is-host-null(value)
+        not(host-is-boolean(value))
+    hold back make none
+
+  firm decoded, host-boolean(value)
+  back make some, bind value, decoded
+
+# Run `work` inside a dedicated `pool.connect()` client
+# transaction (`BEGIN` / `COMMIT` / `ROLLBACK`), always
+# releasing the client in `finally`. Every `query` and `run`
+# inside `work` automatically routes through the checked-out
+# client. Prefer `with-transaction-decision` whenever `work` can
+# reject via a returned `result` without throwing, or
+# `@term/base/database/postgres` for explicit non-global
+# connection pools.
+task with-transaction, mark async
+  suit t
+  take work
+    like task
+      mark async
+      like t
+  like t
+
+  back pool-with-transaction(connection, work)
+
+# Run `work` inside a dedicated PostgreSQL client transaction
+# that commits ONLY when `work` returns `okay` and rolls back on
+# both returned `error` and thrown exceptions, preventing silent
+# commit-on-error.
+task with-transaction-decision, mark async
+  suit t
+  suit e
+  take work
+    like task
+      mark async
+      like result t e
+  like result t e
+
+  back
+    call pool-with-transaction-decision
+      bind cell, connection
+      bind work, work
+      bind should-commit
+        task is-okay-decision
+          take outcome, like result t e
+          like boolean
+
+          sift outcome
+            case okay
+              link value
+              read value
+
+              back true
+            case error
+              link reason
+              read reason
+
+              back false
+
+# a row here is a plain value, so there is nothing to let go
+# (native-dom-0029: `release` frees a row in a cask's page)
+task release, mark async
+  take row, like row
+
+  firm skip, 0

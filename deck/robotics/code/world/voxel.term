@@ -1,0 +1,849 @@
+# Spatial world model primitives for @term/robotics: log-odds
+# occupancy grids with raycasting, elevation grids, inflated cost
+# grids, semantic class grids, multiscale sparse voxel volumes
+# with signed distance fields and material codes, and versioned
+# scene graphs with entity attachments.
+mark stable
+
+load @term/base/float
+  find absolute
+  find exponent
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+# Two-dimensional log-odds occupancy grid in right-handed world meters.
+form occupancy-grid, mark shared
+  link origin-x-meters, like float
+  link origin-y-meters, like float
+  link resolution-meters, like float
+  link width-cells, like number
+  link height-cells, like number
+  link minimum-log-odds, like float
+  link maximum-log-odds, like float
+  link revision, like number
+  link cells, like list, like float
+
+# Result of casting a ray across an occupancy grid.
+form raycast-hit
+  link hit, like boolean
+  link hit-column, like number
+  link hit-row, like number
+  link distance-meters, like float
+  link traversed-cells, like number
+
+# Two-dimensional terrain elevation grid in meters.
+form elevation-grid, mark shared
+  link origin-x-meters, like float
+  link origin-y-meters, like float
+  link resolution-meters, like float
+  link width-cells, like number
+  link height-cells, like number
+  link revision, like number
+  link heights-meters, like list, like float
+
+# Two-dimensional navigation costmap with 0..255 traversal costs.
+form cost-grid, mark shared
+  link origin-x-meters, like float
+  link origin-y-meters, like float
+  link resolution-meters, like float
+  link width-cells, like number
+  link height-cells, like number
+  link lethal-threshold, like number
+  link revision, like number
+  link costs, like list, like number
+
+# Two-dimensional semantic label grid mapping cells to integer class codes.
+form semantic-grid, mark shared
+  link origin-x-meters, like float
+  link origin-y-meters, like float
+  link resolution-meters, like float
+  link width-cells, like number
+  link height-cells, like number
+  link revision, like number
+  link class-codes, like list, like number
+  link label-table
+    like hash
+      like number
+      like text
+
+# Single voxel sample storing signed distance, occupancy probability, and material.
+form voxel-sample
+  link signed-distance-meters, like float
+  link occupancy-probability, like float
+  link material-code, like number
+
+# Sparse fixed-size 3D brick inside a multiscale voxel volume.
+form voxel-brick, mark shared
+  link brick-key, like text
+  link level-of-detail, like number
+  link brick-x, like number
+  link brick-y, like number
+  link brick-z, like number
+  link resolution-meters, like float
+  link samples
+    like hash
+      like text
+      like voxel-sample
+
+# Multiscale sparse voxel volume bridging coarse 10m terrain down to millimeter detail.
+form voxel-volume, mark shared
+  link base-resolution-meters, like float
+  link brick-dimension, like number
+  link revision, like number
+  link bricks
+    like hash
+      like text
+      like voxel-brick
+
+# World entity tracked inside a versioned scene graph.
+form scene-entity
+  link identifier, like text
+  link kind, like text
+  link frame, like text
+  link x-meters, like float
+  link y-meters, like float
+  link z-meters, like float
+  link radius-meters, like float
+  link observed-nanoseconds, like number
+
+# Attachment link binding a manipulated object to a parent frame or gripper.
+form scene-attachment
+  link child-identifier, like text
+  link parent-identifier, like text
+  link attached-at-nanoseconds, like number
+
+# Versioned scene graph recording entities, attachments, and monotonic revisions.
+form versioned-scene, mark shared
+  link revision, like number
+  link entities
+    like hash
+      like text
+      like scene-entity
+  link attachments
+    like hash
+      like text
+      like scene-attachment
+  link change-log, like list, like text
+
+# Clamp a float into an inclusive range.
+task clamp-float
+  mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  fork test, is-below(value, minimum-value)
+    hold back minimum-value
+
+  fork test, is-above(value, maximum-value)
+    hold back maximum-value
+
+  back value
+
+# Build a fresh log-odds occupancy grid initialized to unknown (0.0 log-odds).
+task make-occupancy-grid
+  take origin-x-meters, like float
+  take origin-y-meters, like float
+  take resolution-meters, like float
+  take width-cells, like number
+  take height-cells, like number
+  like occupancy-grid
+
+  flex cells, make list
+  firm total, multiply(width-cells, height-cells)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      cells.push(0.0)
+      save index, add(index, 1)
+
+  back
+    make occupancy-grid
+      bind origin-x-meters, origin-x-meters
+      bind origin-y-meters, origin-y-meters
+      bind resolution-meters, resolution-meters
+      bind width-cells, width-cells
+      bind height-cells, height-cells
+      bind minimum-log-odds, -4.0
+      bind maximum-log-odds, 4.0
+      bind revision, 1
+      bind cells, cells
+
+# Convert log-odds to occupancy probability via the logistic sigmoid.
+task log-odds-to-probability
+  take log-odds, like float
+  like float
+
+  firm odds, exponent(log-odds)
+
+  back divide(odds, add(1.0, odds))
+
+# Test whether integer cell coordinates lie inside the occupancy grid.
+task is-inside-occupancy-grid
+  take grid, like occupancy-grid
+  take column, like number
+  take row, like number
+  like boolean
+
+  back
+    and
+      is-minimum(column, 0)
+      is-below(column, grid.width-cells)
+      is-minimum(row, 0)
+      is-below(row, grid.height-cells)
+
+# Apply an additive clamped log-odds update to one occupancy cell.
+task update-occupancy-cell
+  take grid, like occupancy-grid
+  take column, like number
+  take row, like number
+  take delta-log-odds, like float
+  like boolean
+
+  fork test, not(is-inside-occupancy-grid(grid, column, row))
+    hold back false
+
+  firm flat-index, add(multiply(row, grid.width-cells), column)
+  firm current, get(grid.cells, flat-index)
+  firm next-value
+    clamp-float
+      bind value, add(current, delta-log-odds)
+      bind minimum-value, grid.minimum-log-odds
+      bind maximum-value, grid.maximum-log-odds
+
+  grid.cells.set(flat-index, next-value)
+  save grid.revision, add(grid.revision, 1)
+  back true
+
+# Read occupancy probability in [0.0, 1.0] at a grid cell.
+task occupancy-probability-at
+  take grid, like occupancy-grid
+  take column, like number
+  take row, like number
+  like float
+
+  fork test, not(is-inside-occupancy-grid(grid, column, row))
+    hold back 0.5
+
+  firm flat-index, add(multiply(row, grid.width-cells), column)
+
+  back log-odds-to-probability(get(grid.cells, flat-index))
+
+# Integrate a laser ray from start cell to hit cell, marking intermediate
+# cells free and the endpoint occupied.
+task integrate-ray-observation
+  take grid, like occupancy-grid
+  take start-column, like number
+  take start-row, like number
+  take end-column, like number
+  take end-row, like number
+  take free-delta-log-odds, like float
+  take occupied-delta-log-odds, like float
+  like number
+
+  firm delta-x, subtract(end-column, start-column)
+  firm delta-y, subtract(end-row, start-row)
+  firm abs-x, to-number(absolute(to-decimal(delta-x)))
+  firm abs-y, to-number(absolute(to-decimal(delta-y)))
+  flex steps, abs-x
+
+  fork test, is-above(abs-y, steps)
+    hold save steps, abs-y
+
+  fork test, is-equal(steps, 0)
+    hold
+      update-occupancy-cell
+        bind grid, grid
+        bind column, end-column
+        bind row, end-row
+        bind delta-log-odds, occupied-delta-log-odds
+      back 1
+
+  flex updated, 0
+  flex step-index, 0
+
+  walk test
+    hook test, is-below(step-index, steps)
+    hook hold
+      firm fraction, divide(to-decimal(step-index), to-decimal(steps))
+      firm cell-column, add(start-column, to-number(round-down(add(multiply(to-decimal(delta-x), fraction), 0.5))))
+      firm cell-row, add(start-row, to-number(round-down(add(multiply(to-decimal(delta-y), fraction), 0.5))))
+
+      fork test
+        hook test
+          update-occupancy-cell
+            bind grid, grid
+            bind column, cell-column
+            bind row, cell-row
+            bind delta-log-odds, free-delta-log-odds
+        hold save updated, add(updated, 1)
+
+      save step-index, add(step-index, 1)
+
+  fork test
+    hook test
+      update-occupancy-cell
+        bind grid, grid
+        bind column, end-column
+        bind row, end-row
+        bind delta-log-odds, occupied-delta-log-odds
+    hold save updated, add(updated, 1)
+
+  back updated
+
+# Raycast across an occupancy grid from origin along a unit direction vector
+# until hitting an occupied cell above `occupied-threshold` or exceeding `maximum-range-meters`.
+task raycast-occupancy-grid
+  take grid, like occupancy-grid
+  take start-x-meters, like float
+  take start-y-meters, like float
+  take direction-x, like float
+  take direction-y, like float
+  take maximum-range-meters, like float
+  take occupied-threshold, like float
+  like raycast-hit
+
+  firm step-size, multiply(grid.resolution-meters, 0.5)
+  flex traveled, 0.0
+  flex traversed, 0
+
+  walk test
+    hook test, is-maximum(traveled, maximum-range-meters)
+    hook hold
+      firm sample-x, add(start-x-meters, multiply(direction-x, traveled))
+      firm sample-y, add(start-y-meters, multiply(direction-y, traveled))
+      firm column, to-number(round-down(divide(subtract(sample-x, grid.origin-x-meters), grid.resolution-meters)))
+      firm row, to-number(round-down(divide(subtract(sample-y, grid.origin-y-meters), grid.resolution-meters)))
+
+      fork test, not(is-inside-occupancy-grid(grid, column, row))
+        hold
+          back
+            make raycast-hit
+              bind hit, false
+              bind hit-column, column
+              bind hit-row, row
+              bind distance-meters, traveled
+              bind traversed-cells, traversed
+
+      save traversed, add(traversed, 1)
+
+      firm probability, occupancy-probability-at(grid, column, row)
+
+      fork test, is-minimum(probability, occupied-threshold)
+        hold
+          back
+            make raycast-hit
+              bind hit, true
+              bind hit-column, column
+              bind hit-row, row
+              bind distance-meters, traveled
+              bind traversed-cells, traversed
+
+      save traveled, add(traveled, step-size)
+
+  back
+    make raycast-hit
+      bind hit, false
+      bind hit-column, -1
+      bind hit-row, -1
+      bind distance-meters, maximum-range-meters
+      bind traversed-cells, traversed
+
+# Build a fresh elevation grid initialized to a baseline elevation in meters.
+task make-elevation-grid
+  take origin-x-meters, like float
+  take origin-y-meters, like float
+  take resolution-meters, like float
+  take width-cells, like number
+  take height-cells, like number
+  take initial-elevation-meters, like float
+  like elevation-grid
+
+  flex heights, make list
+  firm total, multiply(width-cells, height-cells)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      heights.push(initial-elevation-meters)
+      save index, add(index, 1)
+
+  back
+    make elevation-grid
+      bind origin-x-meters, origin-x-meters
+      bind origin-y-meters, origin-y-meters
+      bind resolution-meters, resolution-meters
+      bind width-cells, width-cells
+      bind height-cells, height-cells
+      bind revision, 1
+      bind heights-meters, heights
+
+# Update one cell in an elevation grid.
+task set-elevation-cell
+  take grid, like elevation-grid
+  take column, like number
+  take row, like number
+  take elevation-meters, like float
+  like boolean
+
+  fork test
+    hook test
+      or
+        is-below(column, 0)
+        is-minimum(column, grid.width-cells)
+        is-below(row, 0)
+        is-minimum(row, grid.height-cells)
+    hold back false
+
+  grid.heights-meters.set(add(multiply(row, grid.width-cells), column), elevation-meters)
+  save grid.revision, add(grid.revision, 1)
+  back true
+
+# Sample elevation at a cell or return 0.0 when outside bounds.
+task sample-elevation-cell
+  take grid, like elevation-grid
+  take column, like number
+  take row, like number
+  like float
+
+  fork test
+    hook test
+      or
+        is-below(column, 0)
+        is-minimum(column, grid.width-cells)
+        is-below(row, 0)
+        is-minimum(row, grid.height-cells)
+    hold back 0.0
+
+  back get(grid.heights-meters, add(multiply(row, grid.width-cells), column))
+
+# Build an inflated navigation costmap from an occupancy grid.
+task build-cost-grid-from-occupancy
+  take occupancy, like occupancy-grid
+  take occupied-threshold, like float
+  take inflation-radius-cells, like number
+  like cost-grid
+
+  flex costs, make list
+  firm total, multiply(occupancy.width-cells, occupancy.height-cells)
+  flex fill-index, 0
+
+  walk test
+    hook test, is-below(fill-index, total)
+    hook hold
+      costs.push(0)
+      save fill-index, add(fill-index, 1)
+
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, occupancy.height-cells)
+    hook hold
+      flex column, 0
+
+      walk test
+        hook test, is-below(column, occupancy.width-cells)
+        hook hold
+          firm probability, occupancy-probability-at(occupancy, column, row)
+
+          fork test, is-minimum(probability, occupied-threshold)
+            hold
+              flex offset-row, subtract(0, inflation-radius-cells)
+
+              walk test
+                hook test, is-maximum(offset-row, inflation-radius-cells)
+                hook hold
+                  flex offset-column, subtract(0, inflation-radius-cells)
+
+                  walk test
+                    hook test, is-maximum(offset-column, inflation-radius-cells)
+                    hook hold
+                      firm target-column, add(column, offset-column)
+                      firm target-row, add(row, offset-row)
+
+                      fork test, is-inside-occupancy-grid(occupancy, target-column, target-row)
+                        hold
+                          firm distance-squared
+                            add(multiply(offset-column, offset-column), multiply(offset-row, offset-row))
+                          firm radius-squared, multiply(inflation-radius-cells, inflation-radius-cells)
+
+                          fork test, is-maximum(distance-squared, radius-squared)
+                            hold
+                              flex candidate-cost, 254
+
+                              fork test, is-above(distance-squared, 0)
+                                hold
+                                  firm ratio
+                                    divide
+                                      square-root(to-decimal(distance-squared))
+                                      to-decimal(add(inflation-radius-cells, 1))
+                                  save candidate-cost, to-number(round-down(multiply(200.0, subtract(1.0, ratio))))
+
+                              firm flat-index, add(multiply(target-row, occupancy.width-cells), target-column)
+                              firm existing-cost, get(costs, flat-index)
+
+                              fork test, is-above(candidate-cost, existing-cost)
+                                hold costs.set(flat-index, candidate-cost)
+
+                      save offset-column, add(offset-column, 1)
+
+                  save offset-row, add(offset-row, 1)
+
+          save column, add(column, 1)
+
+      save row, add(row, 1)
+
+  back
+    make cost-grid
+      bind origin-x-meters, occupancy.origin-x-meters
+      bind origin-y-meters, occupancy.origin-y-meters
+      bind resolution-meters, occupancy.resolution-meters
+      bind width-cells, occupancy.width-cells
+      bind height-cells, occupancy.height-cells
+      bind lethal-threshold, 250
+      bind revision, occupancy.revision
+      bind costs, costs
+
+# Build an empty semantic grid with default class code 0 (unknown).
+task make-semantic-grid
+  take origin-x-meters, like float
+  take origin-y-meters, like float
+  take resolution-meters, like float
+  take width-cells, like number
+  take height-cells, like number
+  like semantic-grid
+
+  flex codes, make list
+  firm total, multiply(width-cells, height-cells)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      codes.push(0)
+      save index, add(index, 1)
+
+  flex labels, make hash
+
+  labels.set(0, 'unknown')
+
+  back
+    make semantic-grid
+      bind origin-x-meters, origin-x-meters
+      bind origin-y-meters, origin-y-meters
+      bind resolution-meters, resolution-meters
+      bind width-cells, width-cells
+      bind height-cells, height-cells
+      bind revision, 1
+      bind class-codes, codes
+      bind label-table, labels
+
+# Assign a semantic class label to a cell in a semantic grid.
+task set-semantic-cell
+  take grid, like semantic-grid
+  take column, like number
+  take row, like number
+  take class-code, like number
+  take label, like text
+  like boolean
+
+  fork test
+    hook test
+      or
+        is-below(column, 0)
+        is-minimum(column, grid.width-cells)
+        is-below(row, 0)
+        is-minimum(row, grid.height-cells)
+    hold back false
+
+  grid.class-codes.set(add(multiply(row, grid.width-cells), column), class-code)
+  grid.label-table.set(class-code, label)
+  save grid.revision, add(grid.revision, 1)
+  back true
+
+# Create an empty multiscale sparse voxel volume.
+task make-voxel-volume
+  take base-resolution-meters, like float
+  take brick-dimension, like number
+  like voxel-volume
+
+  flex bricks, make hash
+
+  back
+    make voxel-volume
+      bind base-resolution-meters, base-resolution-meters
+      bind brick-dimension, brick-dimension
+      bind revision, 1
+      bind bricks, bricks
+
+# Compute effective voxel resolution at a given level-of-detail (base * 2^level).
+task voxel-resolution-at-level
+  take volume, like voxel-volume
+  take level-of-detail, like number
+  like float
+
+  flex scale, 1.0
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, level-of-detail)
+    hook hold
+      save scale, multiply(scale, 2.0)
+      save step, add(step, 1)
+
+  back multiply(volume.base-resolution-meters, scale)
+
+# Compute floor division index for integer voxel coordinates.
+task floor-divide-index
+  mark private
+  take coordinate, like number
+  take divisor, like number
+  like number
+
+  back to-number(round-down(divide(to-decimal(coordinate), to-decimal(divisor))))
+
+# Write a signed-distance, occupancy, and material sample into a sparse voxel brick.
+task set-voxel-sample
+  take volume, like voxel-volume
+  take level-of-detail, like number
+  take voxel-x, like number
+  take voxel-y, like number
+  take voxel-z, like number
+  take signed-distance-meters, like float
+  take occupancy-probability, like float
+  take material-code, like number
+  like text
+
+  firm brick-x, floor-divide-index(voxel-x, volume.brick-dimension)
+  firm brick-y, floor-divide-index(voxel-y, volume.brick-dimension)
+  firm brick-z, floor-divide-index(voxel-z, volume.brick-dimension)
+  firm brick-key, '{level-of-detail}:{brick-x}:{brick-y}:{brick-z}'
+  firm local-x, subtract(voxel-x, multiply(brick-x, volume.brick-dimension))
+  firm local-y, subtract(voxel-y, multiply(brick-y, volume.brick-dimension))
+  firm local-z, subtract(voxel-z, multiply(brick-z, volume.brick-dimension))
+  firm sample-key, '{local-x}:{local-y}:{local-z}'
+
+  firm sample
+    make voxel-sample
+      bind signed-distance-meters, signed-distance-meters
+      bind occupancy-probability, clamp-float(occupancy-probability, 0.0, 1.0)
+      bind material-code, material-code
+
+  fork test, volume.bricks.has(brick-key)
+    hold
+      firm brick, volume.bricks.get(brick-key)
+
+      brick.samples.set(sample-key, sample)
+    miss
+      flex samples, make hash
+
+      samples.set(sample-key, sample)
+      volume.bricks.set
+        brick-key
+        make voxel-brick
+          bind brick-key, brick-key
+          bind level-of-detail, level-of-detail
+          bind brick-x, brick-x
+          bind brick-y, brick-y
+          bind brick-z, brick-z
+          bind resolution-meters, voxel-resolution-at-level(volume, level-of-detail)
+          bind samples, samples
+
+  save volume.revision, add(volume.revision, 1)
+  back brick-key
+
+# Query a voxel sample at integer voxel coordinates for a given level-of-detail.
+task query-voxel-sample
+  take volume, like voxel-volume
+  take level-of-detail, like number
+  take voxel-x, like number
+  take voxel-y, like number
+  take voxel-z, like number
+  like maybe, like voxel-sample
+
+  firm brick-x, floor-divide-index(voxel-x, volume.brick-dimension)
+  firm brick-y, floor-divide-index(voxel-y, volume.brick-dimension)
+  firm brick-z, floor-divide-index(voxel-z, volume.brick-dimension)
+  firm brick-key, '{level-of-detail}:{brick-x}:{brick-y}:{brick-z}'
+
+  fork test, volume.bricks.has(brick-key)
+    hold
+      firm brick, volume.bricks.get(brick-key)
+      firm local-x, subtract(voxel-x, multiply(brick-x, volume.brick-dimension))
+      firm local-y, subtract(voxel-y, multiply(brick-y, volume.brick-dimension))
+      firm local-z, subtract(voxel-z, multiply(brick-z, volume.brick-dimension))
+      firm sample-key, '{local-x}:{local-y}:{local-z}'
+
+      fork test, brick.samples.has(sample-key)
+        hold back make some, bind value, brick.samples.get(sample-key)
+        miss back make none
+    miss
+      back make none
+
+# Stamp an analytic sphere signed-distance field into a sparse voxel volume.
+task stamp-sphere-signed-distance
+  take volume, like voxel-volume
+  take level-of-detail, like number
+  take center-x-meters, like float
+  take center-y-meters, like float
+  take center-z-meters, like float
+  take radius-meters, like float
+  take material-code, like number
+  like number
+
+  firm step-meters, voxel-resolution-at-level(volume, level-of-detail)
+  firm margin-cells, add(to-number(round-down(divide(radius-meters, step-meters))), 1)
+  firm center-vx, to-number(round-down(divide(center-x-meters, step-meters)))
+  firm center-vy, to-number(round-down(divide(center-y-meters, step-meters)))
+  firm center-vz, to-number(round-down(divide(center-z-meters, step-meters)))
+
+  flex written, 0
+  flex vz, subtract(center-vz, margin-cells)
+
+  walk test
+    hook test, is-maximum(vz, add(center-vz, margin-cells))
+    hook hold
+      flex vy, subtract(center-vy, margin-cells)
+
+      walk test
+        hook test, is-maximum(vy, add(center-vy, margin-cells))
+        hook hold
+          flex vx, subtract(center-vx, margin-cells)
+
+          walk test
+            hook test, is-maximum(vx, add(center-vx, margin-cells))
+            hook hold
+              firm world-x, multiply(add(to-decimal(vx), 0.5), step-meters)
+              firm world-y, multiply(add(to-decimal(vy), 0.5), step-meters)
+              firm world-z, multiply(add(to-decimal(vz), 0.5), step-meters)
+              firm dx, subtract(world-x, center-x-meters)
+              firm dy, subtract(world-y, center-y-meters)
+              firm dz, subtract(world-z, center-z-meters)
+              firm signed-distance
+                subtract
+                  square-root(add(add(multiply(dx, dx), multiply(dy, dy)), multiply(dz, dz)))
+                  radius-meters
+
+              fork test, is-maximum(signed-distance, step-meters)
+                hold
+                  flex occupancy, 0.1
+
+                  fork test, is-maximum(signed-distance, 0.0)
+                    hold save occupancy, 0.95
+
+                  set-voxel-sample
+                    bind volume, volume
+                    bind level-of-detail, level-of-detail
+                    bind voxel-x, vx
+                    bind voxel-y, vy
+                    bind voxel-z, vz
+                    bind signed-distance-meters, signed-distance
+                    bind occupancy-probability, occupancy
+                    bind material-code, material-code
+
+                  save written, add(written, 1)
+
+              save vx, add(vx, 1)
+
+          save vy, add(vy, 1)
+
+      save vz, add(vz, 1)
+
+  back written
+
+# Return the number of allocated sparse bricks in a voxel volume.
+task voxel-brick-count
+  take volume, like voxel-volume
+  like number
+
+  firm brick-keys, keys(volume.bricks)
+
+  back brick-keys.length
+
+# Create an empty versioned scene graph.
+task make-versioned-scene
+  like versioned-scene
+
+  flex entities, make hash
+  flex attachments, make hash
+  flex changes, make list
+
+  back
+    make versioned-scene
+      bind revision, 1
+      bind entities, entities
+      bind attachments, attachments
+      bind change-log, changes
+
+# Insert or update a world entity and increment the scene revision.
+task upsert-scene-entity
+  take scene, like versioned-scene
+  take entity, like scene-entity
+  like number
+
+  scene.entities.set(entity.identifier, entity)
+  save scene.revision, add(scene.revision, 1)
+  scene.change-log.push('upsert:{entity.identifier}:{scene.revision}')
+  back scene.revision
+
+# Attach an existing child entity to a parent entity after grasp confirmation.
+task attach-scene-entity
+  take scene, like versioned-scene
+  take child-identifier, like text
+  take parent-identifier, like text
+  take attached-at-nanoseconds, like number
+  like result
+    like number
+    like text
+
+  fork test, not(scene.entities.has(child-identifier))
+    hold back make error, bind value, 'child entity not found in scene'
+
+  fork test, not(scene.entities.has(parent-identifier))
+    hold back make error, bind value, 'parent entity not found in scene'
+
+  scene.attachments.set
+    child-identifier
+    make scene-attachment
+      bind child-identifier, child-identifier
+      bind parent-identifier, parent-identifier
+      bind attached-at-nanoseconds, attached-at-nanoseconds
+
+  save scene.revision, add(scene.revision, 1)
+  scene.change-log.push('attach:{child-identifier}->{parent-identifier}:{scene.revision}')
+  back make okay, bind value, scene.revision
+
+# Detach a previously attached entity from its parent.
+task detach-scene-entity
+  take scene, like versioned-scene
+  take child-identifier, like text
+  like boolean
+
+  firm removed, scene.attachments.remove(child-identifier)
+
+  fork test, removed
+    hold
+      save scene.revision, add(scene.revision, 1)
+      scene.change-log.push('detach:{child-identifier}:{scene.revision}')
+
+  back removed

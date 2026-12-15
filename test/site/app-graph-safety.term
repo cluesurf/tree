@@ -1,0 +1,1124 @@
+# Deterministic Application Graph, all five static web-safety
+# diagnostic families (positive clean passes + negative
+# rejections), OpenAPI 3.1 emission, schema-evolution diffing,
+# and end-to-end `run-application-pipeline`.
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load ../../deck/compiler/code/parser/diagnostic
+  find span
+  find position
+
+load ../../deck/compiler/code/compile/node
+  find type
+  find expression
+  find statement
+  find assign-op
+  find function-param
+  find closure-param
+  find form-field
+  find view-node
+  find dock-route
+  find dock-send
+  find dock-method
+  find dock-component
+
+load ../../deck/compiler/code/compile/native-env
+  find native-env
+
+load ../../deck/compiler/code/compile/app-graph
+  find application-graph
+  find extract-application-graph
+  find format-application-graph-json
+  find find-model-node
+  find find-endpoint-node
+
+load ../../deck/compiler/code/compile/app-safety
+  find safety-diagnostic
+  find check-browser-secret-leaks
+  find check-missing-policy-or-row-scope
+  find check-unsafe-write-paths
+  find check-hydration-contracts
+  find check-escaping-scopes-and-prefetch
+  find check-application-safety
+  find format-safety-report-json
+
+load ../../deck/compiler/code/compile/openapi-emit
+  find schema-change
+  find emit-openapi-json
+  find emit-openapi-yaml
+  find diff-application-schema
+  find format-schema-diff-json
+
+load ../../deck/compiler/code/compile/app-pipeline
+  find application-pipeline-options
+  find default-application-pipeline-options
+  find run-application-pipeline
+
+# ---- AST fixture helpers ----
+task make-span
+  take file-path, like text, fall 'app.term'
+  take line-number, like number, fall 1
+  like span
+
+  firm origin
+    make position
+      bind line, line-number
+      bind column, 1
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, make some, bind value, file-path
+
+task variable-expression
+  take name, like text
+  take location, like span
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, location
+
+task string-expression
+  take value, like text
+  take location, like span
+  like expression
+
+  back
+    make expression.string
+      bind value, value
+      bind span, location
+
+task call-statement
+  take function-name, like text
+  take arguments, like list, like expression
+  take location, like span
+  like statement
+
+  firm call-expression
+    make expression.call
+      bind callee, variable-expression(function-name, location)
+      bind args, arguments
+      bind span, location
+
+  back
+    make statement.expression
+      bind expr, call-expression
+      bind span, location
+
+task make-field
+  take field-name, like text
+  take field-type, like type
+  take optional-flag, like boolean, fall false
+  like form-field
+
+  back
+    make form-field
+      bind name, field-name
+      bind type, field-type
+      bind optional, optional-flag
+
+task make-model-statement
+  take model-name, like text
+  take fields, like list, like form-field
+  take location, like span
+  like statement
+
+  back
+    make statement.record-type
+      bind name, model-name
+      bind params, make list
+      bind fields, fields
+      bind variants, make list
+      bind span, location
+
+task make-parameter
+  take parameter-name, like text
+  take parameter-type, like type
+  take optional-flag, like boolean, fall false
+  like function-param
+
+  back
+    make function-param
+      bind name, parameter-name
+      bind type, make some, bind value, parameter-type
+      bind optional, optional-flag
+
+task make-view-statement
+  take view-name, like text
+  take data-type, like type
+  take body-nodes, like list, like view-node
+  take location, like span
+  like statement
+
+  firm host-type, make type.named, bind name, 'view'
+  flex parameters, like list, like closure-param
+    make list
+
+  parameters.push
+    make closure-param
+      bind name, 'host'
+      bind type, make some, bind value, host-type
+  parameters.push
+    make closure-param
+      bind name, 'data'
+      bind type, make some, bind value, data-type
+
+  back
+    make statement.view
+      bind name, view-name
+      bind params, parameters
+      bind body, body-nodes
+      bind span, location
+
+task make-safe-note-model
+  take location, like span
+  like statement
+
+  firm string-type-value, make type.string
+  flex fields, like list, like form-field
+    make list
+
+  fields.push(make-field('id', string-type-value))
+  fields.push(make-field('workspace-id', string-type-value))
+  fields.push(make-field('title', string-type-value))
+  fields.push(make-field('revision', string-type-value))
+
+  back make-model-statement('note-record', fields, location)
+
+task make-edit-note-input-model
+  take location, like span
+  like statement
+
+  firm string-type-value, make type.string
+  flex fields, like list, like form-field
+    make list
+
+  fields.push(make-field('title', string-type-value))
+  fields.push(make-field('summary', string-type-value, true))
+
+  back make-model-statement('edit-note-input', fields, location)
+
+task make-sensitive-account-model
+  take location, like span
+  like statement
+
+  firm string-type-value, make type.string
+  flex fields, like list, like form-field
+    make list
+
+  fields.push(make-field('id', string-type-value))
+  fields.push(make-field('email', string-type-value))
+  fields.push(make-field('password-hash', string-type-value))
+
+  back make-model-statement('account-record', fields, location)
+
+task has-diagnostic-code
+  take diagnostics, like list, like safety-diagnostic
+  take expected-code, like text
+  like boolean
+
+  walk diagnostics
+    take item
+
+    fork test, is-equal(item.code, expected-code)
+      hold back true
+
+  back false
+
+task has-schema-change-code
+  take changes, like list, like schema-change
+  take expected-code, like text
+  like boolean
+
+  walk changes
+    take item
+
+    fork test, is-equal(item.code, expected-code)
+      hold back true
+
+  back false
+
+task build-clean-fullstack-program
+  take location, like span
+  like list, like statement
+
+  firm string-type-value, make type.string
+  firm unit-type-value, make type.unit
+  firm note-record-type, make type.named, bind name, 'note-record'
+  firm request-type, make type.named, bind name, 'request'
+  firm edit-note-input-type, make type.named, bind name, 'edit-note-input'
+  firm transaction-type, make type.named, bind name, 'db-transaction'
+  flex program, like list, like statement
+    make list
+
+  program.push(make-safe-note-model(location))
+  program.push(make-edit-note-input-model(location))
+
+  # Safe loader returning `note-record` (no sensitive fields).
+  flex loader-body, like list, like statement
+    make list
+  flex empty-arguments, like list, like expression
+    make list
+
+  loader-body.push(call-statement('fetch-public-note', empty-arguments, location))
+  program.push
+    make statement.function
+      bind name, 'load-note-page'
+      bind params, make list
+      bind body, loader-body
+      bind result, make some, bind value, note-record-type
+      bind generics, make list
+      bind span, location
+
+  # Safe static loader with zero session/cookie reads.
+  flex static-loader-body, like list, like statement
+    make list
+
+  static-loader-body.push
+    call-statement('read-catalog-title', empty-arguments, location)
+  program.push
+    make statement.function
+      bind name, 'load-about-page'
+      bind params, make list
+      bind body, static-loader-body
+      bind result, make some, bind value, string-type-value
+      bind generics, make list
+      bind span, location
+
+  # Safe tenant-scoped, validated, CSRF-checked,
+  # conditional-update `!` action handler.
+  flex action-parameters, like list, like function-param
+    make list
+
+  action-parameters.push(make-parameter('request', request-type))
+  action-parameters.push(make-parameter('payload', edit-note-input-type))
+
+  flex action-body, like list, like statement
+    make list
+
+  action-body.push(call-statement('evaluate-policy', empty-arguments, location))
+  action-body.push(call-statement('build-row-scope', empty-arguments, location))
+  action-body.push(call-statement('validate-input', empty-arguments, location))
+  action-body.push(call-statement('verify-csrf', empty-arguments, location))
+  action-body.push(call-statement('conditional-update', empty-arguments, location))
+
+  flex outbox-arguments, like list, like expression
+    make list
+
+  outbox-arguments.push(string-expression('note.updated', location))
+  action-body.push(call-statement('enqueue-outbox', outbox-arguments, location))
+  program.push
+    make statement.function
+      bind name, 'answer-post-notes-id-edit-action'
+      bind params, action-parameters
+      bind body, action-body
+      bind result, make some, bind value, note-record-type
+      bind generics, make list
+      bind span, location
+
+  # Safe GET read handler.
+  flex list-parameters, like list, like function-param
+    make list
+
+  list-parameters.push(make-parameter('request', request-type))
+  list-parameters.push(make-parameter('filter', string-type-value, true))
+
+  flex list-body, like list, like statement
+    make list
+
+  list-body.push(call-statement('evaluate-policy', empty-arguments, location))
+  list-body.push(call-statement('build-row-scope', empty-arguments, location))
+  program.push
+    make statement.function
+      bind name, 'answer-get-notes'
+      bind params, list-parameters
+      bind body, list-body
+      bind result, make some, bind value, note-record-type
+      bind generics, make list
+      bind span, location
+
+  # Service task taking a transaction scope and consuming it
+  # locally without escape.
+  flex service-parameters, like list, like function-param
+    make list
+
+  service-parameters.push(make-parameter('transaction', transaction-type))
+
+  flex service-body, like list, like statement
+    make list
+
+  service-body.push(call-statement('commit-note-write', empty-arguments, location))
+  program.push
+    make statement.function
+      bind name, 'notes-service'
+      bind params, service-parameters
+      bind body, service-body
+      bind result, make some, bind value, unit-type-value
+      bind generics, make list
+      bind span, location
+
+  # Pure browser views matching loader outputs.
+  flex text-children, like list, like view-node
+    make list
+
+  text-children.push
+    make view-node.text
+      bind value, 'Notes'
+      bind span, location
+
+  flex view-nodes, like list, like view-node
+    make list
+
+  view-nodes.push
+    make view-node.element
+      bind name, 'main'
+      bind attributes, make list
+      bind props, make list
+      bind children, text-children
+      bind ref, ''
+      bind forced, false
+      bind span, location
+  program.push(make-view-statement('note-page', note-record-type, view-nodes, location))
+  program.push
+    make-view-statement('about-page', string-type-value, view-nodes, location)
+
+  # Routes: GET /notes, dynamic page /notes/:id with safe
+  # prefetch, static page /about, `!` action /notes/:id/edit!.
+  firm get-method
+    make dock-method
+      bind name, 'get'
+      bind takes, make list
+      bind calls, make list
+      bind sends, make list
+      bind span, location
+  flex get-methods, like list, like dock-method
+    make list
+
+  get-methods.push(get-method)
+  program.push
+    make statement.dock
+      bind route
+        make dock-route
+          bind path, '/notes'
+          bind takes, make list
+          bind methods, get-methods
+          bind calls, make list
+          bind component, make none
+          bind directives, make list
+          bind sends, make list
+          bind hooks, make list
+          bind children, make list
+          bind span, location
+      bind span, location
+
+  flex note-directives, like list, like dock-send
+    make list
+  firm load-note-expression, variable-expression('load-note-page', location)
+
+  note-directives.push
+    make dock-send
+      bind name, 'load'
+      bind value, make some, bind value, load-note-expression
+
+  firm app-shell-expression, string-expression('app-shell', location)
+
+  note-directives.push
+    make dock-send
+      bind name, 'layout'
+      bind value, make some, bind value, app-shell-expression
+
+  firm notes-prefetch-expression, string-expression('/notes', location)
+
+  note-directives.push
+    make dock-send
+      bind name, 'prefetch'
+      bind value, make some, bind value, notes-prefetch-expression
+  program.push
+    make statement.dock
+      bind route
+        make dock-route
+          bind path, '/notes/:id'
+          bind takes, make list
+          bind methods, make list
+          bind calls, make list
+          bind component
+            make some
+              make dock-component
+                bind name, 'note-page'
+                bind props, make list
+          bind directives, note-directives
+          bind sends, make list
+          bind hooks, make list
+          bind children, make list
+          bind span, location
+      bind span, location
+
+  flex about-directives, like list, like dock-send
+    make list
+  firm load-about-expression, variable-expression('load-about-page', location)
+
+  about-directives.push
+    make dock-send
+      bind name, 'load'
+      bind value, make some, bind value, load-about-expression
+
+  firm static-render-expression, string-expression('static', location)
+
+  about-directives.push
+    make dock-send
+      bind name, 'render'
+      bind value, make some, bind value, static-render-expression
+  program.push
+    make statement.dock
+      bind route
+        make dock-route
+          bind path, '/about'
+          bind takes, make list
+          bind methods, make list
+          bind calls, make list
+          bind component
+            make some
+              make dock-component
+                bind name, 'about-page'
+                bind props, make list
+          bind directives, about-directives
+          bind sends, make list
+          bind hooks, make list
+          bind children, make list
+          bind span, location
+      bind span, location
+
+  firm post-method
+    make dock-method
+      bind name, 'post'
+      bind takes, make list
+      bind calls, make list
+      bind sends, make list
+      bind span, location
+  flex post-methods, like list, like dock-method
+    make list
+
+  post-methods.push(post-method)
+  program.push
+    make statement.dock
+      bind route
+        make dock-route
+          bind path, '/notes/:id/edit!'
+          bind takes, make list
+          bind methods, post-methods
+          bind calls, make list
+          bind component, make none
+          bind directives, make list
+          bind sends, make list
+          bind hooks, make list
+          bind children, make list
+          bind span, location
+      bind span, location
+
+  back program
+
+# ---- test cases ----
+test 'application graph extraction is deterministic and permutation invariant across all 6 node kinds'
+  firm location, make-span('notes.term', 1)
+  firm program-a, build-clean-fullstack-program(location)
+
+  # Build reversed statement order to prove canonical sorting +
+  # fingerprint invariance.
+  flex program-b, like list, like statement
+    make list
+  flex reverse-index, subtract(program-a.length, 1)
+
+  walk test
+    hook test, is-minimum(reverse-index, 0)
+    hook hold
+      program-b.push(get(program-a, reverse-index))
+
+      save reverse-index, subtract(reverse-index, 1)
+
+  firm graph-a, extract-application-graph(program-a, 'notes-app')
+  firm graph-b, extract-application-graph(program-b, 'notes-app')
+
+  want hold, is-equal(graph-a.fingerprint, graph-b.fingerprint)
+  want hold
+    is-equal format-application-graph-json(graph-a)
+      format-application-graph-json(graph-b)
+  want hold, is-equal(graph-a.models.length, 2)
+  want hold, is-equal(graph-a.endpoints.length, 2)
+  want hold, is-equal(graph-a.pages.length, 2)
+  want hold, is-equal(graph-a.services.length, 1)
+  want hold, is-equal(graph-a.events.length, 1)
+
+  firm first-event, get(graph-a.events, 0)
+
+  want hold, is-equal(first-event.name, 'note.updated')
+  want hold, first-event.durable-outbox
+
+  firm first-service, get(graph-a.services, 0)
+
+  want hold, is-equal(first-service.name, 'notes-service')
+  want hold, is-equal(first-service.lifetime, 'transaction')
+
+  sift find-model-node(graph-a, 'note-record')
+    case some
+      link note-model
+      want hold, note-model.tenant-scoped
+      want hold, note-model.versioned
+      want hold, not(note-model.has-sensitive-fields)
+    case none
+      want hold, false
+
+  sift find-endpoint-node(graph-a, 'POST', '/notes/:id/edit!')
+    case some
+      link edit-endpoint
+      want hold, edit-endpoint.action-route
+      want hold, edit-endpoint.mutating
+      want hold, edit-endpoint.requires-revision
+      want hold, edit-endpoint.tenant-scoped
+
+    case none
+      want hold, false
+
+test 'static web safety passes cleanly for well-guarded full-stack application'
+  firm location, make-span('clean.term', 1)
+  firm program, build-clean-fullstack-program(location)
+  firm graph, extract-application-graph(program, 'clean-app')
+  firm browser-environment, make native-env.browser
+  firm report, check-application-safety(program, graph, browser-environment)
+
+  want hold
+    is-equal format-safety-report-json(report)
+      '\{"ok":true,"error_count":0,"warning_count":0,"diagnostics":[]\}'
+  want hold, report.ok
+  want hold, is-equal(report.error-count, 0)
+  want hold, is-equal(report.diagnostics.length, 0)
+  want hold, text-contains(format-safety-report-json(report), '"ok":true')
+
+test 'family 1 rejects browser views reaching postgres/session-store or leaking sensitive fields'
+  firm location, make-span('leak.term', 1)
+  firm account-record-type, make type.named, bind name, 'account-record'
+  flex program, like list, like statement
+    make list
+
+  program.push(make-sensitive-account-model(location))
+
+  # Browser view calling a helper that touches `query-postgres`
+  # and `read-session`.
+  flex empty-arguments, like list, like expression
+    make list
+  flex helper-body, like list, like statement
+    make list
+
+  helper-body.push(call-statement('query-postgres', empty-arguments, location))
+  helper-body.push(call-statement('read-session', empty-arguments, location))
+  program.push
+    make statement.function
+      bind name, 'fetch-secret-rows'
+      bind params, make list
+      bind body, helper-body
+      bind result, make some, bind value, account-record-type
+      bind generics, make list
+      bind span, location
+
+  flex view-nodes, like list, like view-node
+    make list
+
+  view-nodes.push
+    make view-node.call
+      bind value
+        make expression.call
+          bind callee, variable-expression('fetch-secret-rows', location)
+          bind args, empty-arguments
+          bind span, location
+      bind span, location
+  program.push
+    make-view-statement('leaky-dashboard', account-record-type, view-nodes, location)
+
+  flex directives, like list, like dock-send
+    make list
+  firm fetch-secret-expression, variable-expression('fetch-secret-rows', location)
+
+  directives.push
+    make dock-send
+      bind name, 'load'
+      bind value, make some, bind value, fetch-secret-expression
+  program.push
+    make statement.dock
+      bind route
+        make dock-route
+          bind path, '/account'
+          bind takes, make list
+          bind methods, make list
+          bind calls, make list
+          bind component
+            make some
+              make dock-component
+                bind name, 'leaky-dashboard'
+                bind props, make list
+          bind directives, directives
+          bind sends, make list
+          bind hooks, make list
+          bind children, make list
+          bind span, location
+      bind span, location
+
+  firm graph, extract-application-graph(program, 'leaky-app')
+  firm browser-environment, make native-env.browser
+  firm diagnostics, check-browser-secret-leaks(program, graph, browser-environment)
+
+  want hold, is-above(diagnostics.length, 0)
+  want hold, has-diagnostic-code(diagnostics, 'web-safety/browser-secret-leak')
+
+test 'family 2 rejects tenant-scoped endpoints missing policy or row-scope checks'
+  firm location, make-span('tenant.term', 1)
+  flex program, like list, like statement
+    make list
+
+  program.push(make-safe-note-model(location))
+
+  flex handler-body, like list, like statement
+    make list
+  flex empty-arguments, like list, like expression
+    make list
+
+  handler-body.push(call-statement('load-raw-notes', empty-arguments, location))
+  program.push
+    make statement.function
+      bind name, 'answer-get-workspace-notes'
+      bind params, make list
+      bind body, handler-body
+      bind result, make some, make type.named, bind name, 'note-record'
+      bind generics, make list
+      bind span, location
+
+  flex methods, like list, like dock-method
+    make list
+
+  methods.push
+    make dock-method
+      bind name, 'get'
+      bind takes, make list
+      bind calls, make list
+      bind sends, make list
+      bind span, location
+  program.push
+    make statement.dock
+      bind route
+        make dock-route
+          bind path, '/workspace/notes'
+          bind takes, make list
+          bind methods, methods
+          bind calls, make list
+          bind component, make none
+          bind directives, make list
+          bind sends, make list
+          bind hooks, make list
+          bind children, make list
+          bind span, location
+      bind span, location
+
+  firm graph, extract-application-graph(program, 'tenant-app')
+  firm diagnostics, check-missing-policy-or-row-scope(program, graph)
+
+  want hold, is-equal(diagnostics.length, 2)
+  want hold, has-diagnostic-code(diagnostics, 'web-safety/missing-policy-or-row-scope')
+
+test 'family 3 rejects mutating action routes missing validation, CSRF, or conditional update'
+  firm location, make-span('write.term', 1)
+  flex program, like list, like statement
+    make list
+
+  program.push(make-safe-note-model(location))
+  program.push(make-edit-note-input-model(location))
+
+  firm request-type, make type.named, bind name, 'request'
+  firm edit-note-input-type, make type.named, bind name, 'edit-note-input'
+  flex parameters, like list, like function-param
+    make list
+
+  parameters.push(make-parameter('request', request-type))
+  parameters.push(make-parameter('payload', edit-note-input-type))
+
+  flex empty-arguments, like list, like expression
+    make list
+  flex body, like list, like statement
+    make list
+
+  body.push(call-statement('write-note-directly', empty-arguments, location))
+  program.push
+    make statement.function
+      bind name, 'answer-post-notes-id-edit-action'
+      bind params, parameters
+      bind body, body
+      bind result, make some, make type.named, bind name, 'note-record'
+      bind generics, make list
+      bind span, location
+
+  flex methods, like list, like dock-method
+    make list
+
+  methods.push
+    make dock-method
+      bind name, 'post'
+      bind takes, make list
+      bind calls, make list
+      bind sends, make list
+      bind span, location
+  program.push
+    make statement.dock
+      bind route
+        make dock-route
+          bind path, '/notes/:id/edit!'
+          bind takes, make list
+          bind methods, methods
+          bind calls, make list
+          bind component, make none
+          bind directives, make list
+          bind sends, make list
+          bind hooks, make list
+          bind children, make list
+          bind span, location
+      bind span, location
+
+  firm graph, extract-application-graph(program, 'unsafe-write-app')
+  firm diagnostics, check-unsafe-write-paths(program, graph)
+
+  want hold, is-equal(diagnostics.length, 3)
+  want hold, has-diagnostic-code(diagnostics, 'web-safety/unsafe-write-path')
+
+test 'family 4 rejects hydration shape mismatch and static pages using private session loaders'
+  firm location, make-span('hydration.term', 1)
+  flex program, like list, like statement
+    make list
+
+  program.push(make-safe-note-model(location))
+
+  flex empty-arguments, like list, like expression
+    make list
+  flex private-body, like list, like statement
+    make list
+
+  private-body.push(call-statement('read-session', empty-arguments, location))
+  program.push
+    make statement.function
+      bind name, 'load-private-landing'
+      bind params, make list
+      bind body, private-body
+      bind result, make some, make type.named, bind name, 'note-record'
+      bind generics, make list
+      bind span, location
+
+  flex view-nodes, like list, like view-node
+    make list
+
+  view-nodes.push
+    make view-node.text
+      bind value, 'Landing'
+      bind span, location
+
+  # View expects `string` data while loader returns
+  # `note-record`, AND route is static with `read-session`.
+  firm string-type-value, make type.string
+
+  program.push
+    make-view-statement('landing-page', string-type-value, view-nodes, location)
+
+  flex directives, like list, like dock-send
+    make list
+  firm load-landing-expression, variable-expression('load-private-landing', location)
+
+  directives.push
+    make dock-send
+      bind name, 'load'
+      bind value, make some, bind value, load-landing-expression
+
+  firm static-render-expression, string-expression('static', location)
+
+  directives.push
+    make dock-send
+      bind name, 'render'
+      bind value, make some, bind value, static-render-expression
+  program.push
+    make statement.dock
+      bind route
+        make dock-route
+          bind path, '/landing'
+          bind takes, make list
+          bind methods, make list
+          bind calls, make list
+          bind component
+            make some
+              make dock-component
+                bind name, 'landing-page'
+                bind props, make list
+          bind directives, directives
+          bind sends, make list
+          bind hooks, make list
+          bind children, make list
+          bind span, location
+      bind span, location
+
+  firm graph, extract-application-graph(program, 'hydration-app')
+  firm diagnostics, check-hydration-contracts(program, graph)
+
+  want hold, has-diagnostic-code(diagnostics, 'web-safety/hydration-contract-mismatch')
+  want hold, has-diagnostic-code(diagnostics, 'web-safety/static-private-loader')
+
+test 'family 5 rejects escaping transaction/request scopes and prefetching mutating endpoints'
+  firm location, make-span('escape.term', 1)
+  flex program, like list, like statement
+    make list
+
+  # Module global that a scoped handle escapes into.
+  program.push
+    make statement.let
+      bind name, 'global-cached-scope'
+      bind init, make expression.unit, bind span, location
+      bind mutable, true
+      bind span, location
+
+  # Function passing `transaction` into `enqueue-job` AND saving
+  # `request-scope` to global.
+  firm transaction-type, make type.named, bind name, 'db-transaction'
+  firm request-context-type, make type.named, bind name, 'request-context'
+  firm unit-type-value, make type.unit
+  flex parameters, like list, like function-param
+    make list
+
+  parameters.push(make-parameter('transaction', transaction-type))
+  parameters.push(make-parameter('request-scope', request-context-type))
+
+  flex body, like list, like statement
+    make list
+  flex job-arguments, like list, like expression
+    make list
+
+  job-arguments.push(variable-expression('transaction', location))
+  body.push(call-statement('enqueue-job', job-arguments, location))
+  body.push
+    make statement.assign
+      bind target, variable-expression('global-cached-scope', location)
+      bind op, make assign-op.set
+      bind value, variable-expression('request-scope', location)
+      bind span, location
+  program.push
+    make statement.function
+      bind name, 'leaky-scope-handler'
+      bind params, parameters
+      bind body, body
+      bind result, make some, bind value, unit-type-value
+      bind generics, make list
+      bind span, location
+
+  # Page prefetching mutating `!` action route
+  # `/notes/:id/edit!`.
+  flex view-nodes, like list, like view-node
+    make list
+
+  view-nodes.push
+    make view-node.text
+      bind value, 'Home'
+      bind span, location
+  program.push(make-view-statement('home-page', unit-type-value, view-nodes, location))
+
+  flex directives, like list, like dock-send
+    make list
+  firm prefetch-target-expression, string-expression('/notes/:id/edit!', location)
+
+  directives.push
+    make dock-send
+      bind name, 'prefetch'
+      bind value, make some, bind value, prefetch-target-expression
+  program.push
+    make statement.dock
+      bind route
+        make dock-route
+          bind path, '/'
+          bind takes, make list
+          bind methods, make list
+          bind calls, make list
+          bind component
+            make some
+              make dock-component
+                bind name, 'home-page'
+                bind props, make list
+          bind directives, directives
+          bind sends, make list
+          bind hooks, make list
+          bind children, make list
+          bind span, location
+      bind span, location
+
+  firm graph, extract-application-graph(program, 'escape-app')
+  firm diagnostics, check-escaping-scopes-and-prefetch(program, graph)
+
+  want hold, has-diagnostic-code(diagnostics, 'web-safety/escaping-scope')
+  want hold, has-diagnostic-code(diagnostics, 'web-safety/mutating-prefetch')
+
+test 'OpenAPI 3.1 emission and schema-evolution diff catch breaking vs additive changes'
+  firm location, make-span('api.term', 1)
+  firm base-program, build-clean-fullstack-program(location)
+  firm previous-graph, extract-application-graph(base-program, 'notes-api')
+  firm openapi-json, emit-openapi-json(previous-graph, 'Notes API', '1.0.0')
+  firm openapi-yaml, emit-openapi-yaml(previous-graph, 'Notes API', '1.0.0')
+
+  want hold, text-contains(openapi-json, '"openapi":"3.1.0"')
+  want hold, text-contains(openapi-json, '"/notes/\{id\}/edit!"')
+  want hold, text-contains(openapi-json, '"If-Match"')
+  want hold, text-contains(openapi-json, '"412"')
+  want hold, text-contains(openapi-json, '"ProblemDetail"')
+  want hold, text-contains(openapi-json, '"x-term-action-route":true')
+  want hold, text-contains(openapi-yaml, 'openapi: "3.1.0"')
+  want hold, text-contains(openapi-yaml, '/notes/\{id\}/edit!')
+  want hold, text-contains(openapi-yaml, 'ProblemDetail:')
+
+  # Safe additive evolution: add a new optional model +
+  # endpoint.
+  firm string-type-value, make type.string
+  flex additive-program, like list, like statement
+    make list
+
+  walk base-program
+    take item
+    additive-program.push(item)
+
+  flex tag-fields, like list, like form-field
+    make list
+
+  tag-fields.push(make-field('slug', string-type-value))
+  additive-program.push(make-model-statement('tag-item', tag-fields, location))
+
+  flex tag-methods, like list, like dock-method
+    make list
+
+  tag-methods.push
+    make dock-method
+      bind name, 'get'
+      bind takes, make list
+      bind calls, make list
+      bind sends, make list
+      bind span, location
+  additive-program.push
+    make statement.dock
+      bind route
+        make dock-route
+          bind path, '/tags'
+          bind takes, make list
+          bind methods, tag-methods
+          bind calls, make list
+          bind component, make none
+          bind directives, make list
+          bind sends, make list
+          bind hooks, make list
+          bind children, make list
+          bind span, location
+      bind span, location
+
+  firm additive-graph, extract-application-graph(additive-program, 'notes-api')
+  firm additive-diff, diff-application-schema(previous-graph, additive-graph)
+
+  want hold, additive-diff.compatible
+  want hold, is-equal(additive-diff.breaking-count, 0)
+  want hold, is-above(additive-diff.additive-count, 0)
+  want hold, has-schema-change-code(additive-diff.changes, 'added-endpoint')
+  want hold, has-schema-change-code(additive-diff.changes, 'added-model')
+
+  # Breaking evolution: add required request field, remove
+  # response field, remove endpoint.
+  flex breaking-program, like list, like statement
+    make list
+  flex broken-note-fields, like list, like form-field
+    make list
+
+  broken-note-fields.push(make-field('id', string-type-value))
+  broken-note-fields.push(make-field('workspace-id', string-type-value))
+  broken-note-fields.push(make-field('revision', string-type-value))
+  breaking-program.push
+    make-model-statement('note-record', broken-note-fields, location)
+
+  flex broken-input-fields, like list, like form-field
+    make list
+
+  broken-input-fields.push(make-field('title', string-type-value))
+  broken-input-fields.push(make-field('reason', string-type-value, false))
+  breaking-program.push
+    make-model-statement('edit-note-input', broken-input-fields, location)
+
+  flex post-methods, like list, like dock-method
+    make list
+
+  post-methods.push
+    make dock-method
+      bind name, 'post'
+      bind takes, make list
+      bind calls, make list
+      bind sends, make list
+      bind span, location
+
+  firm request-type, make type.named, bind name, 'request'
+  firm edit-note-input-type, make type.named, bind name, 'edit-note-input'
+  flex broken-parameters, like list, like function-param
+    make list
+
+  broken-parameters.push(make-parameter('request', request-type))
+  broken-parameters.push(make-parameter('payload', edit-note-input-type))
+  breaking-program.push
+    make statement.function
+      bind name, 'answer-post-notes-id-edit-action'
+      bind params, broken-parameters
+      bind body, make list
+      bind result, make some, make type.named, bind name, 'note-record'
+      bind generics, make list
+      bind span, location
+  breaking-program.push
+    make statement.dock
+      bind route
+        make dock-route
+          bind path, '/notes/:id/edit!'
+          bind takes, make list
+          bind methods, post-methods
+          bind calls, make list
+          bind component, make none
+          bind directives, make list
+          bind sends, make list
+          bind hooks, make list
+          bind children, make list
+          bind span, location
+      bind span, location
+
+  firm breaking-graph, extract-application-graph(breaking-program, 'notes-api')
+  firm breaking-diff, diff-application-schema(previous-graph, breaking-graph)
+
+  want hold, not(breaking-diff.compatible)
+  want hold, is-above(breaking-diff.breaking-count, 2)
+  want hold, has-schema-change-code(breaking-diff.changes, 'removed-endpoint')
+  want hold, has-schema-change-code(breaking-diff.changes, 'removed-response-field')
+  want hold
+    has-schema-change-code(breaking-diff.changes, 'added-required-request-field')
+  want hold, text-contains(format-schema-diff-json(breaking-diff), '"compatible":false')
+
+test 'run-application-pipeline composes graph, safety, islands, clients, OpenAPI, and capabilities'
+  firm location, make-span('pipeline.term', 1)
+  firm program, build-clean-fullstack-program(location)
+  firm options, default-application-pipeline-options('notes-app')
+  firm result, run-application-pipeline(program, options)
+
+  want hold, result.ok
+  want hold, result.safety.ok
+  want hold, result.islands.zero-client-js
+  want hold, text-contains(result.openapi-json, '"openapi":"3.1.0"')
+  want hold, text-contains(result.clients.typescript, 'class ApplicationClient')
+  want hold, text-contains(result.clients.rust, 'pub struct ApplicationClient')
+  want hold, text-contains(result.clients.swift, 'public final class ApplicationClient')
+  want hold, text-contains(result.clients.kotlin, 'class ApplicationClient')

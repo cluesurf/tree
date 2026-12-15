@@ -1,0 +1,615 @@
+# Real 5-field POSIX/Vixie cron expression parser and schedule
+# evaluator (`minute hour day-of-month month day-of-week`).
+#
+# Supports:
+# - wildcards `*` and stepped wildcards `*/n`
+# - single integers and named months (`JAN`..`DEC`) / weekdays (`SUN`..`SAT`, `7` -> `0`)
+# - ranges `a-b` and stepped ranges `a-b/n`
+# - comma-separated lists `a,b,c-d/2`
+# - standard macros (`@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`)
+#
+# Calendar decomposition delegates directly to `@term/base/calendar/civil`
+# so leap years, month lengths, and weekday calculations stay exact
+# across every backend with zero duplicated calendar math.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find split
+  find trim
+  find to-upper-case
+  find index-of
+  find substring
+  find starts-with
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/calendar/civil
+  find days-from-civil
+  find civil-from-days
+  find days-in-month
+  find weekday-of-days
+  find floor-divide
+
+# Parsed 5-field cron schedule with explicit sorted integer value
+# sets for each field plus wildcard tracking for standard Vixie
+# day-of-month / day-of-week OR semantics.
+form cron-schedule
+  link expression, like text
+  link minutes, like list, like number
+  link hours, like list, like number
+  link days-of-month, like list, like number
+  link months, like list, like number
+  link days-of-week, like list, like number
+  link day-of-month-wildcard, like boolean
+  link day-of-week-wildcard, like boolean
+
+  # Return whether UTC `epoch-seconds` falls on a minute matching
+  # this cron schedule.
+  task matches
+    take self
+    take epoch-seconds, like number
+    like boolean
+
+    back cron-matches-utc(self, epoch-seconds)
+
+  # Compute the first UTC epoch second strictly after
+  # `after-epoch-seconds` (aligned to a whole minute boundary)
+  # matching this cron schedule. Searches up to 4 years forward
+  # to cross leap years cleanly (e.g. Feb 29 schedules).
+  task next-run-after
+    take self
+    take after-epoch-seconds, like number
+    like maybe, like number
+
+    back cron-next-run-after(self, after-epoch-seconds)
+
+  # Compute the next `count` UTC run timestamps strictly after
+  # `after-epoch-seconds`.
+  task next-runs
+    take self
+    take after-epoch-seconds, like number
+    take count, like number
+    like list, like number
+
+    flex out, like list, like number
+      make list
+    flex cursor, after-epoch-seconds
+    flex index, 0
+
+    walk test
+      hook test, is-below(index, count)
+      hook hold
+        sift cron-next-run-after(self, cursor)
+          case none
+            save index, count
+          case some
+            link next-ts
+            out.push(next-ts)
+            save cursor, next-ts
+            save index, add(index, 1)
+
+    back out
+
+# Map a 3-letter month name (`JAN`..`DEC`) to `1..12`, or `0` if
+# not a month name.
+task cron-month-name-number, mark private
+  take token, like text
+  like number
+
+  firm upper, to-upper-case(trim(token))
+  fork test, is-equal(upper, 'JAN')
+    hold back 1
+  fork test, is-equal(upper, 'FEB')
+    hold back 2
+  fork test, is-equal(upper, 'MAR')
+    hold back 3
+  fork test, is-equal(upper, 'APR')
+    hold back 4
+  fork test, is-equal(upper, 'MAY')
+    hold back 5
+  fork test, is-equal(upper, 'JUN')
+    hold back 6
+  fork test, is-equal(upper, 'JUL')
+    hold back 7
+  fork test, is-equal(upper, 'AUG')
+    hold back 8
+  fork test, is-equal(upper, 'SEP')
+    hold back 9
+  fork test, is-equal(upper, 'OCT')
+    hold back 10
+  fork test, is-equal(upper, 'NOV')
+    hold back 11
+  fork test, is-equal(upper, 'DEC')
+    hold back 12
+  back 0
+
+# Map a 3-letter weekday name (`SUN`..`SAT`) to `0..6`, or `-1`
+# if not a weekday name.
+task cron-weekday-name-number, mark private
+  take token, like text
+  like number
+
+  firm upper, to-upper-case(trim(token))
+  fork test, is-equal(upper, 'SUN')
+    hold back 0
+  fork test, is-equal(upper, 'MON')
+    hold back 1
+  fork test, is-equal(upper, 'TUE')
+    hold back 2
+  fork test, is-equal(upper, 'WED')
+    hold back 3
+  fork test, is-equal(upper, 'THU')
+    hold back 4
+  fork test, is-equal(upper, 'FRI')
+    hold back 5
+  fork test, is-equal(upper, 'SAT')
+    hold back 6
+  back subtract(0, 1)
+
+# Parse a single cron numeric atom (supporting month/weekday
+# names and mapping weekday `7` -> `0`).
+task parse-cron-atom, mark private
+  take raw-atom, like text
+  take minimum-value, like number
+  take maximum-value, like number
+  take allow-month-names, like boolean
+  take allow-weekday-names, like boolean
+  like result
+    like number
+    like text
+
+  firm clean, trim(raw-atom)
+
+  fork test, is-equal(clean, '')
+    hold back make error, bind value, 'empty-cron-value'
+
+  fork test, allow-month-names
+    hold
+      firm named-month, cron-month-name-number(clean)
+      fork test, is-above(named-month, 0)
+        hold back make okay, bind value, named-month
+
+  fork test, allow-weekday-names
+    hold
+      firm named-day, cron-weekday-name-number(clean)
+      fork test, is-minimum(named-day, 0)
+        hold back make okay, bind value, named-day
+
+  flex parsed, 0
+  flex ok, false
+
+  fork
+    mark unsafe
+    save parsed, parse-integer(clean, 10)
+    save ok, true
+
+  halt take
+    take problem
+    read problem
+
+  fork test, not(ok)
+    hold back make error, bind value, 'invalid-cron-integer:{clean}'
+
+  fork test, and(allow-weekday-names, is-equal(parsed, 7))
+    hold
+      save parsed, 0
+
+  fork test, or(is-below(parsed, minimum-value), is-above(parsed, maximum-value))
+    hold back make error, bind value, 'cron-value-out-of-range:{clean}'
+
+  back make okay, bind value, parsed
+
+# Parse one cron field (`*`, `*/n`, `a`, `a-b`, `a-b/n`, lists)
+# into a deduplicated sorted list of allowed integers.
+task parse-cron-field, mark private
+  take field-text, like text
+  take minimum-value, like number
+  take maximum-value, like number
+  take allow-month-names, like boolean
+  take allow-weekday-names, like boolean
+  like result
+    like list, like number
+    like text
+
+  firm trimmed, trim(field-text)
+
+  fork test, is-equal(trimmed, '')
+    hold back make error, bind value, 'empty-cron-field'
+
+  flex allowed, like list, like number
+    make list
+  firm segments, split(trimmed, ',')
+
+  walk segments
+    take raw-segment
+    firm segment, trim(raw-segment)
+
+    fork test, is-equal(segment, '')
+      hold back make error, bind value, 'empty-cron-list-item'
+
+    flex base-part, segment
+    flex step-value, 1
+    firm slash-pos, index-of(segment, '/')
+
+    fork test, is-minimum(slash-pos, 0)
+      hold
+        save base-part, substring(segment, 0, slash-pos)
+        firm step-text, substring(segment, add(slash-pos, 1))
+        flex parsed-step, 0
+        flex step-ok, false
+
+        fork
+          mark unsafe
+          save parsed-step, parse-integer(trim(step-text), 10)
+          save step-ok, true
+
+        halt take
+          take problem
+          read problem
+
+        fork test, or(not(step-ok), is-maximum(parsed-step, 0))
+          hold back make error, bind value, 'invalid-cron-step:{step-text}'
+
+        save step-value, parsed-step
+
+    flex range-start, minimum-value
+    flex range-end, maximum-value
+
+    fork test, is-equal(base-part, '*')
+      hold
+        save range-start, minimum-value
+        save range-end, maximum-value
+      miss
+        firm dash-pos, index-of(base-part, '-')
+
+        fork test, is-minimum(dash-pos, 0)
+          hold
+            firm left-text, substring(base-part, 0, dash-pos)
+            firm right-text, substring(base-part, add(dash-pos, 1))
+
+            sift parse-cron-atom(left-text, minimum-value, maximum-value, allow-month-names, allow-weekday-names)
+              case error
+                link reason
+                back make error, bind value, reason
+              case okay
+                link start-val
+                save range-start, start-val
+
+            sift parse-cron-atom(right-text, minimum-value, maximum-value, allow-month-names, allow-weekday-names)
+              case error
+                link reason
+                back make error, bind value, reason
+              case okay
+                link end-val
+                save range-end, end-val
+
+            fork test, is-above(range-start, range-end)
+              hold back make error, bind value, 'inverted-cron-range:{base-part}'
+          miss
+            sift parse-cron-atom(base-part, minimum-value, maximum-value, allow-month-names, allow-weekday-names)
+              case error
+                link reason
+                back make error, bind value, reason
+              case okay
+                link single-val
+                save range-start, single-val
+                fork test, is-minimum(slash-pos, 0)
+                  hold
+                    save range-end, maximum-value
+                  miss
+                    save range-end, single-val
+
+    flex current, range-start
+
+    walk test
+      hook test, is-maximum(current, range-end)
+      hook hold
+        fork test, not(allowed.contains(current))
+          hold
+            allowed.push(current)
+        save current, add(current, step-value)
+
+  # Produce ascending sorted list over [minimum-value..maximum-value].
+  flex sorted, like list, like number
+    make list
+  flex candidate, minimum-value
+
+  walk test
+    hook test, is-maximum(candidate, maximum-value)
+    hook hold
+      fork test, allowed.contains(candidate)
+        hold
+          sorted.push(candidate)
+      save candidate, add(candidate, 1)
+
+  fork test, is-equal(sorted.length, 0)
+    hold back make error, bind value, 'empty-cron-field-expansion'
+
+  back make okay, bind value, sorted
+
+# Expand standard cron `@macro` aliases into canonical 5-field
+# cron expressions.
+task expand-cron-macro, mark private
+  take expression, like text
+  like text
+
+  firm clean, to-upper-case(trim(expression))
+  fork test, or(is-equal(clean, '@YEARLY'), is-equal(clean, '@ANNUALLY'))
+    hold back '0 0 1 1 *'
+  fork test, is-equal(clean, '@MONTHLY')
+    hold back '0 0 1 * *'
+  fork test, is-equal(clean, '@WEEKLY')
+    hold back '0 0 * * 0'
+  fork test, or(is-equal(clean, '@DAILY'), is-equal(clean, '@MIDNIGHT'))
+    hold back '0 0 * * *'
+  fork test, is-equal(clean, '@HOURLY')
+    hold back '0 * * * *'
+
+  back trim(expression)
+
+# Split a cron expression on arbitrary ASCII whitespace runs.
+task split-cron-fields, mark private
+  take source, like text
+  like list, like text
+
+  firm parts, split(trim(source), ' ')
+  flex fields, like list, like text
+    make list
+
+  walk parts
+    take part
+    firm clean, trim(part)
+    fork test, is-unequal(clean, '')
+      hold
+        fields.push(clean)
+
+  back fields
+
+# Parse a 5-field cron expression (or standard `@macro`) into a
+# validated `cron-schedule`.
+task parse-cron
+  take expression, like text
+  like result
+    like cron-schedule
+    like text
+
+  firm expanded, expand-cron-macro(expression)
+  firm fields, split-cron-fields(expanded)
+
+  fork test, is-unequal(fields.length, 5)
+    hold back make error, bind value, 'cron-requires-five-fields'
+
+  firm minute-field, fields.get(0)
+  firm hour-field, fields.get(1)
+  firm dom-field, fields.get(2)
+  firm month-field, fields.get(3)
+  firm dow-field, fields.get(4)
+
+  flex minutes, like list, like number
+    make list
+  flex hours, like list, like number
+    make list
+  flex doms, like list, like number
+    make list
+  flex months, like list, like number
+    make list
+  flex dows, like list, like number
+    make list
+
+  sift parse-cron-field(minute-field, 0, 59, false, false)
+    case error
+      link reason
+      back make error, bind value, reason
+    case okay
+      link parsed
+      save minutes, parsed
+
+  sift parse-cron-field(hour-field, 0, 23, false, false)
+    case error
+      link reason
+      back make error, bind value, reason
+    case okay
+      link parsed
+      save hours, parsed
+
+  sift parse-cron-field(dom-field, 1, 31, false, false)
+    case error
+      link reason
+      back make error, bind value, reason
+    case okay
+      link parsed
+      save doms, parsed
+
+  sift parse-cron-field(month-field, 1, 12, true, false)
+    case error
+      link reason
+      back make error, bind value, reason
+    case okay
+      link parsed
+      save months, parsed
+
+  sift parse-cron-field(dow-field, 0, 6, false, true)
+    case error
+      link reason
+      back make error, bind value, reason
+    case okay
+      link parsed
+      save dows, parsed
+
+  firm dom-star, or(is-equal(dom-field, '*'), starts-with(dom-field, '*/'))
+  firm dow-star, or(is-equal(dow-field, '*'), starts-with(dow-field, '*/'))
+
+  back
+    make okay
+      bind value
+        make cron-schedule
+          bind expression, trim(expression)
+          bind minutes, minutes
+          bind hours, hours
+          bind days-of-month, doms
+          bind months, months
+          bind days-of-week, dows
+          bind day-of-month-wildcard, dom-star
+          bind day-of-week-wildcard, dow-star
+
+# Check Vixie cron day matching: if both day-of-month and
+# day-of-week are restricted (neither wildcard), match if EITHER
+# holds; otherwise both must match.
+task cron-day-matches, mark private
+  take schedule, like cron-schedule
+  take day-of-month, like number
+  take day-of-week, like number
+  like boolean
+
+  firm dom-ok, schedule.days-of-month.contains(day-of-month)
+  firm dow-ok, schedule.days-of-week.contains(day-of-week)
+
+  fork test, and(not(schedule.day-of-month-wildcard), not(schedule.day-of-week-wildcard))
+    hold back or(dom-ok, dow-ok)
+
+  back and(dom-ok, dow-ok)
+
+# Return whether UTC `epoch-seconds` matches `schedule` (ignoring
+# sub-minute seconds).
+task cron-matches-utc
+  take schedule, like cron-schedule
+  take epoch-seconds, like number
+  like boolean
+
+  firm days, floor-divide(epoch-seconds, 86400)
+  firm seconds-of-day, subtract(epoch-seconds, multiply(days, 86400))
+  firm civil, civil-from-days(days)
+  firm weekday, weekday-of-days(days)
+  firm hour, divide(seconds-of-day, 3600)
+  firm minute, divide(modulo(seconds-of-day, 3600), 60)
+
+  fork test, not(schedule.months.contains(civil.month))
+    hold back false
+  fork test, not(cron-day-matches(schedule, civil.day, weekday))
+    hold back false
+  fork test, not(schedule.hours.contains(hour))
+    hold back false
+
+  back schedule.minutes.contains(minute)
+
+# Find the first value in sorted `values` that is `>= target`,
+# returning `-1` if none exists.
+task first-at-or-after, mark private
+  take values, like list, like number
+  take target, like number
+  like number
+
+  walk values
+    take value
+    fork test, is-minimum(value, target)
+      hold back value
+
+  back subtract(0, 1)
+
+# Find the first UTC timestamp strictly after `after-epoch-seconds`
+# (at second 0 of a matching minute) that satisfies `schedule`.
+# Jumps directly across non-matching months, days, and hours for
+# O(days) performance over up to 4 years (covering Feb 29).
+task cron-next-run-after
+  take schedule, like cron-schedule
+  take after-epoch-seconds, like number
+  like maybe, like number
+
+  # Advance strictly past `after-epoch-seconds` to the next whole minute.
+  firm next-minute-bucket, add(floor-divide(after-epoch-seconds, 60), 1)
+  firm start-seconds, multiply(next-minute-bucket, 60)
+  firm start-days, floor-divide(start-seconds, 86400)
+  firm start-sod, subtract(start-seconds, multiply(start-days, 86400))
+  firm start-civil, civil-from-days(start-days)
+
+  flex year, start-civil.year
+  flex month, start-civil.month
+  flex day, start-civil.day
+  flex hour, divide(start-sod, 3600)
+  flex minute, divide(modulo(start-sod, 3600), 60)
+  firm max-year, add(year, 5)
+  flex iterations, 0
+
+  walk test
+    hook test, and(is-below(year, max-year), is-below(iterations, 2000))
+    hook hold
+      save iterations, add(iterations, 1)
+
+      # Step 1: advance to a matching month.
+      firm next-month, first-at-or-after(schedule.months, month)
+      fork test, is-below(next-month, 0)
+        hold
+          save year, add(year, 1)
+          save month, schedule.months.get(0)
+          save day, 1
+          save hour, 0
+          save minute, 0
+        miss
+          fork test, is-above(next-month, month)
+            hold
+              save month, next-month
+              save day, 1
+              save hour, 0
+              save minute, 0
+            miss
+              # Step 2: verify day within current month.
+              firm max-day, days-in-month(year, month)
+              fork test, is-above(day, max-day)
+                hold
+                  save month, add(month, 1)
+                  fork test, is-above(month, 12)
+                    hold
+                      save year, add(year, 1)
+                      save month, 1
+                  save day, 1
+                  save hour, 0
+                  save minute, 0
+                miss
+                  firm epoch-days, days-from-civil(year, month, day)
+                  firm weekday, weekday-of-days(epoch-days)
+                  fork test, not(cron-day-matches(schedule, day, weekday))
+                    hold
+                      save day, add(day, 1)
+                      save hour, 0
+                      save minute, 0
+                    miss
+                      # Step 3: find matching hour and minute on this day.
+                      firm next-hour, first-at-or-after(schedule.hours, hour)
+                      fork test, is-below(next-hour, 0)
+                        hold
+                          save day, add(day, 1)
+                          save hour, 0
+                          save minute, 0
+                        miss
+                          flex target-minute, minute
+                          fork test, is-above(next-hour, hour)
+                            hold
+                              save target-minute, 0
+
+                          firm next-minute, first-at-or-after(schedule.minutes, target-minute)
+                          fork test, is-below(next-minute, 0)
+                            hold
+                              save hour, add(next-hour, 1)
+                              save minute, 0
+                              fork test, is-above(hour, 23)
+                                hold
+                                  save day, add(day, 1)
+                                  save hour, 0
+                            miss
+                              firm matched-seconds
+                                add
+                                  multiply(epoch-days, 86400)
+                                  add(multiply(next-hour, 3600), multiply(next-minute, 60))
+                              back make some, bind value, matched-seconds
+
+  back make none

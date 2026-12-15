@@ -1,0 +1,454 @@
+# Data-only wire schemas, digest-checked blob references, and
+# network-boundary validators (`@term/robotics/base/wire`).
+#
+# Enforces Spec 10 wire-boundary invariants:
+#
+# - Wire schemas describe pure data only (zero serialized
+#   interfaces or methods).
+# - 64-bit integer timestamps, sequences, and fences serialize
+#   as exact decimal strings in JSON to avoid precision loss.
+# - Every network boundary validates finite floats, unit
+#   quaternion norm `|q| == 1`, numeric range bounds, and enum
+#   membership.
+# - Heavy payloads (images, point clouds, voxel chunks, logs)
+#   move via digest-checked `blob-reference` with explicit
+#   lifetime and authorization scope checks.
+mark stable
+
+load @term/base/bytes
+  find bytes
+  find length, name bytes-length
+
+load @term/base/cryptography/digest
+  find digest-sha256-bytes-text
+  find digest-sha256-text
+
+load @term/base/float
+  find is-finite
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load ./safety
+  find fault-code
+  find make-clock-mismatch-fault
+  find make-robotics-fault
+  find robotics-fault
+
+load ./time
+  find is-past-deadline
+  find time-stamp
+
+load ./units
+  find frame-transform
+  find frame-transform-is-valid
+  find pose
+  find pose-is-valid
+  find quaternion
+  find quaternion-is-unit
+  find twist
+  find twist-is-valid
+  find vector-3
+  find vector-3-is-finite
+
+# Supported data-only wire encodings across robotics transports.
+form wire-encoding
+  case protobuf
+  case ros-idl
+  case cbor
+  case canonical-json
+
+# Metadata describing a pure-data wire schema. `allows-methods`
+# MUST remain `false` for every robotics wire message.
+form wire-schema-descriptor
+  link schema-name, like text
+  link schema-version, like text
+  link encoding, like wire-encoding
+  link field-names, like list, like text
+  link allows-methods, like boolean
+    fall false
+
+# Out-of-band reference to a heavy binary payload (image, point
+# cloud, voxel chunk, recording) protected by SHA-256 digest,
+# explicit expiry, and optional authorization scope.
+form blob-reference
+  link uri, like text
+  link byte-length, like number
+  link media-type, like text
+  link sha-256-digest, like text
+  link expires-at, like maybe, like time-stamp
+    fall make none
+  link authorization-scope, like maybe, like text
+    fall make none
+
+# Construct a `blob-reference` with computed byte length and
+# lowercase hex SHA-256 digest from `payload`.
+task make-blob-reference-from-bytes
+  take uri, like text
+  take media-type, like text
+  take payload, like bytes
+  take expires-at, like maybe, like time-stamp
+  take authorization-scope, like maybe, like text
+  like blob-reference
+
+  back
+    make blob-reference
+      bind uri, uri
+      bind byte-length, bytes-length(payload)
+      bind media-type, media-type
+      bind sha-256-digest, digest-sha256-bytes-text(payload)
+      bind expires-at, expires-at
+      bind authorization-scope, authorization-scope
+
+# Verify that `payload` matches `reference` in byte length,
+# SHA-256 digest, optional expiry at `now`, and optional
+# `granted-scope`.
+task verify-blob-reference
+  take reference, like blob-reference
+  take payload, like bytes
+  take now, like time-stamp
+  take granted-scope, like maybe, like text
+  like result
+    like boolean
+    like robotics-fault
+
+  firm blob-source, make some, bind value, reference.uri
+
+  sift reference.expires-at
+    case some
+      link value, name expires-stamp
+      firm expired-result, is-past-deadline(now, expires-stamp)
+
+      sift expired-result
+        case error
+          link value, name clock-message
+          back make error, bind value, make-clock-mismatch-fault(clock-message)
+
+        case okay
+          link value, name has-expired
+
+          fork test
+            hook test, has-expired
+            hold
+              back
+                make error
+                  bind value
+                    make-robotics-fault
+                      bind code, make fault-code.expired
+                      bind detail, 'blob reference expired before verification'
+                      bind source-identifier, blob-source
+
+    case none
+
+  sift reference.authorization-scope
+    case some
+      link value, name required-scope
+
+      sift granted-scope
+        case none
+          back
+            make error
+              bind value
+                make-robotics-fault
+                  bind code, make fault-code.denied
+                  bind detail, 'blob reference requires authorization scope'
+                  bind source-identifier, blob-source
+
+        case some
+          link value, name provided-scope
+
+          fork test
+            hook test, is-unequal(required-scope, provided-scope)
+            hold
+              back
+                make error
+                  bind value
+                    make-robotics-fault
+                      bind code, make fault-code.denied
+                      bind detail
+                        'granted authorization scope does not match blob reference'
+                      bind source-identifier, blob-source
+
+    case none
+
+  firm actual-length, bytes-length(payload)
+
+  fork test
+    hook test, is-unequal(actual-length, reference.byte-length)
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'blob payload byte length does not match reference'
+              bind source-identifier, blob-source
+
+  firm actual-digest, digest-sha256-bytes-text(payload)
+
+  fork test
+    hook test, is-unequal(actual-digest, reference.sha-256-digest)
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'blob payload SHA-256 digest mismatch'
+              bind source-identifier, blob-source
+
+  back make okay, bind value, true
+
+# Validate that a wire schema is strictly data-only.
+task validate-wire-schema
+  take descriptor, like wire-schema-descriptor
+  like result
+    like boolean
+    like robotics-fault
+
+  firm schema-source, make some, bind value, descriptor.schema-name
+
+  fork test
+    hook test, is-equal(descriptor.schema-name, '')
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'wire schema name must not be empty'
+              bind source-identifier, schema-source
+  fork test
+    hook test, descriptor.allows-methods
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'wire schemas must be data-only and cannot serialize methods'
+              bind source-identifier, schema-source
+
+  back make okay, bind value, true
+
+# Compute a canonical SHA-256 hex digest over a serialized
+# command payload for idempotency checks.
+task canonical-payload-digest
+  take canonical-payload, like text
+  like text
+
+  back digest-sha256-text(canonical-payload)
+
+# Encode a 64-bit integer field (nanoseconds, sequence, fence)
+# as an exact decimal text string for JSON wire safety.
+task encode-integer-64-decimal
+  take value, like number
+  like text
+
+  back '{value}'
+
+# Validate that a floating-point field crossing a wire boundary
+# is finite (rejecting NaN and +/-Infinity).
+task validate-finite-float
+  take field-name, like text
+  take value, like float
+  like result
+    like float
+    like robotics-fault
+
+  fork test
+    hook test, not(is-finite(value))
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'wire float field must be finite'
+              bind source-identifier, make some, bind value, field-name
+
+  back make okay, bind value, value
+
+# Validate that a floating-point field is finite and inside
+# `[minimum-value, maximum-value]`.
+task validate-bounded-float
+  take field-name, like text
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like result
+    like float
+    like robotics-fault
+
+  fork test
+    hook test, not(is-finite(value))
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'wire float field must be finite'
+              bind source-identifier, make some, bind value, field-name
+  fork test
+    hook test
+      or
+        is-below(value, minimum-value)
+        is-above(value, maximum-value)
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'wire float field out of allowed bounds'
+              bind source-identifier, make some, bind value, field-name
+
+  back make okay, bind value, value
+
+# Validate a 3D vector at a network boundary.
+task validate-vector-3-boundary
+  take field-name, like text
+  take vector, like vector-3
+  like result
+    like vector-3
+    like robotics-fault
+
+  fork test
+    hook test, not(vector-3-is-finite(vector))
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'vector-3 contains non-finite component'
+              bind source-identifier, make some, bind value, field-name
+
+  back make okay, bind value, vector
+
+# Validate a unit quaternion (`|q| == 1` within `tolerance`) at
+# a network boundary.
+task validate-unit-quaternion-boundary
+  take field-name, like text
+  take rotation, like quaternion
+  take tolerance, like float, fall 0.0001
+  like result
+    like quaternion
+    like robotics-fault
+
+  fork test
+    hook test, not(quaternion-is-unit(rotation, tolerance))
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'quaternion must be finite and unit-length'
+              bind source-identifier, make some, bind value, field-name
+
+  back make okay, bind value, rotation
+
+# Validate a 3D pose at a network boundary.
+task validate-pose-boundary
+  take field-name, like text
+  take target, like pose
+  like result
+    like pose
+    like robotics-fault
+
+  fork test
+    hook test, not(pose-is-valid(target))
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail
+                'pose failed boundary validation (frame, finite position, or unit quaternion)'
+              bind source-identifier, make some, bind value, field-name
+
+  back make okay, bind value, target
+
+# Validate a 3D twist at a network boundary.
+task validate-twist-boundary
+  take field-name, like text
+  take velocity, like twist
+  like result
+    like twist
+    like robotics-fault
+
+  fork test
+    hook test, not(twist-is-valid(velocity))
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'twist failed boundary validation (frame or finite velocity)'
+              bind source-identifier, make some, bind value, field-name
+
+  back make okay, bind value, velocity
+
+# Validate a frame transform at a network boundary.
+task validate-frame-transform-boundary
+  take field-name, like text
+  take transform, like frame-transform
+  like result
+    like frame-transform
+    like robotics-fault
+
+  fork test
+    hook test, not(frame-transform-is-valid(transform))
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'frame transform failed boundary validation'
+              bind source-identifier, make some, bind value, field-name
+
+  back make okay, bind value, transform
+
+# Validate enum membership for a text wire tag against an
+# explicit allowlist.
+task validate-enum-membership
+  take field-name, like text
+  take candidate, like text
+  take allowed-values, like list, like text
+  like result
+    like text
+    like robotics-fault
+
+  flex matched, false
+
+  walk allowed-values
+    take site, name allowed
+
+    fork test
+      hook test, is-equal(allowed, candidate)
+      hold
+        save matched, true
+
+  fork test
+    hook test, not(matched)
+    hold
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.invalid
+              bind detail, 'wire enum value is not a permitted member'
+              bind source-identifier, make some, bind value, field-name
+
+  back make okay, bind value, candidate

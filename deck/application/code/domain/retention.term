@@ -1,0 +1,357 @@
+# Data retention, legal holds, explicit tombstones, and
+# workspace/account erasure sweeps.
+#
+# Records under an active legal hold are NEVER purged by
+# retention sweeps or workspace erasure until the hold is
+# explicitly released. Purged records emit immutable tombstones
+# preserving record class, identifier, and purge timestamp
+# without retaining erased user data.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find trim
+
+load @term/base/exception
+  find defect
+
+# Lifecycle status of a tracked retention record.
+form retention-record-status
+  case retention-active
+  case retention-soft-deleted
+  case retention-purged
+
+# Retention rule for one logical data class (e.g. `audit_log`,
+# `attachments`, `messages`).
+form retention-policy
+  link data-class, like text
+  link retain-seconds, like number
+  link allow-erasure-on-workspace-delete, like boolean
+
+# Tracked item subject to retention and erasure policies.
+form retention-record
+  link record-identifier, like text
+  link workspace-identifier, like text
+  link account-identifier, like text
+  link data-class, like text
+  link created-at-seconds, like number
+  link deleted-at-seconds, like maybe, like number
+  link status, like retention-record-status
+
+# Immutable tombstone left behind after purging a record.
+form retention-tombstone
+  link record-identifier, like text
+  link workspace-identifier, like text
+  link data-class, like text
+  link purged-at-seconds, like number
+  link reason, like text
+
+# Report produced by a retention expiration sweep or workspace
+# erasure sweep.
+form retention-sweep-report
+  link evaluated-count, like number
+  link purged-count, like number
+  link skipped-legal-hold-count, like number
+  link skipped-not-expired-count, like number
+  link purged-identifiers, like list, like text
+
+# Shared retention manager tracking policies, records, legal
+# holds, and tombstones.
+form retention-manager, mark shared
+  link policies
+    like hash
+      like text
+      like retention-policy
+  link records
+    like hash
+      like text
+      like retention-record
+  link legal-holds
+    like hash
+      like text
+      like text
+  link tombstones
+    like hash
+      like text
+      like retention-tombstone
+
+# Create an empty `retention-manager`.
+task make-retention-manager
+  like retention-manager
+
+  flex policies
+    like hash
+      like text
+      like retention-policy
+    make hash
+  flex records
+    like hash
+      like text
+      like retention-record
+    make hash
+  flex legal-holds
+    like hash
+      like text
+      like text
+    make hash
+  flex tombstones
+    like hash
+      like text
+      like retention-tombstone
+    make hash
+
+  back
+    make retention-manager
+      bind policies, policies
+      bind records, records
+      bind legal-holds, legal-holds
+      bind tombstones, tombstones
+
+# Register a retention policy for `data-class`.
+task register-retention-policy
+  take manager, like retention-manager
+  take policy, like retention-policy
+  like void
+
+  fork test, is-equal(trim(policy.data-class), '')
+    hold
+      halt defect
+        bind thing, 'data-class'
+        bind expected, 'non-empty retention data class'
+  fork test, is-below(policy.retain-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'retain-seconds'
+        bind expected, 'non-negative retention window in seconds'
+
+  manager.policies.set(policy.data-class, policy)
+
+# Track a record under retention management.
+task track-retention-record
+  take manager, like retention-manager
+  take record, like retention-record
+  like void
+
+  fork test, is-equal(trim(record.record-identifier), '')
+    hold
+      halt defect
+        bind thing, 'record-identifier'
+        bind expected, 'non-empty record identifier'
+
+  manager.records.set(record.record-identifier, record)
+
+# Place an explicit legal hold on `record-identifier` with
+# `hold-reason`.
+task place-legal-hold
+  take manager, like retention-manager
+  take record-identifier, like text
+  take hold-reason, like text
+  like void
+
+  fork test, or(is-equal(trim(record-identifier), ''), is-equal(trim(hold-reason), ''))
+    hold
+      halt defect
+        bind thing, 'legal-hold'
+        bind expected, 'non-empty record-identifier and hold-reason'
+
+  manager.legal-holds.set(record-identifier, hold-reason)
+
+# Release an active legal hold on `record-identifier`. Returns
+# `true` if held.
+task release-legal-hold
+  take manager, like retention-manager
+  take record-identifier, like text
+  like boolean
+
+  fork test, not(manager.legal-holds.has(record-identifier))
+    hold back false
+
+  manager.legal-holds.remove(record-identifier)
+  back true
+
+# Return whether `record-identifier` is currently protected by a
+# legal hold.
+task has-legal-hold
+  take manager, like retention-manager
+  take record-identifier, like text
+  like boolean
+
+  back manager.legal-holds.has(record-identifier)
+
+# Whether a retention status is already purged.
+task is-retention-purged, mark private
+  take status, like retention-record-status
+  like boolean
+
+  sift status
+    case retention-purged
+      back true
+    case retention-active
+      back false
+    case retention-soft-deleted
+      back false
+
+# Run a retention expiration sweep for `data-class` at
+# `now-seconds`, purging records older than
+# `policy.retain-seconds` EXCEPT any record under an active
+# legal hold. Writes explicit tombstones for every purged
+# record.
+task run-retention-sweep
+  take manager, like retention-manager
+  take data-class, like text
+  take now-seconds, like number
+  like retention-sweep-report
+
+  flex purged-ids, like list, like text
+    make list
+
+  fork test, not(manager.policies.has(data-class))
+    hold
+      back
+        make retention-sweep-report
+          bind evaluated-count, 0
+          bind purged-count, 0
+          bind skipped-legal-hold-count, 0
+          bind skipped-not-expired-count, 0
+          bind purged-identifiers, purged-ids
+
+  firm policy, manager.policies.get(data-class)
+  firm cutoff, subtract(now-seconds, policy.retain-seconds)
+
+  flex evaluated, 0
+  flex held-count, 0
+  flex not-expired, 0
+  firm keys, manager.records.keys()
+
+  walk keys
+    take record-identifier
+    firm entry, manager.records.get(record-identifier)
+    fork test
+      and is-equal(entry.data-class, data-class), not(is-retention-purged(entry.status))
+      hold
+        save evaluated, add(evaluated, 1)
+
+        fork test, manager.legal-holds.has(record-identifier)
+          hold
+            save held-count, add(held-count, 1)
+          miss
+            fork test, is-maximum(entry.created-at-seconds, cutoff)
+              hold
+                firm purged-entry
+                  make retention-record
+                    bind record-identifier, entry.record-identifier
+                    bind workspace-identifier, entry.workspace-identifier
+                    bind account-identifier, entry.account-identifier
+                    bind data-class, entry.data-class
+                    bind created-at-seconds, entry.created-at-seconds
+                    bind deleted-at-seconds, make some, bind value, now-seconds
+                    bind status, make retention-purged
+
+                manager.records.set(record-identifier, purged-entry)
+                manager.tombstones.set record-identifier
+                  make retention-tombstone
+                    bind record-identifier, entry.record-identifier
+                    bind workspace-identifier, entry.workspace-identifier
+                    bind data-class, entry.data-class
+                    bind purged-at-seconds, now-seconds
+                    bind reason, 'retention-expired'
+                purged-ids.push(record-identifier)
+              miss
+                save not-expired, add(not-expired, 1)
+
+  back
+    make retention-sweep-report
+      bind evaluated-count, evaluated
+      bind purged-count, purged-ids.length
+      bind skipped-legal-hold-count, held-count
+      bind skipped-not-expired-count, not-expired
+      bind purged-identifiers, purged-ids
+
+# Erase all eligible records belonging to `workspace-identifier`
+# (skipping records protected by legal holds or non-erasable
+# policies) and emit tombstones.
+task erase-workspace-data
+  take manager, like retention-manager
+  take workspace-identifier, like text
+  take now-seconds, like number
+  like retention-sweep-report
+
+  flex purged-ids, like list, like text
+    make list
+  flex evaluated, 0
+  flex held-count, 0
+  flex protected-count, 0
+  firm keys, manager.records.keys()
+
+  walk keys
+    take record-identifier
+    firm entry, manager.records.get(record-identifier)
+    fork test
+      and
+        is-equal(entry.workspace-identifier, workspace-identifier)
+        not(is-retention-purged(entry.status))
+      hold
+        save evaluated, add(evaluated, 1)
+
+        fork test, manager.legal-holds.has(record-identifier)
+          hold
+            save held-count, add(held-count, 1)
+          miss
+            flex allowed-to-erase, true
+
+            fork test, manager.policies.has(entry.data-class)
+              hold
+                save allowed-to-erase
+                  manager.policies.get(entry.data-class).allow-erasure-on-workspace-delete
+
+            fork test, allowed-to-erase
+              hold
+                firm purged-entry
+                  make retention-record
+                    bind record-identifier, entry.record-identifier
+                    bind workspace-identifier, entry.workspace-identifier
+                    bind account-identifier, entry.account-identifier
+                    bind data-class, entry.data-class
+                    bind created-at-seconds, entry.created-at-seconds
+                    bind deleted-at-seconds, make some, bind value, now-seconds
+                    bind status, make retention-purged
+
+                manager.records.set(record-identifier, purged-entry)
+                manager.tombstones.set record-identifier
+                  make retention-tombstone
+                    bind record-identifier, entry.record-identifier
+                    bind workspace-identifier, entry.workspace-identifier
+                    bind data-class, entry.data-class
+                    bind purged-at-seconds, now-seconds
+                    bind reason, 'workspace-erasure'
+                purged-ids.push(record-identifier)
+              miss
+                save protected-count, add(protected-count, 1)
+
+  back
+    make retention-sweep-report
+      bind evaluated-count, evaluated
+      bind purged-count, purged-ids.length
+      bind skipped-legal-hold-count, held-count
+      bind skipped-not-expired-count, protected-count
+      bind purged-identifiers, purged-ids
+
+# Look up an immutable tombstone for `record-identifier`, if
+# purged.
+task read-retention-tombstone
+  take manager, like retention-manager
+  take record-identifier, like text
+  like maybe, like retention-tombstone
+
+  fork test, manager.tombstones.has(record-identifier)
+    hold
+      back make some, bind value, manager.tombstones.get(record-identifier)
+    miss back make none

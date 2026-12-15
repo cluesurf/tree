@@ -1,0 +1,2986 @@
+# Universal Style Backend — SwiftUI + Apple Toolkit Lowering:
+# Compiles canonical Style IR records, resolved styles, and
+# conditional style definitions into border-box-ordered SwiftUI
+# view modifiers, layout containers, Display-P3/sRGB Color
+# expressions, Apple toolkit property tables (AppKit / UIKit
+# native-view.swift), and explicit capability diagnostics.
+
+load @term/base/list
+  find list
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/float
+  find cosine
+  find pi
+  find round
+  find sine
+  find to-decimal
+  find to-number
+
+load @term/base/text
+  find rune-at
+  find rune-count
+  find substring
+
+load @term/base/text/number
+  find to-fixed
+
+load ../ir/value
+  find angle-to-degrees
+  find anchor
+  find corners
+  find default-length-metrics
+  find dimension
+  find duration-to-milliseconds
+  find edges
+  find length
+  find length-metrics
+  find physical-corners
+  find resolve-dimension
+  find resolve-edges
+  find resolve-length
+
+load ../ir/color
+  find color
+  find format-hex
+  find to-srgb
+
+load ../ir/paint
+  find border-edge
+  find color-stop
+  find conic-color-stop
+  find corner-radius
+  find paint
+  find shadow-style
+
+load ../ir/layout
+  find alignment
+  find distribution
+  find flex-direction
+  find grid-track
+  find layout-style
+  find size-value
+
+load ../ir/visual
+  find blend-mode
+  find clip-shape
+  find filter-style
+  find transform-operation
+
+load ../ir/motion
+  find easing
+  find transition-style
+
+load ../ir/style
+  find comparison-op
+  find interaction-state
+  find style
+  find style-condition
+  find style-definition
+
+load ../ir/resolve
+  find resolve-style
+  find resolved-style
+  find style-context
+
+load ./contract
+  find backend-output
+  find diagnostic-severity
+  find make-backend-output
+  find make-diagnostic
+  find make-toolkit-property
+  find style-diagnostic
+  find support-level
+  find toolkit-property
+
+# ---- internal helpers ----
+
+task sw-noop, mark private
+  like boolean
+
+  back true
+
+task sw-num, mark private
+  take value, like float
+  like text
+
+  firm raw, to-fixed(value, 4)
+
+  flex end, rune-count(raw)
+  flex has-dot, false
+  flex i, 0
+
+  walk test, down subtract(end, i)
+    hook test, is-below(i, end)
+    hook step
+      fork test, is-equal(rune-at(raw, i), '.')
+        hold
+          save has-dot, true
+      save i, add(i, 1)
+
+  fork test, has-dot
+    hold
+      walk test, down end
+        hook test, and(is-above(end, 1), is-equal(rune-at(raw, subtract(end, 1)), '0'))
+        hook step
+          save end, subtract(end, 1)
+
+      fork test, and(is-above(end, 1), is-equal(rune-at(raw, subtract(end, 1)), '.'))
+        hold
+          save end, subtract(end, 1)
+
+  firm trimmed, substring(raw, 0, end)
+
+  fork test, is-equal(trimmed, '-0')
+    hold back '0'
+
+  back trimmed
+
+task sw-push-decl, mark private
+  take decls, like list, like toolkit-property
+  take name, like text
+  take value, like text
+  like boolean
+
+  push(decls, make-toolkit-property(name, value))
+  back true
+
+task sw-maybe-text, mark private
+  take value, like text
+  like maybe, like text
+
+  fork test, is-equal(value, '')
+    hold back make none
+
+  back make some, bind value, value
+
+task sw-push-diag, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take level, like support-level
+  take severity, like diagnostic-severity
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm target, make target-swift
+  firm fb, sw-maybe-text(fallback-text)
+
+  push(diags, make-diagnostic(target, property, level, severity, message, fb))
+  back true
+
+task sw-diag-emu, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-emulated
+  firm sev, make severity-info
+
+  back sw-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task sw-diag-apx-info, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-approximate
+  firm sev, make severity-info
+
+  back sw-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task sw-diag-apx-warn, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-approximate
+  firm sev, make severity-warning
+
+  back sw-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task sw-diag-uns-warn, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-unsupported
+  firm sev, make severity-warning
+
+  back sw-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task sw-output, mark private
+  take code, like text
+  take container, like maybe, like text
+  take decls, like list, like toolkit-property
+  take rules, like list, like text
+  take diags, like list, like style-diagnostic
+  like backend-output
+
+  firm target, make target-swift
+  back make-backend-output(target, code, container, decls, rules, diags)
+
+task sw-metrics-from-resolved, mark private
+  take rs, like resolved-style
+  like length-metrics
+
+  firm base, default-length-metrics()
+  flex dir, base.direction
+
+  sift rs.computed.direction
+    case some
+      link d
+      save dir, d
+    case none
+      sw-noop()
+
+  flex wm, base.writing-mode
+
+  sift rs.computed.writing-mode
+    case some
+      link w
+      save wm, w
+    case none
+      sw-noop()
+
+  back
+    make length-metrics
+      bind root-font-size, base.root-font-size
+      bind font-size, rs.metrics.font-size
+      bind root-line-height, base.root-line-height
+      bind line-height, rs.metrics.line-height
+      bind x-height, base.x-height
+      bind cap-height, base.cap-height
+      bind zero-advance, base.zero-advance
+      bind viewport-width, base.viewport-width
+      bind viewport-height, base.viewport-height
+      bind container-width, base.container-width
+      bind container-height, base.container-height
+      bind parent-basis, base.parent-basis
+      bind direction, dir
+      bind writing-mode, wm
+
+# ---- color formatting (Display P3 native, sRGB native, wide gamut mapped) ----
+
+task sw-color, mark private
+  take clr, like color
+  take prop, like text
+  take diags, like list, like style-diagnostic
+  like text
+
+  sift clr
+    case transparent
+      back 'Color.clear'
+
+    case current-color
+      sw-diag-apx-info diags
+        prop
+        'currentColor approximated as Color.primary in SwiftUI'
+        'Color.primary'
+
+      back 'Color.primary'
+
+    case mix
+      firm rgb, to-srgb(clr)
+      firm expr
+        'Color(red: {sw-num(rgb.red)}, green: {sw-num(rgb.green)}, blue: {sw-num(rgb.blue)}, opacity: {sw-num(rgb.alpha)})'
+
+      sw-diag-emu diags
+        prop
+        'color-mix pre-evaluated into sRGB Color for SwiftUI'
+        expr
+
+      back expr
+
+    case space-color
+      sift space
+        case space-display-p3
+          back 'Color(.displayP3, red: {sw-num(channel-a)}, green: {sw-num(channel-b)}, blue: {sw-num(channel-c)}, opacity: {sw-num(alpha)})'
+        case space-srgb
+          back 'Color(red: {sw-num(channel-a)}, green: {sw-num(channel-b)}, blue: {sw-num(channel-c)}, opacity: {sw-num(alpha)})'
+        case space-hsl
+          firm rgb, to-srgb(clr)
+          back 'Color(red: {sw-num(rgb.red)}, green: {sw-num(rgb.green)}, blue: {sw-num(rgb.blue)}, opacity: {sw-num(rgb.alpha)})'
+        case space-hwb
+          firm rgb, to-srgb(clr)
+          back 'Color(red: {sw-num(rgb.red)}, green: {sw-num(rgb.green)}, blue: {sw-num(rgb.blue)}, opacity: {sw-num(rgb.alpha)})'
+
+        miss
+          firm rgb, to-srgb(clr)
+          firm expr
+            'Color(red: {sw-num(rgb.red)}, green: {sw-num(rgb.green)}, blue: {sw-num(rgb.blue)}, opacity: {sw-num(rgb.alpha)})'
+
+          sw-diag-apx-info diags
+            prop
+            'Wide-gamut or perceptual color space ({space}) gamut-mapped to sRGB for SwiftUI'
+            expr
+
+          back expr
+
+# ---- SwiftUI alignment, font weight, blend, shape, gradient helpers ----
+
+task sw-font-weight, mark private
+  take weight, like float
+  like text
+
+  fork test, is-below(weight, 150.0)
+    hold back '.ultraLight'
+  fork test, is-below(weight, 250.0)
+    hold back '.thin'
+  fork test, is-below(weight, 350.0)
+    hold back '.light'
+  fork test, is-below(weight, 450.0)
+    hold back '.regular'
+  fork test, is-below(weight, 550.0)
+    hold back '.medium'
+  fork test, is-below(weight, 650.0)
+    hold back '.semibold'
+  fork test, is-below(weight, 750.0)
+    hold back '.bold'
+  fork test, is-below(weight, 850.0)
+    hold back '.heavy'
+
+  back '.black'
+
+task sw-horizontal-alignment, mark private
+  take al, like alignment
+  like text
+
+  sift al
+    case align-center
+      back '.center'
+    case align-end
+      back '.trailing'
+    case align-flex-end
+      back '.trailing'
+    miss back '.leading'
+
+task sw-vertical-alignment, mark private
+  take al, like alignment
+  like text
+
+  sift al
+    case align-center
+      back '.center'
+    case align-end
+      back '.bottom'
+    case align-flex-end
+      back '.bottom'
+    case align-baseline
+      back '.firstTextBaseline'
+    case align-first-baseline
+      back '.firstTextBaseline'
+    case align-last-baseline
+      back '.lastTextBaseline'
+    miss back '.top'
+
+task sw-anchor-alignment, mark private
+  take a, like anchor
+  like text
+
+  sift a
+    case anchor-top-left
+      back '.topLeading'
+    case anchor-top-center
+      back '.top'
+    case anchor-top-right
+      back '.topTrailing'
+    case anchor-center-left
+      back '.leading'
+    case anchor-center
+      back '.center'
+    case anchor-center-right
+      back '.trailing'
+    case anchor-bottom-left
+      back '.bottomLeading'
+    case anchor-bottom-center
+      back '.bottom'
+    case anchor-bottom-right
+      back '.bottomTrailing'
+
+task sw-blend-mode, mark private
+  take bl, like blend-mode
+  like text
+
+  sift bl
+    case blend-normal
+      back '.normal'
+    case blend-multiply
+      back '.multiply'
+    case blend-screen
+      back '.screen'
+    case blend-overlay
+      back '.overlay'
+    case blend-darken
+      back '.darken'
+    case blend-lighten
+      back '.lighten'
+    case blend-color-dodge
+      back '.colorDodge'
+    case blend-color-burn
+      back '.colorBurn'
+    case blend-hard-light
+      back '.hardLight'
+    case blend-soft-light
+      back '.softLight'
+    case blend-difference
+      back '.difference'
+    case blend-exclusion
+      back '.exclusion'
+    case blend-hue
+      back '.hue'
+    case blend-saturation
+      back '.saturation'
+    case blend-color
+      back '.color'
+    case blend-luminosity
+      back '.luminosity'
+    case blend-plus-lighter
+      back '.plusLighter'
+    case blend-plus-darker
+      back '.plusDarker'
+
+form sw-corner-info
+  link has-radius, like boolean
+  link uniform, like boolean
+  link capsule, like boolean
+  link tl, like float
+  link tr, like float
+  link br, like float
+  link bl, like float
+  link shape-expr, like text
+
+task sw-resolve-corner-radius-px, mark private
+  take cr, like corner-radius
+  take metrics, like length-metrics
+  take diags, like list, like style-diagnostic
+  like float
+
+  sift cr
+    case corner-circular
+      back resolve-dimension(radius, metrics)
+
+    case corner-elliptical
+      sw-diag-apx-warn diags
+        'border.radius'
+        'SwiftUI RoundedRectangle uses circular radii; elliptical corner approximated by horizontal radius'
+        ''
+
+      back resolve-dimension(horizontal, metrics)
+
+task sw-extract-corners, mark private
+  take rs, like resolved-style
+  take metrics, like length-metrics
+  take diags, like list, like style-diagnostic
+  like sw-corner-info
+
+  firm none-info
+    make sw-corner-info
+      bind has-radius, false
+      bind uniform, true
+      bind capsule, false
+      bind tl, 0.0
+      bind tr, 0.0
+      bind br, 0.0
+      bind bl, 0.0
+      bind shape-expr, 'Rectangle()'
+
+  sift rs.computed.border
+    case none
+      back none-info
+
+    case some
+      link bdr
+
+      sift bdr.radius
+        case none
+          back none-info
+
+        case some
+          link rad
+
+          sift rad
+            case corners-uniform
+              firm r, sw-resolve-corner-radius-px(value, metrics, diags)
+
+              fork test, is-maximum(r, 0.0)
+                hold back none-info
+              fork test, is-minimum(r, 9999.0)
+                hold
+                  back
+                    make sw-corner-info
+                      bind has-radius, true
+                      bind uniform, true
+                      bind capsule, true
+                      bind tl, r
+                      bind tr, r
+                      bind br, r
+                      bind bl, r
+                      bind shape-expr, 'Capsule()'
+
+              back
+                make sw-corner-info
+                  bind has-radius, true
+                  bind uniform, true
+                  bind capsule, false
+                  bind tl, r
+                  bind tr, r
+                  bind br, r
+                  bind bl, r
+                  bind shape-expr
+                    'RoundedRectangle(cornerRadius: {sw-num(r)}, style: .continuous)'
+
+            case corners-physical
+              flex r-tl, 0.0
+              flex r-tr, 0.0
+              flex r-br, 0.0
+              flex r-bl, 0.0
+
+              sift top-left
+                case some
+                  link c
+                  save r-tl, sw-resolve-corner-radius-px(c, metrics, diags)
+                case none
+                  sw-noop()
+
+              sift top-right
+                case some
+                  link c
+                  save r-tr, sw-resolve-corner-radius-px(c, metrics, diags)
+                case none
+                  sw-noop()
+
+              sift bottom-right
+                case some
+                  link c
+                  save r-br, sw-resolve-corner-radius-px(c, metrics, diags)
+                case none
+                  sw-noop()
+
+              sift bottom-left
+                case some
+                  link c
+                  save r-bl, sw-resolve-corner-radius-px(c, metrics, diags)
+                case none
+                  sw-noop()
+
+              fork test
+                and
+                  is-equal(r-tl, 0.0)
+                  is-equal(r-tr, 0.0)
+                  is-equal(r-br, 0.0)
+                  is-equal(r-bl, 0.0)
+                hold back none-info
+              fork test
+                and
+                  is-equal(r-tl, r-tr)
+                  is-equal(r-tr, r-br)
+                  is-equal(r-br, r-bl)
+                hold
+                  back
+                    make sw-corner-info
+                      bind has-radius, true
+                      bind uniform, true
+                      bind capsule, false
+                      bind tl, r-tl
+                      bind tr, r-tr
+                      bind br, r-br
+                      bind bl, r-bl
+                      bind shape-expr
+                        'RoundedRectangle(cornerRadius: {sw-num(r-tl)}, style: .continuous)'
+
+              back
+                make sw-corner-info
+                  bind has-radius, true
+                  bind uniform, false
+                  bind capsule, false
+                  bind tl, r-tl
+                  bind tr, r-tr
+                  bind br, r-br
+                  bind bl, r-bl
+                  bind shape-expr
+                    'UnevenRoundedRectangle(topLeadingRadius: {sw-num(r-tl)}, bottomLeadingRadius: {sw-num(r-bl)}, bottomTrailingRadius: {sw-num(r-br)}, topTrailingRadius: {sw-num(r-tr)}, style: .continuous)'
+
+            case corners-logical
+              flex r-ss, 0.0
+              flex r-se, 0.0
+              flex r-es, 0.0
+              flex r-ee, 0.0
+
+              sift start-start
+                case some
+                  link c
+                  save r-ss, sw-resolve-corner-radius-px(c, metrics, diags)
+                case none
+                  sw-noop()
+
+              sift start-end
+                case some
+                  link c
+                  save r-se, sw-resolve-corner-radius-px(c, metrics, diags)
+                case none
+                  sw-noop()
+
+              sift end-start
+                case some
+                  link c
+                  save r-es, sw-resolve-corner-radius-px(c, metrics, diags)
+                case none
+                  sw-noop()
+
+              sift end-end
+                case some
+                  link c
+                  save r-ee, sw-resolve-corner-radius-px(c, metrics, diags)
+                case none
+                  sw-noop()
+
+              fork test
+                and
+                  is-equal(r-ss, 0.0)
+                  is-equal(r-se, 0.0)
+                  is-equal(r-es, 0.0)
+                  is-equal(r-ee, 0.0)
+                hold back none-info
+
+              back
+                make sw-corner-info
+                  bind has-radius, true
+                  bind uniform, false
+                  bind capsule, false
+                  bind tl, r-ss
+                  bind tr, r-se
+                  bind br, r-ee
+                  bind bl, r-es
+                  bind shape-expr
+                    'UnevenRoundedRectangle(topLeadingRadius: {sw-num(r-ss)}, bottomLeadingRadius: {sw-num(r-es)}, bottomTrailingRadius: {sw-num(r-ee)}, topTrailingRadius: {sw-num(r-se)}, style: .continuous)'
+
+task sw-gradient-stops, mark private
+  take stops, like list, like color-stop
+  take diags, like list, like style-diagnostic
+  like text
+
+  flex parts, make list
+  firm n, stops.length
+  flex idx, 0
+
+  walk stops
+    take st
+    firm clr, sw-color(st.color, 'background.gradient', diags)
+    flex loc, 0.0
+
+    fork test, is-above(n, 1)
+      hold
+        save loc, divide(to-decimal(idx), to-decimal(subtract(n, 1)))
+
+    sift st.position
+      case some
+        link pos
+
+        sift pos
+          case dimension-percent
+            save loc, value.value
+          miss save loc, loc
+
+      case none
+        save loc, loc
+
+    push(parts, 'Gradient.Stop(color: {clr}, location: {sw-num(loc)})')
+
+    save idx, add(idx, 1)
+
+  back '[{join(parts, ', ')}]'
+
+task sw-conic-stops, mark private
+  take stops, like list, like conic-color-stop
+  take diags, like list, like style-diagnostic
+  like text
+
+  flex parts, make list
+  firm n, stops.length
+  flex idx, 0
+
+  walk stops
+    take st
+    firm clr, sw-color(st.color, 'background.gradient', diags)
+    flex loc, 0.0
+
+    fork test, is-above(n, 1)
+      hold
+        save loc, divide(to-decimal(idx), to-decimal(subtract(n, 1)))
+
+    sift st.position
+      case some
+        link pos
+
+        sift pos
+          case conic-percent
+            save loc, value.value
+          case conic-angle
+            save loc, divide(angle-to-degrees(value), 360.0)
+
+      case none
+        save loc, loc
+
+    push(parts, 'Gradient.Stop(color: {clr}, location: {sw-num(loc)})')
+
+    save idx, add(idx, 1)
+
+  back '[{join(parts, ', ')}]'
+
+task sw-paint-expr, mark private
+  take p, like paint
+  take diags, like list, like style-diagnostic
+  like text
+
+  sift p
+    case paint-solid
+      back sw-color(color, 'background.color', diags)
+
+    case paint-linear-gradient
+      fork test, repeating
+        hold
+          sw-diag-apx-warn diags
+            'background.linear-gradient'
+            'SwiftUI LinearGradient does not natively repeat stops'
+            ''
+
+      firm deg, angle-to-degrees(angle)
+      firm rad, divide(multiply(subtract(deg, 90.0), pi()), 180.0)
+      firm dx, multiply(0.5, cosine(rad))
+      firm dy, multiply(0.5, sine(rad))
+      firm sx, subtract(0.5, dx)
+      firm sy, subtract(0.5, dy)
+      firm ex, add(0.5, dx)
+      firm ey, add(0.5, dy)
+      firm st-list, sw-gradient-stops(stops, diags)
+
+      back 'LinearGradient(stops: {st-list}, startPoint: UnitPoint(x: {sw-num(sx)}, y: {sw-num(sy)}), endPoint: UnitPoint(x: {sw-num(ex)}, y: {sw-num(ey)}))'
+
+    case paint-radial-gradient
+      fork test, repeating
+        hold
+          sw-diag-apx-warn diags
+            'background.radial-gradient'
+            'SwiftUI RadialGradient does not natively repeat stops'
+            ''
+
+      firm st-list, sw-gradient-stops(stops, diags)
+      back 'RadialGradient(stops: {st-list}, center: .center, startRadius: 0, endRadius: 200)'
+
+    case paint-conic-gradient
+      fork test, repeating
+        hold
+          sw-diag-apx-warn diags
+            'background.conic-gradient'
+            'SwiftUI AngularGradient does not natively repeat stops'
+            ''
+
+      firm st-list, sw-conic-stops(stops, diags)
+      flex start-deg, 0.0
+
+      sift angle
+        case some
+          link a
+          save start-deg, angle-to-degrees(a)
+        case none
+          sw-noop()
+
+      back 'AngularGradient(stops: {st-list}, center: .center, angle: .degrees({sw-num(start-deg)}))'
+
+    case paint-image
+      sw-diag-apx-info diags
+        'background.image'
+        'CSS background-image lowered to SwiftUI Image background view'
+        'Image("{source.id}").resizable()'
+
+      back 'Image("{source.id}").resizable()'
+
+task sw-container-from-layout, mark private
+  take rs, like resolved-style
+  take metrics, like length-metrics
+  take diags, like list, like style-diagnostic
+  like maybe, like text
+
+  sift rs.computed.layout
+    case none
+      back make none
+
+    case some
+      link lay
+
+      sift lay
+        case layout-flex
+          flex is-row, true
+
+          sift config.direction
+            case some
+              link dir
+
+              sift dir
+                case flex-row
+                  save is-row, true
+
+                case flex-row-reverse
+                  save is-row, true
+
+                  sw-diag-apx-warn diags
+                    'layout.flex.direction'
+                    'SwiftUI HStack does not natively reverse child order; reverse data or flip layoutDirection'
+                    'HStack'
+
+                case flex-column
+                  save is-row, false
+
+                case flex-column-reverse
+                  save is-row, false
+
+                  sw-diag-apx-warn diags
+                    'layout.flex.direction'
+                    'SwiftUI VStack does not natively reverse child order; reverse data explicitly'
+                    'VStack'
+
+            case none
+              save is-row, true
+
+          sift config.wrap
+            case some
+              link wr
+
+              sift wr
+                case flex-wrap-none
+                  sw-noop()
+                miss
+                  sw-diag-apx-warn diags
+                    'layout.flex.wrap'
+                    'SwiftUI HStack/VStack do not wrap; requires custom Layout protocol for flex-wrap'
+                    ''
+
+            case none
+              sw-noop()
+
+          sift config.justify-content
+            case some
+              link jc
+
+              sift jc
+                case dist-space-between
+                  sw-diag-emu diags
+                    'layout.flex.justify-content'
+                    'Emulate space-between in SwiftUI stacks with Spacer() between children'
+                    'Spacer()'
+                case dist-space-around
+                  sw-diag-apx-info diags
+                    'layout.flex.justify-content'
+                    'Emulate space-around in SwiftUI stacks with flexible Spacer() views'
+                    'Spacer()'
+                case dist-space-evenly
+                  sw-diag-apx-info diags
+                    'layout.flex.justify-content'
+                    'Emulate space-evenly in SwiftUI stacks with equal Spacer() views'
+                    'Spacer()'
+                miss sw-noop()
+
+            case none
+              sw-noop()
+
+          fork test, is-row
+            hold
+              flex al-txt, '.center'
+
+              sift config.align-items
+                case some
+                  link ai
+                  save al-txt, sw-vertical-alignment(ai)
+                case none
+                  save al-txt, '.top'
+
+              back
+                make some
+                  bind value
+                    'HStack(alignment: {al-txt}, spacing: {sw-num(rs.metrics.gap-column)})'
+
+          flex al-txt, '.leading'
+
+          sift config.align-items
+            case some
+              link ai
+              save al-txt, sw-horizontal-alignment(ai)
+            case none
+              save al-txt, '.leading'
+
+          back
+            make some
+              bind value
+                'VStack(alignment: {al-txt}, spacing: {sw-num(rs.metrics.gap-row)})'
+
+        case layout-overlay
+          flex al-txt, '.center'
+
+          sift config.align
+            case some
+              link al
+
+              sift al
+                case align-start
+                  save al-txt, '.topLeading'
+                case align-end
+                  save al-txt, '.bottomTrailing'
+                miss save al-txt, '.center'
+
+            case none
+              save al-txt, '.topLeading'
+
+          back make some, bind value, 'ZStack(alignment: {al-txt})'
+
+        case layout-grid
+          flex items, make list
+
+          walk config.columns
+            take tr
+
+            sift tr
+              case track-dimension
+                push items
+                  'GridItem(.fixed({sw-num(resolve-dimension(value, metrics))}))'
+              case track-fraction
+                push(items, 'GridItem(.flexible())')
+              case track-repeat
+                sift count
+                  case repeat-fixed
+                    push(items, '/* repeat({count}) */ GridItem(.flexible())')
+                  miss push(items, 'GridItem(.adaptive(minimum: 120))')
+              miss push(items, 'GridItem(.flexible())')
+
+          fork test, is-equal(items.length, 0)
+            hold
+              push(items, 'GridItem(.flexible())')
+
+          fork test, is-above(config.areas.length, 0)
+            hold
+              sw-diag-uns-warn diags
+                'layout.grid.areas'
+                'SwiftUI LazyVGrid does not support named CSS grid-template-areas'
+                'LazyVGrid'
+
+          fork test, is-above(config.rows.length, 0)
+            hold
+              sw-diag-apx-warn diags
+                'layout.grid'
+                'SwiftUI LazyVGrid approximates explicit multi-axis row tracks'
+                'LazyVGrid'
+
+          back
+            make some
+              bind value
+                'LazyVGrid(columns: [{join(items, ', ')}], spacing: {sw-num(rs.metrics.gap-row)})'
+
+        case layout-block
+          sift config.margin-collapse
+            case some
+              link mc
+
+              fork test, mc
+                hold
+                  sw-diag-apx-info diags
+                    'layout.block'
+                    'SwiftUI VStack does not collapse vertical margins'
+                    'VStack(alignment: .leading, spacing: 0)'
+
+            case none
+              sw-noop()
+
+          back make some, bind value, 'VStack(alignment: .leading, spacing: 0)'
+
+        case layout-inline
+          sw-diag-apx-info diags
+            'layout.inline'
+            'Inline flow approximated as horizontal HStack in SwiftUI'
+            'HStack(alignment: .firstTextBaseline, spacing: 0)'
+
+          back
+            make some, bind value, 'HStack(alignment: .firstTextBaseline, spacing: 0)'
+
+        case layout-constraint
+          sw-diag-emu diags
+            'layout.constraint'
+            'Linear constraint layout requires UIKit/AppKit NSLayoutConstraint or custom SwiftUI Layout'
+            'ZStack'
+
+          back make some, bind value, 'ZStack'
+
+        case layout-masonry
+          sw-diag-apx-warn diags
+            'layout.masonry'
+            'SwiftUI has no built-in masonry layout; approximated as LazyVGrid'
+            'LazyVGrid'
+
+          back
+            make some
+              bind value
+                'LazyVGrid(columns: [GridItem(.adaptive(minimum: 160))], spacing: {sw-num(rs.metrics.gap-row)})'
+
+        case layout-table
+          sw-diag-apx-warn diags
+            'layout.table'
+            'CSS table layout approximated using SwiftUI Grid'
+            'Grid'
+
+          back make some, bind value, 'Grid(horizontalSpacing: 0, verticalSpacing: 0)'
+
+        case layout-none
+          back make some, bind value, 'EmptyView()'
+
+task sw-animation-expr, mark private
+  take tr, like transition-style
+  take diags, like list, like style-diagnostic
+  like text
+
+  firm dur-sec, divide(duration-to-milliseconds(tr.duration), 1000.0)
+
+  sift tr.easing
+    case none
+      back '.easeInOut(duration: {sw-num(dur-sec)})'
+
+    case some
+      link ea
+
+      sift ea
+        case easing-linear
+          back '.linear(duration: {sw-num(dur-sec)})'
+        case easing-ease
+          back '.easeInOut(duration: {sw-num(dur-sec)})'
+        case easing-ease-in
+          back '.easeIn(duration: {sw-num(dur-sec)})'
+        case easing-ease-out
+          back '.easeOut(duration: {sw-num(dur-sec)})'
+        case easing-ease-in-out
+          back '.easeInOut(duration: {sw-num(dur-sec)})'
+        case easing-cubic-bezier
+          back '.timingCurve({sw-num(x1)}, {sw-num(y1)}, {sw-num(x2)}, {sw-num(y2)}, duration: {sw-num(dur-sec)})'
+        case easing-spring
+          back '.interpolatingSpring(mass: {sw-num(mass)}, stiffness: {sw-num(stiffness)}, damping: {sw-num(damping)}, initialVelocity: {sw-num(initial-velocity)})'
+
+        case easing-steps
+          sw-diag-apx-warn diags
+            'transitions.easing'
+            'SwiftUI has no built-in steps() timing curve; approximated with .linear'
+            '.linear(duration: {sw-num(dur-sec)})'
+
+          back '.linear(duration: {sw-num(dur-sec)})'
+
+        case easing-linear-points
+          sw-diag-apx-warn diags
+            'transitions.easing'
+            'SwiftUI has no built-in CSS linear() piecewise curve; approximated with .easeInOut'
+            '.easeInOut(duration: {sw-num(dur-sec)})'
+
+          back '.easeInOut(duration: {sw-num(dur-sec)})'
+
+# ---- main SwiftUI lowering in strict box-sizing: border-box modifier order ----
+
+task lower-resolved-swift
+  take rs, like resolved-style
+  like backend-output
+
+  firm s, rs.computed
+  firm metrics, sw-metrics-from-resolved(rs)
+
+  flex mods, make list
+  flex decls, make list
+  flex rules, make list
+  flex diags, make list
+  firm container, sw-container-from-layout(rs, metrics, diags)
+  firm corners, sw-extract-corners(rs, metrics, diags)
+
+  # 1. TYPOGRAPHY & TEXT MODIFIERS
+  sift s.typography
+    case some
+      link tp
+      firm pt-size, rs.metrics.font-size
+      flex has-font, false
+      flex font-expr, ''
+
+      fork test, is-above(tp.family.length, 0)
+        hold
+          flex idx, 0
+
+          walk tp.family
+            take fe
+
+            fork test, is-equal(idx, 0)
+              hold
+                sift fe
+                  case font-named
+                    save has-font, true
+                    save font-expr, '.custom("{family}", size: {sw-num(pt-size)})'
+
+                  case font-generic
+                    save has-font, true
+
+                    sift family
+                      case font-serif
+                        save font-expr
+                          '.system(size: {sw-num(pt-size)}, design: .serif)'
+                      case font-monospace
+                        save font-expr
+                          '.system(size: {sw-num(pt-size)}, design: .monospaced)'
+                      miss
+                        save font-expr
+                          '.system(size: {sw-num(pt-size)}, design: .default)'
+
+            save idx, add(idx, 1)
+
+      fork test, not(has-font)
+        hold
+          sift tp.size
+            case some
+              link sz-dim
+              save has-font, true
+              save font-expr, '.system(size: {sw-num(pt-size)})'
+            case none
+              sw-noop()
+
+      fork test, has-font
+        hold
+          push(mods, '.font({font-expr})')
+          sw-push-decl(decls, 'font', font-expr)
+
+      sift tp.weight
+        case some
+          link wt
+          firm w-expr, sw-font-weight(wt)
+
+          push(mods, '.fontWeight({w-expr})')
+          sw-push-decl(decls, 'fontWeight', w-expr)
+        case none
+          sw-noop()
+
+      sift tp.slant
+        case some
+          link sl
+
+          sift sl
+            case slant-normal
+              sw-noop()
+            case slant-italic
+              push(mods, '.italic()')
+              sw-push-decl(decls, 'italic', 'true')
+
+            case slant-oblique
+              push(mods, '.italic()')
+              sw-push-decl(decls, 'italic', 'true')
+              sw-diag-apx-info diags
+                'typography.slant'
+                'SwiftUI approximates oblique angle using .italic()'
+                '.italic()'
+
+        case none
+          sw-noop()
+
+      sift tp.line-height
+        case some
+          link lh
+          firm extra, subtract(rs.metrics.line-height, rs.metrics.font-size)
+
+          fork test, is-above(extra, 0.0)
+            hold
+              push(mods, '.lineSpacing({sw-num(extra)})')
+              sw-push-decl(decls, 'lineSpacing', sw-num(extra))
+
+        case none
+          sw-noop()
+
+      sift tp.letter-spacing
+        case some
+          link ls
+          firm ls-pt, resolve-length(ls, metrics)
+
+          push(mods, '.tracking({sw-num(ls-pt)})')
+          sw-push-decl(decls, 'tracking', sw-num(ls-pt))
+        case none
+          sw-noop()
+
+      sift tp.word-spacing
+        case some
+          link ws
+          sw-diag-uns-warn diags
+            'typography.word-spacing'
+            'SwiftUI Text does not support word-spacing natively'
+            ''
+
+        case none
+          sw-noop()
+
+      fork test, is-above(tp.variations.length, 0)
+        hold
+          sw-diag-apx-warn diags
+            'typography.variations'
+            'Variable font axes require CoreText CTFontDescriptor on Apple platforms'
+            ''
+
+      fork test, is-above(tp.features.length, 0)
+        hold
+          sw-diag-apx-warn diags
+            'typography.features'
+            'OpenType font feature tags require CoreText CTFontDescriptor on Apple platforms'
+            ''
+
+    case none
+      sw-noop()
+
+  sift s.text
+    case some
+      link tx
+
+      sift tx.color
+        case some
+          link clr
+          firm c-expr, sw-color(clr, 'text.color', diags)
+
+          push(mods, '.foregroundStyle({c-expr})')
+          sw-push-decl(decls, 'foregroundStyle', c-expr)
+        case none
+          sw-noop()
+
+      sift tx.align
+        case some
+          link al
+
+          sift al
+            case text-align-center
+              push(mods, '.multilineTextAlignment(.center)')
+              sw-push-decl(decls, 'multilineTextAlignment', '.center')
+            case text-align-right
+              push(mods, '.multilineTextAlignment(.trailing)')
+              sw-push-decl(decls, 'multilineTextAlignment', '.trailing')
+            case text-align-end
+              push(mods, '.multilineTextAlignment(.trailing)')
+              sw-push-decl(decls, 'multilineTextAlignment', '.trailing')
+
+            case text-align-justify
+              push(mods, '.multilineTextAlignment(.leading)')
+              sw-diag-uns-warn diags
+                'text.align'
+                'SwiftUI multilineTextAlignment does not support justified text'
+                '.leading'
+
+            miss
+              push(mods, '.multilineTextAlignment(.leading)')
+              sw-push-decl(decls, 'multilineTextAlignment', '.leading')
+
+        case none
+          sw-noop()
+
+      sift tx.maximum-lines
+        case some
+          link ml
+          push(mods, '.lineLimit({ml})')
+          sw-push-decl(decls, 'lineLimit', '{ml}')
+        case none
+          sw-noop()
+
+      sift tx.overflow
+        case some
+          link tov
+
+          sift tov
+            case text-overflow-ellipsis
+              push(mods, '.truncationMode(.tail)')
+              sw-push-decl(decls, 'truncationMode', '.tail')
+            case text-overflow-clip
+              sw-noop()
+            case text-overflow-custom
+              sw-diag-uns-warn diags
+                'text.overflow'
+                'SwiftUI does not support custom text-overflow ellipsis strings'
+                '.truncationMode(.tail)'
+
+        case none
+          sw-noop()
+
+      sift tx.transform
+        case some
+          link tt
+
+          sift tt
+            case transform-uppercase
+              push(mods, '.textCase(.uppercase)')
+            case transform-lowercase
+              push(mods, '.textCase(.lowercase)')
+            case transform-none
+              push(mods, '.textCase(nil)')
+            miss
+              sw-diag-apx-warn diags
+                'text.transform'
+                'SwiftUI .textCase only supports uppercase and lowercase'
+                ''
+
+        case none
+          sw-noop()
+
+      sift tx.decoration
+        case some
+          link dec
+
+          walk dec.lines
+            take ln
+
+            sift ln
+              case decoration-underline
+                push(mods, '.underline()')
+                sw-push-decl(decls, 'underline', 'true')
+              case decoration-line-through
+                push(mods, '.strikethrough()')
+                sw-push-decl(decls, 'strikethrough', 'true')
+              case decoration-overline
+                sw-diag-uns-warn diags
+                  'text.decoration'
+                  'SwiftUI Text does not support overline text decoration'
+                  ''
+
+        case none
+          sw-noop()
+
+      fork test, is-above(tx.shadows.length, 0)
+        hold
+          sw-diag-emu diags
+            'text.shadows'
+            'Text shadow emulated via view .shadow modifier'
+            ''
+
+      sift tx.stroke
+        case some
+          link strk
+          sw-diag-uns-warn diags
+            'text.stroke'
+            'SwiftUI Text does not natively support stroked glyph outlines'
+            ''
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  # 2. INNER PADDING (before .frame / .background for border-box parity)
+  firm pt, rs.padding.top
+  firm pr, rs.padding.right
+  firm pb, rs.padding.bottom
+  firm pl, rs.padding.left
+
+  fork test
+    or
+      is-unequal(pt, 0.0)
+      is-unequal(pr, 0.0)
+      is-unequal(pb, 0.0)
+      is-unequal(pl, 0.0)
+    hold
+      fork test
+        and
+          is-equal(pt, pr)
+          is-equal(pr, pb)
+          is-equal(pb, pl)
+        hold
+          push(mods, '.padding({sw-num(pt)})')
+          sw-push-decl(decls, 'padding', sw-num(pt))
+        miss
+          firm pad-expr
+            'EdgeInsets(top: {sw-num(pt)}, leading: {sw-num(pl)}, bottom: {sw-num(pb)}, trailing: {sw-num(pr)})'
+
+          push(mods, '.padding({pad-expr})')
+          sw-push-decl(decls, 'padding', pad-expr)
+
+  # 3. SIZE / FRAME / ASPECT RATIO
+  flex frame-args, make list
+  flex fill-w, false
+  flex fill-h, false
+
+  sift s.size
+    case some
+      link sz
+
+      sift sz.width
+        case some
+          link wv
+
+          sift wv
+            case size-fill
+              save fill-w, true
+            case size-dimension
+              push(frame-args, 'width: {sw-num(resolve-dimension(value, metrics))}')
+            miss sw-noop()
+
+        case none
+          sw-noop()
+
+      sift sz.height
+        case some
+          link hv
+
+          sift hv
+            case size-fill
+              save fill-h, true
+            case size-dimension
+              push(frame-args, 'height: {sw-num(resolve-dimension(value, metrics))}')
+            miss sw-noop()
+
+        case none
+          sw-noop()
+
+      sift sz.minimum-width
+        case some
+          link mwv
+
+          sift mwv
+            case size-dimension
+              push(frame-args, 'minWidth: {sw-num(resolve-dimension(value, metrics))}')
+            miss sw-noop()
+
+        case none
+          sw-noop()
+
+      sift sz.maximum-width
+        case some
+          link xwv
+
+          sift xwv
+            case size-dimension
+              push(frame-args, 'maxWidth: {sw-num(resolve-dimension(value, metrics))}')
+            case size-fill
+              save fill-w, true
+            miss sw-noop()
+
+        case none
+          sw-noop()
+
+      sift sz.minimum-height
+        case some
+          link mhv
+
+          sift mhv
+            case size-dimension
+              push(frame-args, 'minHeight: {sw-num(resolve-dimension(value, metrics))}')
+            miss sw-noop()
+
+        case none
+          sw-noop()
+
+      sift sz.maximum-height
+        case some
+          link xhv
+
+          sift xhv
+            case size-dimension
+              push(frame-args, 'maxHeight: {sw-num(resolve-dimension(value, metrics))}')
+            case size-fill
+              save fill-h, true
+            miss sw-noop()
+
+        case none
+          sw-noop()
+
+      fork test, fill-w
+        hold
+          push(frame-args, 'maxWidth: .infinity')
+
+      fork test, fill-h
+        hold
+          push(frame-args, 'maxHeight: .infinity')
+
+      fork test, is-above(frame-args.length, 0)
+        hold
+          firm f-str, join(frame-args, ', ')
+
+          push(mods, '.frame({f-str})')
+          sw-push-decl(decls, 'frame', f-str)
+
+      sift sz.aspect-ratio
+        case some
+          link ar
+
+          sift ar
+            case aspect-ratio
+              flex ar-mode, '.fit'
+
+              sift s.content
+                case some
+                  link ct
+
+                  sift ct.fit
+                    case some
+                      link ft
+
+                      sift ft
+                        case fit-cover
+                          save ar-mode, '.fill'
+                        miss save ar-mode, '.fit'
+
+                    case none
+                      sw-noop()
+
+                case none
+                  sw-noop()
+
+              push mods
+                '.aspectRatio({sw-num(value.numerator)} / {sw-num(value.denominator)}, contentMode: {ar-mode})'
+              sw-push-decl decls
+                'aspectRatio'
+                '{sw-num(value.numerator)} / {sw-num(value.denominator)}'
+
+            case aspect-auto
+              sw-noop()
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  sift s.item
+    case some
+      link it
+
+      sift it.flex
+        case some
+          link fi
+
+          sift fi.grow
+            case some
+              link g
+
+              fork test, is-above(g, 0.0)
+                hold
+                  push(mods, '.frame(maxWidth: .infinity)')
+                  push(mods, '.layoutPriority({sw-num(g)})')
+
+            case none
+              sw-noop()
+
+        case none
+          sw-noop()
+
+      sift it.overlay
+        case some
+          link oi
+
+          sift oi.anchor
+            case some
+              link anc
+              push mods
+                '.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: {sw-anchor-alignment(anc)})'
+            case none
+              sw-noop()
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  # 4. BACKGROUND (solid, gradients, image layers, backdrop material)
+  sift s.background
+    case some
+      link bg
+
+      sift bg.color
+        case some
+          link clr
+          firm c-expr, sw-color(clr, 'background.color', diags)
+
+          fork test, corners.has-radius
+            hold
+              push(mods, '.background({c-expr}, in: {corners.shape-expr})')
+            miss
+              push(mods, '.background({c-expr})')
+
+          sw-push-decl(decls, 'background', c-expr)
+
+        case none
+          sw-noop()
+
+      walk bg.layers
+        take layer
+        firm p-expr, sw-paint-expr(layer.paint, diags)
+        fork test, corners.has-radius
+          hold
+            push(mods, '.background({p-expr}, in: {corners.shape-expr})')
+          miss
+            push(mods, '.background({p-expr})')
+
+        sw-push-decl(decls, 'backgroundLayer', p-expr)
+
+    case none
+      sw-noop()
+
+  sift s.composite
+    case some
+      link cmp
+
+      fork test, is-above(cmp.backdrop-filters.length, 0)
+        hold
+          push(mods, '.background(.ultraThinMaterial)')
+          sw-push-decl(decls, 'backdropFilter', '.ultraThinMaterial')
+          sw-diag-apx-warn diags
+            'composite.backdrop-filters'
+            'SwiftUI approximates CSS backdrop-filter with system Material (.ultraThinMaterial)'
+            '.background(.ultraThinMaterial)'
+
+    case none
+      sw-noop()
+
+  # 5. CLIP / CORNER RADIUS
+  fork test, corners.has-radius
+    hold
+      push(mods, '.clipShape({corners.shape-expr})')
+      sw-push-decl(decls, 'clipShape', corners.shape-expr)
+
+  sift s.overflow
+    case some
+      link ov
+      flex need-clip, false
+
+      sift ov.x
+        case some
+          link ox
+
+          sift ox
+            case overflow-hidden
+              save need-clip, true
+            case overflow-clip
+              save need-clip, true
+            miss sw-noop()
+
+        case none
+          sw-noop()
+
+      sift ov.y
+        case some
+          link oy
+
+          sift oy
+            case overflow-hidden
+              save need-clip, true
+            case overflow-clip
+              save need-clip, true
+            miss sw-noop()
+
+        case none
+          sw-noop()
+
+      fork test, need-clip
+        hold
+          push(mods, '.clipped()')
+          sw-push-decl(decls, 'clipped', 'true')
+
+    case none
+      sw-noop()
+
+  sift s.composite
+    case some
+      link cmp
+
+      sift cmp.clip
+        case some
+          link clp
+
+          sift clp
+            case clip-circle
+              push(mods, '.clipShape(Circle())')
+            case clip-ellipse
+              push(mods, '.clipShape(Ellipse())')
+
+            case clip-inset
+              push(mods, '.clipShape(Rectangle())')
+              sw-diag-apx-info diags
+                'composite.clip'
+                'CSS inset clip-path approximated with Rectangle clipShape'
+                '.clipShape(Rectangle())'
+
+            case clip-polygon
+              sw-diag-apx-warn diags
+                'composite.clip'
+                'Polygon clip-path requires a custom SwiftUI Shape implementation'
+                ''
+            case clip-path
+              sw-diag-apx-warn diags
+                'composite.clip'
+                'Vector path clip-path requires a custom SwiftUI Path Shape implementation'
+                ''
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  # 6. BORDER OVERLAY (strokeBorder preserves border-box inset)
+  sift s.border
+    case some
+      link bdr
+
+      sift bdr.edges
+        case some
+          link be
+          firm empty-edge
+            make border-edge
+              bind width, make none
+              bind color, make none
+              bind pattern, make none
+          firm phys
+            resolve-edges(be, empty-edge, metrics.direction, metrics.writing-mode)
+          flex bw, 0.0
+
+          sift phys.top.width
+            case some
+              link w
+              save bw, resolve-dimension(w, metrics)
+            case none
+              sw-noop()
+
+          flex bc-expr, 'Color.primary'
+
+          sift phys.top.color
+            case some
+              link c
+              save bc-expr, sw-color(c, 'border.color', diags)
+            case none
+              sw-noop()
+
+          flex is-dashed, false
+          flex is-dotted, false
+
+          sift phys.top.pattern
+            case some
+              link pat
+
+              sift pat
+                case stroke-dashed
+                  save is-dashed, true
+                case stroke-dotted
+                  save is-dotted, true
+                miss sw-noop()
+
+            case none
+              sw-noop()
+
+          sift be
+            case edges-uniform
+              sw-noop()
+            miss
+              sw-diag-emu diags
+                'border.edges'
+                'Per-edge SwiftUI borders emulated via uniform overlay or custom edge Shape'
+                ''
+
+          fork test, is-above(bw, 0.0)
+            hold
+              fork test, is-dashed
+                hold
+                  push mods
+                    '.overlay({corners.shape-expr}.strokeBorder({bc-expr}, style: StrokeStyle(lineWidth: {sw-num(bw)}, dash: [6, 4])))'
+                miss
+                  fork test, is-dotted
+                    hold
+                      push mods
+                        '.overlay({corners.shape-expr}.strokeBorder({bc-expr}, style: StrokeStyle(lineWidth: {sw-num(bw)}, lineCap: .round, dash: [1, 4])))'
+                    miss
+                      push mods
+                        '.overlay({corners.shape-expr}.strokeBorder({bc-expr}, lineWidth: {sw-num(bw)}))'
+
+              sw-push-decl(decls, 'border', '{sw-num(bw)} {bc-expr}')
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  sift s.outline
+    case some
+      link ol
+      flex ow, 1.0
+
+      sift ol.width
+        case some
+          link w
+          save ow, resolve-dimension(w, metrics)
+        case none
+          sw-noop()
+
+      flex oc, 'Color.accentColor'
+
+      sift ol.color
+        case some
+          link c
+          save oc, sw-color(c, 'outline.color', diags)
+        case none
+          sw-noop()
+
+      flex ooff, 0.0
+
+      sift ol.offset
+        case some
+          link off
+          save ooff, resolve-dimension(off, metrics)
+        case none
+          sw-noop()
+
+      push mods
+        '.overlay({corners.shape-expr}.stroke({oc}, lineWidth: {sw-num(ow)}).padding(-{sw-num(ooff)}))'
+      sw-diag-emu diags
+        'outline'
+        'CSS outline emulated in SwiftUI via outer stroked overlay'
+        ''
+
+    case none
+      sw-noop()
+
+  # 7. OUTER SHADOW (with explicit diagnostics for spread != 0 and inset shadows)
+  sift s.shadows
+    case some
+      link shs
+
+      walk shs
+        take sh
+        firm sc, sw-color(sh.color, 'shadows', diags)
+        firm ox, resolve-length(sh.offset.x, metrics)
+        firm oy, resolve-length(sh.offset.y, metrics)
+        flex blur-r, 0.0
+
+        sift sh.blur
+          case some
+            link b
+            save blur-r, divide(resolve-length(b, metrics), 2.0)
+          case none
+            sw-noop()
+
+        sift sh.spread
+          case some
+            link sp
+            firm sp-px, resolve-length(sp, metrics)
+
+            fork test, is-unequal(sp-px, 0.0)
+              hold
+                sw-diag-apx-warn diags
+                  'shadows.spread'
+                  'SwiftUI .shadow has no spread radius; spread value ignored'
+                  '.shadow(color: {sc}, radius: {sw-num(blur-r)}, x: {sw-num(ox)}, y: {sw-num(oy)})'
+
+          case none
+            sw-noop()
+
+        sift sh.kind
+          case shadow-outer
+            push mods
+              '.shadow(color: {sc}, radius: {sw-num(blur-r)}, x: {sw-num(ox)}, y: {sw-num(oy)})'
+            sw-push-decl(decls, 'shadow', '{sw-num(ox)} {sw-num(oy)} {sw-num(blur-r)}')
+
+          case shadow-inner
+            firm inner-expr
+              '.overlay({corners.shape-expr}.fill(.shadow(.inner(color: {sc}, radius: {sw-num(blur-r)}, x: {sw-num(ox)}, y: {sw-num(oy)}))))'
+
+            push(mods, inner-expr)
+            sw-diag-apx-warn diags
+              'shadows.inset'
+              'CSS inset box-shadow approximated in SwiftUI using ShapeStyle .shadow(.inner)'
+              inner-expr
+
+    case none
+      sw-noop()
+
+  # 8. VISUAL EFFECTS (opacity, visibility, filters, blend, isolation, masks)
+  sift s.appearance
+    case some
+      link ap
+
+      sift ap.visibility
+        case some
+          link vis
+
+          sift vis
+            case visibility-hidden
+              push(mods, '.opacity(0)')
+              push(mods, '.allowsHitTesting(false)')
+              push(mods, '.accessibilityHidden(true)')
+              sw-diag-emu diags
+                'appearance.visibility'
+                'CSS visibility: hidden emulated with opacity(0), allowsHitTesting(false), accessibilityHidden(true)'
+                '.opacity(0)'
+
+            case visibility-collapse
+              push(mods, '.hidden()')
+              sw-diag-apx-info diags
+                'appearance.visibility'
+                'CSS visibility: collapse approximated as .hidden()'
+                '.hidden()'
+
+            case visibility-visible
+              sw-noop()
+
+        case none
+          sw-noop()
+
+      sift ap.accent-color
+        case some
+          link ac
+          push(mods, '.tint({sw-color(ac, 'appearance.accent-color', diags)})')
+        case none
+          sw-noop()
+
+      sift ap.color-scheme
+        case some
+          link cs
+
+          sift cs
+            case scheme-pref-dark
+              push(mods, '.preferredColorScheme(.dark)')
+            case scheme-pref-light
+              push(mods, '.preferredColorScheme(.light)')
+            case scheme-pref-auto
+              sw-noop()
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  sift s.composite
+    case some
+      link cmp
+
+      sift cmp.opacity
+        case some
+          link op
+          push(mods, '.opacity({sw-num(op)})')
+          sw-push-decl(decls, 'opacity', sw-num(op))
+        case none
+          sw-noop()
+
+      sift cmp.blend
+        case some
+          link bl
+          firm bm, sw-blend-mode(bl)
+
+          push(mods, '.blendMode({bm})')
+          sw-push-decl(decls, 'blendMode', bm)
+        case none
+          sw-noop()
+
+      sift cmp.isolation
+        case some
+          link iso
+
+          sift iso
+            case isolation-isolate
+              push(mods, '.compositingGroup()')
+              sw-push-decl(decls, 'compositingGroup', 'true')
+            case isolation-auto
+              sw-noop()
+
+        case none
+          sw-noop()
+
+      fork test, is-above(cmp.masks.length, 0)
+        hold
+          sw-diag-apx-warn diags
+            'composite.masks'
+            'Multi-layer CSS mask approximated; apply SwiftUI .mask { ... } view'
+            ''
+
+    case none
+      sw-noop()
+
+  sift s.filters
+    case some
+      link flts
+
+      walk flts
+        take flt
+
+        sift flt
+          case filter-blur
+            flex br, resolve-length(radius, metrics)
+
+            push(mods, '.blur(radius: {sw-num(br)})')
+            sw-push-decl(decls, 'blur', sw-num(br))
+          case filter-brightness
+            push(mods, '.brightness({sw-num(subtract(amount, 1.0))})')
+          case filter-contrast
+            push(mods, '.contrast({sw-num(amount)})')
+          case filter-saturation
+            push(mods, '.saturation({sw-num(amount)})')
+          case filter-grayscale
+            push(mods, '.grayscale({sw-num(amount)})')
+
+          case filter-invert
+            push(mods, '.colorInvert()')
+
+            fork test, is-unequal(amount, 1.0)
+              hold
+                sw-diag-apx-info diags
+                  'filters.invert'
+                  'SwiftUI .colorInvert() always applies full 1.0 inversion'
+                  '.colorInvert()'
+
+          case filter-hue-rotate
+            push(mods, '.hueRotation(.degrees({sw-num(angle-to-degrees(angle))}))')
+          case filter-opacity
+            push(mods, '.opacity({sw-num(amount)})')
+
+          case filter-drop-shadow
+            firm sc, sw-color(shadow.color, 'filters.drop-shadow', diags)
+            firm ox, resolve-length(shadow.offset.x, metrics)
+            firm oy, resolve-length(shadow.offset.y, metrics)
+            flex br, 0.0
+
+            sift shadow.blur
+              case some
+                link b
+                save br, divide(resolve-length(b, metrics), 2.0)
+              case none
+                sw-noop()
+
+            push mods
+              '.shadow(color: {sc}, radius: {sw-num(br)}, x: {sw-num(ox)}, y: {sw-num(oy)})'
+
+          case filter-sepia
+            sw-diag-uns-warn diags
+              'filters.sepia'
+              'SwiftUI has no built-in sepia filter; requires Metal Shader or CIFilter'
+              ''
+          case filter-color-matrix
+            sw-diag-uns-warn diags
+              'filters.color-matrix'
+              'SwiftUI has no built-in 4x5 color matrix modifier; requires Metal Shader'
+              ''
+
+    case none
+      sw-noop()
+
+  # 9. TRANSFORMS
+  sift s.transform
+    case some
+      link tr
+
+      walk tr.operations
+        take op
+
+        sift op
+          case transform-scale
+            push(mods, '.scaleEffect(x: {sw-num(x)}, y: {sw-num(y)})')
+
+            sift z
+              case some
+                link zv
+                sw-diag-apx-warn diags
+                  'transform.scale'
+                  'SwiftUI .scaleEffect is 2D; Z scale factor dropped'
+                  ''
+
+              case none
+                sw-noop()
+
+          case transform-rotate
+            firm deg, angle-to-degrees(angle)
+
+            sift axis
+              case some
+                link ax
+                push mods
+                  '.rotation3DEffect(.degrees({sw-num(deg)}), axis: (x: {sw-num(ax.x)}, y: {sw-num(ax.y)}, z: {sw-num(ax.z)}))'
+              case none
+                push(mods, '.rotationEffect(.degrees({sw-num(deg)}))')
+
+          case transform-translate
+            firm dx, resolve-dimension(x, metrics)
+            firm dy, resolve-dimension(y, metrics)
+
+            push(mods, '.offset(x: {sw-num(dx)}, y: {sw-num(dy)})')
+
+            sift z
+              case some
+                link zv
+                sw-diag-apx-warn diags
+                  'transform.translate'
+                  'SwiftUI .offset is 2D; Z translation dropped'
+                  ''
+
+              case none
+                sw-noop()
+
+          case transform-skew
+            sw-diag-apx-warn diags
+              'transform.skew'
+              'SwiftUI skew requires ProjectionTransform(.init(CGAffineTransform(...)))'
+              ''
+          case transform-perspective
+            sw-diag-apx-warn diags
+              'transform.perspective'
+              'SwiftUI perspective is specified per .rotation3DEffect call'
+              ''
+          case transform-matrix-2d
+            push mods
+              '.transformEffect(CGAffineTransform(a: {sw-num(a)}, b: {sw-num(b)}, c: {sw-num(c)}, d: {sw-num(d)}, tx: {sw-num(translate-x)}, ty: {sw-num(translate-y)}))'
+          case transform-matrix-3d
+            sw-diag-apx-warn diags
+              'transform.matrix3d'
+              '3D matrix requires .projectionEffect(ProjectionTransform(CATransform3D...))'
+              ''
+
+    case none
+      sw-noop()
+
+  # 10. OUTER MARGIN
+  firm mt, rs.margin.top
+  firm mr, rs.margin.right
+  firm mb, rs.margin.bottom
+  firm ml, rs.margin.left
+
+  fork test
+    or
+      is-unequal(mt, 0.0)
+      is-unequal(mr, 0.0)
+      is-unequal(mb, 0.0)
+      is-unequal(ml, 0.0)
+    hold
+      fork test
+        or
+          is-below(mt, 0.0)
+          is-below(mr, 0.0)
+          is-below(mb, 0.0)
+          is-below(ml, 0.0)
+        hold
+          sw-diag-apx-warn diags
+            'spacing.margin'
+            'Negative outer margins behave differently in SwiftUI .padding than CSS negative margin'
+            ''
+
+      firm mar-expr
+        'EdgeInsets(top: {sw-num(mt)}, leading: {sw-num(ml)}, bottom: {sw-num(mb)}, trailing: {sw-num(mr)})'
+
+      push(mods, '.padding({mar-expr})')
+      sw-push-decl(decls, 'margin', mar-expr)
+
+  # 11. LAYOUT / POSITION / INTERACTION / MOTION / ENVIRONMENT
+  sift s.position
+    case some
+      link pos
+
+      sift pos.kind
+        case some
+          link pk
+
+          sift pk
+            case position-sticky
+              sw-diag-uns-warn diags
+                'position.sticky'
+                'SwiftUI requires LazyVStack(pinnedViews: .sectionHeaders) for sticky positioning'
+                ''
+            case position-fixed
+              sw-diag-apx-warn diags
+                'position.fixed'
+                'SwiftUI has no viewport-fixed modifier; place inside root ZStack overlay'
+                ''
+            case position-absolute
+              sw-diag-apx-info diags
+                'position.absolute'
+                'Absolute positioning in SwiftUI requires enclosing ZStack with .offset/.position'
+                ''
+            miss sw-noop()
+
+        case none
+          sw-noop()
+
+      sift pos.offset
+        case some
+          link off
+          firm ox, resolve-dimension(off.x, metrics)
+          firm oy, resolve-dimension(off.y, metrics)
+
+          push(mods, '.offset(x: {sw-num(ox)}, y: {sw-num(oy)})')
+        case none
+          sw-noop()
+
+      sift pos.z-index
+        case some
+          link zi
+          push(mods, '.zIndex({zi})')
+          sw-push-decl(decls, 'zIndex', '{zi}')
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  sift s.interaction
+    case some
+      link inter
+
+      sift inter.hit-testing
+        case some
+          link ht
+
+          sift ht
+            case hit-none
+              push(mods, '.allowsHitTesting(false)')
+              sw-push-decl(decls, 'allowsHitTesting', 'false')
+            case hit-auto
+              push(mods, '.allowsHitTesting(true)')
+
+        case none
+          sw-noop()
+
+      sift inter.selection
+        case some
+          link sel
+
+          sift sel
+            case selection-none
+              push(mods, '.textSelection(.disabled)')
+            miss push(mods, '.textSelection(.enabled)')
+
+        case none
+          sw-noop()
+
+      sift inter.cursor
+        case some
+          link cur
+          sw-diag-apx-info diags
+            'interaction.cursor'
+            'Cursor ({cur}) is macOS-only in SwiftUI via NSCursor in .onHover'
+            ''
+
+        case none
+          sw-noop()
+
+      sift inter.touch-action
+        case some
+          link ta
+          sw-diag-uns-warn diags
+            'interaction.touch-action'
+            'SwiftUI manages gestures directly rather than CSS touch-action'
+            ''
+
+        case none
+          sw-noop()
+
+      sift inter.resize
+        case some
+          link rz
+          sw-diag-uns-warn diags
+            'interaction.resize'
+            'SwiftUI views do not support CSS drag-resize handles natively'
+            ''
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  sift s.scroll
+    case some
+      link scr
+
+      sift scr.snap
+        case some
+          link sn
+          push(mods, '.scrollTargetBehavior(.viewAligned)')
+          sw-diag-apx-info diags
+            'scroll.snap'
+            'CSS scroll-snap approximated with SwiftUI .scrollTargetBehavior(.viewAligned)'
+            '.scrollTargetBehavior(.viewAligned)'
+
+        case none
+          sw-noop()
+
+      sift scr.scrollbar
+        case some
+          link sb
+
+          sift sb.visibility
+            case some
+              link vis
+
+              sift vis
+                case scrollbar-hidden
+                  push(mods, '.scrollIndicators(.hidden)')
+                case scrollbar-always
+                  push(mods, '.scrollIndicators(.visible)')
+                case scrollbar-auto
+                  push(mods, '.scrollIndicators(.automatic)')
+
+            case none
+              sw-noop()
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  sift s.transitions
+    case some
+      link trs
+
+      walk trs
+        take tr
+        firm anim-expr, sw-animation-expr(tr, diags)
+
+        push(mods, '.animation({anim-expr}, value: styleState)')
+        sw-push-decl(decls, 'animation', anim-expr)
+
+    case none
+      sw-noop()
+
+  sift s.animations
+    case some
+      link anims
+
+      fork test, is-above(anims.length, 0)
+        hold
+          sw-diag-apx-warn diags
+            'animations'
+            'Keyframe animations require SwiftUI KeyframeAnimator or PhaseAnimator'
+            ''
+
+    case none
+      sw-noop()
+
+  sift s.direction
+    case some
+      link dr
+
+      sift dr
+        case direction-rtl
+          push(mods, '.environment(\\.layoutDirection, .rightToLeft)')
+        case direction-ltr
+          push(mods, '.environment(\\.layoutDirection, .leftToRight)')
+
+    case none
+      sw-noop()
+
+  sift s.writing-mode
+    case some
+      link wm
+
+      sift wm
+        case writing-horizontal-tb
+          sw-noop()
+        miss
+          sw-diag-uns-warn diags
+            'writing-mode'
+            'Vertical writing-mode ({wm}) is not supported natively in SwiftUI Text'
+            ''
+
+    case none
+      sw-noop()
+
+  firm code, join(mods, '\n')
+  back sw-output(code, container, decls, rules, diags)
+
+task lower-style-swift
+  take s, like style
+  take ctx, like style-context
+  like backend-output
+
+  flex empty-conds, make list
+  firm def
+    make style-definition
+      bind base, s
+      bind conditions, empty-conds
+  firm resolved, resolve-style(def, ctx)
+
+  back lower-resolved-swift(resolved)
+
+# ---- conditional SwiftUI ViewModifier lowering ----
+
+task sw-comparison-op, mark private
+  take op, like comparison-op
+  like text
+
+  sift op
+    case compare-equal
+      back '=='
+    case compare-not-equal
+      back '!='
+    case compare-less
+      back '<'
+    case compare-less-equal
+      back '<='
+    case compare-greater
+      back '>'
+    case compare-greater-equal
+      back '>='
+
+task sw-state-expr, mark private
+  take st, like interaction-state
+  like text
+
+  sift st
+    case state-hover
+      back 'isHovered'
+    case state-pressed
+      back 'isPressed'
+    case state-focus
+      back 'isFocused'
+    case state-focus-visible
+      back 'isFocused'
+    case state-focus-within
+      back 'isFocused'
+    case state-disabled
+      back '!isEnabled'
+    case state-enabled
+      back 'isEnabled'
+    case state-selected
+      back 'isSelected'
+    case state-checked
+      back 'isChecked'
+    case state-expanded
+      back 'isExpanded'
+    case state-collapsed
+      back '!isExpanded'
+    case state-invalid
+      back 'isInvalid'
+    case state-valid
+      back '!isInvalid'
+    case state-loading
+      back 'isLoading'
+    miss back 'activeStates.contains("{st}")'
+
+task sw-condition-expr-bounded
+  mark private
+  mark roam
+  take cond, like style-condition
+  take depth, like number
+  like text
+
+  fork test, is-maximum(depth, 0)
+    hold back 'false'
+
+  sift cond
+    case condition-state
+      firm expr, sw-state-expr(state)
+
+      fork test, active
+        hold back expr
+
+      back '!({expr})'
+
+    case condition-environment-scheme
+      sift scheme
+        case scheme-dark
+          back 'colorScheme == .dark'
+        case scheme-light
+          back 'colorScheme == .light'
+
+    case condition-environment-reduced-motion
+      fork test, active
+        hold back 'reduceMotion'
+
+      back '!reduceMotion'
+    case condition-environment-contrast
+      sift contrast
+        case contrast-more
+          back 'colorSchemeContrast == .increased'
+        miss back 'colorSchemeContrast == .standard'
+    case condition-environment-width
+      back 'viewportWidth {sw-comparison-op(comparison)} {sw-num(value)}'
+    case condition-environment-height
+      back 'viewportHeight {sw-comparison-op(comparison)} {sw-num(value)}'
+
+    case condition-environment-platform
+      sift platform
+        case platform-ios
+          back 'true /* iOS */'
+        case platform-macos
+          back 'true /* macOS */'
+        miss back 'false /* {platform} */'
+
+    case condition-environment-pointer
+      back 'pointerKind == "{pointer}"'
+    case condition-variant
+      back 'variants["{name}"] == "{value}"'
+    case condition-container
+      back 'containerWidth {sw-comparison-op(comparison)} 0'
+    case condition-capability
+      fork test, available
+        hold back 'capabilities.contains("{name}")'
+
+      back '!capabilities.contains("{name}")'
+
+    case condition-all
+      flex parts, make list
+      walk conditions
+        take sub
+        push(parts, '({sw-condition-expr-bounded(sub, subtract(depth, 1))})')
+
+      fork test, is-equal(parts.length, 0)
+        hold back 'true'
+
+      back join(parts, ' && ')
+
+    case condition-any
+      flex parts, make list
+      walk conditions
+        take sub
+        push(parts, '({sw-condition-expr-bounded(sub, subtract(depth, 1))})')
+
+      fork test, is-equal(parts.length, 0)
+        hold back 'false'
+
+      back join(parts, ' || ')
+
+    case condition-negate
+      back '!({sw-condition-expr-bounded(condition, subtract(depth, 1))})'
+
+task lower-definition-swift
+  take view-name, like text
+  take def, like style-definition
+  take ctx, like style-context
+  like backend-output
+
+  firm base-out, lower-style-swift(def.base, ctx)
+
+  flex diags, make list
+  flex rules, make list
+
+  walk base-out.diagnostics
+    take d
+    push(diags, d)
+
+  flex body-lines, make list
+
+  push(body-lines, 'struct {view-name}StyleModifier: ViewModifier \{')
+  push(body-lines, '    @State private var isHovered = false')
+  push(body-lines, '    @State private var isPressed = false')
+  push(body-lines, '    @FocusState private var isFocused: Bool')
+  push(body-lines, '    @Environment(\\.colorScheme) private var colorScheme')
+  push body-lines
+    '    @Environment(\\.accessibilityReduceMotion) private var reduceMotion'
+  push(body-lines, '    @Environment(\\.isEnabled) private var isEnabled')
+  push(body-lines, '    var variants: [String: String] = [:]')
+  push(body-lines, '')
+  push(body-lines, '    func body(content: Content) -> some View \{')
+  push(body-lines, '        content')
+
+  fork test, is-unequal(base-out.code, '')
+    hold
+      push(body-lines, '            {base-out.code}')
+
+  walk def.conditions
+    take conditional
+    firm cond-out, lower-style-swift(conditional.style, ctx)
+
+    walk cond-out.diagnostics
+      take d
+      push(diags, d)
+
+    firm cond-expr, sw-condition-expr-bounded(conditional.when, 16)
+
+    fork test, is-unequal(cond-out.code, '')
+      hold
+        firm branch
+          '            .modifier(ConditionalModifier(active: {cond-expr}) \{ view in\n                view\n                    {cond-out.code}\n            \})'
+
+        push(body-lines, branch)
+        push(rules, 'if {cond-expr} \{ {cond-out.code} \}')
+
+  push(body-lines, '            .onHover \{ hovered in isHovered = hovered \}')
+  push(body-lines, '    \}')
+  push(body-lines, '\}')
+
+  firm code, join(body-lines, '\n')
+  back sw-output(code, base-out.container, base-out.declarations, rules, diags)
+
+# ---- Apple toolkit (AppKit / UIKit native-view.swift) key-value lowering ----
+
+task sw-toolkit-align-items, mark private
+  take al, like alignment
+  like text
+
+  sift al
+    case align-start
+      back 'start'
+    case align-flex-start
+      back 'start'
+    case align-center
+      back 'center'
+    case align-end
+      back 'end'
+    case align-flex-end
+      back 'end'
+    case align-stretch
+      back 'stretch'
+    miss back 'start'
+
+task sw-toolkit-justify, mark private
+  take d, like distribution
+  like text
+
+  sift d
+    case dist-start
+      back 'start'
+    case dist-flex-start
+      back 'start'
+    case dist-center
+      back 'center'
+    case dist-end
+      back 'end'
+    case dist-flex-end
+      back 'end'
+    case dist-space-between
+      back 'space-between'
+    miss back 'start'
+
+task lower-style-apple-toolkit
+  take s, like style
+  take ctx, like style-context
+  like list, like toolkit-property
+
+  flex empty-conds, make list
+  firm def
+    make style-definition
+      bind base, s
+      bind conditions, empty-conds
+  firm rs, resolve-style(def, ctx)
+  firm comp, rs.computed
+  firm metrics, sw-metrics-from-resolved(rs)
+  flex out, make list
+
+  # layout keys accepted by native-view.swift
+  sift comp.layout
+    case some
+      link lay
+
+      sift lay
+        case layout-flex
+          sw-push-decl(out, 'display', 'flex')
+
+          flex is-row, true
+
+          sift config.direction
+            case some
+              link dir
+
+              sift dir
+                case flex-column
+                  save is-row, false
+
+                  sw-push-decl(out, 'flex-direction', 'column')
+                case flex-column-reverse
+                  save is-row, false
+
+                  sw-push-decl(out, 'flex-direction', 'column')
+                miss
+                  save is-row, true
+
+                  sw-push-decl(out, 'flex-direction', 'row')
+
+            case none
+              sw-push-decl(out, 'flex-direction', 'row')
+
+          flex g-val, rs.metrics.gap-column
+
+          fork test, not(is-row)
+            hold
+              save g-val, rs.metrics.gap-row
+
+          fork test, is-above(g-val, 0.0)
+            hold
+              sw-push-decl(out, 'gap', '{sw-num(g-val)}px')
+
+          sift config.align-items
+            case some
+              link ai
+              sw-push-decl(out, 'align-items', sw-toolkit-align-items(ai))
+            case none
+              sw-noop()
+
+          sift config.justify-content
+            case some
+              link jc
+              sw-push-decl(out, 'justify-content', sw-toolkit-justify(jc))
+            case none
+              sw-noop()
+
+        case layout-block
+          sw-push-decl(out, 'display', 'block')
+        miss sw-push-decl(out, 'display', 'flex')
+
+    case none
+      sw-noop()
+
+  # flex-grow
+  sift comp.item
+    case some
+      link it
+
+      sift it.flex
+        case some
+          link fi
+
+          sift fi.grow
+            case some
+              link g
+              sw-push-decl(out, 'flex-grow', sw-num(g))
+            case none
+              sw-noop()
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  # padding (1-4 px sides)
+  firm pt, rs.padding.top
+  firm pr, rs.padding.right
+  firm pb, rs.padding.bottom
+  firm pl, rs.padding.left
+
+  fork test
+    or
+      is-unequal(pt, 0.0)
+      is-unequal(pr, 0.0)
+      is-unequal(pb, 0.0)
+      is-unequal(pl, 0.0)
+    hold
+      fork test
+        and
+          is-equal(pt, pr)
+          is-equal(pr, pb)
+          is-equal(pb, pl)
+        hold
+          sw-push-decl(out, 'padding', '{sw-num(pt)}px')
+        miss
+          sw-push-decl out
+            'padding'
+            '{sw-num(pt)}px {sw-num(pr)}px {sw-num(pb)}px {sw-num(pl)}px'
+
+  # size bounds
+  sift rs.metrics.width
+    case some
+      link w
+      sw-push-decl(out, 'width', '{sw-num(w)}px')
+    case none
+      sw-noop()
+
+  sift rs.metrics.height
+    case some
+      link h
+      sw-push-decl(out, 'height', '{sw-num(h)}px')
+    case none
+      sw-noop()
+
+  sift rs.metrics.minimum-width
+    case some
+      link mw
+      sw-push-decl(out, 'min-width', '{sw-num(mw)}px')
+    case none
+      sw-noop()
+
+  sift rs.metrics.maximum-width
+    case some
+      link xw
+      sw-push-decl(out, 'max-width', '{sw-num(xw)}px')
+    case none
+      sw-noop()
+
+  sift rs.metrics.minimum-height
+    case some
+      link mh
+      sw-push-decl(out, 'min-height', '{sw-num(mh)}px')
+    case none
+      sw-noop()
+
+  sift rs.metrics.maximum-height
+    case some
+      link xh
+      sw-push-decl(out, 'max-height', '{sw-num(xh)}px')
+    case none
+      sw-noop()
+
+  # background-color (OKLCH/P3/HSL -> sRGB hex via format-hex)
+  sift comp.background
+    case some
+      link bg
+
+      sift bg.color
+        case some
+          link clr
+          sw-push-decl(out, 'background-color', format-hex(clr))
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  # border & border-radius
+  flex tmp-diags, make list
+  firm corners, sw-extract-corners(rs, metrics, tmp-diags)
+
+  fork test, corners.has-radius
+    hold
+      sw-push-decl(out, 'border-radius', '{sw-num(corners.tl)}px')
+
+  sift comp.border
+    case some
+      link bdr
+
+      sift bdr.edges
+        case some
+          link be
+          firm empty-edge
+            make border-edge
+              bind width, make none
+              bind color, make none
+              bind pattern, make none
+          firm phys
+            resolve-edges(be, empty-edge, metrics.direction, metrics.writing-mode)
+
+          sift phys.top.width
+            case some
+              link w
+              firm w-px, resolve-dimension(w, metrics)
+
+              sift phys.top.color
+                case some
+                  link c
+                  sw-push-decl(out, 'border', '{sw-num(w-px)}px solid {format-hex(c)}')
+                case none
+                  sw-push-decl(out, 'border-width', '{sw-num(w-px)}px')
+
+            case none
+              sift phys.top.color
+                case some
+                  link c
+                  sw-push-decl(out, 'border-color', format-hex(c))
+                case none
+                  sw-noop()
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  # opacity
+  sift comp.composite
+    case some
+      link cmp
+
+      sift cmp.opacity
+        case some
+          link op
+          sw-push-decl(out, 'opacity', sw-num(op))
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  # text color & align
+  sift comp.text
+    case some
+      link tx
+
+      sift tx.color
+        case some
+          link clr
+          sw-push-decl(out, 'color', format-hex(clr))
+        case none
+          sw-noop()
+
+      sift tx.align
+        case some
+          link al
+
+          sift al
+            case text-align-left
+              sw-push-decl(out, 'text-align', 'left')
+            case text-align-start
+              sw-push-decl(out, 'text-align', 'start')
+            miss sw-noop()
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  # typography (font-size, font-weight, font-family)
+  sift comp.typography
+    case some
+      link tp
+
+      sift tp.size
+        case some
+          link sz
+          sw-push-decl(out, 'font-size', '{sw-num(rs.metrics.font-size)}px')
+        case none
+          sw-noop()
+
+      sift tp.weight
+        case some
+          link wt
+          firm w-int, to-number(round(wt))
+
+          sw-push-decl(out, 'font-weight', '{w-int}')
+        case none
+          sw-noop()
+
+      fork test, is-above(tp.family.length, 0)
+        hold
+          flex fams, make list
+
+          walk tp.family
+            take fe
+
+            sift fe
+              case font-named
+                push(fams, family)
+              case font-generic
+                push(fams, '{family}')
+
+          sw-push-decl(out, 'font-family', join(fams, ', '))
+
+    case none
+      sw-noop()
+
+  # object-fit
+  sift comp.content
+    case some
+      link ct
+
+      sift ct.fit
+        case some
+          link ft
+
+          sift ft
+            case fit-cover
+              sw-push-decl(out, 'object-fit', 'cover')
+            case fit-contain
+              sw-push-decl(out, 'object-fit', 'contain')
+            miss sw-noop()
+
+        case none
+          sw-noop()
+
+    case none
+      sw-noop()
+
+  back out

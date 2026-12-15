@@ -1,0 +1,523 @@
+# Composable HTTP middleware pipeline and built-in CORS, CSRF,
+# and security-headers middleware.
+#
+# Production defaults wrap platform HTTP header layers via
+# `./native/security`, `./cors`, and `./csrf`:
+#
+# - Node / Cloudflare Workers: Web `Headers` non-clobbering `hono/secure-headers({
+# overwrite: false })` defaults
+#
+# - Rust: `hyper::header::{HeaderName, HeaderValue}` + `tower-http::set_header`
+# (`if_not_present`) semantics
+#
+# Pure-Term non-clobbering header application lives in
+# `@tree/application/http/draft` (`mark unstable`) for
+# differential oracle verification (see
+# `note/practices/security.md`).
+mark stable
+
+load @term/base/list
+  find list
+  find length
+  find get
+  find push
+
+load @term/base/hash
+  find keys
+  find has
+  find set
+  find get-or
+
+load @term/base/text
+  find split
+  find to-lower-case
+  find trim
+
+load ./http
+  find request
+  find response
+  find header-pair
+  find set-header
+
+load ./cors
+  find cors-options
+  find apply-cors
+  find handle-cors-preflight
+
+load ./csrf
+  find require-csrf
+
+load ./logging
+  find begin-http-request-scope
+  find end-http-request-scope
+  find extract-http-context
+  find format-traceparent
+  find make-http-log-error
+  find yield-async-frame
+
+load @term/base/log/event
+  find no-log-error
+
+load ./native/security
+  find host-apply-security-headers
+
+# One middleware layer: receives the incoming `req` and `next`
+# downstream handler, returning a `response`.
+form http-middleware
+  link run
+    like task
+      mark async
+      take req, like request
+      take next
+        like task
+          mark async
+          take incoming, like request
+          like response
+      like response
+
+# Bind one middleware layer around `next` in its own frame so
+# composed closures never share a loop variable.
+task wrap-middleware, mark private
+  take layer, like http-middleware
+  take next
+    like task
+      mark async
+      take incoming, like request
+      like response
+  like task
+    mark async
+    take incoming, like request
+    like response
+
+  back
+    task run-layer, mark async
+      take req, like request
+      like response
+
+      back layer.run(req, read(next), wait true)
+
+# Compose `middlewares` around `handler` in onion order:
+# `middlewares[0]` runs first on the request and last on the
+# response.
+task compose-middleware
+  take middlewares, like list, like http-middleware
+  take handler
+    like task
+      mark async
+      take incoming, like request
+      like response
+  like task
+    mark async
+    take incoming, like request
+    like response
+
+  flex current, handler
+  flex index, subtract(length(middlewares), 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      firm layer, get(middlewares, index)
+      save current, wrap-middleware(layer, current)
+      save index, subtract(index, 1)
+
+  back current
+
+# Shallow-copy `extra-headers` so security-header helpers never
+# mutate or drop repeated headers like `Set-Cookie`.
+task clone-extra-headers, mark private
+  take source, like list, like header-pair
+  like list, like header-pair
+
+  flex out, make list
+
+  walk source
+    take site, name pair
+    call push
+      bind list, out
+      bind item, pair
+
+  back out
+
+# Optional extended security headers configuration adding
+# non-clobbering Content-Security-Policy (with optional per-request
+# nonce), Strict-Transport-Security (HSTS), and Permissions-Policy.
+form security-headers-options
+  link content-security-policy, like text
+    fall text ''
+  link csp-nonce, like text
+    fall text ''
+  link strict-transport-security, like text
+    fall text 'max-age=63072000; includeSubDomains'
+  link permissions-policy, like text
+    fall text 'camera=(), microphone=(), geolocation=()'
+
+# Return default hardened security-headers options with HSTS and
+# restrictive Permissions-Policy enabled.
+task default-security-headers-options
+  like security-headers-options
+
+  back make security-headers-options
+
+# Check whether `headers` already defines `target-lower` (case-insensitively).
+task has-header-case-insensitive, mark private
+  take headers
+    like hash
+      like text
+      like text
+  take target-lower, like text
+  like boolean
+
+  walk keys(headers)
+    take site, name key
+
+    fork test
+      hook test, is-equal(to-lower-case(key), target-lower)
+      hold back true
+
+  back false
+
+# ---- Production Platform-Wrapped Security Headers & Middleware ----
+# Apply standard defensive HTTP response headers
+# (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+# `Referrer-Policy: strict-origin-when-cross-origin`) through
+# the platform header layer (`host-apply-security-headers`)
+# without clobbering headers already set explicitly by a
+# downstream handler or altering `extra-headers`, `stream`, or
+# `upstream`.
+task apply-security-headers
+  take res, like response
+  like response
+
+  firm next-headers, host-apply-security-headers(res.headers)
+  firm next-extra, clone-extra-headers(res.extra-headers)
+
+  back
+    make response
+      bind status, res.status
+      bind body, res.body
+      bind headers, next-headers
+      bind extra-headers, next-extra
+      bind stream, res.stream
+      bind upstream, res.upstream
+
+# Apply defensive HTTP response headers plus optional CSP
+# (interpolating `csp-nonce` when present), HSTS, and
+# Permissions-Policy without clobbering downstream headers or
+# dropping `extra-headers`, `stream`, or `upstream`.
+task apply-security-headers-with-options
+  take res, like response
+  take options, like security-headers-options
+  like response
+
+  firm next-headers, host-apply-security-headers(res.headers)
+  firm next-extra, clone-extra-headers(res.extra-headers)
+
+  fork test
+    hook test
+      and
+        is-unequal(trim(options.strict-transport-security), '')
+        not(has-header-case-insensitive(next-headers, 'strict-transport-security'))
+    hold
+      set(next-headers, 'Strict-Transport-Security', options.strict-transport-security)
+
+  fork test
+    hook test
+      and
+        is-unequal(trim(options.permissions-policy), '')
+        not(has-header-case-insensitive(next-headers, 'permissions-policy'))
+    hold
+      set(next-headers, 'Permissions-Policy', options.permissions-policy)
+
+  fork test
+    hook test, not(has-header-case-insensitive(next-headers, 'content-security-policy'))
+    hold
+      fork test
+        hook test, is-unequal(trim(options.content-security-policy), '')
+        hold
+          set(next-headers, 'Content-Security-Policy', options.content-security-policy)
+        hook test, is-unequal(trim(options.csp-nonce), '')
+        hold
+          set
+            next-headers
+            'Content-Security-Policy'
+            'default-src \'self\'; script-src \'self\' \'nonce-{options.csp-nonce}\'; object-src \'none\'; base-uri \'self\''
+
+  back
+    make response
+      bind status, res.status
+      bind body, res.body
+      bind headers, next-headers
+      bind extra-headers, next-extra
+      bind stream, res.stream
+      bind upstream, res.upstream
+
+# Middleware that attaches `X-Content-Type-Options: nosniff`,
+# `X-Frame-Options: DENY`, and
+# `Referrer-Policy: strict-origin-when-cross-origin` to every
+# downstream response while preserving streams and upstreams.
+task security-headers-middleware
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-security-headers, mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          flex answered, call next, req, wait true
+          back apply-security-headers(answered)
+
+# Middleware attaching standard defensive headers plus configured
+# CSP / nonce, HSTS, and Permissions-Policy while preserving
+# streams and upstreams.
+task security-headers-middleware-with-options
+  take options, like security-headers-options
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-security-headers-opts, mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          flex answered, call next, req, wait true
+          back apply-security-headers-with-options(answered, options)
+
+# Middleware enforcing CORS policy: short-circuits `OPTIONS`
+# preflights and attaches CORS response headers otherwise.
+task cors-middleware
+  take options, like cors-options
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-cors, mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          firm preflight, handle-cors-preflight(req, options)
+
+          sift preflight
+            case some
+              link early
+              back early
+            case none
+              flex answered, call next, req, wait true
+              back apply-cors(req, answered, options)
+
+# Middleware enforcing signed double-submit CSRF protection on
+# state-changing requests, returning 403 on failure.
+task csrf-middleware
+  take secret, like text
+  take cookie-name, like text
+    fall text '__Host-csrf'
+  take header-name, like text
+    fall text 'x-csrf-token'
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-csrf, mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          flex allowed, false
+
+          fork
+            mark unsafe
+            save allowed, require-csrf(req, secret, cookie-name, header-name, wait true)
+
+          halt take
+            take problem
+            read problem
+
+          fork test
+            hook test, not(allowed)
+            hold
+              firm denied
+                make response
+                  bind status, 403
+                  bind body, 'invalid csrf token'
+
+              back set-header(denied, 'Content-Type', 'text/plain; charset=utf-8')
+
+          back call next, req, wait true
+
+# Middleware establishing automatic HTTP request context
+# propagation (`request_id`, `trace_id`, `scope: 'http'`) across
+# async downstream handlers and emitting one standardized
+# `@term/base/log` access event per request without
+# double-logging when wrapping `handle-request`.
+task request-logging-middleware
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-request-logging, mark async
+          take incoming-request, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          call yield-async-frame, wait true
+
+          firm request-scope, begin-http-request-scope(incoming-request.headers)
+
+          flex answered
+            make response
+              bind status, 500
+              bind body, 'internal error'
+          flex failure, no-log-error()
+
+          fork
+            mark unsafe
+            save answered, call next, incoming-request, wait true
+
+          halt take
+            take problem
+            save failure
+              make some
+                bind value
+                  make-http-log-error(problem.form, problem.code, problem.note)
+
+          end-http-request-scope request-scope
+            incoming-request.method
+            incoming-request.path
+            answered.status
+            incoming-request.headers
+            failure
+
+          back answered
+
+# Append `header-name` to the response's `Vary` header
+# case-insensitively without duplicates so shared caches never
+# mix negotiated representations.
+task append-vary-header
+  take res, like response
+  take header-name, like text
+  like response
+
+  firm clean-name, trim(header-name)
+
+  fork test
+    hook test, is-equal(clean-name, '')
+    hold back res
+
+  flex existing, ''
+
+  walk keys(res.headers)
+    take site, name key-name
+
+    fork test
+      hook test, is-equal(to-lower-case(key-name), 'vary')
+      hold
+        save existing, get-or(res.headers, key-name, '')
+
+  fork test
+    hook test, is-equal(trim(existing), '')
+    hold back set-header(res, 'Vary', clean-name)
+
+  firm target-lower, to-lower-case(clean-name)
+
+  walk split(existing, ',')
+    take site, name part
+
+    fork test
+      hook test, is-equal(to-lower-case(trim(part)), target-lower)
+      hold back res
+
+  back set-header(res, 'Vary', '{existing}, {clean-name}')
+
+# Middleware that merges every declared `header-names` entry
+# into the outgoing response's `Vary` header without clobbering
+# existing values.
+task vary-middleware
+  take header-names, like list, like text
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-vary, mark async
+          take incoming, like request
+          take next
+            like task
+              mark async
+              take req, like request
+              like response
+          like response
+
+          flex answered, call next, incoming, wait true
+
+          walk header-names
+            take site, name header-name
+            save answered, append-vary-header(answered, header-name)
+
+          back answered
+
+# Middleware that propagates sanitized `x-request-id` and W3C
+# `traceparent` correlation identifiers onto responses without
+# reflecting credentials.
+task trace-correlation-middleware
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-trace-correlation, mark async
+          take incoming, like request
+          take next
+            like task
+              mark async
+              take req, like request
+              like response
+          like response
+
+          firm extracted, extract-http-context(incoming.headers)
+          flex answered, call next, incoming, wait true
+
+          fork test
+            hook test, is-unequal(extracted.request-id, '')
+            hold
+              save answered, set-header(answered, 'X-Request-Id', extracted.request-id)
+
+          fork test
+            hook test, is-unequal(extracted.trace-id, '')
+            hold
+              firm formatted, format-traceparent(extracted.trace-id, '0000000000000001')
+
+              fork test
+                hook test, is-unequal(formatted, '')
+                hold
+                  save answered, set-header(answered, 'traceparent', formatted)
+
+          back answered

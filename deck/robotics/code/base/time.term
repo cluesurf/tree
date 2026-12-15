@@ -1,0 +1,395 @@
+# Explicit clock domains, time intervals, cancellation tokens,
+# and physical sensor samples (`@term/robotics/base/time`).
+#
+# Enforces two foundational physical-measurement laws:
+#
+# - Never compare timestamps from different clocks or boot
+#   epochs without an explicit `clock-offset` carrying bounded
+#   timing `uncertainty`.
+# - Every `sample` records what was measured (with explicit
+#   `valid` vs `invalid` reading so missing data never becomes
+#   `0`), where (`frame` and `calibration-revision`), and when
+#   (`acquired` physical exposure time separate from `received`
+#   host arrival time).
+mark stable
+
+load @term/base/duration
+  find duration
+  find from-nanoseconds
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find ordering
+  find from-numbers
+
+load @term/base/result
+  find result
+
+# A nanosecond reading bound to a named clock domain and boot
+# epoch so readings from distinct clocks cannot be compared
+# silently.
+form time-stamp
+  link clock-identifier, like text
+  link epoch-identifier, like text
+  link nanoseconds, like number
+
+# A closed interval `[start, end]` inside a single clock domain.
+form time-interval
+  link start, like time-stamp
+  link end, like time-stamp
+
+# An explicit conversion between two clock domains or epochs
+# with bounded timing uncertainty.
+form clock-offset
+  link from-clock-identifier, like text
+  link from-epoch-identifier, like text
+  link to-clock-identifier, like text
+  link to-epoch-identifier, like text
+  link offset-nanoseconds, like number
+  link uncertainty, like duration
+
+# Cooperative cancellation token passed to reads and streams.
+form cancel-token, mark shared
+  link cancelled, like boolean
+    fall false
+  link reason, like maybe, like text
+    fall make none
+
+  task is-cancelled
+    take self
+    like boolean
+
+    back self.cancelled
+
+  task cancel
+    take self
+    take reason-text, like text
+    like void
+
+    save self.cancelled, true
+    save self.reason, make some, bind value, reason-text
+
+# Explicit validity sum type for physical readings so a missing
+# or faulted measurement never silently degrades to zero.
+form sample-reading
+  suit t
+  case valid
+    link value, like t
+  case invalid
+    link reason, like text
+
+# A timestamped, calibrated, frame-anchored physical reading
+# separating exposure time (`acquired`) from host arrival time
+# (`received`).
+form sample
+  suit t
+  link source-identifier, like text
+  link sequence, like number
+  link acquired, like time-stamp
+  link received, like time-stamp
+  link frame, like maybe, like text
+    fall make none
+  link calibration-revision, like maybe, like text
+    fall make none
+  link timing-uncertainty, like maybe, like duration
+    fall make none
+  link reading, like sample-reading, like t
+
+# Build a fresh uncancelled `cancel-token`.
+task make-cancel-token
+  like cancel-token
+
+  firm empty-reason, like maybe, like text
+    make none
+
+  back
+    make cancel-token
+      bind cancelled, false
+      bind reason, empty-reason
+
+# Construct a `time-stamp` bound to `clock-identifier` and
+# `epoch-identifier`.
+task make-time-stamp
+  take clock-identifier, like text
+  take epoch-identifier, like text
+  take nanoseconds, like number
+  like time-stamp
+
+  back
+    make time-stamp
+      bind clock-identifier, clock-identifier
+      bind epoch-identifier, epoch-identifier
+      bind nanoseconds, nanoseconds
+
+# True when two timestamps share both clock domain and boot
+# epoch and can therefore be compared directly.
+task same-clock-domain
+  take left, like time-stamp
+  take right, like time-stamp
+  like boolean
+
+  back
+    and
+      is-equal(left.clock-identifier, right.clock-identifier)
+      is-equal(left.epoch-identifier, right.epoch-identifier)
+
+# Compare two timestamps in the same clock domain and epoch,
+# returning an error text on clock or epoch mismatch.
+task compare-time-stamps
+  take left, like time-stamp
+  take right, like time-stamp
+  like result
+    like ordering
+    like text
+
+  fork test
+    hook test, not(same-clock-domain(left, right))
+    hold
+      back
+        make error
+          bind value, 'cannot compare timestamps from different clocks or epochs'
+
+  back make okay, bind value, from-numbers(left.nanoseconds, right.nanoseconds)
+
+# Elapsed duration `later - earlier` inside the same clock
+# domain and epoch.
+task elapsed-between
+  take earlier, like time-stamp
+  take later, like time-stamp
+  like result
+    like duration
+    like text
+
+  fork test
+    hook test, not(same-clock-domain(earlier, later))
+    hold
+      back
+        make error
+          bind value
+            'cannot measure elapsed duration across different clocks or epochs'
+
+  back
+    make okay
+      bind value, from-nanoseconds(subtract(later.nanoseconds, earlier.nanoseconds))
+
+# Convert `stamp` to another clock domain using an explicit
+# `clock-offset`. Fails if the offset source does not match
+# `stamp`.
+task convert-time-stamp
+  take stamp, like time-stamp
+  take offset, like clock-offset
+  like result
+    like time-stamp
+    like text
+
+  fork test
+    hook test
+      or
+        is-unequal(stamp.clock-identifier, offset.from-clock-identifier)
+        is-unequal(stamp.epoch-identifier, offset.from-epoch-identifier)
+    hold
+      back
+        make error
+          bind value
+            'clock offset source does not match timestamp clock domain or epoch'
+
+  back
+    make okay
+      bind value
+        make time-stamp
+          bind clock-identifier, offset.to-clock-identifier
+          bind epoch-identifier, offset.to-epoch-identifier
+          bind nanoseconds, add(stamp.nanoseconds, offset.offset-nanoseconds)
+
+# Advance a timestamp forward (or backward) by
+# `delta-nanoseconds` inside the same clock domain and epoch.
+task advance-time-stamp
+  take stamp, like time-stamp
+  take delta-nanoseconds, like number
+  like time-stamp
+
+  back
+    make time-stamp
+      bind clock-identifier, stamp.clock-identifier
+      bind epoch-identifier, stamp.epoch-identifier
+      bind nanoseconds, add(stamp.nanoseconds, delta-nanoseconds)
+
+# True when `now` is strictly after `deadline` in the same clock
+# domain. Returns an error on domain mismatch.
+task is-past-deadline
+  take now, like time-stamp
+  take deadline, like time-stamp
+  like result
+    like boolean
+    like text
+
+  fork test
+    hook test, not(same-clock-domain(now, deadline))
+    hold
+      back
+        make error
+          bind value
+            'deadline and current clock belong to different clock domains or epochs'
+
+  back make okay, bind value, is-above(now.nanoseconds, deadline.nanoseconds)
+
+# Construct a validated `time-interval` requiring matching clock
+# domains and `end >= start`.
+task make-time-interval
+  take start, like time-stamp
+  take end, like time-stamp
+  like result
+    like time-interval
+    like text
+
+  fork test
+    hook test, not(same-clock-domain(start, end))
+    hold
+      back
+        make error
+          bind value, 'time interval endpoints must share clock domain and epoch'
+  fork test
+    hook test, is-below(end.nanoseconds, start.nanoseconds)
+    hold
+      back make error, bind value, 'time interval end must not precede start'
+
+  back
+    make okay
+      bind value
+        make time-interval
+          bind start, start
+          bind end, end
+
+# Duration spanned by a `time-interval`.
+task interval-duration
+  take interval, like time-interval
+  like result
+    like duration
+    like text
+
+  back elapsed-between(interval.start, interval.end)
+
+# True when `instant` lies within
+# `[interval.start, interval.end]` in the same clock domain.
+task interval-contains
+  take interval, like time-interval
+  take instant, like time-stamp
+  like result
+    like boolean
+    like text
+
+  fork test
+    hook test, not(same-clock-domain(interval.start, instant))
+    hold
+      back
+        make error, bind value, 'instant does not match interval clock domain or epoch'
+
+  back
+    make okay
+      bind value
+        and
+          is-minimum(instant.nanoseconds, interval.start.nanoseconds)
+          is-maximum(instant.nanoseconds, interval.end.nanoseconds)
+
+# Construct a valid physical `sample`.
+task make-valid-sample
+  suit t
+  take source-identifier, like text
+  take sequence, like number
+  take acquired, like time-stamp
+  take received, like time-stamp
+  take frame, like maybe, like text
+  take calibration-revision, like maybe, like text
+  take timing-uncertainty, like maybe, like duration
+  take reading-value, like t
+  like sample, like t
+
+  back
+    make sample
+      bind source-identifier, source-identifier
+      bind sequence, sequence
+      bind acquired, acquired
+      bind received, received
+      bind frame, frame
+      bind calibration-revision, calibration-revision
+      bind timing-uncertainty, timing-uncertainty
+      bind reading, make sample-reading.valid, bind value, reading-value
+
+# Construct an explicitly invalid physical `sample` with a
+# diagnostic reason (never substituting zero).
+task make-invalid-sample
+  suit t
+  take source-identifier, like text
+  take sequence, like number
+  take acquired, like time-stamp
+  take received, like time-stamp
+  take frame, like maybe, like text
+  take calibration-revision, like maybe, like text
+  take timing-uncertainty, like maybe, like duration
+  take reason, like text
+  like sample, like t
+
+  back
+    make sample
+      bind source-identifier, source-identifier
+      bind sequence, sequence
+      bind acquired, acquired
+      bind received, received
+      bind frame, frame
+      bind calibration-revision, calibration-revision
+      bind timing-uncertainty, timing-uncertainty
+      bind reading, make sample-reading.invalid, bind reason, reason
+
+# True when `measurement` holds a `valid` reading.
+task sample-is-valid
+  suit t
+  take measurement, like sample, like t
+  like boolean
+
+  sift measurement.reading
+    case valid
+      back true
+    case invalid
+      back false
+
+# Measure the physical age of `measurement` relative to `now`
+# using `acquired` exposure time (never `received` arrival
+# time).
+task sample-age-at
+  suit t
+  take measurement, like sample, like t
+  take now, like time-stamp
+  like result
+    like duration
+    like text
+
+  back elapsed-between(measurement.acquired, now)
+
+# True when `measurement` was acquired within `maximum-age` of
+# `now` (and not in the future beyond zero lag).
+task sample-is-fresh
+  suit t
+  take measurement, like sample, like t
+  take now, like time-stamp
+  take maximum-age, like duration
+  like result
+    like boolean
+    like text
+
+  firm age-result, sample-age-at(measurement, now)
+
+  sift age-result
+    case error
+      back make error, bind value, age-result.value
+
+    case okay
+      firm age-nanoseconds, age-result.value.nanoseconds
+
+      back
+        make okay
+          bind value
+            and
+              is-minimum(age-nanoseconds, 0)
+              is-maximum(age-nanoseconds, maximum-age.nanoseconds)

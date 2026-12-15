@@ -1,0 +1,336 @@
+# Verified hostname-to-tenant multisite router with strict
+# host-header validation and allowlist enforcement.
+#
+# Prevents host-header injection, subdomain spoofing, and
+# accidental cross-tenant fallback by:
+#
+# - rejecting malformed host headers (whitespace, CRLF, userinfo `@`, path `/`,
+#   query `?`, invalid port, empty labels, leading/trailing hyphens)
+# - requiring explicit domain ownership verification before routing traffic
+# - refusing to fall back to any default tenant for unrecognized hosts
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find trim
+  find to-lower-case
+  find split
+  find contains
+  find starts-with
+  find ends-with
+  find rune-count
+  find rune-code-at
+  find index-of
+  find substring
+
+load @term/base/exception
+  find defect
+
+# Ownership verification status of a custom hostname binding.
+form domain-verification-status
+  case domain-pending
+  case domain-verified
+  case domain-suspended
+
+# Mapping from one canonical hostname to a workspace/site
+# context.
+form site-domain-binding
+  link canonical-hostname, like text
+  link workspace-identifier, like text
+  link site-identifier, like text
+  link default-locale, like text
+  link verification-status, like domain-verification-status
+  link verification-token, like text
+
+# Outcome of sanitizing a raw HTTP `Host` header.
+form host-parse-result
+  case host-valid
+    link canonical-hostname, like text
+  case host-invalid
+    link reason, like text
+
+# Outcome of resolving an incoming HTTP `Host` header to a
+# verified tenant site.
+form multisite-resolution
+  case site-resolved
+    link binding, like site-domain-binding
+  case site-invalid-host-header
+    link reason, like text
+  case site-unrecognized-host
+    link canonical-hostname, like text
+  case site-unverified-host
+    link canonical-hostname, like text
+
+# Shared multisite domain allowlist router.
+form multisite-router, mark shared
+  link bindings
+    like hash
+      like text
+      like site-domain-binding
+
+# Create an empty `multisite-router` (denies all hosts until
+# registered and verified).
+task make-multisite-router
+  like multisite-router
+
+  flex bindings
+    like hash
+      like text
+      like site-domain-binding
+    make hash
+
+  back make multisite-router, bind bindings, bindings
+
+# Validate one DNS label (`[a-z0-9-]`, 1..63 chars, no
+# leading/trailing hyphen).
+task is-valid-dns-label, mark private
+  take label, like text
+  like boolean
+
+  firm len, rune-count(label)
+
+  fork test, or(is-equal(len, 0), is-above(len, 63))
+    hold back false
+  fork test, or(starts-with(label, '-'), ends-with(label, '-'))
+    hold back false
+
+  flex i, 0
+
+  walk test
+    hook test, is-below(i, len)
+    hook hold
+      firm code, rune-code-at(label, i)
+      firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+      firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+      firm is-hyphen, is-equal(code, 45)
+
+      fork test
+        not
+          or
+            is-lower
+            is-digit
+            is-hyphen
+        hold back false
+
+      save i, add(i, 1)
+
+  back true
+
+# Validate a decimal TCP port string (`1..65535`).
+task is-valid-port-text, mark private
+  take port-text, like text
+  like boolean
+
+  firm len, rune-count(port-text)
+
+  fork test, or(is-equal(len, 0), is-above(len, 5))
+    hold back false
+
+  flex value, 0
+  flex i, 0
+
+  walk test
+    hook test, is-below(i, len)
+    hook hold
+      firm code, rune-code-at(port-text, i)
+
+      fork test, or(is-below(code, 48), is-above(code, 57))
+        hold back false
+
+      save value, add(multiply(value, 10), subtract(code, 48))
+      save i, add(i, 1)
+
+  back and(is-minimum(value, 1), is-maximum(value, 65535))
+
+# Sanitize and validate an incoming HTTP `Host` header value,
+# stripping a valid trailing `:port` and rejecting any injection
+# characters (`/`, `?`, `#`, `@`, whitespace, CRLF, backslashes,
+# or invalid DNS labels).
+task parse-host-header
+  take raw-host, like text
+  like host-parse-result
+
+  fork test, is-equal(raw-host, '')
+    hold back make host-invalid, bind reason, 'empty-host'
+  fork test
+    or
+      contains(raw-host, ' ')
+      contains(raw-host, '\t')
+      contains(raw-host, '\r')
+      contains(raw-host, '\n')
+      contains(raw-host, '/')
+      contains(raw-host, '\\')
+      contains(raw-host, '@')
+      contains(raw-host, '?')
+      contains(raw-host, '#')
+    hold
+      back make host-invalid, bind reason, 'illegal-host-header-character'
+
+  firm lowered, to-lower-case(raw-host)
+  flex host-only, lowered
+  firm colon-idx, index-of(lowered, ':')
+
+  fork test, is-minimum(colon-idx, 0)
+    hold
+      save host-only, substring(lowered, 0, colon-idx)
+      firm port-part, substring(lowered, add(colon-idx, 1))
+
+      fork test, not(is-valid-port-text(port-part))
+        hold
+          back make host-invalid, bind reason, 'invalid-host-port'
+
+  fork test, or(is-equal(host-only, ''), is-above(rune-count(host-only), 253))
+    hold
+      back make host-invalid, bind reason, 'invalid-hostname-length'
+
+  firm labels, split(host-only, '.')
+
+  walk labels
+    take label
+
+    fork test, not(is-valid-dns-label(label))
+      hold
+        back make host-invalid, bind reason, 'invalid-dns-label'
+
+  back make host-valid, bind canonical-hostname, host-only
+
+# Register a hostname binding for a workspace/site starting in
+# `domain-pending` until domain ownership is verified.
+task register-site-domain
+  take router, like multisite-router
+  take raw-hostname, like text
+  take workspace-identifier, like text
+  take site-identifier, like text
+  take default-locale, like text
+  take verification-token, like text
+  like host-parse-result
+
+  fork test
+    or(is-equal(trim(workspace-identifier), ''), is-equal(trim(site-identifier), ''))
+    hold
+      halt defect
+        bind thing, 'site-binding'
+        bind expected, 'non-empty workspace-identifier and site-identifier'
+
+  firm parsed, parse-host-header(raw-hostname)
+
+  sift parsed
+    case host-invalid
+      link reason
+      back make host-invalid, bind reason, reason
+
+    case host-valid
+      link canonical-hostname
+      router.bindings.set canonical-hostname
+        make site-domain-binding
+          bind canonical-hostname, canonical-hostname
+          bind workspace-identifier, workspace-identifier
+          bind site-identifier, site-identifier
+          bind default-locale, default-locale
+          bind verification-status, make domain-pending
+          bind verification-token, verification-token
+
+      back make host-valid, bind canonical-hostname, canonical-hostname
+
+# Mark a registered domain verified only when the presented
+# ownership proof matches its expected `verification-token`.
+task verify-site-domain
+  take router, like multisite-router
+  take raw-hostname, like text
+  take presented-token, like text
+  like boolean
+
+  sift parse-host-header(raw-hostname)
+    case host-invalid
+      back false
+
+    case host-valid
+      link canonical-hostname
+
+      fork test, not(router.bindings.has(canonical-hostname))
+        hold back false
+
+      firm binding, router.bindings.get(canonical-hostname)
+
+      fork test, is-unequal(binding.verification-token, presented-token)
+        hold back false
+
+      router.bindings.set canonical-hostname
+        make site-domain-binding
+          bind canonical-hostname, binding.canonical-hostname
+          bind workspace-identifier, binding.workspace-identifier
+          bind site-identifier, binding.site-identifier
+          bind default-locale, binding.default-locale
+          bind verification-status, make domain-verified
+          bind verification-token, binding.verification-token
+
+      back true
+
+# Suspend a site domain so incoming traffic is rejected
+# immediately.
+task suspend-site-domain
+  take router, like multisite-router
+  take raw-hostname, like text
+  like boolean
+
+  sift parse-host-header(raw-hostname)
+    case host-invalid
+      back false
+
+    case host-valid
+      link canonical-hostname
+
+      fork test, not(router.bindings.has(canonical-hostname))
+        hold back false
+
+      firm binding, router.bindings.get(canonical-hostname)
+
+      router.bindings.set canonical-hostname
+        make site-domain-binding
+          bind canonical-hostname, binding.canonical-hostname
+          bind workspace-identifier, binding.workspace-identifier
+          bind site-identifier, binding.site-identifier
+          bind default-locale, binding.default-locale
+          bind verification-status, make domain-suspended
+          bind verification-token, binding.verification-token
+
+      back true
+
+# Resolve an incoming HTTP `Host` header against `router`.
+# Strictly rejects malformed/injected host headers, unrecognized
+# hostnames (NEVER falling back to a default tenant), and
+# unverified/suspended domains.
+task resolve-site-host
+  take router, like multisite-router
+  take raw-host-header, like text
+  like multisite-resolution
+
+  sift parse-host-header(raw-host-header)
+    case host-invalid
+      link reason
+      back make site-invalid-host-header, bind reason, reason
+
+    case host-valid
+      link canonical-hostname
+
+      fork test, not(router.bindings.has(canonical-hostname))
+        hold
+          back make site-unrecognized-host, bind canonical-hostname, canonical-hostname
+
+      firm binding, router.bindings.get(canonical-hostname)
+
+      sift binding.verification-status
+        case domain-verified
+          back make site-resolved, bind binding, binding
+        case domain-pending
+          back make site-unverified-host, bind canonical-hostname, canonical-hostname
+        case domain-suspended
+          back make site-unverified-host, bind canonical-hostname, canonical-hostname

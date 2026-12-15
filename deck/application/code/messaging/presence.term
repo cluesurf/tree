@@ -1,0 +1,398 @@
+# Ephemeral multi-device presence tracker with lease TTLs and
+# per-topic member aggregation.
+#
+# Each browser tab or device holds its own `session-identifier`
+# lease on a `(workspace-identifier, topic)` room. Closing one
+# tab removes only that tab's session lease, so the account
+# remains present as long as any other tab holds an active
+# unexpired lease.
+mark unstable
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/text
+  find rune-count
+
+load @term/base/exception
+  find defect
+
+# Ephemeral presence lease for one device/tab session in a
+# topic.
+form presence-session
+  link workspace-identifier, like text
+  link topic, like text
+  link account-identifier, like text
+  link session-identifier, like text
+  link display-name, like text
+  link status-label, like text
+  link joined-at-seconds, like number
+  link expires-at-seconds, like number
+
+# Aggregated presence view for one account inside a topic across
+# all active tabs.
+form present-member-view
+  link account-identifier, like text
+  link display-name, like text
+  link status-label, like text
+  link active-session-count, like number
+
+# Typed input form for joining or refreshing a presence lease.
+form presence-join-input
+  link workspace-identifier, like text
+  link topic, like text
+  link account-identifier, like text
+  link session-identifier, like text
+  link display-name, like text
+  link status-label, like text
+  link lease-seconds, like number
+  link now-seconds, like number
+
+# Shared in-memory presence tracker keyed by
+# `(workspace, topic, session)`.
+form presence-tracker, mark shared
+  link sessions
+    like hash
+      like text
+      like presence-session
+  link topic-session-keys
+    like hash
+      like text
+      like list, like text
+
+  # Join or refresh a presence session using `presence-join-input`.
+  task join
+    take self
+    take input, like presence-join-input
+    like presence-session
+
+    back
+      join-presence self
+        input.workspace-identifier
+        input.topic
+        input.account-identifier
+        input.session-identifier
+        input.display-name
+        input.status-label
+        input.lease-seconds
+        input.now-seconds
+
+  # Heartbeat an active presence lease.
+  task heartbeat
+    take self
+    take workspace-identifier, like text
+    take topic, like text
+    take session-identifier, like text
+    take lease-seconds, like number
+    take now-seconds, like number
+    like boolean
+
+    back
+      heartbeat-presence self
+        workspace-identifier
+        topic
+        session-identifier
+        lease-seconds
+        now-seconds
+
+  # Remove a single tab/device presence session.
+  task leave
+    take self
+    take workspace-identifier, like text
+    take topic, like text
+    take session-identifier, like text
+    like boolean
+
+    back leave-presence(self, workspace-identifier, topic, session-identifier)
+
+  # Prune expired presence leases at `now-seconds`.
+  task prune-expired
+    take self
+    take now-seconds, like number
+    like number
+
+    back prune-expired-presence(self, now-seconds)
+
+  # List distinct currently present members in `(workspace, topic)`.
+  task list-members
+    take self
+    take workspace-identifier, like text
+    take topic, like text
+    take now-seconds, like number
+    like list, like present-member-view
+
+    back list-present-members(self, workspace-identifier, topic, now-seconds)
+
+# Composite topic key isolating workspaces.
+task presence-topic-key, mark private
+  take workspace-identifier, like text
+  take topic, like text
+  like text
+
+  back '{rune-count(workspace-identifier)}:{workspace-identifier}|{topic}'
+
+# Composite session key uniquely identifying one tab/device
+# inside a topic.
+task presence-session-key, mark private
+  take workspace-identifier, like text
+  take topic, like text
+  take session-identifier, like text
+  like text
+
+  back '{presence-topic-key(workspace-identifier, topic)}|{session-identifier}'
+
+# Create an empty `presence-tracker`.
+task make-presence-tracker
+  like presence-tracker
+
+  flex sessions
+    like hash
+      like text
+      like presence-session
+    make hash
+  flex topic-session-keys
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  back
+    make presence-tracker
+      bind sessions, sessions
+      bind topic-session-keys, topic-session-keys
+
+# Join or refresh a device/tab session in
+# `(workspace-identifier, topic)` for `lease-seconds`.
+task join-presence
+  take tracker, like presence-tracker
+  take workspace-identifier, like text
+  take topic, like text
+  take account-identifier, like text
+  take session-identifier, like text
+  take display-name, like text
+  take status-label, like text
+  take lease-seconds, like number
+  take now-seconds, like number
+  like presence-session
+
+  fork test, or(is-equal(workspace-identifier, ''), is-equal(topic, ''))
+    hold
+      halt defect
+        bind thing, 'presence-topic'
+        bind expected, 'non-empty workspace-identifier and topic'
+  fork test, or(is-equal(account-identifier, ''), is-equal(session-identifier, ''))
+    hold
+      halt defect
+        bind thing, 'presence-session'
+        bind expected, 'non-empty account-identifier and session-identifier'
+  fork test, is-maximum(lease-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'lease-seconds'
+        bind expected, 'positive presence lease duration in seconds'
+
+  firm topic-key, presence-topic-key(workspace-identifier, topic)
+  firm session-key
+    presence-session-key(workspace-identifier, topic, session-identifier)
+  flex joined-at, now-seconds
+
+  fork test, tracker.sessions.has(session-key)
+    hold
+      save joined-at, tracker.sessions.get(session-key).joined-at-seconds
+
+  firm lease
+    make presence-session
+      bind workspace-identifier, workspace-identifier
+      bind topic, topic
+      bind account-identifier, account-identifier
+      bind session-identifier, session-identifier
+      bind display-name, display-name
+      bind status-label, status-label
+      bind joined-at-seconds, joined-at
+      bind expires-at-seconds, add(now-seconds, lease-seconds)
+
+  tracker.sessions.set(session-key, lease)
+
+  fork test, tracker.topic-session-keys.has(topic-key)
+    hold
+      firm keys, tracker.topic-session-keys.get(topic-key)
+
+      fork test, not(keys.contains(session-key))
+        hold
+          keys.push(session-key)
+    miss
+      flex keys, like list, like text
+        make list
+
+      keys.push(session-key)
+      tracker.topic-session-keys.set(topic-key, keys)
+
+  back lease
+
+# Renew the TTL lease of an active presence session. Returns
+# `false` if absent.
+task heartbeat-presence
+  take tracker, like presence-tracker
+  take workspace-identifier, like text
+  take topic, like text
+  take session-identifier, like text
+  take lease-seconds, like number
+  take now-seconds, like number
+  like boolean
+
+  firm session-key
+    presence-session-key(workspace-identifier, topic, session-identifier)
+
+  fork test, not(tracker.sessions.has(session-key))
+    hold back false
+
+  firm existing, tracker.sessions.get(session-key)
+
+  fork test, is-minimum(now-seconds, existing.expires-at-seconds)
+    hold back false
+
+  firm renewed
+    make presence-session
+      bind workspace-identifier, existing.workspace-identifier
+      bind topic, existing.topic
+      bind account-identifier, existing.account-identifier
+      bind session-identifier, existing.session-identifier
+      bind display-name, existing.display-name
+      bind status-label, existing.status-label
+      bind joined-at-seconds, existing.joined-at-seconds
+      bind expires-at-seconds, add(now-seconds, lease-seconds)
+
+  tracker.sessions.set(session-key, renewed)
+  back true
+
+# Remove a single tab/device session from
+# `(workspace-identifier, topic)`. Other active sessions
+# belonging to the same account stay present.
+task leave-presence
+  take tracker, like presence-tracker
+  take workspace-identifier, like text
+  take topic, like text
+  take session-identifier, like text
+  like boolean
+
+  firm session-key
+    presence-session-key(workspace-identifier, topic, session-identifier)
+
+  fork test, not(tracker.sessions.has(session-key))
+    hold back false
+
+  tracker.sessions.remove(session-key)
+  back true
+
+# Prune expired sessions across all topics at `now-seconds`,
+# returning count removed.
+task prune-expired-presence
+  take tracker, like presence-tracker
+  take now-seconds, like number
+  like number
+
+  flex removed, 0
+  firm session-keys, keys(tracker.sessions)
+
+  walk session-keys
+    take session-key
+
+    fork test, tracker.sessions.has(session-key)
+      hold
+        firm entry, tracker.sessions.get(session-key)
+
+        fork test, is-minimum(now-seconds, entry.expires-at-seconds)
+          hold
+            tracker.sessions.remove(session-key)
+
+            save removed, add(removed, 1)
+
+  back removed
+
+# List distinct currently present members in
+# `(workspace-identifier, topic)` at `now-seconds`, collapsing
+# multiple active tabs per account into a single view with
+# `active-session-count`.
+task list-present-members
+  take tracker, like presence-tracker
+  take workspace-identifier, like text
+  take topic, like text
+  take now-seconds, like number
+  like list, like present-member-view
+
+  flex out, like list, like present-member-view
+    make list
+  firm topic-key, presence-topic-key(workspace-identifier, topic)
+
+  fork test, not(tracker.topic-session-keys.has(topic-key))
+    hold back out
+
+  flex counts
+    like hash
+      like text
+      like number
+    make hash
+  flex samples
+    like hash
+      like text
+      like presence-session
+    make hash
+  flex account-order, like list, like text
+    make list
+  firm session-keys, tracker.topic-session-keys.get(topic-key)
+
+  walk session-keys
+    take session-key
+
+    fork test, tracker.sessions.has(session-key)
+      hold
+        firm session, tracker.sessions.get(session-key)
+
+        fork test, is-above(session.expires-at-seconds, now-seconds)
+          hold
+            fork test, counts.has(session.account-identifier)
+              hold
+                counts.set session.account-identifier
+                  add(counts.get(session.account-identifier), 1)
+              miss
+                counts.set(session.account-identifier, 1)
+                samples.set(session.account-identifier, session)
+                account-order.push(session.account-identifier)
+
+  walk account-order
+    take account-identifier
+    firm sample, samples.get(account-identifier)
+
+    out.push
+      make present-member-view
+        bind account-identifier, account-identifier
+        bind display-name, sample.display-name
+        bind status-label, sample.status-label
+        bind active-session-count, counts.get(account-identifier)
+
+  back out
+
+# Return whether `account-identifier` holds at least one
+# unexpired session in `(workspace-identifier, topic)` at
+# `now-seconds`.
+task is-account-present
+  take tracker, like presence-tracker
+  take workspace-identifier, like text
+  take topic, like text
+  take account-identifier, like text
+  take now-seconds, like number
+  like boolean
+
+  firm members, list-present-members(tracker, workspace-identifier, topic, now-seconds)
+
+  walk members
+    take member
+
+    fork test, is-equal(member.account-identifier, account-identifier)
+      hold back true
+
+  back false

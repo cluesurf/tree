@@ -1,0 +1,334 @@
+# Reverse-order LIFO scope cleanup registry with child-first
+# closing, idempotent single-release semantics, and strict
+# separation of cleanup errors from primary operation failures.
+mark stable
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+# One failure raised while executing a registered cleanup
+# callback.
+form cleanup-failure
+  link cleanup-name, like text
+  link message, like text
+
+# Observable report returned by closing a `cleanup-registry`.
+form cleanup-report
+  link reason, like text
+  link ran-count, like number
+  link order, like list, like text
+  link failures, like list, like cleanup-failure
+  link already-closed, like boolean
+
+# One registered async cleanup callback.
+form cleanup-entry
+  link cleanup-name, like text
+  link run
+    like task
+      mark async
+      like void
+      halt exception
+
+# Result of running a scoped operation alongside its guaranteed
+# LIFO cleanup, keeping primary work failures separate from
+# cleanup errors.
+form scoped-outcome
+  suit t
+  link outcome
+    like result
+      like t
+      like text
+  link cleanup, like cleanup-report
+
+# Shared LIFO cleanup registry attached to a request, stream,
+# transaction, or running application. Closing joins and closes
+# child scopes before running this scope's cleanups in reverse
+# registration order, exactly once.
+form cleanup-registry, mark shared
+  link entries, like list, like cleanup-entry
+  link children, like list, like cleanup-registry
+  link closed, like boolean
+  link last-report, like maybe, like cleanup-report
+
+  # Register an asynchronous cleanup callback. Returns `false`
+  # if this registry is already closed.
+  task register
+    take self
+    take cleanup-name, like text
+    take action
+      like task
+        mark async
+        like void
+        halt exception
+    like boolean
+
+    fork test
+      hook test, self.closed
+      hold back false
+
+    self.entries.push
+      make cleanup-entry
+        bind cleanup-name, cleanup-name
+        bind run, action
+
+    back true
+
+  # Register a synchronous cleanup callback. Returns `false` if
+  # this registry is already closed.
+  task register-sync
+    take self
+    take cleanup-name, like text
+    take action
+      like task
+        like void
+        halt exception
+    like boolean
+
+    back
+      self.register cleanup-name
+        task run-sync-cleanup, mark async
+          like void
+
+          halt exception
+
+          action(halt kink)
+
+  # Create and attach a child `cleanup-registry`. Child scopes
+  # always close before parent cleanups run.
+  task child
+    take self
+    like cleanup-registry
+
+    firm created, make-cleanup-registry()
+
+    fork test
+      hook test, self.closed
+      hold
+        save created.closed, true
+      miss
+        self.children.push(created)
+
+    back created
+
+  # Return whether this registry has already closed.
+  task is-closed
+    take self
+    like boolean
+
+    back self.closed
+
+  # Close all child scopes first (in reverse child order), then
+  # execute every registered cleanup in reverse LIFO order,
+  # catching individual cleanup failures so every remaining
+  # handle still releases. Idempotent: a second call runs zero
+  # callbacks and sets `already-closed: true`.
+  task close, mark async
+    take self
+    take reason, like text
+      fall text 'normal'
+    like cleanup-report
+
+    fork test
+      hook test, self.closed
+      hold
+        flex empty-order, like list, like text
+          make list
+        flex empty-failures, like list, like cleanup-failure
+          make list
+
+        back
+          make cleanup-report
+            bind reason, reason
+            bind ran-count, 0
+            bind order, empty-order
+            bind failures, empty-failures
+            bind already-closed, true
+
+    save self.closed, true
+    flex order, like list, like text
+      make list
+    flex failures, like list, like cleanup-failure
+      make list
+    flex ran-count, 0
+    firm pending-children, self.children
+
+    flex empty-children, like list, like cleanup-registry
+      make list
+    save self.children, empty-children
+    flex child-position, subtract(pending-children.length, 1)
+
+    walk test
+      hook test, is-minimum(child-position, 0)
+      hook hold
+        firm child-registry, get(pending-children, child-position)
+        firm child-report, child-registry.close(reason, wait true)
+        save ran-count, add(ran-count, child-report.ran-count)
+
+        walk child-report.order
+          take site, name ran-name
+          order.push(ran-name)
+
+        walk child-report.failures
+          take site, name child-failure
+          failures.push(child-failure)
+
+        save child-position, subtract(child-position, 1)
+
+    firm pending-entries, self.entries
+
+    flex empty-entries, like list, like cleanup-entry
+      make list
+    save self.entries, empty-entries
+    flex entry-position, subtract(pending-entries.length, 1)
+
+    walk test
+      hook test, is-minimum(entry-position, 0)
+      hook hold
+        firm entry, get(pending-entries, entry-position)
+        save ran-count, add(ran-count, 1)
+
+        order.push(entry.cleanup-name)
+
+        fork
+          mark unsafe
+          entry.run(wait true)
+
+        halt take
+          take problem
+          failures.push
+            make cleanup-failure
+              bind cleanup-name, entry.cleanup-name
+              bind message, problem.note
+
+        save entry-position, subtract(entry-position, 1)
+
+    firm report
+      make cleanup-report
+        bind reason, reason
+        bind ran-count, ran-count
+        bind order, order
+        bind failures, failures
+        bind already-closed, false
+    save self.last-report, make some, bind value, report
+
+    back report
+
+# Create a fresh open `cleanup-registry`.
+task make-cleanup-registry
+  like cleanup-registry
+
+  flex empty-entries, like list, like cleanup-entry
+    make list
+  flex empty-children, like list, like cleanup-registry
+    make list
+
+  back
+    make cleanup-registry
+      bind entries, empty-entries
+      bind children, empty-children
+      bind closed, false
+      bind last-report, make none
+
+# Register an async cleanup callback on `registry`.
+task register-cleanup
+  take registry, like cleanup-registry
+  take cleanup-name, like text
+  take action
+    like task
+      mark async
+      like void
+      halt exception
+  like boolean
+
+  back registry.register(cleanup-name, action)
+
+# Register a synchronous cleanup callback on `registry`.
+task register-sync-cleanup
+  take registry, like cleanup-registry
+  take cleanup-name, like text
+  take action
+    like task
+      like void
+      halt exception
+  like boolean
+
+  back registry.register-sync(cleanup-name, action)
+
+# Close `registry` in reverse LIFO order and return its
+# `cleanup-report`.
+task close-cleanup, mark async
+  take registry, like cleanup-registry
+  take reason, like text
+    fall text 'normal'
+  like cleanup-report
+
+  back registry.close(reason, wait true)
+
+# Execute `work` with a fresh `cleanup-registry`, always closing
+# the registry afterwards and returning both the primary work
+# outcome and the separate `cleanup-report` so cleanup failures
+# never mask the original work error.
+task with-cleanup, mark async
+  suit t
+  take work
+    like task
+      mark async
+      take registry, like cleanup-registry
+      like t
+      halt exception
+  like scoped-outcome t
+
+  firm registry, make-cleanup-registry()
+
+  flex failed, false
+  flex error-message, ''
+  flex value-box, like maybe t
+    make none
+
+  fork
+    mark unsafe
+    firm produced, work(registry, wait true)
+    save value-box, make some, bind value, produced
+
+  halt take
+    take problem
+    save failed, true
+    save error-message, problem.note
+
+  flex close-reason, 'normal'
+
+  fork test
+    hook test, failed
+    hold
+      save close-reason, 'failed'
+
+  firm report, registry.close(close-reason, wait true)
+
+  fork test
+    hook test, failed
+    hold
+      back
+        make scoped-outcome
+          bind outcome, make error, bind value, error-message
+          bind cleanup, report
+
+  sift value-box
+    case some
+      link value
+      back
+        make scoped-outcome
+          bind outcome, make okay, bind value, value
+          bind cleanup, report
+
+    case none
+      back
+        make scoped-outcome
+          bind outcome, make error, bind value, 'scoped work did not produce a value'
+          bind cleanup, report

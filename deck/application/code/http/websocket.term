@@ -1,0 +1,700 @@
+# Cross-runtime WebSocket server API: typed socket handle, route
+# upgrade registration, message/close/error lifecycle hooks, and
+# room broadcast hub.
+#
+# Platform transports wrap proven ecosystem libraries with zero
+# hand-rolled RFC 6455 binary framing:
+#
+# - Node (`native/node/websocket`): `ws` (`WebSocketServer({ noServer: true })`
+#   hooked to `node:http` Server `'upgrade'` event)
+# - Cloudflare Workers (`native/cloudflare/websocket`): native `new WebSocketPair()`
+#   (`status: 101, webSocket: client`, `server.accept()`)
+# - Rust (`native/rust/websocket`): `tokio-tungstenite` + `hyper::upgrade::on`
+mark stable
+
+load @term/base/list
+  find list
+  find push
+  find length
+  find get
+  find filter
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find split
+  find to-lower-case
+  find contains
+  find starts-with
+
+load ./http
+  find request
+  find response
+  find get-header
+
+load ./native/security
+  find is-allowed-websocket-origin
+
+# A live server-side WebSocket connection. Platform transports
+# wire `send-text-fn`, `send-bytes-fn`, and `close-fn` to the
+# native library socket and forward wire events into
+# `dispatch-websocket-*`.
+form websocket-socket, mark shared
+  link id, like text
+  link path, like text
+  link dock, like dynamic
+  link open, like boolean
+    fall true
+  link send-text-fn
+    like task
+      take data, like text
+      like void
+  link send-bytes-fn
+    like task
+      take data, like bytes
+      like void
+  link close-fn
+    like task
+      take code, like number
+      take reason, like text
+      like void
+  link message-handlers
+    like list
+      like task
+        take data, like text
+        like void
+    fall make list
+  link binary-handlers
+    like list
+      like task
+        take data, like bytes
+        like void
+    fall make list
+  link close-handlers
+    like list
+      like task
+        take code, like number
+        take reason, like text
+        like void
+    fall make list
+  link error-handlers
+    like list
+      like task
+        take message, like text
+        like void
+    fall make list
+
+# A WebSocket route upgrade registration matching `path` (`/ws`,
+# `/chat/:room`, `/**`) and invoking every registered
+# `open-handlers` callback on connection open. When
+# `allowed-origins` is empty, browser upgrades carrying an
+# `Origin` header must be same-origin with the request `Host`
+# (CSWSH protection).
+form websocket-handler, mark shared
+  link path, like text
+  link open-handlers
+    like list
+      like task
+        take socket, like websocket-socket
+        take req, like request
+        like void
+        halt exception
+    fall make list
+  link allowed-origins, like list, like text
+    fall make list
+  link require-origin, like boolean
+    fall false
+
+# A group of live WebSocket sockets for room fan-out and
+# broadcast, automatically removing sockets when they close.
+form websocket-hub, mark shared
+  link sockets, like list, like websocket-socket
+
+# Monotonic socket id counter for identifying accepted
+# connections.
+form websocket-id-clock, mark shared
+  link next, like number
+
+firm ws-id-clock, make websocket-id-clock, bind next, 0
+
+# Allocate a fresh connection id string.
+task next-websocket-id
+  like text
+
+  save ws-id-clock.next, add(ws-id-clock.next, 1)
+  back 'ws-{ws-id-clock.next}'
+
+# Construct a `websocket-socket` bound to platform transport
+# callbacks.
+task make-websocket-socket
+  take path, like text
+  take dock, like dynamic
+  take send-text-fn
+    like task
+      take data, like text
+      like void
+  take send-bytes-fn
+    like task
+      take data, like bytes
+      like void
+  take close-fn
+    like task
+      take code, like number
+      take reason, like text
+      like void
+  like websocket-socket
+
+  back
+    make websocket-socket
+      bind id, next-websocket-id()
+      bind path, path
+      bind dock, read dock
+      bind open, true
+      bind send-text-fn, send-text-fn
+      bind send-bytes-fn, send-bytes-fn
+      bind close-fn, close-fn
+
+# Create an empty `websocket-handler` for `path`, ready for
+# `on-open` registration.
+task make-websocket-handler
+  take path, like text
+  like websocket-handler
+
+  back make websocket-handler, bind path, path
+
+# Declare a WebSocket upgrade route at `path` with its initial
+# `on-open` callback.
+task websocket-upgrade
+  take path, like text
+  take handler
+    like task
+      take socket, like websocket-socket
+      take req, like request
+      like void
+      halt exception
+  like websocket-handler
+
+  firm out, make-websocket-handler(path)
+
+  on-open(out, handler)
+  back out
+
+# Attach an `on-open` callback to an existing
+# `websocket-handler`.
+task on-open
+  take upgrade, like websocket-handler
+  take handler
+    like task
+      take socket, like websocket-socket
+      take req, like request
+      like void
+      halt exception
+  like void
+
+  call push
+    bind list, upgrade.open-handlers
+    bind item, handler
+
+# Register a UTF-8 text message listener on `socket`.
+task on-message
+  take socket, like websocket-socket
+  take handler
+    like task
+      take data, like text
+      like void
+  like void
+
+  call push
+    bind list, socket.message-handlers
+    bind item, handler
+
+# Register a binary message listener on `socket`.
+task on-binary
+  take socket, like websocket-socket
+  take handler
+    like task
+      take data, like bytes
+      like void
+  like void
+
+  call push
+    bind list, socket.binary-handlers
+    bind item, handler
+
+# Register a close listener receiving RFC 6455 status `code` and
+# `reason`.
+task on-close
+  take socket, like websocket-socket
+  take handler
+    like task
+      take code, like number
+      take reason, like text
+      like void
+  like void
+
+  call push
+    bind list, socket.close-handlers
+    bind item, handler
+
+# Register an error listener receiving the error message text.
+task on-error
+  take socket, like websocket-socket
+  take handler
+    like task
+      take message, like text
+      like void
+  like void
+
+  call push
+    bind list, socket.error-handlers
+    bind item, handler
+
+# Send a UTF-8 text frame over `socket` if still open.
+task websocket-send
+  take socket, like websocket-socket
+  take data, like text
+  like void
+
+  fork test
+    hook test, socket.open
+    hold
+      socket.send-text-fn(data)
+
+# Send a binary frame over `socket` if still open.
+task websocket-send-bytes
+  take socket, like websocket-socket
+  take data, like bytes
+  like void
+
+  fork test
+    hook test, socket.open
+    hold
+      socket.send-bytes-fn(data)
+
+# Close `socket` cleanly with optional RFC 6455 close `code`
+# (default 1000) and `reason` (idempotent).
+task websocket-close
+  take socket, like websocket-socket
+  take code, like number
+    fall 1000
+  take reason, like text
+    fall text ''
+  like void
+
+  fork test
+    hook test, socket.open
+    hold
+      save socket.open, false
+
+      socket.close-fn(read(code), reason)
+
+# Return whether `socket` is currently open.
+task websocket-is-open
+  take socket, like websocket-socket
+  like boolean
+
+  back socket.open
+
+# ---- Transport dispatch helpers ----
+# Invoke all `open-handlers` registered on `upgrade`, closing
+# with 1011 on raise.
+task dispatch-websocket-open
+  take upgrade, like websocket-handler
+  take socket, like websocket-socket
+  take req, like request
+  like void
+
+  walk upgrade.open-handlers
+    take site, name cb
+
+    fork
+      mark unsafe
+      cb(socket, req)
+
+    halt take
+      take problem
+      dispatch-websocket-error(socket, problem.note)
+      call websocket-close
+        bind socket, socket
+        bind code, 1011
+        bind reason, 'internal error'
+
+# Deliver an incoming text frame to every `on-message` listener
+# on `socket`.
+task dispatch-websocket-message
+  take socket, like websocket-socket
+  take data, like text
+  like void
+
+  walk socket.message-handlers
+    take site, name cb
+    cb(data)
+
+# Deliver an incoming binary frame to every `on-binary` listener
+# on `socket`.
+task dispatch-websocket-binary
+  take socket, like websocket-socket
+  take data, like bytes
+  like void
+
+  walk socket.binary-handlers
+    take site, name cb
+    cb(data)
+
+# Mark `socket` closed and notify every `on-close` listener
+# once.
+task dispatch-websocket-close
+  take socket, like websocket-socket
+  take code, like number
+  take reason, like text
+  like void
+
+  firm handlers, socket.close-handlers
+
+  flex empty
+    like list
+      like task
+        take code, like number
+        take reason, like text
+        like void
+    make list
+  save socket.open, false
+  save socket.close-handlers, empty
+
+  walk handlers
+    take site, name cb
+    cb(read(code), reason)
+
+# Deliver a transport or protocol error to every `on-error`
+# listener on `socket`.
+task dispatch-websocket-error
+  take socket, like websocket-socket
+  take message, like text
+  like void
+
+  walk socket.error-handlers
+    take site, name cb
+    cb(message)
+
+# ---- Upgrade detection & route matching ----
+# Return whether `req` is an HTTP/1.1 WebSocket upgrade
+# handshake request.
+task is-websocket-upgrade-request
+  take req, like request
+  like boolean
+
+  firm upgrade-hdr, get-header(req, 'upgrade')
+  flex is-ws, false
+
+  sift upgrade-hdr
+    case some
+      save is-ws, is-equal(to-lower-case(upgrade-hdr.value), 'websocket')
+    case none
+      save is-ws, false
+
+  fork test
+    hook test, not(is-ws)
+    hold back false
+
+  firm conn-hdr, get-header(req, 'connection')
+
+  sift conn-hdr
+    case some
+      back contains(to-lower-case(conn-hdr.value), 'upgrade')
+    case none
+      # Cloudflare Workers and some proxies omit Connection on
+      # incoming WebSocket Requests while preserving
+      # `Upgrade: websocket`.
+      back true
+
+# Match a WebSocket route `pattern` (`/ws`, `/chat/:room`,
+# `/live/**`) against an incoming request `path`.
+task websocket-path-matches
+  take pattern, like text
+  take path, like text
+  like boolean
+
+  fork test
+    hook test, is-equal(pattern, path)
+    hold back true
+
+  firm pat-parts, split(pattern, '/')
+  firm path-parts, split(path, '/')
+  firm pat-len, length(pat-parts)
+  firm path-len, length(path-parts)
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, pat-len)
+    hook hold
+      firm seg, get(pat-parts, idx)
+
+      fork test
+        hook test, or(is-equal(seg, '**'), is-equal(seg, '*'))
+        hold back true
+      fork test
+        hook test, is-minimum(idx, path-len)
+        hold back false
+
+      firm actual, get(path-parts, idx)
+
+      fork test
+        hook test, not(starts-with(seg, ':'))
+        hold
+          fork test
+            hook test, is-unequal(seg, actual)
+            hold back false
+
+      save idx, add(idx, 1)
+
+  back is-equal(pat-len, path-len)
+
+# Find the first registered `websocket-handler` matching `path`.
+task find-websocket-handler
+  take handlers, like list, like websocket-handler
+  take path, like text
+  like maybe, like websocket-handler
+
+  walk handlers
+    take site, name item
+
+    fork test
+      hook test, websocket-path-matches(item.path, path)
+      hold back make some, bind value, item
+
+  back make none
+
+# Validate an incoming WebSocket upgrade request's `Origin` header
+# against Cross-Site WebSocket Hijacking (CSWSH) using the
+# handler's `allowed-origins` policy (or same-origin against
+# `Host` by default).
+task is-websocket-origin-allowed
+  take upgrade, like websocket-handler
+  take req, like request
+  like boolean
+
+  flex origin, ''
+  flex host, ''
+
+  sift get-header(req, 'origin')
+    case some
+      link found-origin
+      save origin, found-origin
+    case none
+      save origin, ''
+
+  sift get-header(req, 'host')
+    case some
+      link found-host
+      save host, found-host
+    case none
+      save host, ''
+
+  back is-allowed-websocket-origin(origin, host, upgrade.allowed-origins, upgrade.require-origin)
+
+# ---- Room / Broadcast Hub ----
+# Create an empty `websocket-hub` for tracking and broadcasting
+# across sockets.
+task make-websocket-hub
+  like websocket-hub
+
+  back make websocket-hub, bind sockets, make list
+
+# Remove `socket` from `hub`.
+task hub-leave
+  take hub, like websocket-hub
+  take socket, like websocket-socket
+  like void
+
+  firm kept
+    filter hub.sockets
+      task keep-other
+        take entry, like websocket-socket
+        like boolean
+
+        back is-unequal(entry.id, socket.id)
+  save hub.sockets, kept
+
+# Add `socket` to `hub` and automatically remove it when
+# `socket` closes.
+task hub-join
+  take hub, like websocket-hub
+  take socket, like websocket-socket
+  like void
+
+  call push
+    bind list, hub.sockets
+    bind item, socket
+  call on-close
+    bind socket, socket
+    bind handler
+      task auto-leave
+        take code, like number
+        take reason, like text
+        like void
+
+        read code
+        read reason
+        hub-leave(hub, socket)
+
+# Broadcast UTF-8 text `data` to every open socket currently in
+# `hub`.
+task hub-broadcast
+  take hub, like websocket-hub
+  take data, like text
+  like void
+
+  walk hub.sockets
+    take site, name member
+
+    fork test
+      hook test, member.open
+      hold
+        websocket-send(member, data)
+
+# Return the number of sockets currently in `hub`.
+task hub-count
+  take hub, like websocket-hub
+  like number
+
+  back length(hub.sockets)
+
+# Authorized WebSocket subscriber pairing a live socket with its
+# principal, workspace, topic, and last delivered replay cursor.
+form websocket-authorized-member
+  link socket, like websocket-socket
+  link workspace-identifier, like text
+  link account-identifier, like text
+  link topic, like text
+  link last-cursor, like number
+
+# Policy-checked WebSocket topic hub that tracks per-connection
+# tenant/account metadata and replay cursors, and checks an
+# authorization predicate before sending every frame.
+form websocket-topic-hub, mark shared
+  link members, like list, like websocket-authorized-member
+
+# Create an empty `websocket-topic-hub`.
+task make-websocket-topic-hub
+  like websocket-topic-hub
+
+  flex members, like list, like websocket-authorized-member
+    make list
+
+  back make websocket-topic-hub, bind members, members
+
+# Remove `socket` from `hub`.
+task topic-hub-leave
+  take hub, like websocket-topic-hub
+  take socket, like websocket-socket
+  like void
+
+  firm kept
+    filter hub.members
+      task keep-other-member
+        take entry, like websocket-authorized-member
+        like boolean
+
+        back is-unequal(entry.socket.id, socket.id)
+  save hub.members, kept
+
+# Register an already-authorized socket into `hub` for
+# `(workspace-identifier,
+# topic)` starting at `initial-cursor`, automatically cleaning up on disconnect.
+task topic-hub-join
+  take hub, like websocket-topic-hub
+  take socket, like websocket-socket
+  take workspace-identifier, like text
+  take account-identifier, like text
+  take topic, like text
+  take initial-cursor, like number
+    fall 0
+  like void
+
+  hub.members.push
+    make websocket-authorized-member
+      bind socket, socket
+      bind workspace-identifier, workspace-identifier
+      bind account-identifier, account-identifier
+      bind topic, topic
+      bind last-cursor, initial-cursor
+  call on-close
+    bind socket, socket
+    bind handler
+      task auto-topic-leave
+        take code, like number
+        take reason, like text
+        like void
+
+        read code
+        read reason
+        topic-hub-leave(hub, socket)
+
+# Deliver a cursor-tagged message to every open member
+# subscribed to `(workspace-identifier, topic)` whose
+# `allow-member(member)` policy check still holds AND whose
+# `last-cursor < cursor`. Members failing authorization are
+# evicted immediately. Returns the count of delivered sockets.
+task topic-hub-broadcast-authorized
+  take hub, like websocket-topic-hub
+  take workspace-identifier, like text
+  take topic, like text
+  take cursor, like number
+  take data, like text
+  take allow-member
+    like task
+      take member, like websocket-authorized-member
+      like boolean
+  like number
+
+  flex delivered, 0
+  flex next-members, like list, like websocket-authorized-member
+    make list
+
+  walk hub.members
+    take member
+
+    fork test, not(member.socket.open)
+      hold
+        code 0
+      miss
+        fork test
+          and
+            is-equal(member.workspace-identifier, workspace-identifier)
+            is-equal(member.topic, topic)
+          hold
+            fork test, allow-member(member)
+              hold
+                flex updated-cursor, member.last-cursor
+
+                fork test, is-above(cursor, member.last-cursor)
+                  hold
+                    websocket-send(member.socket, data)
+
+                    save updated-cursor, cursor
+                    save delivered, add(delivered, 1)
+
+                next-members.push
+                  make websocket-authorized-member
+                    bind socket, member.socket
+                    bind workspace-identifier, member.workspace-identifier
+                    bind account-identifier, member.account-identifier
+                    bind topic, member.topic
+                    bind last-cursor, updated-cursor
+              miss
+                # Policy check revoked: close socket with 4403
+                # and evict member.
+                websocket-close(member.socket, 4403, 'authorization-revoked')
+          miss
+            next-members.push(member)
+
+  save hub.members, next-members
+  back delivered
+
+# Count active members in `hub`.
+task topic-hub-count
+  take hub, like websocket-topic-hub
+  like number
+
+  back length(hub.members)

@@ -1,0 +1,388 @@
+# Tamper-proof HMAC-SHA256 signed cookie sessions with expiry
+# checks and key rotation.
+#
+# Wire format:
+# `v1.{expires-unix-seconds}.{base64url-payload}.{hmac-sha256-hex}`.
+# The MAC binds version, expiry timestamp, and encoded payload
+# together and is verified in constant time.
+#
+# Production defaults delegate to platform standard libraries
+# via `@term/base/cryptography/hmac`,
+# `@term/base/cryptography/digest`, and `./native/security`:
+#
+# - Node: `Buffer.from(..., 'base64url')` + `node:crypto` (`createHmac`,
+#   `timingSafeEqual`)
+# - Cloudflare Workers / Browser: Worker-safe `TextEncoder`/`btoa`/`atob` URL-safe
+#   Base64 + Web Crypto `SubtleCrypto`
+# - Rust: `base64::engine::general_purpose::URL_SAFE_NO_PAD` + `hmac`/`sha2` +
+#   `subtle::ConstantTimeEq`
+#
+# Pure-Term base64url reference implementations live in
+# `@tree/application/http/draft` (`mark unstable`) for
+# differential oracle verification.
+mark stable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+  find length
+  find get
+
+load @term/base/bytes
+  find from-text
+  find to-hex
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/cryptography/hmac
+  find sha256
+
+load @term/base/text
+  find split
+  find rune-count
+  find starts-with
+  find substring
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/exception
+  find defect
+
+load ./http
+  find request
+  find response
+
+load ./cookie
+  find cookie-options
+  find with-cookie
+  find read-cookie
+
+load ./native/security
+  find host-to-base64url
+  find host-from-base64url
+  find host-constant-time-equal
+
+# ---- Production Platform-Wrapped Signed Session API ----
+# Sign `payload` with `secret` and an expiry of
+# `now-seconds + ttl-seconds` using platform Base64URL and
+# HMAC-SHA256.
+task sign-session, mark async
+  take payload, like text
+  take secret, like text
+  take ttl-seconds, like number
+  take now-seconds, like number
+  like text
+
+  fork test
+    hook test, is-equal(secret, '')
+    hold
+      halt defect
+        bind thing, 'session-secret'
+        bind expected, 'non-empty signing secret'
+  fork test
+    hook test, is-maximum(ttl-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'ttl-seconds'
+        bind expected, 'positive session lifetime in seconds'
+
+  flex exp, add(now-seconds, ttl-seconds)
+  firm encoded, host-to-base64url(payload)
+  firm body, 'v1.{exp}.{encoded}'
+  firm digest, sha256(from-text(secret), from-text(body), wait true)
+  firm sig, to-hex(digest)
+
+  back '{body}.{sig}'
+
+# Verify a signed session cookie value against `secret` and
+# `now-seconds` using platform constant-time equality and
+# Base64URL decoding. Returns `some(payload)` when valid and
+# `now-seconds < expires`, or `none` otherwise.
+task verify-session, mark async
+  take cookie-value, like text
+  take secret, like text
+  take now-seconds, like number
+  like maybe, like text
+
+  fork test
+    hook test
+      or
+        is-equal(secret, '')
+        is-equal(cookie-value, '')
+    hold back make none
+
+  firm parts, split(cookie-value, '.')
+
+  fork test
+    hook test, is-unequal(length(parts), 4)
+    hold back make none
+
+  firm version, get(parts, 0)
+  firm exp-text, get(parts, 1)
+  firm encoded, get(parts, 2)
+  firm given-sig, get(parts, 3)
+
+  fork test
+    hook test
+      or
+        is-unequal(version, 'v1')
+        is-unequal(rune-count(given-sig), 64)
+    hold back make none
+
+  firm body, '{version}.{exp-text}.{encoded}'
+  firm expected-digest, sha256(from-text(secret), from-text(body), wait true)
+  firm expected-sig, to-hex(expected-digest)
+
+  fork test
+    hook test, not(host-constant-time-equal(expected-sig, given-sig))
+    hold back make none
+
+  flex exp-ok, false
+  flex exp, 0
+
+  fork
+    mark unsafe
+    save exp, parse-integer(exp-text, 10)
+    save exp-ok, true
+
+  halt take
+    take parse-problem
+    read parse-problem
+
+  fork test
+    hook test, or(not(exp-ok), is-minimum(now-seconds, exp))
+    hold back make none
+
+  firm decoded-raw, host-from-base64url(encoded)
+
+  fork test
+    hook test, not(starts-with(decoded-raw, '1:'))
+    hold back make none
+
+  firm decoded, substring(decoded-raw, 2)
+  back make some, bind value, decoded
+
+# Verify a signed session cookie against a prioritized list of
+# secrets (for zero-downtime key rotation).
+task verify-session-with-keys, mark async
+  take cookie-value, like text
+  take secrets, like list, like text
+  take now-seconds, like number
+  like maybe, like text
+
+  walk secrets
+    take site, name secret
+    firm checked, verify-session(cookie-value, secret, now-seconds)
+
+    sift checked
+      case some
+        link payload
+        back make some, bind value, payload
+      case none
+        code 0
+
+  back make none
+
+# Sign `payload` and append it as a `Set-Cookie` header on
+# `res`. Uses `options/max-age` as the token TTL when positive,
+# defaulting to 86400 seconds (24 hours) for session cookies
+# (`max-age < 0`).
+task set-session-cookie, mark async
+  take res, like response
+  take name, like text
+  take payload, like text
+  take secret, like text
+  take options, like cookie-options
+  take now-seconds, like number
+  like response
+
+  fork test
+    hook test, is-equal(options.max-age, 0)
+    hold
+      halt defect
+        bind thing, 'session-max-age'
+        bind expected
+          'positive max-age or negative value for session cookie (use clear-cookie to expire)'
+
+  flex ttl, 86400
+
+  fork test
+    hook test, is-above(options.max-age, 0)
+    hold
+      save ttl, options.max-age
+
+  firm token, sign-session(payload, secret, ttl, now-seconds)
+  back with-cookie(res, read(name), token, options)
+
+# Read and verify a signed session cookie from `req`.
+task read-session-cookie, mark async
+  take req, like request
+  take name, like text
+  take secret, like text
+  take now-seconds, like number
+  like maybe, like text
+
+  firm cookie-maybe, read-cookie(req, read name)
+
+  sift cookie-maybe
+    case none
+      back make none
+    case some
+      link raw-cookie
+      back verify-session(raw-cookie, secret, now-seconds)
+
+# Read and verify a signed session cookie from `req` against a
+# prioritized list of secrets (for key rotation).
+task read-session-cookie-with-keys, mark async
+  take req, like request
+  take name, like text
+  take secrets, like list, like text
+  take now-seconds, like number
+  like maybe, like text
+
+  firm cookie-maybe, read-cookie(req, read name)
+
+  sift cookie-maybe
+    case none
+      back make none
+    case some
+      link raw-cookie
+      back verify-session-with-keys(raw-cookie, secrets, now-seconds)
+
+# Hash a raw bearer or session token with SHA-256 (64 lowercase
+# hex characters) so raw credentials never need to be stored at
+# rest.
+task hash-session-token
+  take raw-token, like text
+  like text
+
+  back digest-sha256-text(raw-token)
+
+# Constant-time equality comparison for digests, tokens, and
+# secrets, delegating to the platform's timing-safe comparator
+# (`node:crypto.timingSafeEqual`, `subtle::ConstantTimeEq`,
+# `MessageDigest.isEqual`).
+task constant-time-match
+  take left, like text
+  take right, like text
+  like boolean
+
+  back host-constant-time-equal(left, right)
+
+# Encode UTF-8 text into unpadded URL-safe Base64 (RFC 4648
+# section 5) using the platform encoder.
+task encode-base64url-text
+  take value, like text
+  like text
+
+  back host-to-base64url(value)
+
+# Decode unpadded URL-safe Base64 back to UTF-8 text, returning
+# `none` on malformed length, alphabet, or UTF-8 bytes.
+task decode-base64url-text
+  take encoded, like text
+  like maybe, like text
+
+  firm raw, host-from-base64url(encoded)
+
+  fork test
+    hook test, not(starts-with(raw, '1:'))
+    hold back make none
+
+  back make some, bind value, substring(raw, 2)
+
+# Platform CSPRNG hex generator delegating to
+# `node:crypto.randomBytes`, Web Crypto
+# `crypto.getRandomValues`, Rust `getrandom::getrandom`, Swift
+# `SystemRandomNumberGenerator`, and Kotlin
+# `java.security.SecureRandom`.
+bind host-random-hex
+  mark private
+  take byte-count, like number
+  like text
+
+  case node
+    role typescript
+      ((count: number): string => {
+        const size = Math.max(0, Math.trunc(count));
+        const nc = process.getBuiltinModule("node:crypto") as { randomBytes: (n: number) => Buffer };
+        return nc.randomBytes(size).toString("hex");
+      })({byte-count})
+  case browser
+    role typescript
+      ((count: number): string => {
+        const size = Math.max(0, Math.trunc(count));
+        const buf = new Uint8Array(size);
+        if (size > 0) {
+          globalThis.crypto.getRandomValues(buf);
+        }
+        let hex = "";
+        for (let i = 0; i < buf.length; i++) {
+          hex += buf[i]!.toString(16).padStart(2, "0");
+        }
+        return hex;
+      })({byte-count})
+  case rust
+    role rust
+      {
+        let size = if ({byte-count}) < 0 { 0_usize } else { ({byte-count}) as usize };
+        let mut buf = vec![0_u8; size];
+        if size > 0 {
+          getrandom::getrandom(&mut buf).expect("OS CSPRNG entropy failure in host-random-hex");
+        }
+        hex::encode(buf)
+      }
+  case swift
+    role swift
+      ({ (count: Int) -> String in
+        let size = max(0, count)
+        var rng = SystemRandomNumberGenerator()
+        var out = ""
+        let digits = Array("0123456789abcdef")
+        for _ in 0..<size {
+          let b = UInt8.random(in: 0...255, using: &rng)
+          out.append(digits[Int(b >> 4)])
+          out.append(digits[Int(b & 0x0f)])
+        }
+        return out
+      })({byte-count})
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val size = if (({byte-count}) < 0L) 0 else ({byte-count}).toInt()
+        val buf = ByteArray(size)
+        java.security.SecureRandom().nextBytes(buf)
+        val sb = StringBuilder(size * 2)
+        for (b in buf) {
+          sb.append(String.format("%02x", b.toInt() and 0xff))
+        }
+        sb.toString()
+      }
+
+# Generate `byte-count` cryptographically secure random bytes
+# formatted as lowercase hex.
+task random-secret-hex
+  take byte-count, like number
+  like text
+
+  fork test
+    hook test, is-maximum(byte-count, 0)
+    hold
+      halt defect
+        bind thing, 'byte-count'
+        bind expected, 'positive byte count'
+
+  back host-random-hex(byte-count)
+
+# Generate `byte-count` cryptographically secure random bytes
+# formatted as unpadded URL-safe Base64 (suitable for PKCE
+# verifiers and opaque tokens).
+task random-secret-base64url
+  take byte-count, like number
+  like text
+
+  back encode-base64url-text(random-secret-hex(byte-count))

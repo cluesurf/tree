@@ -1,0 +1,650 @@
+# Uniform Server-Sent Events (WHATWG EventSource) formatting and
+# response helpers working identically across Node, Cloudflare
+# Workers, and Rust. Handles multi-line data framing, optional
+# event name, event id, retry interval, heartbeat comments, and
+# injection-safe header field sanitization.
+mark stable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find set
+
+load @term/base/text
+  find split
+  find replace-all
+  find rune-count
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/clock
+  find sleep
+
+load @term/base/task
+  find handle
+  find spawn
+
+load ./http
+  find request
+  find response
+  find get-header
+  find stream-writer
+  find stream-producer
+  find stream-write
+  find stream-write-async
+  find stream-flush
+  find stream-close
+  find stream-on-close
+  find make-stream-response
+
+# One Server-Sent Event frame.
+form sse-event
+  link event, like maybe, like text
+    fall make none
+  link data, like text
+  link id, like maybe, like text
+    fall make none
+  link retry, like maybe, like number
+    fall make none
+
+# Construct an `sse-event` with required `data` and optional
+# `event`, `id`, and `retry` milliseconds.
+task make-sse-event
+  take data, like text
+  take event, like maybe, like text
+    fall make none
+  take id, like maybe, like text
+    fall make none
+  take retry, like maybe, like number
+    fall make none
+  like sse-event
+
+  back
+    make sse-event
+      bind event, event
+      bind data, data
+      bind id, id
+      bind retry, retry
+
+# Strip CR and LF characters from single-line SSE fields
+# (`event`, `id`) to prevent frame injection.
+task sanitize-sse-line, mark private
+  take value, like text
+  like text
+
+  firm no-cr, replace-all(value, '\r', '')
+  back replace-all(no-cr, '\n', '')
+
+# Format one `sse-event` according to the WHATWG Server-Sent
+# Events wire grammar.
+task format-sse
+  take item, like sse-event
+  like text
+
+  flex out, ''
+
+  sift item.event
+    case some
+      link raw-event
+      firm clean-event, sanitize-sse-line(raw-event)
+
+      fork test
+        hook test, is-above(rune-count(clean-event), 0)
+        hold
+          save out, '{out}event: {clean-event}\n'
+
+    case none
+      code 0
+
+  sift item.id
+    case some
+      link raw-id
+      firm clean-id, sanitize-sse-line(raw-id)
+
+      fork test
+        hook test, is-above(rune-count(clean-id), 0)
+        hold
+          save out, '{out}id: {clean-id}\n'
+
+    case none
+      code 0
+
+  sift item.retry
+    case some
+      link retry-ms
+
+      fork test
+        hook test, is-minimum(retry-ms, 0)
+        hold
+          save out, '{out}retry: {retry-ms}\n'
+
+    case none
+      code 0
+
+  firm normalized-crlf, replace-all(item.data, '\r\n', '\n')
+  firm normalized, replace-all(normalized-crlf, '\r', '\n')
+  firm lines, split(normalized, '\n')
+
+  walk lines
+    take site, name line
+    save out, '{out}data: {line}\n'
+
+  back '{out}\n'
+
+# Format an SSE heartbeat/comment frame (`: <line>\n\n`).
+task format-sse-comment
+  take comment, like text
+  like text
+
+  firm normalized-crlf, replace-all(comment, '\r\n', '\n')
+  firm normalized, replace-all(normalized-crlf, '\r', '\n')
+  firm lines, split(normalized, '\n')
+  flex out, ''
+
+  walk lines
+    take site, name line
+    save out, '{out}: {line}\n'
+
+  back '{out}\n'
+
+# Format a list of `sse-event` frames into a single wire
+# payload.
+task format-sse-stream
+  take events, like list, like sse-event
+  like text
+
+  flex out, ''
+
+  walk events
+    take site, name item
+    firm frame, format-sse(item)
+    save out, '{out}{frame}'
+
+  back out
+
+# Standard HTTP headers for Server-Sent Events responses across
+# Node, Cloudflare, and Rust.
+task sse-headers
+  like hash
+    like text
+    like text
+
+  flex headers, make hash
+
+  set(headers, 'Content-Type', 'text/event-stream; charset=utf-8')
+  set(headers, 'Cache-Control', 'no-cache, no-transform')
+  set(headers, 'Connection', 'keep-alive')
+  set(headers, 'X-Accel-Buffering', 'no')
+
+  back headers
+
+# Build a uniform HTTP `response` carrying formatted Server-Sent
+# Events with standard SSE headers.
+task sse-response
+  take events, like list, like sse-event
+  take status, like u16
+    fall 200
+  like response
+
+  back
+    make response
+      bind status, status
+      bind body, format-sse-stream(events)
+      bind headers, sse-headers()
+
+# Build a uniform HTTP `response` from pre-formatted SSE frame
+# text (e.g. events interleaved with comments).
+task sse-chunk-response
+  take body, like text
+  take status, like u16
+    fall 200
+  like response
+
+  back
+    make response
+      bind status, status
+      bind body, body
+      bind headers, sse-headers()
+
+# Live Server-Sent Events channel backed by a streaming HTTP
+# `stream-writer`. Tracks open state and an optional keepalive
+# heartbeat task, releasing resources cleanly when closed or
+# when the client disconnects.
+form sse-channel, mark shared
+  link writer, like stream-writer
+  link open, like boolean
+  link heartbeat, like maybe, like handle boolean
+    fall make none
+
+# Cancel any running heartbeat task attached to `channel`.
+task stop-sse-heartbeat, mark private
+  take channel, like sse-channel
+  like void
+
+  firm running, channel.heartbeat
+  save channel.heartbeat, make none
+
+  sift running
+    case some
+      link job
+
+      fork
+        mark unsafe
+        job.cancel()
+
+      halt take
+        take problem
+        read problem
+
+    case none
+      read channel
+
+# Wrap a live `stream-writer` in an `sse-channel`, wiring
+# client-disconnect cleanup so heartbeat loops and producers
+# observe disconnect immediately.
+task make-sse-channel
+  take writer, like stream-writer
+  like sse-channel
+
+  firm channel
+    make sse-channel
+      bind writer, writer
+      bind open, not(writer.closed)
+      bind heartbeat, make none
+
+  call stream-on-close
+    bind writer, writer
+    bind handler
+      task on-disconnect
+        like void
+
+        save channel.open, false
+
+        stop-sse-heartbeat(channel)
+
+  back channel
+
+# Return whether `channel` is still open and writable.
+task sse-is-open
+  take channel, like sse-channel
+  like boolean
+
+  back and(channel.open, not(channel.writer.closed))
+
+# Send one formatted `sse-event` frame over a live `sse-channel`
+# and flush it immediately. Returns `false` if the stream is
+# already closed.
+task sse-send
+  take channel, like sse-channel
+  take item, like sse-event
+  like boolean
+
+  fork test
+    hook test, not(sse-is-open(channel))
+    hold back false
+
+  firm frame, format-sse(item)
+
+  stream-write(channel.writer, frame)
+  stream-flush(channel.writer)
+
+  back true
+
+# Send one formatted `sse-event` frame with awaited transport
+# backpressure and flush it immediately. Returns `false` if the
+# stream closed or hit its cap.
+task sse-send-async, mark async
+  take channel, like sse-channel
+  take item, like sse-event
+  like boolean
+
+  fork test
+    hook test, not(sse-is-open(channel))
+    hold back false
+
+  firm frame, format-sse(item)
+  firm accepted, stream-write-async(channel.writer, frame, wait true)
+
+  fork test
+    hook test, not(accepted)
+    hold back false
+
+  stream-flush(channel.writer)
+  back true
+
+# Convenience helper to send one live SSE event from raw fields.
+task sse-send-data
+  take channel, like sse-channel
+  take data, like text
+  take event, like maybe, like text
+    fall make none
+  take id, like maybe, like text
+    fall make none
+  take retry, like maybe, like number
+    fall make none
+  like boolean
+
+  firm item
+    call make-sse-event
+      bind data, data
+      bind event, event
+      bind id, id
+      bind retry, retry
+
+  back sse-send(channel, item)
+
+# Convenience helper to send one live SSE event with awaited
+# backpressure.
+task sse-send-data-async, mark async
+  take channel, like sse-channel
+  take data, like text
+  take event, like maybe, like text
+    fall make none
+  take id, like maybe, like text
+    fall make none
+  take retry, like maybe, like number
+    fall make none
+  like boolean
+
+  firm item
+    call make-sse-event
+      bind data, data
+      bind event, event
+      bind id, id
+      bind retry, retry
+
+  back sse-send-async(channel, item)
+
+# Send an SSE comment line (or multi-line comment) and flush
+# immediately.
+task sse-send-comment
+  take channel, like sse-channel
+  take comment, like text
+  like boolean
+
+  fork test
+    hook test, not(sse-is-open(channel))
+    hold back false
+
+  firm frame, format-sse-comment(comment)
+
+  stream-write(channel.writer, frame)
+  stream-flush(channel.writer)
+
+  back true
+
+# Send an SSE comment line with awaited transport backpressure.
+task sse-send-comment-async, mark async
+  take channel, like sse-channel
+  take comment, like text
+  like boolean
+
+  fork test
+    hook test, not(sse-is-open(channel))
+    hold back false
+
+  firm frame, format-sse-comment(comment)
+  firm accepted, stream-write-async(channel.writer, frame, wait true)
+
+  fork test
+    hook test, not(accepted)
+    hold back false
+
+  stream-flush(channel.writer)
+  back true
+
+# Send an SSE keepalive heartbeat comment (`: <label>\n\n`) and
+# flush immediately.
+task sse-send-heartbeat
+  take channel, like sse-channel
+  take label, like text
+    fall text 'keepalive'
+  like boolean
+
+  back sse-send-comment(channel, label)
+
+# Send an SSE client reconnection interval frame
+# (`retry: <ms>\n\n`).
+task sse-send-retry
+  take channel, like sse-channel
+  take retry-ms, like number
+  like boolean
+
+  fork test
+    hook test
+      or
+        not(sse-is-open(channel))
+        is-below(retry-ms, 0)
+    hold back false
+
+  stream-write(channel.writer, 'retry: {retry-ms}\n\n')
+  stream-flush(channel.writer)
+
+  back true
+
+# Register a cleanup handler invoked when the SSE stream closes
+# or the client disconnects.
+task sse-on-close
+  take channel, like sse-channel
+  take handler, like task, like void
+  like void
+
+  stream-on-close(channel.writer, handler)
+
+# Close a live `sse-channel`, stopping any active keepalive
+# heartbeat and ending the HTTP chunked stream cleanly.
+task sse-close
+  take channel, like sse-channel
+  like void
+
+  save channel.open, false
+
+  stop-sse-heartbeat(channel)
+  stream-close(channel.writer)
+
+# Start a periodic SSE keepalive heartbeat comment every
+# `interval-ms` milliseconds until the channel closes or the
+# client disconnects.
+task start-sse-heartbeat, mark roam
+  take channel, like sse-channel
+  take interval-ms, like number
+  take label, like text
+    fall text 'keepalive'
+  like void
+
+  fork test
+    hook test, is-maximum(interval-ms, 0)
+    hold back
+
+  stop-sse-heartbeat(channel)
+
+  firm is-open
+    task check-sse-open
+      like boolean
+
+      back sse-is-open(channel)
+  firm send-beat
+    task send-sse-beat
+      like boolean
+
+      back sse-send-heartbeat(channel, label)
+  firm job
+    spawn
+      task heartbeat-loop, mark async
+        like boolean
+
+        walk test
+          hook test, is-open()
+          hook hold
+            sleep interval-ms, wait true
+
+            fork test
+              hook test, is-open()
+              hold
+                firm sent, send-beat()
+
+                read sent
+
+        back true
+  save channel.heartbeat, make some, bind value, job
+
+# Build a live streaming SSE HTTP `response` that stays open
+# across events. Invokes `on-open(channel)` once headers are
+# flushed on the wire; when `heartbeat-ms > 0`, emits periodic
+# keepalive comments automatically and cancels them on
+# `sse-close` or client disconnect.
+task sse-stream
+  take on-open
+    like task
+      mark async
+      take channel, like sse-channel
+      like void
+      halt exception
+  take status, like u16
+    fall 200
+  take heartbeat-ms, like number
+    fall 0
+  like response
+
+  back
+    call make-stream-response
+      bind status, status
+      bind headers, sse-headers()
+      bind on-stream
+        task run-sse-stream, mark async
+          take writer, like stream-writer
+          like void
+
+          firm channel, make-sse-channel(writer)
+
+          fork test
+            hook test, is-above(heartbeat-ms, 0)
+            hold
+              call start-sse-heartbeat
+                bind channel, channel
+                bind interval-ms, heartbeat-ms
+                bind label, 'keepalive'
+
+          fork
+            mark unsafe
+            on-open channel, wait true
+
+          halt take
+            take problem
+            read problem
+            sse-close(channel)
+
+# Stream a finite list of `sse-event`s incrementally as live
+# chunks, flushing each frame immediately before closing the
+# stream cleanly.
+task sse-stream-events
+  take events, like list, like sse-event
+  take status, like u16
+    fall 200
+  like response
+
+  back
+    call sse-stream
+      bind on-open
+        task write-all-events, mark async
+          take channel, like sse-channel
+          like void
+
+          walk events
+            take site, name item
+
+            fork test
+              hook test, sse-is-open(channel)
+              hold
+                firm sent, sse-send-async(channel, item)
+
+                read sent
+
+          sse-close(channel)
+      bind status, status
+      bind heartbeat-ms, 0
+
+# Parse a non-negative monotonic numeric cursor from an HTTP
+# `Last-Event-ID` request header (or return `fallback-cursor`
+# when absent or invalid).
+task parse-last-event-id
+  take incoming, like request
+  take fallback-cursor, like number
+    fall 0
+  like number
+
+  firm raw, get-header(incoming, 'last-event-id')
+
+  sift raw
+    case none
+      back fallback-cursor
+
+    case some
+      link header-value
+      firm cleaned, trim(header-value)
+
+      fork test, is-equal(cleaned, '')
+        hold back fallback-cursor
+
+      flex parsed, fallback-cursor
+      flex ok, false
+
+      fork
+        mark unsafe
+        save parsed, parse-integer(cleaned, 10)
+        save ok, true
+
+      halt take
+        take problem
+        read problem
+
+      fork test, and(ok, is-minimum(parsed, 0))
+        hold back parsed
+        miss back fallback-cursor
+
+# Build a cursor-tagged `sse-event` whose `id` is the
+# stringified monotonic `cursor` sequence number.
+task make-cursor-sse-event
+  take cursor, like number
+  take event-name, like text
+  take data, like text
+  like sse-event
+
+  back
+    call make-sse-event
+      bind data, data
+      bind event, make some, bind value, event-name
+      bind id, make some, bind value, '{cursor}'
+      bind retry, make none
+
+# Build an SSE HTTP response containing only frames whose
+# predicate `allow-event(item)` returns `true`, preventing
+# unauthorized frames from ever being written to the stream.
+task sse-authorized-response
+  take events, like list, like sse-event
+  take allow-event
+    like task
+      take item, like sse-event
+      like boolean
+  take status, like u16
+    fall 200
+  like response
+
+  flex permitted, like list, like sse-event
+    make list
+
+  walk events
+    take item
+
+    fork test, allow-event(item)
+      hold
+        permitted.push(item)
+
+  back sse-response(permitted, status)

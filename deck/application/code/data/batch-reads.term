@@ -1,0 +1,411 @@
+# Request-scoped N+1-eliminating dataloader batching keys per
+# flush with strict per-request authorization-scope cache
+# isolation.
+#
+# Deduplicates repeated keys inside the exact same authorization
+# scope, chunks batches by `maximum-batch-size`, preserves
+# positional alignment when keys are missing (`none` never
+# shifts neighboring results), and tracks batch fetch count for
+# observability and N+1 regression tests.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/exception
+  find defect
+
+# Request-scoped batch loader bound to one authorization
+# `scope-key`.
+form batch-loader, mark shared
+  suit v
+  link scope-key, like text
+  link maximum-batch-size, like number
+  link pending-keys, like list, like text
+  link cache
+    like hash
+      like text
+      like maybe, like v
+  link batch-count, like number
+  link fetch-batch
+    like task
+      take keys, like list, like text
+      like hash
+        like text
+        like v
+
+# Create a fresh request-scoped `batch-loader` bound to
+# `scope-key`. Never share one loader instance across different
+# actors or workspaces.
+task make-batch-loader
+  suit v
+  take scope-key, like text
+  take maximum-batch-size, like number
+  take fetch-batch
+    like task
+      take keys, like list, like text
+      like hash
+        like text
+        like v
+  like batch-loader, like v
+
+  fork test, is-equal(scope-key, '')
+    hold
+      halt defect
+        bind thing, 'scope-key'
+        bind expected, 'non-empty authorization scope key'
+  fork test, is-maximum(maximum-batch-size, 0)
+    hold
+      halt defect
+        bind thing, 'maximum-batch-size'
+        bind expected, 'positive maximum batch size'
+
+  flex pending, like list, like text
+    make list
+  flex cache
+    like hash
+      like text
+      like maybe, like v
+    make hash
+
+  back
+    make batch-loader
+      bind scope-key, scope-key
+      bind maximum-batch-size, maximum-batch-size
+      bind pending-keys, pending
+      bind cache, cache
+      bind batch-count, 0
+      bind fetch-batch, fetch-batch
+
+# Queue one key for the next flush if not already cached or
+# pending.
+task queue-batch-key
+  suit v
+  take loader, like batch-loader, like v
+  take key, like text
+  like void
+
+  fork test, loader.cache.has(key)
+    hold back
+  fork test, loader.pending-keys.contains(key)
+    hold back
+
+  loader.pending-keys.push(key)
+
+# Flush all queued keys in chunks of `maximum-batch-size`,
+# caching `some(value)` for found entries and `none` for missing
+# keys so missing keys never re-fetch or shift neighboring
+# entries. Returns the number of batches executed.
+task flush-batch-loader
+  suit v
+  take loader, like batch-loader, like v
+  like number
+
+  fork test, is-equal(loader.pending-keys.length, 0)
+    hold back 0
+
+  firm queued, loader.pending-keys.copy()
+
+  loader.pending-keys.clear()
+
+  flex executed, 0
+  flex cursor, 0
+  firm total, queued.length
+
+  walk test
+    hook test, is-below(cursor, total)
+    hook hold
+      flex chunk, like list, like text
+        make list
+      flex end, add(cursor, loader.maximum-batch-size)
+
+      fork test, is-above(end, total)
+        hold
+          save end, total
+
+      flex index, cursor
+
+      walk test
+        hook test, is-below(index, end)
+        hook hold
+          chunk.push(get(queued, index))
+
+          save index, add(index, 1)
+
+      firm fetched, call loader.fetch-batch, chunk
+      save executed, add(executed, 1)
+      save loader.batch-count, add(loader.batch-count, 1)
+
+      walk chunk
+        take key
+
+        fork test, fetched.has(key)
+          hold
+            loader.cache.set key, make some, bind value, fetched.get(key)
+          miss
+            loader.cache.set(key, make none)
+
+      save cursor, end
+
+  back executed
+
+# Queue every key in `keys`, flush all uncached keys in bounded
+# batches, and return results aligned 1-to-1 with `keys`.
+task load-many-batched
+  suit v
+  take loader, like batch-loader, like v
+  take keys, like list, like text
+  like list, like maybe, like v
+
+  walk keys
+    take key
+    queue-batch-key(loader, key)
+
+  flush-batch-loader(loader)
+
+  flex results, like list, like maybe, like v
+    make list
+
+  walk keys
+    take key
+
+    fork test, loader.cache.has(key)
+      hold
+        results.push(loader.cache.get(key))
+      miss
+        results.push(make none)
+
+  back results
+
+# Load a single key through `loader`, serving directly from the
+# request-scoped cache when already fetched.
+task load-one-batched
+  suit v
+  take loader, like batch-loader, like v
+  take key, like text
+  like maybe, like v
+
+  queue-batch-key(loader, key)
+  flush-batch-loader(loader)
+
+  fork test, loader.cache.has(key)
+    hold back loader.cache.get(key)
+    miss back make none
+
+# Total number of underlying batch fetch calls performed by
+# `loader`.
+task batch-loader-fetch-count
+  suit v
+  take loader, like batch-loader, like v
+  like number
+
+  back loader.batch-count
+
+# Clear cached and pending keys inside `loader` (for example
+# after a write inside the same request scope).
+task clear-batch-loader
+  suit v
+  take loader, like batch-loader, like v
+  like void
+
+  loader.pending-keys.clear()
+  loader.cache.clear()
+
+# ---- Async request-scoped batch loader (PostgreSQL / remote RPC) ----
+form async-batch-loader, mark shared
+  suit v
+  link scope-key, like text
+  link maximum-batch-size, like number
+  link pending-keys, like list, like text
+  link cache
+    like hash
+      like text
+      like maybe, like v
+  link batch-count, like number
+  link fetch-batch
+    like task
+      mark async
+      take keys, like list, like text
+      like hash
+        like text
+        like v
+
+# Create a fresh async request-scoped `async-batch-loader` bound
+# to `scope-key`.
+task make-async-batch-loader
+  suit v
+  take scope-key, like text
+  take maximum-batch-size, like number
+  take fetch-batch
+    like task
+      mark async
+      take keys, like list, like text
+      like hash
+        like text
+        like v
+  like async-batch-loader, like v
+
+  fork test, is-equal(scope-key, '')
+    hold
+      halt defect
+        bind thing, 'scope-key'
+        bind expected, 'non-empty authorization scope key'
+  fork test, is-maximum(maximum-batch-size, 0)
+    hold
+      halt defect
+        bind thing, 'maximum-batch-size'
+        bind expected, 'positive maximum batch size'
+
+  flex pending, like list, like text
+    make list
+  flex cache
+    like hash
+      like text
+      like maybe, like v
+    make hash
+
+  back
+    make async-batch-loader
+      bind scope-key, scope-key
+      bind maximum-batch-size, maximum-batch-size
+      bind pending-keys, pending
+      bind cache, cache
+      bind batch-count, 0
+      bind fetch-batch, fetch-batch
+
+# Queue one key for the next async flush if not already cached or
+# pending.
+task queue-async-batch-key
+  suit v
+  take loader, like async-batch-loader, like v
+  take key, like text
+  like void
+
+  fork test, loader.cache.has(key)
+    hold back
+  fork test, loader.pending-keys.contains(key)
+    hold back
+
+  loader.pending-keys.push(key)
+
+# Flush all queued keys asynchronously in bounded chunks of
+# `maximum-batch-size`.
+task flush-async-batch-loader, mark async
+  suit v
+  take loader, like async-batch-loader, like v
+  like number
+
+  fork test, is-equal(loader.pending-keys.length, 0)
+    hold back 0
+
+  firm queued, loader.pending-keys.copy()
+
+  loader.pending-keys.clear()
+
+  flex executed, 0
+  flex cursor, 0
+  firm total, queued.length
+
+  walk test
+    hook test, is-below(cursor, total)
+    hook hold
+      flex chunk, like list, like text
+        make list
+      flex end, add(cursor, loader.maximum-batch-size)
+
+      fork test, is-above(end, total)
+        hold
+          save end, total
+
+      flex index, cursor
+
+      walk test
+        hook test, is-below(index, end)
+        hook hold
+          chunk.push(get(queued, index))
+
+          save index, add(index, 1)
+
+      firm fetched, loader.fetch-batch(chunk, wait true)
+      save executed, add(executed, 1)
+      save loader.batch-count, add(loader.batch-count, 1)
+
+      walk chunk
+        take key
+
+        fork test, fetched.has(key)
+          hold
+            loader.cache.set key, make some, bind value, fetched.get(key)
+          miss
+            loader.cache.set(key, make none)
+
+      save cursor, end
+
+  back executed
+
+# Queue every key in `keys`, flush uncached keys asynchronously,
+# and return results aligned 1-to-1 with `keys`.
+task load-many-batched-async, mark async
+  suit v
+  take loader, like async-batch-loader, like v
+  take keys, like list, like text
+  like list, like maybe, like v
+
+  walk keys
+    take key
+    queue-async-batch-key(loader, key)
+
+  flush-async-batch-loader(loader, wait true)
+
+  flex results, like list, like maybe, like v
+    make list
+
+  walk keys
+    take key
+
+    fork test, loader.cache.has(key)
+      hold
+        results.push(loader.cache.get(key))
+      miss
+        results.push(make none)
+
+  back results
+
+# Load a single key asynchronously through `loader`, serving
+# directly from the request-scoped cache when already fetched.
+task load-one-batched-async, mark async
+  suit v
+  take loader, like async-batch-loader, like v
+  take key, like text
+  like maybe, like v
+
+  queue-async-batch-key(loader, key)
+  flush-async-batch-loader(loader, wait true)
+
+  fork test, loader.cache.has(key)
+    hold back loader.cache.get(key)
+    miss back make none
+
+# Total number of underlying async batch fetch calls performed.
+task async-batch-loader-fetch-count
+  suit v
+  take loader, like async-batch-loader, like v
+  like number
+
+  back loader.batch-count
+
+# Clear cached and pending keys inside `async-batch-loader`.
+task clear-async-batch-loader
+  suit v
+  take loader, like async-batch-loader, like v
+  like void
+
+  loader.pending-keys.clear()
+  loader.cache.clear()

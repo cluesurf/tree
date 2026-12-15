@@ -1,0 +1,356 @@
+# Deterministic three-way field merge
+# (`merge(base, local, server)`) for HTTP 412 Precondition
+# Failed conflict recovery, plus typed `change<text>` diffing.
+#
+# Disjoint field edits merge automatically without losing work,
+# agreeing edits accept the shared value, and conflicting edits
+# on the same field are never silently overwritten and instead
+# surface explicit `field-conflict` records.
+mark stable
+
+load @term/base/change
+  find change
+
+load @term/base/hash
+  find hash
+  find get-or
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+# One unresolved field-level conflict between `local` and
+# `server` relative to their shared `base` snapshot.
+form field-conflict
+  link field, like text
+  link base-value, like maybe, like text
+  link local-value, like maybe, like text
+  link server-value, like maybe, like text
+
+# User resolution decision for one `field-conflict`.
+form merge-resolution
+  case keep-local
+  case keep-server
+  case custom
+    link value, like text
+  case clear
+
+# Outcome of a three-way field merge across
+# `(base, local, server)`.
+form three-way-merge-outcome
+  case clean
+    link merged
+      like hash
+        like text
+        like text
+    link auto-merged-fields, like list, like text
+  case conflicted
+    link merged
+      like hash
+        like text
+        like text
+    link conflicts, like list, like field-conflict
+    link auto-merged-fields, like list, like text
+
+task read-optional-field, mark private
+  take source
+    like hash
+      like text
+      like text
+  take key-name, like text
+  like maybe, like text
+
+  fork test
+    hook test, source.has(key-name)
+    hold
+      back make some, bind value, get-or(source, key-name, '')
+
+  back make none
+
+task maybe-text-equal, mark private
+  take left, like maybe, like text
+  take right, like maybe, like text
+  like boolean
+
+  sift left
+    case some
+      link left-value
+
+      sift right
+        case some
+          link right-value
+          back is-equal(left-value, right-value)
+        case none
+          back false
+
+    case none
+      sift right
+        case some
+          link right-value
+          read right-value
+
+          back false
+        case none
+          back true
+
+task collect-union-keys, mark private
+  take base
+    like hash
+      like text
+      like text
+  take local
+    like hash
+      like text
+      like text
+  take server
+    like hash
+      like text
+      like text
+  like list, like text
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex ordered, like list, like text
+    make list
+
+  walk base.keys()
+    take site, name key-name
+
+    fork test
+      hook test, not(seen.has(key-name))
+      hold
+        seen.set(key-name, true)
+        ordered.push(key-name)
+
+  walk local.keys()
+    take site, name key-name
+
+    fork test
+      hook test, not(seen.has(key-name))
+      hold
+        seen.set(key-name, true)
+        ordered.push(key-name)
+
+  walk server.keys()
+    take site, name key-name
+
+    fork test
+      hook test, not(seen.has(key-name))
+      hold
+        seen.set(key-name, true)
+        ordered.push(key-name)
+
+  back ordered
+
+task apply-maybe-to-map, mark private
+  take target
+    like hash
+      like text
+      like text
+  take field-name, like text
+  take value, like maybe, like text
+  like void
+
+  sift value
+    case some
+      link present
+      target.set(field-name, present)
+    case none
+      target.remove(field-name)
+
+# Perform a deterministic per-field three-way merge of `base`,
+# `local`, and `server`.
+#
+# - If `local == base`: adopt `server` (including deletion when absent).
+# - If `server == base`: keep `local` and record the field as auto-merged.
+# - If `local == server`: accept the agreed value cleanly.
+# - Otherwise: keep `server` in the provisional map and emit a `field-conflict`.
+task merge-three-way
+  take base
+    like hash
+      like text
+      like text
+  take local
+    like hash
+      like text
+      like text
+  take server
+    like hash
+      like text
+      like text
+  like three-way-merge-outcome
+
+  flex merged
+    like hash
+      like text
+      like text
+    make hash
+  flex conflicts, like list, like field-conflict
+    make list
+  flex auto-merged, like list, like text
+    make list
+  firm all-keys, collect-union-keys(base, local, server)
+
+  walk all-keys
+    take site, name field-name
+    firm base-value, read-optional-field(base, field-name)
+    firm local-value, read-optional-field(local, field-name)
+    firm server-value, read-optional-field(server, field-name)
+    firm local-unchanged, maybe-text-equal(local-value, base-value)
+    firm server-unchanged, maybe-text-equal(server-value, base-value)
+    firm both-agree, maybe-text-equal(local-value, server-value)
+
+    fork test
+      hook test, local-unchanged
+      hold
+        apply-maybe-to-map(merged, field-name, server-value)
+      hook test, server-unchanged
+      hold
+        apply-maybe-to-map(merged, field-name, local-value)
+        auto-merged.push(field-name)
+      hook test, both-agree
+      hold
+        apply-maybe-to-map(merged, field-name, local-value)
+        auto-merged.push(field-name)
+      miss
+        apply-maybe-to-map(merged, field-name, server-value)
+        conflicts.push
+          make field-conflict
+            bind field, field-name
+            bind base-value, base-value
+            bind local-value, local-value
+            bind server-value, server-value
+
+  fork test
+    hook test, is-equal(conflicts.length, 0)
+    hold
+      back
+        make clean
+          bind merged, merged
+          bind auto-merged-fields, auto-merged
+
+  back
+    make conflicted
+      bind merged, merged
+      bind conflicts, conflicts
+      bind auto-merged-fields, auto-merged
+
+# Apply explicit user `resolutions` to a
+# `three-way-merge-outcome`, returning a clean merged outcome
+# once every conflict is resolved, or a reduced `conflicted`
+# outcome carrying any still-unresolved fields.
+task resolve-merge-conflicts
+  take outcome, like three-way-merge-outcome
+  take resolutions
+    like hash
+      like text
+      like merge-resolution
+  like three-way-merge-outcome
+
+  sift outcome
+    case clean
+      link merged
+      link auto-merged-fields
+      back
+        make clean
+          bind merged, merged
+          bind auto-merged-fields, auto-merged-fields
+
+    case conflicted
+      link merged
+      link conflicts
+      link auto-merged-fields
+      flex next-merged
+        like hash
+          like text
+          like text
+        make hash
+
+      walk merged.keys()
+        take site, name key-name
+        next-merged.set(key-name, get-or(merged, key-name, ''))
+
+      flex remaining, like list, like field-conflict
+        make list
+
+      walk conflicts
+        take site, name item
+
+        fork test
+          hook test, resolutions.has(item.field)
+          hold
+            firm decision, resolutions.get(item.field)
+
+            sift decision
+              case keep-local
+                apply-maybe-to-map(next-merged, item.field, item.local-value)
+              case keep-server
+                apply-maybe-to-map(next-merged, item.field, item.server-value)
+              case custom
+                link value
+                next-merged.set(item.field, value)
+              case clear
+                next-merged.remove(item.field)
+          miss
+            remaining.push(item)
+
+      fork test
+        hook test, is-equal(remaining.length, 0)
+        hold
+          back
+            make clean
+              bind merged, next-merged
+              bind auto-merged-fields, auto-merged-fields
+
+      back
+        make conflicted
+          bind merged, next-merged
+          bind conflicts, remaining
+          bind auto-merged-fields, auto-merged-fields
+
+# Compute a typed `@term/base/change` patch map from `base` to
+# `local`: unchanged fields become `keep`, removed fields become
+# `clear`, and added or modified fields become `put`.
+task diff-to-changes
+  take base
+    like hash
+      like text
+      like text
+  take local
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like change, like text
+
+  flex out
+    like hash
+      like text
+      like change, like text
+    make hash
+  firm all-keys, collect-union-keys(base, local, base)
+
+  walk all-keys
+    take site, name field-name
+    firm base-value, read-optional-field(base, field-name)
+    firm local-value, read-optional-field(local, field-name)
+
+    fork test
+      hook test, maybe-text-equal(base-value, local-value)
+      hold
+        out.set(field-name, make keep)
+      miss
+        sift local-value
+          case some
+            link value
+            out.set field-name, make put, bind value, value
+          case none
+            out.set(field-name, make clear)
+
+  back out

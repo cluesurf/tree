@@ -1,0 +1,1796 @@
+# The server dom's HTML: the in-memory tree (./view's
+# `page-element`) written as HTML text, the document shell
+# around a rendered body, and the per-request stash a route
+# fills (its title, meta tags, proxy source and status), which
+# the shell and the host drain. ./dom serializes through it and
+# ./page stashes and shells through it, so both reach the same
+# per-request stash via `AsyncLocalStorage` (scoped by
+# `with-render-scope`), falling back to a single module slot
+# when called outside a render scope (e.g. synchronous unit
+# tests). ../cloudflare/dom bears ./dom whole, so every bind
+# here carries a `case cloudflare` beside `case node`.
+dock load
+  load 'node:async_hooks', name node-async-hooks
+  load 'node:fs', name node-fs
+  load 'node:path', name node-path
+
+load @term/base/list
+  find list
+  find push
+  find join
+  find contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find starts-with
+  find split
+  find trim
+
+load ./view
+  find view
+  find page-element
+
+# one attribute, style or meta tag, a name and its value. Not
+# the stdlib `pair` (`first` / `second`): names are
+# package-global, so a second `form pair` here took the stdlib's
+# place in any program that loaded both (`"pair" has no field
+# "name"`)
+form page-pair
+  link name, like text
+  link value, like text
+
+# One pending async SSR Suspense boundary registered during the
+# initial render pass. Resolved concurrently during streaming
+# SSR and flushed out-of-order as an XSS-safe
+# `<template id="term-r-N">...</template><script>...</script>`
+# swap chunk.
+form suspense-boundary
+  link id, like number
+  link resolve
+    like task
+      mark async
+      like text
+      halt exception
+  link on-error
+    like task
+      take message, like text
+      like text
+      halt exception
+
+# what the matched route set for this request, drained by the
+# shell and the host. One per request inside
+# `with-render-scope`, falling back to `fallback-stash` when
+# called outside a scope
+form html-stash, mark shared
+  link title, like maybe, like text
+  link meta, like list, like page-pair
+  link proxy, like text
+  link status, like maybe, like number
+  link data, like text
+  link route, like text
+  link contract-version, like text
+  link csp-nonce, like text
+  link stylesheets, like list, like text
+  link next-suspense-id, like number
+  link pending-boundaries, like list, like suspense-boundary
+
+task make-stash
+  like html-stash
+
+  back
+    make html-stash
+      bind title, make none
+      bind meta, make list
+      bind proxy, ''
+      bind status, make none
+      bind data, ''
+      bind route, ''
+      bind contract-version, '1'
+      bind csp-nonce, ''
+      bind stylesheets, make list
+      bind next-suspense-id, 0
+      bind pending-boundaries, make list
+
+firm fallback-stash, make-stash()
+
+# one AsyncLocalStorage per process (shared on globalThis in
+# case a bundle holds multiple copies), or null if absent
+bind make-render-storage
+  take async-hooks, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      ((hooks: { AsyncLocalStorage?: new <T>() => {
+        getStore(): T | undefined;
+        run<R>(store: T, fn: () => R): R
+      } }) => {
+        const g = globalThis as Record<string, unknown>;
+        if (!g.__term_html_tree_render_scope && hooks && typeof hooks.AsyncLocalStorage === 'function') { g.__term_html_tree_render_scope = new hooks.AsyncLocalStorage() } return g.__term_html_tree_render_scope ?? null
+      })({async-hooks})
+  case cloudflare
+    role typescript
+      ((hooks: { AsyncLocalStorage?: new <T>() => {
+        getStore(): T | undefined;
+        run<R>(store: T, fn: () => R): R
+      } }) => {
+        const g = globalThis as Record<string, unknown>;
+        if (!g.__term_html_tree_render_scope && hooks && typeof hooks.AsyncLocalStorage === 'function') { g.__term_html_tree_render_scope = new hooks.AsyncLocalStorage() } return g.__term_html_tree_render_scope ?? null
+      })({async-hooks})
+
+bind storage-stash
+  take storage, like dynamic
+  take fallback, like html-stash
+  like html-stash
+
+  case node
+    role typescript
+      (({storage} && typeof {storage}.getStore === 'function' ? {storage}.getStore() : undefined) ?? {fallback})
+  case cloudflare
+    role typescript
+      (({storage} && typeof {storage}.getStore === 'function' ? {storage}.getStore() : undefined) ?? {fallback})
+
+bind run-in-render-scope
+  mark async
+  take storage, like dynamic
+  take scope, like html-stash
+  take work, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      ({storage} && typeof {storage}.run === 'function' ? {storage}.run({scope}, {work}) : {work}())
+  case cloudflare
+    role typescript
+      ({storage} && typeof {storage}.run === 'function' ? {storage}.run({scope}, {work}) : {work}())
+
+firm render-storage, make-render-storage(node-async-hooks)
+
+task current-stash
+  like html-stash
+
+  back storage-stash(render-storage, fallback-stash)
+
+# run `work` inside a fresh per-request render stash via
+# AsyncLocalStorage so overlapping async SSR requests never race
+task with-render-scope, mark async
+  suit r
+  take work
+    like task
+      mark async
+      like r
+  like r
+
+  back run-in-render-scope(render-storage, make-stash(), work)
+
+# what is read once per process: the asset manifest (the parsed
+# `build/asset-manifest.json`, or null with none), the import
+# map's script tag, and any process-configured default
+# stylesheets
+form html-memo, mark shared
+  link manifest-read, like boolean
+  link manifest, like dynamic
+  link import-map-read, like boolean
+  link import-map, like text
+  link scoped-sheets-read, like boolean
+  link scoped-sheets, like list, like text
+  link default-stylesheets, like list, like text
+
+firm memo
+  make html-memo
+    bind manifest-read, false
+    bind manifest, host-null()
+    bind import-map-read, false
+    bind import-map, ''
+    bind scoped-sheets-read, false
+    bind scoped-sheets, make list
+    bind default-stylesheets, make list
+
+# ---- the host's answers ----
+# the HTML mode asked for: `TERM_HTML` since the Seed rename,
+# the `SEED_` spelling still honored
+bind html-mode
+  like text
+
+  case node
+    text 'process.env.TERM_HTML ?? process.env.SEED_HTML ?? \'\''
+  case cloudflare
+    text 'process.env.TERM_HTML ?? process.env.SEED_HTML ?? \'\''
+
+bind is-production
+  like boolean
+
+  case node
+    text 'process.env.NODE_ENV === \'production\''
+  case cloudflare
+    text 'process.env.NODE_ENV === \'production\''
+
+bind working-directory
+  like text
+
+  case node
+    text 'process.cwd()'
+  case cloudflare
+    text 'process.cwd()'
+
+# a constant the Cloudflare cast bakes in, since a Worker has no
+# `build/` to read
+bind baked-global
+  take name, like text
+  like dynamic
+
+  case node
+    role typescript
+      (globalThis as Record<string, unknown>)[{name}]
+  case cloudflare
+    role typescript
+      (globalThis as Record<string, unknown>)[{name}]
+
+bind is-present
+  take value, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      Boolean({value})
+  case cloudflare
+    role typescript
+      Boolean({value})
+
+bind host-null
+  like dynamic
+
+  case node
+    text 'null'
+  case cloudflare
+    text 'null'
+
+bind parse-json
+  take value, like text
+  like dynamic
+
+  case node
+    role typescript
+      JSON.parse({value})
+  case cloudflare
+    role typescript
+      JSON.parse({value})
+
+bind json-text
+  take value, like dynamic
+  like text
+
+  case node
+    role typescript
+      JSON.stringify({value})
+  case cloudflare
+    role typescript
+      JSON.stringify({value})
+
+# whether a parsed import map lists any import
+bind has-imports
+  take value, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      Boolean({value}.imports && Object.keys({value}.imports).length)
+  case cloudflare
+    role typescript
+      Boolean({value}.imports && Object.keys({value}.imports).length)
+
+# a logical asset path's built name in the manifest, the path
+# itself when there is no manifest or no entry
+bind asset-name
+  take manifest, like dynamic
+  take logical, like text
+  like text
+
+  case node
+    role typescript
+      (({manifest} && {manifest}[{logical}]) || {logical})
+  case cloudflare
+    role typescript
+      (({manifest} && {manifest}[{logical}]) || {logical})
+
+# two spaces a level, the pretty layout's indent. The host's
+# repeat: `pad-left` walks code points one by one, 1.4x the shim
+# over a small page
+bind indent
+  take depth, like number
+  like text
+
+  case node
+    role typescript
+      '  '.repeat({depth})
+  case cloudflare
+    role typescript
+      '  '.repeat({depth})
+
+# PRETTY in dev (indented, a readable View-Source), COMPACT in
+# prod (the smallest payload). `TERM_HTML=pretty` forces pretty
+# and `TERM_HTML=compact` compact, either way. Pretty is
+# whitespace-SAFE: an element with a text child stays compact,
+# so no rendered whitespace is introduced, and only all-element
+# parents break onto lines
+task pretty-wanted
+  like boolean
+
+  firm mode, html-mode()
+
+  fork test
+    hook test, is-equal(mode, 'pretty')
+    hold back true
+  fork test
+    hook test, is-equal(mode, 'compact')
+    hold back false
+
+  back not(is-production())
+
+firm pretty, pretty-wanted()
+
+# dev live reload: event-driven EventSource('/__hmr') hook for
+# CSS hot-swap, build-error overlay, and full reloads. Dev only.
+firm development, not(is-production())
+
+# ---- the stash ----
+task stash-title
+  take title, like text
+
+  firm active, current-stash()
+  save active.title, make some, bind value, title
+
+# last write wins for a name, so a route can override a default
+task stash-meta
+  take name, like text
+  take content, like text
+
+  firm active, current-stash()
+
+  flex kept, make list
+  flex found, false
+
+  walk active.meta
+    take site, name entry
+
+    fork test
+      hook test, and(not(found), is-equal(entry.name, read name))
+      hold
+        save found, true
+
+        call push
+          bind list, kept
+          bind item
+            make page-pair
+              bind name, read name
+              bind value, content
+      miss
+        call push
+          bind list, kept
+          bind item, entry
+
+  fork test
+    hook test, not(found)
+    hold
+      call push
+        bind list, kept
+        bind item
+          make page-pair
+            bind name, read name
+            bind value, content
+
+  save active.meta, kept
+
+task reset-meta
+  firm active, current-stash()
+
+  save active.title, make none
+  save active.meta, make list
+  save active.data, ''
+  save active.route, ''
+  save active.contract-version, '1'
+  save active.stylesheets, make list
+
+# Record the normalized route URL for the active SSR render
+# scope so the shell emits matching `data-term-route` markers on
+# `#term-root` and `__term_data__`.
+task stash-route
+  take route-url, like text
+
+  firm active, current-stash()
+  save active.route, route-url
+
+# Record the wire contract version for the active SSR render
+# scope so browser hydration can detect incompatible SSR markup
+# and fall back cleanly.
+task stash-contract-version
+  take version, like text
+
+  firm active, current-stash()
+
+  fork test
+    hook test, is-unequal(trim(version), '')
+    hold
+      save active.contract-version, trim(version)
+    miss
+      save active.contract-version, '1'
+
+# Register a process-wide stylesheet (logical asset path like
+# `style/theme.css` or absolute URL like `/assets/app.css`)
+# included on every rendered document.
+task register-stylesheet
+  take href, like text
+
+  fork test
+    hook test
+      and
+        is-unequal(href, '')
+        not(contains(memo.default-stylesheets, href))
+    hold
+      call push
+        bind list, memo.default-stylesheets
+        bind item, href
+
+# Clear all process-wide registered stylesheets (restoring
+# default `style/look.css` fallback when no per-request
+# stylesheets are added).
+task clear-registered-stylesheets
+  save memo.default-stylesheets, make list
+
+# Add a per-request stylesheet for the active SSR render scope.
+task add-stylesheet
+  take href, like text
+
+  firm active, current-stash()
+
+  fork test
+    hook test
+      and
+        is-unequal(href, '')
+        not(contains(active.stylesheets, href))
+    hold
+      call push
+        bind list, active.stylesheets
+        bind item, href
+
+# Replace the per-request stylesheet list for the active SSR
+# render scope.
+task set-stylesheets
+  take hrefs, like list, like text
+
+  firm active, current-stash()
+  flex next, like list, like text
+    make list
+
+  walk hrefs
+    take site, name href
+
+    fork test
+      hook test
+        and
+          is-unequal(href, '')
+          not(contains(read(next), href))
+      hold
+        call push
+          bind list, read next
+          bind item, href
+
+  save active.stylesheets, read next
+
+# Resolve a stylesheet entry to its `<link>` `href`: explicit
+# `/` or `http(s)://` URLs pass through as given; logical asset
+# paths resolve through `asset-url`.
+task resolve-stylesheet-href
+  take entry, like text
+  like text
+
+  fork test
+    hook test
+      or
+        starts-with(entry, '/')
+        starts-with(entry, 'http://')
+        starts-with(entry, 'https://')
+    hold back entry
+
+  back asset-url(entry)
+
+task stash-csp-nonce
+  take nonce, like text
+
+  firm active, current-stash()
+  save active.csp-nonce, nonce
+
+task current-csp-nonce
+  like text
+
+  firm active, current-stash()
+  back active.csp-nonce
+
+bind read-scoped-sheet-list
+  mark private
+  take raw, like dynamic
+  like list, like text
+
+  case node
+    role typescript
+      ((val: any): string[] => {
+        const list = Array.isArray(val)
+          ? val
+          : (val && Array.isArray(val.stylesheets) ? val.stylesheets : null);
+        if (list) {
+          return list
+            .map((x: any) => (typeof x === 'string' ? x : (x && typeof x.logical === 'string' ? x.logical : (x && typeof x.href === 'string' ? x.href : (x && typeof x.file === 'string' ? x.file : '')))))
+            .filter(Boolean);
+        }
+        if (val && typeof val === 'object') {
+          const out: string[] = [];
+          for (const k of Object.keys(val)) {
+            const v = val[k];
+            if (typeof v === 'string' && v) out.push(v);
+            else if (v && typeof v.logical === 'string') out.push(v.logical);
+            else if (v && typeof v.href === 'string') out.push(v.href);
+            else if (v && typeof v.file === 'string') out.push(v.file);
+          }
+          return out;
+        }
+        return [];
+      })({raw})
+  case cloudflare
+    role typescript
+      ((val: any): string[] => {
+        const list = Array.isArray(val)
+          ? val
+          : (val && Array.isArray(val.stylesheets) ? val.stylesheets : null);
+        if (list) {
+          return list
+            .map((x: any) => (typeof x === 'string' ? x : (x && typeof x.logical === 'string' ? x.logical : (x && typeof x.href === 'string' ? x.href : (x && typeof x.file === 'string' ? x.file : '')))))
+            .filter(Boolean);
+        }
+        if (val && typeof val === 'object') {
+          const out: string[] = [];
+          for (const k of Object.keys(val)) {
+            const v = val[k];
+            if (typeof v === 'string' && v) out.push(v);
+            else if (v && typeof v.logical === 'string') out.push(v.logical);
+            else if (v && typeof v.href === 'string') out.push(v.href);
+            else if (v && typeof v.file === 'string') out.push(v.file);
+          }
+          return out;
+        }
+        return [];
+      })({raw})
+
+task scoped-stylesheets, mark private
+  like list, like text
+
+  fork test
+    hook test, memo.scoped-sheets-read
+    hold back memo.scoped-sheets
+
+  save memo.scoped-sheets-read, true
+  firm baked, baked-global('__SEED_SCOPED_SHEETS__')
+
+  fork test
+    hook test, is-present(baked)
+    hold
+      save memo.scoped-sheets, read-scoped-sheet-list(baked)
+      back memo.scoped-sheets
+
+  fork
+    mark unsafe
+    firm file, node-path.join(working-directory(), 'build', 'style', 'sheets.json')
+    firm parsed, parse-json(node-fs.read-file-sync(file, 'utf8'))
+    save memo.scoped-sheets, read-scoped-sheet-list(parsed)
+
+  halt take
+    take problem
+    read problem
+    save memo.scoped-sheets, make list
+
+  back memo.scoped-sheets
+
+# Build `<link rel="stylesheet" href="...">` tags from
+# configured + per-request + scoped `*.look.term` stylesheets,
+# defaulting to `style/look.css` when none are registered.
+task active-stylesheet-tags
+  like list, like text
+
+  firm active, current-stash()
+  flex hrefs, like list, like text
+    make list
+
+  walk memo.default-stylesheets
+    take site, name entry
+
+    fork test
+      hook test, not(contains(hrefs, entry))
+      hold
+        call push
+          bind list, hrefs
+          bind item, entry
+
+  walk active.stylesheets
+    take site, name entry
+
+    fork test
+      hook test, not(contains(hrefs, entry))
+      hold
+        call push
+          bind list, hrefs
+          bind item, entry
+
+  fork test
+    hook test, is-equal(hrefs.length, 0)
+    hold
+      call push
+        bind list, hrefs
+        bind item, asset-url('style/look.css')
+
+  walk scoped-stylesheets()
+    take site, name sheet-entry
+
+    fork test
+      hook test, not(contains(hrefs, sheet-entry))
+      hold
+        call push
+          bind list, hrefs
+          bind item, sheet-entry
+
+  flex out, like list, like text
+    make list
+
+  walk hrefs
+    take site, name entry
+    firm resolved, resolve-stylesheet-href(entry)
+
+    call push
+      bind list, out
+      bind item, '<link rel="stylesheet" href="{escape-attribute(resolved)}">'
+
+  back out
+
+# stash serialized initial route data for client hydration
+# (<script id="__term_data__" type="application/json">)
+task set-initial-data
+  take json-text, like text
+
+  firm active, current-stash()
+  save active.data, json-text
+
+# the proxy source a resource route set (/vibe.pdf): the host
+# fetches and streams that URL's bytes instead of rendering.
+# Read and cleared, so it never leaks to the next request
+task stash-proxy
+  take url, like text
+
+  firm active, current-stash()
+  save active.proxy, url
+
+task take-proxy
+  like text
+
+  firm active, current-stash()
+  firm url, active.proxy
+  save active.proxy, ''
+
+  back url
+
+# the status the matched route set (`set-status 404`), read and
+# cleared by the host as the proxy is. 200 when none
+task stash-status
+  take code, like number
+
+  firm active, current-stash()
+  save active.status, make some, bind value, read code
+
+task take-status
+  like number
+
+  firm active, current-stash()
+  flex code, 200
+  firm status, active.status
+
+  sift status
+    case some
+      save code, status.value
+    case none
+      firm skip, 0
+
+  save active.status, make none
+  back read code
+
+# ---- serializing ----
+# a text node's text: `&`, `<` and `>` escaped, quotes kept. A
+# value is coerced to text first: a number reaches here when a
+# value is bound to a numeric getter (an `<img width>`), the way
+# React accepts `width={256}`, so the serializer stays total.
+# The host's regex replace, since Term's `replace-all` splits
+# and joins, 1.3x the shim over a page
+bind escape-text
+  take value, like dynamic
+  like text
+
+  case node
+    role typescript
+      String({value} ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  case cloudflare
+    role typescript
+      String({value} ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
+# an attribute value: `&` and `"` escaped, coerced to text first
+# as `escape-text` is
+bind escape-attribute
+  take value, like dynamic
+  like text
+
+  case node
+    role typescript
+      String({value} ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+  case cloudflare
+    role typescript
+      String({value} ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+
+# escape serialized JSON for safe embedding inside an HTML
+# <script type="application/json"> tag so </script>, <!--, and
+# JS line separators U+2028/U+2029 can never break out of the
+# script element
+bind escape-script-json-host
+  take value, like dynamic
+  like text
+
+  case node
+    role typescript
+      String({value} ?? '').replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026').split(String.fromCharCode(0x2028)).join('\\u2028').split(String.fromCharCode(0x2029)).join('\\u2029')
+  case cloudflare
+    role typescript
+      String({value} ?? '').replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026').split(String.fromCharCode(0x2028)).join('\\u2028').split(String.fromCharCode(0x2029)).join('\\u2029')
+
+task escape-script-json
+  take raw, like text
+  like text
+
+  back escape-script-json-host(raw)
+
+# Balance nested `<template>` boundaries and neutralize
+# unmatched `</template>` plus `<script`/`</script` tags so
+# resolved Suspense chunks can never break out of
+# `<template id="term-r-N">` or inject executable script blocks.
+bind sanitize-template-html-host
+  mark private
+  take value, like text
+  like text
+
+  case node
+    role typescript
+      ((raw: string): string => {
+        const s = String(raw ?? '').replace(/<\s*\/\s*script/gi, '&lt;/script').replace(/<\s*script(?=\s|>|\/)/gi, '&lt;script');
+        let depth = 0;
+        const balanced = s.replace(/<\s*(\/?)\s*template(?=\s|>|\/|$)/gi, (match: string, slash: string) => {
+          if (slash) {
+            if (depth > 0) {
+              depth -= 1;
+              return match;
+            }
+            return '&lt;/template';
+          }
+          depth += 1;
+          return match;
+        });
+        return depth > 0 ? balanced + '</template>'.repeat(depth) : balanced;
+      })({value})
+  case cloudflare
+    role typescript
+      ((raw: string): string => {
+        const s = String(raw ?? '').replace(/<\s*\/\s*script/gi, '&lt;/script').replace(/<\s*script(?=\s|>|\/)/gi, '&lt;script');
+        let depth = 0;
+        const balanced = s.replace(/<\s*(\/?)\s*template(?=\s|>|\/|$)/gi, (match: string, slash: string) => {
+          if (slash) {
+            if (depth > 0) {
+              depth -= 1;
+              return match;
+            }
+            return '&lt;/template';
+          }
+          depth += 1;
+          return match;
+        });
+        return depth > 0 ? balanced + '</template>'.repeat(depth) : balanced;
+      })({value})
+
+task sanitize-template-html
+  take raw, like text
+  like text
+
+  back sanitize-template-html-host(raw)
+
+# ---- streaming SSR Suspense boundaries ----
+# Register an async Suspense boundary on the active render scope
+# and return its monotonic integer boundary id `N`.
+task register-suspense-boundary
+  take resolve
+    like task
+      mark async
+      like text
+      halt exception
+  take on-error
+    like task
+      take message, like text
+      like text
+      halt exception
+  like number
+
+  firm active, current-stash()
+  firm next-id, add(active.next-suspense-id, 1)
+  save active.next-suspense-id, next-id
+
+  call push
+    bind list, active.pending-boundaries
+    bind item
+      make suspense-boundary
+        bind id, next-id
+        bind resolve, resolve
+        bind on-error, on-error
+
+  back next-id
+
+# Emit the initial placeholder markup for pending Suspense
+# boundary `id`:
+# `<template id="term-s-N"></template><div id="term-b-N" data-term-suspense="pending">...</div>`.
+task suspense-placeholder
+  take id, like number
+  take fallback-html, like text
+  like text
+
+  back '<template id="term-s-{id}"></template><div id="term-b-{id}" data-term-suspense="pending">{fallback-html}</div>'
+
+# Emit the out-of-order resolution swap chunk for Suspense
+# boundary `id`:
+# `<template id="term-r-N">...</template><script>...</script>`
+# with XSS-safe template escaping and zero user-data
+# interpolation into JS strings.
+task suspense-swap-chunk
+  take id, like number
+  take resolved-html, like text
+  like text
+
+  firm safe-html, sanitize-template-html(resolved-html)
+  firm nonce, current-csp-nonce()
+  flex nonce-attr, ''
+
+  fork test
+    hook test, is-unequal(nonce, '')
+    hold
+      save nonce-attr, ' nonce="{escape-attribute(nonce)}"'
+
+  back '<template id="term-r-{id}">{safe-html}</template><script{nonce-attr}>(function()\{var r=document.getElementById("term-r-{id}"),b=document.getElementById("term-b-{id}"),s=document.getElementById("term-s-{id}");if(r&&b&&b.parentNode)\{b.replaceWith(r.content);r.remove();if(s)s.remove();\}\})()</script>'
+
+# Build an in-memory DOM node wrapper (`view`) without circular
+# dependency on `./dom`.
+task make-html-node, mark private
+  take tag, like text
+  take attrs, like list, like page-pair
+  take kids, like list, like view
+  like view
+
+  firm out
+    make view
+      bind handle
+        make page-element
+          bind tag, read tag
+          bind text, ''
+          bind value, ''
+          bind attributes, attrs
+          bind styles, make list
+          bind classes, make list
+          bind children, kids
+          bind listeners, make list
+          bind parent, make none
+
+  walk kids
+    take site, name child
+    save child.handle.parent, make some, bind value, out
+
+  back out
+
+# Register a pending Suspense view boundary during SSR: returns
+# a real placeholder DOM subtree containing
+# `<template id="term-s-N"></template>` and
+# `<div id="term-b-N" data-term-suspense="pending">{fallback}</div>`,
+# and queues `resolve-view` to flush its out-of-order swap chunk
+# as soon as it resolves.
+task register-suspense-view
+  take fallback-view, like view
+  take resolve-view
+    like task
+      mark async
+      like view
+      halt exception
+  take failed-view
+    like task
+      take message, like text
+      like view
+      halt exception
+  like view
+
+  firm id
+    call register-suspense-boundary
+      bind resolve
+        task resolve-to-html, mark async
+          like text
+
+          firm ready-node, call resolve-view, wait true
+          back compact-node(ready-node.handle)
+      bind on-error
+        task error-to-html
+          take message, like text
+          like text
+
+          firm err-node, failed-view(message)
+          back compact-node(err-node.handle)
+  flex tpl-attrs, like list, like page-pair
+    make list
+
+  call push
+    bind list, tpl-attrs
+    bind item
+      make page-pair
+        bind name, 'id'
+        bind value, 'term-s-{id}'
+
+  firm tpl-node
+    call make-html-node
+      bind tag, 'template'
+      bind attrs, tpl-attrs
+      bind kids, make list
+  flex box-attrs, like list, like page-pair
+    make list
+
+  call push
+    bind list, box-attrs
+    bind item
+      make page-pair
+        bind name, 'id'
+        bind value, 'term-b-{id}'
+  call push
+    bind list, box-attrs
+    bind item
+      make page-pair
+        bind name, 'data-term-suspense'
+        bind value, 'pending'
+
+  flex box-kids, like list, like view
+    make list
+
+  call push
+    bind list, box-kids
+    bind item, fallback-view
+
+  firm box-node
+    call make-html-node
+      bind tag, 'div'
+      bind attrs, box-attrs
+      bind kids, box-kids
+  flex slot-attrs, like list, like page-pair
+    make list
+
+  call push
+    bind list, slot-attrs
+    bind item
+      make page-pair
+        bind name, 'data-term-suspense-slot'
+        bind value, '{id}'
+
+  flex slot-kids, like list, like view
+    make list
+
+  call push
+    bind list, slot-kids
+    bind item, tpl-node
+  call push
+    bind list, slot-kids
+    bind item, box-node
+
+  back
+    call make-html-node
+      bind tag, 'span'
+      bind attrs, slot-attrs
+      bind kids, slot-kids
+
+# Streaming SSR `render-gate` companion: mounts `ready` or
+# `failed` immediately when already settled, or emits a
+# `<template id="term-s-N">` / `<div id="term-b-N">` fallback
+# placeholder and registers the async boundary when `status()`
+# is `pending`.
+task stream-gate
+  take host, like view
+  take status
+    like task
+      like text
+      halt exception
+  take pending
+    like task
+      like view
+      halt exception
+  take failed
+    like task
+      like view
+      halt exception
+  take ready
+    like task
+      like view
+      halt exception
+  take await-ready
+    like task
+      mark async
+      like void
+      halt exception
+  like void
+
+  flex state, 'error'
+
+  fork
+    mark unsafe
+    save state, status()
+
+  halt take
+    take problem
+    read problem
+
+    save state, 'error'
+
+  flex mounted
+    call make-html-node
+      bind tag, 'span'
+      bind attrs, make list
+      bind kids, make list
+
+  fork test
+    hook test, is-equal(state, 'pending')
+    hold
+      firm fallback, pending()
+      save mounted
+        call register-suspense-view
+          bind fallback-view, fallback
+          bind resolve-view
+            task resolve-gate, mark async
+              like view
+
+              call await-ready, wait true
+
+              flex next-state, 'error'
+
+              fork
+                mark unsafe
+                save next-state, status()
+
+              halt take
+                take err
+                read err
+
+                save next-state, 'error'
+
+              fork test
+                hook test, is-equal(next-state, 'error')
+                hold back failed()
+
+              back ready()
+          bind failed-view
+            task fail-gate
+              take message, like text
+              like view
+
+              read message
+              back failed()
+    miss
+      fork test
+        hook test, is-equal(state, 'error')
+        hold
+          save mounted, failed()
+        miss
+          save mounted, ready()
+
+  call push
+    bind list, read host.handle.children
+    bind item, mounted
+
+  save mounted.handle.parent, make some, bind value, read host
+
+# Return whether any pending Suspense boundaries are registered
+# in the current scope.
+task has-suspense-boundaries
+  like boolean
+
+  firm active, current-stash()
+  back is-above(active.pending-boundaries.length, 0)
+
+# Drain all pending Suspense boundaries from the current render
+# scope.
+task take-suspense-boundaries
+  like list, like suspense-boundary
+
+  firm active, current-stash()
+  firm out, active.pending-boundaries
+
+  save active.pending-boundaries, make list
+  save active.next-suspense-id, 0
+
+  back out
+
+# the elements with no end tag and no children
+firm void-tags
+  make list
+    'area'
+    'base'
+    'br'
+    'col'
+    'embed'
+    'hr'
+    'img'
+    'input'
+    'link'
+    'meta'
+    'param'
+    'source'
+    'track'
+    'wbr'
+
+task is-void
+  take tag, like text
+  like boolean
+
+  walk void-tags
+    take site, name void
+
+    fork test
+      hook test, is-equal(read(void), read tag)
+      hold back true
+
+  back false
+
+bind sanitize-ssr-tag-name
+  mark private
+  take raw, like text
+  like text
+
+  case node
+    role typescript
+      ((t: string) => { const clean = String(t ?? '').replace(/[^a-zA-Z0-9:-]/g, ''); return clean || 'div'; })({raw})
+  case cloudflare
+    role typescript
+      ((t: string) => { const clean = String(t ?? '').replace(/[^a-zA-Z0-9:-]/g, ''); return clean || 'div'; })({raw})
+
+bind sanitize-ssr-attr-name
+  mark private
+  take raw, like text
+  like text
+
+  case node
+    role typescript
+      ((n: string) => { const clean = String(n ?? '').replace(/[\s\u0000-\u001f"'<>\/=]/g, ''); const low = clean.toLowerCase(); if (!clean || low.startsWith('on') || low === 'srcdoc') return ''; return clean; })({raw})
+  case cloudflare
+    role typescript
+      ((n: string) => { const clean = String(n ?? '').replace(/[\s\u0000-\u001f"'<>\/=]/g, ''); const low = clean.toLowerCase(); if (!clean || low.startsWith('on') || low === 'srcdoc') return ''; return clean; })({raw})
+
+bind sanitize-ssr-attr-value
+  mark private
+  take name, like text
+  take value, like text
+  like text
+
+  case node
+    role typescript
+      ((n: string, v: string) => {
+        const low = String(n ?? '').toLowerCase();
+        const s = String(v ?? '');
+        if (low === 'href' || low === 'src' || low === 'action' || low === 'formaction' || low === 'xlink:href' || low === 'poster' || low === 'cite' || low === 'data' || low === 'ping') {
+          const compact = s.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+          if (compact.startsWith('javascript:') || compact.startsWith('vbscript:') || compact.startsWith('data:text/html') || compact.startsWith('data:application/xhtml') || compact.startsWith('data:image/svg+xml')) {
+            return 'about:blank';
+          }
+        }
+        return s;
+      })({name}, {value})
+  case cloudflare
+    role typescript
+      ((n: string, v: string) => {
+        const low = String(n ?? '').toLowerCase();
+        const s = String(v ?? '');
+        if (low === 'href' || low === 'src' || low === 'action' || low === 'formaction' || low === 'xlink:href' || low === 'poster' || low === 'cite' || low === 'data' || low === 'ping') {
+          const compact = s.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+          if (compact.startsWith('javascript:') || compact.startsWith('vbscript:') || compact.startsWith('data:text/html') || compact.startsWith('data:application/xhtml') || compact.startsWith('data:image/svg+xml')) {
+            return 'about:blank';
+          }
+        }
+        return s;
+      })({name}, {value})
+
+task open-tag
+  take element, like page-element
+  like text
+
+  firm safe-tag, sanitize-ssr-tag-name(element.tag)
+  flex merged-classes, like list, like text
+    make list
+
+  walk element.classes
+    take site, name cls
+    fork test
+      hook test, is-unequal(trim(cls), '')
+      hold
+        call push
+          bind list, merged-classes
+          bind item, trim(cls)
+
+  flex merged-styles, like list, like text
+    make list
+
+  walk element.styles
+    take site, name entry
+    call push
+      bind list, merged-styles
+      bind item, '{entry.name}:{entry.value}'
+
+  flex attributes, ''
+
+  walk element.attributes
+    take site, name attribute
+    firm safe-name, sanitize-ssr-attr-name(attribute.name)
+
+    fork test
+      hook test, is-equal(safe-name, '')
+      hold
+        firm skip-attr, 0
+      miss
+        fork test
+          hook test, is-equal(safe-name, 'class')
+          hold
+            fork test
+              hook test, is-unequal(trim(attribute.value), '')
+              hold
+                call push
+                  bind list, merged-classes
+                  bind item, trim(attribute.value)
+          hook test, is-equal(safe-name, 'style')
+          hold
+            fork test
+              hook test, is-unequal(trim(attribute.value), '')
+              hold
+                call push
+                  bind list, merged-styles
+                  bind item, trim(attribute.value)
+          miss
+            firm safe-val, sanitize-ssr-attr-value(safe-name, attribute.value)
+            save attributes
+              '{attributes} {safe-name}="{escape-attribute(safe-val)}"'
+
+  flex class-attribute, ''
+
+  fork test
+    hook test, is-above(merged-classes.length, 0)
+    hold
+      save class-attribute, ' class="{escape-attribute(join(merged-classes, ' '))}"'
+
+  flex style-attribute, ''
+
+  fork test
+    hook test, is-above(merged-styles.length, 0)
+    hold
+      save style-attribute, ' style="{escape-attribute(join(merged-styles, ';'))}"'
+
+  back '\<{safe-tag}{class-attribute}{style-attribute}{attributes}\>'
+
+# no added whitespace: right for inline content and for prod
+task compact-node
+  take element, like page-element
+  like text
+
+  fork test
+    hook test, is-equal(element.tag, '')
+    hold back escape-text(element.text)
+
+  firm open, open-tag(element)
+
+  fork test
+    hook test, is-void(element.tag)
+    hold back open
+
+  # the children's texts joined once, as the shim's map and join
+  # did: a text grown child by child is a rope the next join
+  # must flatten, 1.25x the shim over 2,000 random trees
+  flex inner, make list
+
+  walk element.children
+    take site, name child
+    call push
+      bind list, inner
+      bind item, compact-node(child.handle)
+
+  back '{open}{join(inner, '')}\</{element.tag}\>'
+
+# block elements indented, inline (has-text) content compact
+task pretty-node
+  take element, like page-element
+  take depth, like number
+  like text
+
+  fork test
+    hook test, is-equal(element.tag, '')
+    hold back escape-text(element.text)
+
+  firm pad, indent(depth)
+  firm open, open-tag(element)
+
+  fork test
+    hook test, is-void(element.tag)
+    hold back '{pad}{open}'
+  fork test
+    hook test, is-equal(element.children.length, 0)
+    hold back '{pad}{open}\</{element.tag}\>'
+
+  flex inline, false
+
+  walk element.children
+    take site, name child
+
+    fork test
+      hook test, is-equal(child.handle.tag, '')
+      hold
+        save inline, true
+
+        halt
+
+  fork test
+    hook test, inline
+    hold
+      flex inner, make list
+
+      walk element.children
+        take site, name child
+        call push
+          bind list, inner
+          bind item, compact-node(child.handle)
+
+      back '{pad}{open}{join(inner, '')}\</{element.tag}\>'
+
+  flex lines, make list
+
+  walk element.children
+    take site, name child
+    call push
+      bind list, lines
+      bind item, pretty-node(child.handle, add(depth, 1))
+
+  back '{pad}{open}\n{join(lines, '\n')}\n{pad}\</{element.tag}\>'
+
+# a node's HTML: an element record from `serialize`
+task serialize-node
+  take element, like page-element
+  like text
+
+  fork test
+    hook test, pretty
+    hold back pretty-node(element, 0)
+
+  back compact-node(element)
+
+# Serialize only the children of an offscreen root container so
+# the SSR shell's explicit `#term-root` holds the route's
+# rendered children directly with no redundant wrapper `<div>`.
+task serialize-children
+  take root, like view
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  walk root.handle.children
+    take site, name child
+
+    fork test
+      hook test, pretty
+      hold
+        call push
+          bind list, parts
+          bind item, pretty-node(child.handle, 0)
+      miss
+        call push
+          bind list, parts
+          bind item, compact-node(child.handle)
+
+  fork test
+    hook test, pretty
+    hold back join(parts, '\n')
+
+  back join(parts, '')
+
+# ---- the document shell ----
+# the asset manifest maps a logical build path
+# (`style/look.css`, `boot.js`) to its content-hashed name for
+# prod cache-busting. Baked in by the Cloudflare cast, else
+# `build/asset-manifest.json`, else none, read once
+task asset-map
+  like dynamic
+
+  fork test
+    hook test, memo.manifest-read
+    hold back memo.manifest
+
+  save memo.manifest-read, true
+  firm baked, baked-global('__SEED_ASSET_MANIFEST__')
+
+  fork test
+    hook test, is-present(baked)
+    hold
+      save memo.manifest, baked
+      back baked
+
+  fork
+    mark unsafe
+    firm file, node-path.join(working-directory(), 'build', 'asset-manifest.json')
+    save memo.manifest, parse-json(node-fs.read-file-sync(file, 'utf8'))
+
+  halt take
+    take problem
+    save memo.manifest, host-null()
+
+  back memo.manifest
+
+# the dev build id (`build/__id`, bumped on every rebuild), a
+# `?v=` cache-buster read fresh per request
+task build-version
+  like text
+
+  fork
+    mark unsafe
+    firm file, node-path.join(working-directory(), 'build', '__id')
+    firm got, node-fs.read-file-sync(file, 'utf8')
+    back trim(got)
+
+  halt take
+    take problem
+    back ''
+
+# a logical asset path's public `/base/...` URL: the hashed name
+# in prod, `?v=<build id>` in dev
+task asset-url
+  take logical, like text
+  like text
+
+  firm resolved, asset-name(asset-map(), logical)
+  firm base, '/base/{resolved}'
+
+  fork test
+    hook test, not(is-production())
+    hold back '{base}?v={build-version()}'
+
+  back read base
+
+task import-map-markup
+  take parsed, like dynamic
+  like text
+
+  fork test
+    hook test, has-imports(parsed)
+    hold
+      back '\<script type="importmap">{escape-script-json(json-text(parsed))}\</script>'
+
+  back ''
+
+# the client bundle loads its npm deps through an import map,
+# inlined before the module script (an import map must precede
+# the first module that uses it). Baked in by the Cloudflare
+# cast, else `build/import-map.json`, else no tag, read once
+task import-map-script
+  like text
+
+  fork test
+    hook test, memo.import-map-read
+    hold back memo.import-map
+
+  save memo.import-map-read, true
+  firm baked, baked-global('__SEED_IMPORT_MAP__')
+
+  fork test
+    hook test, is-present(baked)
+    hold
+      save memo.import-map, import-map-markup(baked)
+      back memo.import-map
+
+  fork
+    mark unsafe
+    firm file, node-path.join(working-directory(), 'build', 'import-map.json')
+    firm parsed, parse-json(node-fs.read-file-sync(file, 'utf8'))
+    save memo.import-map, import-map-markup(parsed)
+
+  halt take
+    take problem
+    save memo.import-map, ''
+
+  back memo.import-map
+
+# Event-driven development HMR client script subscribing to
+# `EventSource('/__hmr')`. Handles `css-update` (live stylesheet
+# hot-swap without page reload), `error` / `clear-error`
+# (XSS-safe textContent overlay), `reload` (full refresh), and
+# bounded exponential-backoff reconnection on drop. Zero polling
+# loops.
+task hmr-client-script
+  like text
+
+  back '<script>(function()\{var es,delay=500,timer,dead=false;function rmErr()\{var el=document.getElementById("__term_hmr_error__");if(el&&el.parentNode)el.parentNode.removeChild(el);\}function showErr(msg)\{rmErr();var box=document.createElement("div");box.id="__term_hmr_error__";box.setAttribute("role","alert");box.style.cssText="position:fixed;inset:16px;z-index:2147483647;background:#18181b;color:#fafafa;padding:20px;border-radius:4px;overflow:auto;font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap";var btn=document.createElement("button");btn.type="button";btn.textContent="Dismiss";btn.style.cssText="float:right;background:#27272a;color:#fafafa;border:0;padding:4px 10px;border-radius:4px;cursor:pointer";btn.onclick=rmErr;var pre=document.createElement("pre");pre.style.margin="0";pre.textContent=String(msg||"Build error");box.appendChild(btn);box.appendChild(pre);(document.body||document.documentElement).appendChild(box);\}function swapCss(href,ver)\{var links=document.querySelectorAll("link[rel=stylesheet]");var bust=encodeURIComponent(String(ver||Date.now()));for(var i=0;i<links.length;i++)\{var link=links[i];var cur=link.getAttribute("href")||"";var base=cur.split("?")[0];if(href&&base!==href&&cur!==href&&!base.endsWith(href))continue;var next=link.cloneNode();next.setAttribute("href",base+"?v="+bust);next.onload=(function(old)\{return function()\{if(old.parentNode)old.parentNode.removeChild(old);\}\})(link);link.parentNode.insertBefore(next,link.nextSibling);\}\}function handle(type,raw)\{var data=raw;if(typeof raw==="string")\{try\{data=JSON.parse(raw);\}catch(e)\{data=\{message:raw\};\}\}var kind=type||(data&&data.type)||"";if(kind==="css-update")\{rmErr();swapCss(data&&data.href,data&&data.version);\}else if(kind==="error")\{showErr((data&&data.message)||raw);\}else if(kind==="clear-error")\{rmErr();\}else if(kind==="reload")\{location.reload();\}\}function connect()\{if(dead||typeof EventSource!=="function")return;try\{es=new EventSource("/__hmr");\}catch(e)\{schedule();return;\}es.onopen=function()\{delay=500;\};es.onmessage=function(ev)\{handle("",ev.data);\};es.addEventListener("css-update",function(ev)\{handle("css-update",ev.data);\});es.addEventListener("error",function(ev)\{if(ev&&typeof ev.data==="string"&&ev.data)handle("error",ev.data);\});es.addEventListener("clear-error",function()\{handle("clear-error","");\});es.addEventListener("reload",function()\{handle("reload","");\});es.onerror=function()\{if(es)\{try\{es.close();\}catch(e)\{\}es=null;\}schedule();\};\}function schedule()\{if(dead||timer)return;timer=setTimeout(function()\{timer=null;connect();\},delay);delay=Math.min(5000,delay*2);\}window.addEventListener("beforeunload",function()\{dead=true;if(timer)clearTimeout(timer);if(es)try\{es.close();\}catch(e)\{\}\});connect();\})()</script>'
+
+task dev-reload-script
+  like text
+
+  fork test
+    hook test, development
+    hold back hmr-client-script()
+
+  back ''
+
+# one <meta> tag: og:* and article:* by `property=` (Open
+# Graph), the rest (description, twitter:*, theme-color) by
+# `name=`
+task meta-tag
+  take name, like text
+  take content, like text
+  like text
+
+  flex attribute, 'name'
+
+  fork test
+    hook test
+      or
+        starts-with(read(name), 'og:')
+        starts-with(read(name), 'article:')
+    hold
+      save attribute, 'property'
+
+  back '\<meta {attribute}="{escape-attribute(name)}" content="{escape-attribute(content)}" data-term-head="1">'
+
+# Resolve a stable build identifier for SSR hydration validation
+# (`build/__id` in dev, else the fingerprinted `boot.js` asset
+# name from the manifest).
+task build-identity
+  like text
+
+  firm version, build-version()
+
+  fork test
+    hook test, is-unequal(version, '')
+    hold back version
+
+  back asset-name(asset-map(), 'boot.js')
+
+# Emit the opening document shell through
+# `<body data-term-ssr="1"><div id="term-root" ...>`, draining
+# title, meta tags, configured + per-request stylesheets, import
+# map, initial hydration JSON, module script, and dev HMR hook.
+# Used as Chunk 1 of streaming SSR.
+# Pre-paint dark-mode initializer: applies `.dark` synchronously
+# before first paint from `localStorage['term-theme']` or
+# `prefers-color-scheme: dark` so there is zero FOUC.
+task dark-mode-init-script, mark private
+  like text
+
+  firm nonce, current-csp-nonce()
+  flex nonce-attr, ''
+
+  fork test
+    hook test, is-unequal(nonce, '')
+    hold
+      save nonce-attr, ' nonce="{escape-attribute(nonce)}"'
+
+  back '<script{nonce-attr}>(function()\{try\{var m=localStorage.getItem("term-theme");if(m==="dark"||((!m||m==="system")&&window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches))document.documentElement.classList.add("dark");\}catch(e)\{\}\})()</script>'
+
+task document-shell-head
+  take fallback-title, like text
+    fall ''
+  take icon, like text
+    fall ''
+  like text
+
+  firm style-tags, active-stylesheet-tags()
+  firm theme-script, dark-mode-init-script()
+  firm script-src, asset-url('boot.js')
+  firm escaped-script-src, escape-attribute(script-src)
+  firm import-map, import-map-script()
+  firm active, current-stash()
+  flex title, fallback-title
+  firm pending, active.title
+
+  sift pending
+    case some
+      save title, pending.value
+    case none
+      firm skip, 0
+
+  flex icon-href, icon
+  flex tags, make list
+
+  walk active.meta
+    take site, name entry
+
+    fork test
+      hook test, is-equal(entry.name, 'icon')
+      hold
+        save icon-href, entry.value
+      miss
+        call push
+          bind list, tags
+          bind item, meta-tag(entry.name, entry.value)
+
+  firm initial-data, active.data
+  firm route-id, active.route
+  firm build-id, build-identity()
+  flex contract-id, active.contract-version
+
+  fork test
+    hook test, is-equal(contract-id, '')
+    hold
+      save contract-id, '1'
+
+  firm escaped-route, escape-attribute(route-id)
+  firm escaped-build, escape-attribute(build-id)
+  firm escaped-contract, escape-attribute(contract-id)
+
+  reset-meta()
+
+  flex icon-tag, ''
+
+  fork test
+    hook test, is-unequal(icon-href, '')
+    hold
+      save icon-tag, '\<link rel="icon" href="{escape-attribute(icon-href)}">'
+
+  flex title-tag, ''
+
+  fork test
+    hook test, is-unequal(title, '')
+    hold
+      save title-tag, '\<title>{escape-text(title)}\</title>'
+
+  flex data-tag, ''
+
+  fork test
+    hook test, is-unequal(initial-data, '')
+    hold
+      firm escaped-data, escape-script-json(initial-data)
+      save data-tag
+        '\<script id="__term_data__" type="application/json" data-term-route="{escaped-route}" data-term-build="{escaped-build}" data-term-contract="{escaped-contract}">{escaped-data}\</script>'
+
+  fork test
+    hook test, not(pretty)
+    hold
+      back '\<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{theme-script}{icon-tag}{title-tag}{join(tags, '')}{join(style-tags, '')}{import-map}{data-tag}\<script type="module" src="{escaped-script-src}"></script>{dev-reload-script()}\</head><body data-term-ssr="1"><div id="term-root" data-term-ssr="1" data-term-route="{escaped-route}" data-term-build="{escaped-build}" data-term-contract="{escaped-contract}">'
+
+  flex lines, make list
+
+  call push
+    bind list, lines
+    bind item, '\<!doctype html>'
+  call push
+    bind list, lines
+    bind item, '\<html lang="en">'
+  call push
+    bind list, lines
+    bind item, '  <head>'
+  call push
+    bind list, lines
+    bind item, '    <meta charset="utf-8">'
+  call push
+    bind list, lines
+    bind item
+      '    <meta name="viewport" content="width=device-width, initial-scale=1">'
+  call push
+    bind list, lines
+    bind item, '    {theme-script}'
+
+  fork test
+    hook test, is-unequal(icon-tag, '')
+    hold
+      call push
+        bind list, lines
+        bind item, '    {icon-tag}'
+
+  fork test
+    hook test, is-unequal(title-tag, '')
+    hold
+      call push
+        bind list, lines
+        bind item, '    {title-tag}'
+
+  walk tags
+    take site, name tag
+    call push
+      bind list, lines
+      bind item, '    {tag}'
+
+  walk style-tags
+    take site, name style-tag
+    call push
+      bind list, lines
+      bind item, '    {style-tag}'
+
+  fork test
+    hook test, is-unequal(import-map, '')
+    hold
+      call push
+        bind list, lines
+        bind item, '    {import-map}'
+
+  fork test
+    hook test, is-unequal(data-tag, '')
+    hold
+      call push
+        bind list, lines
+        bind item, '    {data-tag}'
+
+  call push
+    bind list, lines
+    bind item, '    <script type="module" src="{escaped-script-src}"></script>'
+
+  fork test
+    hook test, development
+    hold
+      call push
+        bind list, lines
+        bind item, '    {dev-reload-script()}'
+
+  call push
+    bind list, lines
+    bind item, '  </head>'
+  call push
+    bind list, lines
+    bind item, '  <body data-term-ssr="1">'
+  call push
+    bind list, lines
+    bind item
+      '    <div id="term-root" data-term-ssr="1" data-term-route="{escaped-route}" data-term-build="{escaped-build}" data-term-contract="{escaped-contract}">'
+
+  back '{join(lines, '\n')}\n'
+
+# Emit the closing document tail (`</div></body></html>`).
+task document-shell-tail
+  like text
+
+  fork test
+    hook test, not(pretty)
+    hold back '</div></body></html>'
+
+  back '\n    </div>\n  </body>\n</html>'
+
+# the whole response: configured/per-request stylesheets linked
+# as external files, the client bundle as a module script (both
+# served by the host's static `/base/` route), and the route's
+# title and meta drained into the <head>, the stash cleared for
+# the next request
+task document-shell
+  take body, like text
+  take fallback-title, like text
+    fall ''
+  take icon, like text
+    fall ''
+  like text
+
+  firm head, document-shell-head(fallback-title, icon)
+  firm tail, document-shell-tail()
+
+  fork test
+    hook test, not(pretty)
+    hold back '{head}{body}{tail}'
+
+  # the body indented three levels, so it nests under <body><div
+  # id="term-root">
+  flex body-lines, make list
+  firm body-parts, split(body, '\n')
+
+  walk body-parts
+    take site, name line
+    call push
+      bind list, body-lines
+      bind item, '      {line}'
+
+  back '{head}{join(body-lines, '\n')}{tail}'

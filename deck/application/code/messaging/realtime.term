@@ -1,0 +1,620 @@
+# Policy-checked realtime pub/sub broker for SSE and WebSocket
+# channels with monotonic per-topic sequence cursors, gap-free
+# event replay, retention cutoffs, and live revocation
+# enforcement.
+#
+# Authorization is checked BOTH when opening a subscription AND
+# on every event delivered or replayed, so cross-workspace
+# tenants or actors whose membership is revoked never receive
+# unauthorized updates.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/text
+  find rune-count
+
+load @term/base/exception
+  find defect
+
+load ../http/session
+  find random-secret-hex
+
+load ../http/stream
+  find sse-event
+  find make-sse-event
+  find format-sse
+
+load ../access/membership
+  find membership-directory
+  find read-membership
+
+load ../access/policy
+  find policy-engine
+  find actor-context
+  find resource-descriptor
+  find evaluate-policy
+
+# One ordered realtime event committed to a workspace topic
+# partition.
+form realtime-event
+  link sequence-number, like number
+  link workspace-identifier, like text
+  link topic, like text
+  link resource-kind, like text
+  link resource-identifier, like text
+  link owner-account-identifier, like text
+  link event-name, like text
+  link payload-json, like text
+  link published-at-seconds, like number
+
+# Active realtime subscription bound to an actor and monotonic
+# cursor.
+form realtime-subscription
+  link subscription-identifier, like text
+  link workspace-identifier, like text
+  link topic, like text
+  link resource-kind, like text
+  link action, like text
+  link actor, like actor-context
+  link last-cursor, like number
+  link active, like boolean
+
+# Outcome of attempting to open a policy-checked realtime
+# subscription.
+form subscription-open-result
+  case subscription-opened
+    link subscription, like realtime-subscription
+  case subscription-denied
+    link reason, like text
+
+# Outcome of replaying missed events strictly after a client's
+# cursor.
+form realtime-replay-result
+  case replay-delivered
+    link events, like list, like realtime-event
+    link next-cursor, like number
+  case replay-reset-required
+    link earliest-retained-sequence, like number
+    link latest-sequence, like number
+  case replay-denied
+    link reason, like text
+
+# Per-topic ring log storing monotonic sequence numbers and
+# retention floor.
+form topic-partition-log, mark shared
+  link next-sequence, like number
+  link earliest-sequence, like number
+  link events, like list, like realtime-event
+
+# Typed input form for publishing a realtime event.
+form realtime-publish-input
+  link workspace-identifier, like text
+  link topic, like text
+  link resource-kind, like text
+  link resource-identifier, like text
+  link owner-account-identifier, like text
+  link event-name, like text
+  link payload-json, like text
+  link now-seconds, like number
+
+# Typed input form for opening a policy-checked subscription.
+form realtime-subscribe-input
+  link workspace-identifier, like text
+  link topic, like text
+  link resource-kind, like text
+  link action, like text
+  link start-cursor, like number
+    fall 0
+
+# Shared realtime broker coordinating topic logs and
+# policy-checked subscribers.
+form realtime-broker, mark shared
+  link partitions
+    like hash
+      like text
+      like topic-partition-log
+  link subscriptions
+    like hash
+      like text
+      like realtime-subscription
+  link retention-limit, like number
+
+  # Publish an event using a typed `realtime-publish-input`.
+  task publish
+    take self
+    take input, like realtime-publish-input
+    like realtime-event
+
+    back
+      publish-realtime-event self
+        input.workspace-identifier
+        input.topic
+        input.resource-kind
+        input.resource-identifier
+        input.owner-account-identifier
+        input.event-name
+        input.payload-json
+        input.now-seconds
+
+  # Open a policy-checked realtime subscription.
+  task subscribe
+    take self
+    take engine, like policy-engine
+    take directory, like membership-directory
+    take actor, like actor-context
+    take input, like realtime-subscribe-input
+    like subscription-open-result
+
+    back
+      open-realtime-subscription self
+        engine
+        directory
+        actor
+        input.workspace-identifier
+        input.topic
+        input.resource-kind
+        input.action
+        input.start-cursor
+
+  # Replay missed events strictly after `after-cursor`.
+  task replay
+    take self
+    take engine, like policy-engine
+    take directory, like membership-directory
+    take subscription-identifier, like text
+    take after-cursor, like number
+    like realtime-replay-result
+
+    back
+      replay-realtime-events self
+        engine
+        directory
+        subscription-identifier
+        after-cursor
+
+  # Publish `input` and fan out directly to every active,
+  # live-authorized subscriber on `(workspace-identifier, topic)`.
+  # Returns the list of subscriber identifiers that received `event`.
+  task fan-out
+    take self
+    take engine, like policy-engine
+    take directory, like membership-directory
+    take input, like realtime-publish-input
+    take deliver
+      like task
+        take subscription-identifier, like text
+        take event, like realtime-event
+        like void
+    like list, like text
+
+    firm event, self.publish(input)
+    flex delivered, like list, like text
+      make list
+    firm event-resource
+      make resource-descriptor
+        bind kind, event.resource-kind
+        bind workspace-id, event.workspace-identifier
+        bind resource-id, event.resource-identifier
+        bind owner-account-id, event.owner-account-identifier
+
+    walk keys(self.subscriptions)
+      take subscription-identifier
+      firm sub, self.subscriptions.get(subscription-identifier)
+
+      fork test
+        and
+          sub.active
+          is-equal(sub.workspace-identifier, event.workspace-identifier)
+          is-equal(sub.topic, event.topic)
+        hold
+          fork test
+            actor-authorized-for-realtime engine
+              directory
+              sub.actor
+              sub.action
+              event-resource
+            hold
+              call deliver, subscription-identifier, event
+              delivered.push(subscription-identifier)
+
+    back delivered
+
+  # Close a subscription by identifier.
+  task close-subscription
+    take self
+    take subscription-identifier, like text
+    like boolean
+
+    back close-realtime-subscription(self, subscription-identifier)
+
+  # Revoke all active subscriptions for an account in a workspace.
+  task revoke-account
+    take self
+    take workspace-identifier, like text
+    take account-identifier, like text
+    like number
+
+    back revoke-account-subscriptions(self, workspace-identifier, account-identifier)
+
+# Composite partition key isolating topics by workspace.
+task realtime-partition-key, mark private
+  take workspace-identifier, like text
+  take topic, like text
+  like text
+
+  back '{rune-count(workspace-identifier)}:{workspace-identifier}|{topic}'
+
+# Create a `realtime-broker` retaining up to `retention-limit`
+# recent events per topic partition (default 256).
+task make-realtime-broker
+  take retention-limit, like number
+    fall 256
+  like realtime-broker
+
+  fork test, is-maximum(retention-limit, 0)
+    hold
+      halt defect
+        bind thing, 'retention-limit'
+        bind expected, 'positive per-topic event retention count'
+
+  flex partitions
+    like hash
+      like text
+      like topic-partition-log
+    make hash
+  flex subscriptions
+    like hash
+      like text
+      like realtime-subscription
+    make hash
+
+  back
+    make realtime-broker
+      bind partitions, partitions
+      bind subscriptions, subscriptions
+      bind retention-limit, retention-limit
+
+# Verify that `actor` still holds an active workspace membership
+# in `directory` and passes `engine` for `(action, resource)`.
+task actor-authorized-for-realtime, mark private
+  take engine, like policy-engine
+  take directory, like membership-directory
+  take actor, like actor-context
+  take action, like text
+  take resource, like resource-descriptor
+  like boolean
+
+  fork test, not(actor.is-authenticated)
+    hold back false
+
+  firm live-membership
+    read-membership(directory, resource.workspace-id, actor.account-id)
+
+  sift live-membership
+    case none
+      back false
+    case some
+      link membership
+
+      # Reject stale actor contexts whose membership generation
+      # was superseded.
+      fork test
+        is-unequal(membership.authorization-generation, actor.authorization-generation)
+        hold back false
+
+  sift evaluate-policy(engine, actor, action, resource)
+    case policy-allow
+      back true
+    case policy-deny
+      back false
+
+# Publish an event to `(workspace-identifier, topic)`, assigning
+# the next gap-free monotonic sequence number and enforcing
+# `broker.retention-limit`.
+task publish-realtime-event
+  take broker, like realtime-broker
+  take workspace-identifier, like text
+  take topic, like text
+  take resource-kind, like text
+  take resource-identifier, like text
+  take owner-account-identifier, like text
+  take event-name, like text
+  take payload-json, like text
+  take now-seconds, like number
+  like realtime-event
+
+  fork test, or(is-equal(workspace-identifier, ''), is-equal(topic, ''))
+    hold
+      halt defect
+        bind thing, 'realtime-topic'
+        bind expected, 'non-empty workspace-identifier and topic'
+
+  firm key, realtime-partition-key(workspace-identifier, topic)
+
+  fork test, not(broker.partitions.has(key))
+    hold
+      flex empty-events, like list, like realtime-event
+        make list
+
+      broker.partitions.set key
+        make topic-partition-log
+          bind next-sequence, 1
+          bind earliest-sequence, 1
+          bind events, empty-events
+
+  firm log, broker.partitions.get(key)
+  firm assigned-sequence, log.next-sequence
+  save log.next-sequence, add(assigned-sequence, 1)
+  firm event
+    make realtime-event
+      bind sequence-number, assigned-sequence
+      bind workspace-identifier, workspace-identifier
+      bind topic, topic
+      bind resource-kind, resource-kind
+      bind resource-identifier, resource-identifier
+      bind owner-account-identifier, owner-account-identifier
+      bind event-name, event-name
+      bind payload-json, payload-json
+      bind published-at-seconds, now-seconds
+
+  log.events.push(event)
+
+  fork test, is-above(log.events.length, broker.retention-limit)
+    hold
+      firm overflow, subtract(log.events.length, broker.retention-limit)
+      firm kept, log.events.slice(overflow, log.events.length)
+      save log.events, kept
+
+      fork test, is-above(kept.length, 0)
+        hold
+          save log.earliest-sequence, kept.get(0).sequence-number
+
+  back event
+
+# Open a policy-checked realtime subscription for
+# `(workspace-identifier, topic)`. Rejects unauthenticated,
+# cross-workspace, revoked, or under-privileged actors.
+task open-realtime-subscription
+  take broker, like realtime-broker
+  take engine, like policy-engine
+  take directory, like membership-directory
+  take actor, like actor-context
+  take workspace-identifier, like text
+  take topic, like text
+  take resource-kind, like text
+  take action, like text
+  take start-cursor, like number
+  like subscription-open-result
+
+  firm channel-resource
+    make resource-descriptor
+      bind kind, resource-kind
+      bind workspace-id, workspace-identifier
+      bind resource-id, topic
+      bind owner-account-id, actor.account-id
+
+  fork test
+    not
+      actor-authorized-for-realtime(engine, directory, actor, action, channel-resource)
+    hold
+      back make subscription-denied, bind reason, 'unauthorized-topic-subscription'
+
+  firm sub-id, 'sub-{random-secret-hex(8)}'
+  firm subscription
+    make realtime-subscription
+      bind subscription-identifier, sub-id
+      bind workspace-identifier, workspace-identifier
+      bind topic, topic
+      bind resource-kind, resource-kind
+      bind action, action
+      bind actor, actor
+      bind last-cursor, start-cursor
+      bind active, true
+
+  broker.subscriptions.set(sub-id, subscription)
+  back make subscription-opened, bind subscription, subscription
+
+# Replay missed events strictly after `after-cursor` for an
+# active subscription, re-verifying live membership and
+# per-event policy before returning any item. Returns
+# `replay-reset-required` when `after-cursor` fell behind the
+# retention floor so the client knows to fetch a fresh snapshot.
+task replay-realtime-events
+  take broker, like realtime-broker
+  take engine, like policy-engine
+  take directory, like membership-directory
+  take subscription-identifier, like text
+  take after-cursor, like number
+  like realtime-replay-result
+
+  fork test, not(broker.subscriptions.has(subscription-identifier))
+    hold
+      back make replay-denied, bind reason, 'subscription-not-found'
+
+  firm sub, broker.subscriptions.get(subscription-identifier)
+
+  fork test, not(sub.active)
+    hold
+      back make replay-denied, bind reason, 'subscription-closed'
+
+  firm channel-resource
+    make resource-descriptor
+      bind kind, sub.resource-kind
+      bind workspace-id, sub.workspace-identifier
+      bind resource-id, sub.topic
+      bind owner-account-id, sub.actor.account-id
+
+  fork test
+    not
+      actor-authorized-for-realtime(engine, directory, sub.actor, sub.action, channel-resource)
+    hold
+      # Revoke the subscription immediately once membership or
+      # policy fails.
+      firm closed
+        make realtime-subscription
+          bind subscription-identifier, sub.subscription-identifier
+          bind workspace-identifier, sub.workspace-identifier
+          bind topic, sub.topic
+          bind resource-kind, sub.resource-kind
+          bind action, sub.action
+          bind actor, sub.actor
+          bind last-cursor, sub.last-cursor
+          bind active, false
+
+      broker.subscriptions.set(subscription-identifier, closed)
+      back make replay-denied, bind reason, 'access-revoked'
+
+  firm key, realtime-partition-key(sub.workspace-identifier, sub.topic)
+
+  fork test, not(broker.partitions.has(key))
+    hold
+      flex empty, like list, like realtime-event
+        make list
+
+      back
+        make replay-delivered
+          bind events, empty
+          bind next-cursor, after-cursor
+
+  firm log, broker.partitions.get(key)
+  firm latest-seq, subtract(log.next-sequence, 1)
+
+  # If the client's cursor predates the retained window
+  # (after-cursor + 1 < earliest), require a full snapshot reset
+  # rather than silently skipping lost events.
+  fork test
+    and
+      is-above(log.earliest-sequence, 1)
+      is-below(add(after-cursor, 1), log.earliest-sequence)
+    hold
+      back
+        make replay-reset-required
+          bind earliest-retained-sequence, log.earliest-sequence
+          bind latest-sequence, latest-seq
+
+  flex visible, like list, like realtime-event
+    make list
+  flex advanced-cursor, after-cursor
+
+  walk log.events
+    take event
+
+    fork test, is-above(event.sequence-number, after-cursor)
+      hold
+        firm event-resource
+          make resource-descriptor
+            bind kind, event.resource-kind
+            bind workspace-id, event.workspace-identifier
+            bind resource-id, event.resource-identifier
+            bind owner-account-id, event.owner-account-identifier
+
+        fork test
+          actor-authorized-for-realtime engine
+            directory
+            sub.actor
+            sub.action
+            event-resource
+          hold
+            visible.push(event)
+
+        save advanced-cursor, event.sequence-number
+
+  firm updated-sub
+    make realtime-subscription
+      bind subscription-identifier, sub.subscription-identifier
+      bind workspace-identifier, sub.workspace-identifier
+      bind topic, sub.topic
+      bind resource-kind, sub.resource-kind
+      bind action, sub.action
+      bind actor, sub.actor
+      bind last-cursor, advanced-cursor
+      bind active, true
+
+  broker.subscriptions.set(subscription-identifier, updated-sub)
+
+  back
+    make replay-delivered
+      bind events, visible
+      bind next-cursor, advanced-cursor
+
+# Close an active subscription cleanly.
+task close-realtime-subscription
+  take broker, like realtime-broker
+  take subscription-identifier, like text
+  like boolean
+
+  fork test, not(broker.subscriptions.has(subscription-identifier))
+    hold back false
+
+  firm sub, broker.subscriptions.get(subscription-identifier)
+  firm closed
+    make realtime-subscription
+      bind subscription-identifier, sub.subscription-identifier
+      bind workspace-identifier, sub.workspace-identifier
+      bind topic, sub.topic
+      bind resource-kind, sub.resource-kind
+      bind action, sub.action
+      bind actor, sub.actor
+      bind last-cursor, sub.last-cursor
+      bind active, false
+
+  broker.subscriptions.set(subscription-identifier, closed)
+  back true
+
+# Immediately terminate all active subscriptions belonging to
+# `(workspace-identifier,
+# account-identifier)`. Returns number of subscriptions terminated.
+task revoke-account-subscriptions
+  take broker, like realtime-broker
+  take workspace-identifier, like text
+  take account-identifier, like text
+  like number
+
+  flex count, 0
+  firm subscription-keys, keys(broker.subscriptions)
+
+  walk subscription-keys
+    take subscription-identifier
+    firm sub, broker.subscriptions.get(subscription-identifier)
+    fork test
+      and
+        sub.active
+        is-equal(sub.workspace-identifier, workspace-identifier)
+        is-equal(sub.actor.account-id, account-identifier)
+      hold
+        close-realtime-subscription(broker, subscription-identifier)
+
+        save count, add(count, 1)
+
+  back count
+
+# Convert a `realtime-event` into a WHATWG `sse-event` with
+# monotonic sequence cursor ID ready for `Last-Event-ID`
+# reconnection.
+task realtime-event-to-sse
+  take event, like realtime-event
+  like sse-event
+
+  back
+    call make-sse-event
+      bind data, event.payload-json
+      bind event, make some, bind value, event.event-name
+      bind id, make some, bind value, '{event.sequence-number}'
+      bind retry, make none
+
+# Format a `realtime-event` directly as a wire SSE frame
+# carrying `id: <seq>`.
+task format-realtime-sse-frame
+  take event, like realtime-event
+  like text
+
+  back format-sse(realtime-event-to-sse(event))

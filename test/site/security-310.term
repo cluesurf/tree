@@ -1,0 +1,527 @@
+# Security regression tests covering HTTP/Worker host override,
+# SSRF, redirect/CRLF guards, multipart limits and filename
+# sanitization, JSON depth and Unicode duplicate-key detection,
+# security-headers stream preservation, WebSocket Origin CSWSH,
+# router canonicalization and OPTIONS preflight, auth rotation /
+# recovery / invitation / passkey / CSRF security, D1 placeholder
+# tokenization, native scope hardening, and OTA update validation.
+
+load @term/base/maybe
+  find maybe
+  find unwrap-or
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+  find set
+  find get, name hash-get
+
+load @term/base/bytes
+  find from-text
+
+load @tree/application/http/native/security
+  find is-safe-cloudflare-asset-path
+  find is-safe-upstream-url
+  find is-safe-redirect-location
+  find is-allowed-websocket-origin
+
+load @tree/application/http/http
+  find request
+  find response
+  find route
+  find server
+  find route-server
+  find handle-request
+  find dispatch-route-strict
+  find stream-writer
+  find stream-producer
+  find upstream-fetch
+
+load @tree/application/http/middleware
+  find apply-security-headers
+  find apply-security-headers-with-options
+  find default-security-headers-options
+  find security-headers-options
+
+load @tree/application/http/multipart
+  find extract-boundary
+  find sanitize-multipart-filename
+  find parse-multipart-request-or-response
+  find multipart-limits
+  find multipart-part
+
+load @tree/application/http/action
+  find exceeds-json-nesting-depth
+  find find-duplicate-json-keys
+
+load @tree/application/http/websocket
+  find websocket-handler
+  find is-websocket-origin-allowed
+
+load @tree/application/http/csrf
+  find create-bound-csrf-token
+  find verify-bound-csrf-token
+
+load @tree/application/access/session-store
+  find make-session-configuration
+  find make-session-store
+  find issue-session
+  find rotate-session
+  find set-account-disabled
+
+load @tree/application/access/recovery
+  find make-recovery-store
+  find issue-recovery-challenge
+  find confirm-recovery-challenge
+
+load @tree/application/access/membership
+  find make-membership-directory
+  find add-membership
+
+load @tree/application/access/invitation
+  find make-invitation-store
+  find create-invitation
+  find accept-invitation
+  find accept-invitation-verified
+
+load @tree/application/access/identity
+  find make-identity-directory
+  find link-external-identity
+  find begin-passkey-challenge
+  find verify-passkey-assertion
+  find external-identity-claim
+  find passkey-assertion
+  find linked-identity
+
+load @term/base/native/cloudflare/d1
+  find rewrite-d1-placeholders
+
+load @term/native/scope
+  find in-scope
+
+load @term/native/update-security
+  find is-valid-update-id
+  find is-safe-update-asset-path
+  find is-allowed-update-url
+  find is-monotonic-update-build
+  find verify-update-manifest-metadata
+
+task echo-id-handler
+  take req, like request
+  take params
+    like hash
+      like text
+      like text
+  like response
+
+  back
+    make response
+      bind status, 200
+      bind body, unwrap-or(hash-get(params, 'id'), 'missing')
+
+test 'security: Cloudflare /base//evil.com host override and traversal blocked'
+  want hold, is-equal(is-safe-cloudflare-asset-path('/base/app.js'), true)
+  want hold, is-equal(is-safe-cloudflare-asset-path('/base/css/site.css'), true)
+  want hold, is-equal(is-safe-cloudflare-asset-path('/base//evil.com/pwn.js'), false)
+  want hold, is-equal(is-safe-cloudflare-asset-path('/base/\\evil.com/pwn.js'), false)
+  want hold, is-equal(is-safe-cloudflare-asset-path('/base/../secret.env'), false)
+
+test 'security: SSRF private IP, loopback, cloud metadata, and userinfo URLs blocked'
+  want hold, is-equal(is-safe-upstream-url('https://api.example.com/v1/items'), true)
+  want hold, is-equal(is-safe-upstream-url('http://169.254.169.254/latest/meta-data/'), false)
+  want hold, is-equal(is-safe-upstream-url('http://127.0.0.1:8080/admin'), false)
+  want hold, is-equal(is-safe-upstream-url('http://localhost/internal'), false)
+  want hold, is-equal(is-safe-upstream-url('http://10.0.0.5/secret'), false)
+  want hold, is-equal(is-safe-upstream-url('http://[::1]/admin'), false)
+  want hold, is-equal(is-safe-upstream-url('https://user@api.example.com/path'), false)
+  want hold, is-equal(is-safe-upstream-url('file:///etc/passwd'), false)
+
+test 'security: open redirect protocol-relative, scheme injection, and CRLF blocked'
+  want hold, is-equal(is-safe-redirect-location('/dashboard?tab=1'), true)
+  want hold, is-equal(is-safe-redirect-location('https://app.example.com/home'), true)
+  want hold, is-equal(is-safe-redirect-location('//evil.com/phish'), false)
+  want hold, is-equal(is-safe-redirect-location('/\\evil.com/phish'), false)
+  want hold, is-equal(is-safe-redirect-location('javascript:alert(1)'), false)
+  want hold, is-equal(is-safe-redirect-location('/ok\r\nSet-Cookie: evil=1'), false)
+
+test 'security: multipart quoted boundary, filename traversal sanitization, and 413 propagation'
+  firm quoted-ct, 'multipart/form-data; boundary="a;b"'
+  firm maybe-boundary, extract-boundary(quoted-ct)
+  want hold, is-equal(unwrap-or(maybe-boundary, ''), 'a;b')
+
+  want hold, is-equal(sanitize-multipart-filename('../../etc/passwd'), 'passwd')
+  want hold, is-equal(sanitize-multipart-filename('..\\..\\windows\\win.ini'), 'win.ini')
+  want hold, is-equal(sanitize-multipart-filename('..'), '')
+
+  firm payload, '--a;b\r\nContent-Disposition: form-data; name="file"; filename="../../etc/passwd"\r\nContent-Type: text/plain\r\n\r\n0123456789ABCDEF\r\n--a;b--\r\n'
+  flex headers, make hash
+  set(headers, 'content-type', quoted-ct)
+  firm req
+    make request
+      bind method, 'POST'
+      bind path, '/upload'
+      bind headers, headers
+      bind body, payload
+
+  firm ok-result
+    parse-multipart-request-or-response
+      bind req, req
+      bind limits
+        make multipart-limits
+          bind maximum-total-bytes, 4096
+          bind maximum-part-bytes, 4096
+          bind maximum-part-count, 8
+          bind maximum-header-bytes, 1024
+
+  flex sanitized-name, ''
+  sift ok-result
+    case okay
+      link parts
+      firm first-part, get(parts, 0)
+      save sanitized-name, unwrap-or(first-part.filename, '')
+    case error
+      link err-res
+      save sanitized-name, 'error'
+
+  want hold, is-equal(sanitized-name, 'passwd')
+
+  firm too-big-result
+    parse-multipart-request-or-response
+      bind req, req
+      bind limits
+        make multipart-limits
+          bind maximum-total-bytes, 8
+          bind maximum-part-bytes, 4
+          bind maximum-part-count, 8
+          bind maximum-header-bytes, 1024
+
+  flex error-status, 0
+  sift too-big-result
+    case okay
+      save error-status, 200
+    case error
+      link err-res
+      save error-status, err-res.status
+
+  want hold, is-equal(error-status, 413)
+
+test 'security: JSON max nesting depth and Unicode-escaped duplicate key detection'
+  want hold, is-equal(exceeds-json-nesting-depth('{"a":[1,2,3]}', 4), false)
+  want hold, is-equal(exceeds-json-nesting-depth('[[[[[1]]]]]', 4), true)
+  want hold, is-equal(exceeds-json-nesting-depth('{"s":"[[[[[[[[[["}', 2), false)
+
+  firm dup-unicode, find-duplicate-json-keys('{"a": 1, "\\u0061": 2}')
+  want hold, is-equal(dup-unicode.length, 1)
+  want hold, is-equal(get(dup-unicode, 0), 'a')
+
+  firm clean-json, find-duplicate-json-keys('{"a": 1, "b": {"a": 2}}')
+  want hold, is-equal(clean-json.length, 0)
+
+task noop-stream-start, mark async
+  take writer, like stream-writer
+  like void
+
+  read writer
+  back
+
+test 'security: security-headers-middleware preserves stream and upstream and supports CSP nonce + HSTS'
+  firm chunk-stream
+    make stream-producer
+      bind start, noop-stream-start
+
+  firm upstream-target
+    make upstream-fetch
+      bind url, 'https://api.example.com/feed'
+
+  firm res-with-stream
+    make response
+      bind status, 200
+      bind body, ''
+      bind stream, make some, bind value, chunk-stream
+      bind upstream, make some, bind value, upstream-target
+
+  firm protected, apply-security-headers(res-with-stream)
+  flex kept-stream, false
+  sift protected.stream
+    case some
+      save kept-stream, true
+    case none
+      save kept-stream, false
+
+  flex kept-upstream, ''
+  sift protected.upstream
+    case some
+      link target
+      save kept-upstream, target.url
+    case none
+      save kept-upstream, ''
+
+  want hold, is-equal(kept-stream, true)
+  want hold, is-equal(kept-upstream, 'https://api.example.com/feed')
+
+  firm opts, default-security-headers-options()
+  firm extended
+    apply-security-headers-with-options
+      bind res, res-with-stream
+      bind options, opts
+
+  want hold, is-equal(unwrap-or(hash-get(extended.headers, 'Strict-Transport-Security'), ''), 'max-age=63072000; includeSubDomains')
+  want hold, is-equal(unwrap-or(hash-get(extended.headers, 'Permissions-Policy'), ''), 'camera=(), microphone=(), geolocation=()')
+
+test 'security: WebSocket Origin CSWSH validation blocks cross-origin and null origins'
+  flex empty-allowed, like list, like text
+    make list
+
+  want hold, is-equal(is-allowed-websocket-origin('https://app.example.com', 'app.example.com', empty-allowed, true), true)
+  want hold, is-equal(is-allowed-websocket-origin('https://evil.example.com', 'app.example.com', empty-allowed, true), false)
+  want hold, is-equal(is-allowed-websocket-origin('null', 'app.example.com', empty-allowed, false), false)
+  want hold, is-equal(is-allowed-websocket-origin('', 'app.example.com', empty-allowed, true), false)
+
+  flex ws-headers, make hash
+  set(ws-headers, 'host', 'app.example.com')
+  set(ws-headers, 'origin', 'https://evil.example.com')
+  firm ws-req
+    make request
+      bind method, 'GET'
+      bind path, '/ws'
+      bind headers, ws-headers
+      bind body, ''
+
+  firm ws-handler
+    make websocket-handler
+      bind path, '/ws'
+      bind require-origin, true
+
+  want hold, is-equal(is-websocket-origin-allowed(ws-handler, ws-req), false)
+
+test 'security: router canonicalizes // and trailing slash, decodes :param, and answers OPTIONS with 204'
+  firm app
+    route-server
+      make list
+        make route
+          bind method, 'GET'
+          bind path, '/users/:id'
+          bind handle, echo-id-handler
+
+  firm trailing-res
+    handle-request app
+      make request
+        bind method, 'GET'
+        bind path, '//users/hello%20world/'
+        bind body, ''
+
+  want hold, is-equal(trailing-res.status, 200)
+  want hold, is-equal(trailing-res.body, 'hello world')
+
+  firm options-res
+    dispatch-route-strict app
+      make request
+        bind method, 'OPTIONS'
+        bind path, '/users/42'
+        bind body, ''
+
+  want hold, is-equal(options-res.status, 204)
+
+test 'security: rotate-session rejects expired, idle-expired, and disabled-account sessions'
+  firm cfg
+    make-session-configuration 'super-secret-signing-key-32-bytes'
+      3600
+      600
+      'https://auth.example.com'
+
+  flex store, make-session-store(cfg)
+  firm ws-one, make some, bind value, 'ws-1'
+  firm issued, issue-session(store, 'acct-1', ws-one, 1, 1000, wait true)
+
+  # Idle-expired at t = 1700 (> 600s idle)
+  firm idle-rot, rotate-session(store, issued.record.session-id, 1, 1700, wait true)
+  want hold, idle-rot.is-none()
+
+  # Absolute-expired at t = 5000 (> 3600s absolute)
+  firm exp-rot, rotate-session(store, issued.record.session-id, 1, 5000, wait true)
+  want hold, exp-rot.is-none()
+
+  # Disabled account rejected even inside valid TTL
+  firm issued-two, issue-session(store, 'acct-2', ws-one, 1, 1000, wait true)
+  set-account-disabled(store, 'acct-2', true)
+  firm disabled-rot, rotate-session(store, issued-two.record.session-id, 1, 1010, wait true)
+  want hold, disabled-rot.is-none()
+
+test 'security: recovery enforces purpose and disabled accounts; invitation verifies acceptor email'
+  firm cfg
+    make-session-configuration 'super-secret-signing-key-32-bytes'
+      3600
+      600
+      'https://auth.example.com'
+
+  flex sessions, make-session-store(cfg)
+  flex rec-store, make-recovery-store()
+  firm challenge, issue-recovery-challenge(rec-store, 'acct-1', 'email-verify', 300, 1000)
+
+  # Wrong purpose must fail
+  firm wrong-purpose, confirm-recovery-challenge(rec-store, sessions, challenge.raw-token, 1050, 'password-reset', wait true)
+  flex wrong-purpose-code, ''
+  sift wrong-purpose
+    case recovery-confirmed
+      save wrong-purpose-code, 'ok'
+    case recovery-rejected
+      link reason
+      save wrong-purpose-code, reason
+  want hold, is-equal(wrong-purpose-code, 'purpose-mismatch')
+
+  # Disabled account must fail even with matching purpose
+  set-account-disabled(sessions, 'acct-1', true)
+  firm disabled-confirm, confirm-recovery-challenge(rec-store, sessions, challenge.raw-token, 1060, 'email-verify', wait true)
+  flex disabled-confirm-code, ''
+  sift disabled-confirm
+    case recovery-confirmed
+      save disabled-confirm-code, 'ok'
+    case recovery-rejected
+      link reason
+      save disabled-confirm-code, reason
+  want hold, is-equal(disabled-confirm-code, 'account-disabled')
+
+  # Invitation email binding
+  flex members, make-membership-directory()
+  flex owner-role, make role-owner
+  flex editor-role, make role-editor
+  add-membership(members, 'ws-1', 'owner-1', owner-role, 900)
+  flex inv-store, make-invitation-store()
+  firm invite-res
+    create-invitation inv-store
+      members
+      'ws-1'
+      'owner-1'
+      'Alice@Example.com'
+      editor-role
+      600
+      1000
+
+  flex invite-token, ''
+  sift invite-res
+    case okay
+      link created
+      save invite-token, created.raw-token
+    case error
+      code 0
+
+  firm bad-accept, accept-invitation-verified(inv-store, members, invite-token, 'attacker-1', 'attacker@evil.com', 1050)
+  flex bad-accept-code, ''
+  sift bad-accept
+    case invitation-accepted
+      save bad-accept-code, 'ok'
+    case invitation-rejected
+      link reason
+      save bad-accept-code, reason
+  want hold, is-equal(bad-accept-code, 'email-mismatch')
+
+  firm good-accept, accept-invitation-verified(inv-store, members, invite-token, 'alice-1', 'alice@example.com', 1060)
+  flex good-accept-ok, false
+  sift good-accept
+    case invitation-accepted
+      save good-accept-ok, true
+    case invitation-rejected
+      save good-accept-ok, false
+  want hold, is-equal(good-accept-ok, true)
+
+test 'security: passkey single-use challenge blocks replay'
+  flex dir, make-identity-directory()
+  firm claim-passkey
+    make external-identity-claim
+      bind issuer, 'webauthn://app.example.com'
+      bind subject, 'cred-1'
+      bind provider-kind, make provider-webauthn-passkey
+      bind email, make none
+      bind email-verified, false
+      bind credential-id, make some, bind value, 'cred-1'
+      bind sign-count, 0
+  link-external-identity(dir, 'acct-a', claim-passkey, true, 1000)
+
+  firm ch, begin-passkey-challenge(dir, 300, 1000)
+
+  firm always-ok
+    task verify-sig
+      take stored, like linked-identity
+      take incoming, like passkey-assertion
+      like boolean
+      read stored
+      read incoming
+      back true
+
+  firm assertion
+    make passkey-assertion
+      bind credential-id, 'cred-1'
+      bind relying-party-id, 'app.example.com'
+      bind challenge, ch
+      bind origin, 'https://app.example.com'
+      bind authenticator-data, from-text('auth-data')
+      bind client-data-json, from-text('client-data')
+      bind signature, from-text('sig-bytes')
+      bind sign-count, 1
+
+  firm first-verify, verify-passkey-assertion(dir, 'webauthn://app.example.com', 'cred-1', assertion, always-ok, 1050)
+  want hold, first-verify.is-okay()
+
+  # Replaying the same challenge must be rejected even with a higher sign-count
+  firm replay-assertion
+    make passkey-assertion
+      bind credential-id, 'cred-1'
+      bind relying-party-id, 'app.example.com'
+      bind challenge, ch
+      bind origin, 'https://app.example.com'
+      bind authenticator-data, from-text('auth-data')
+      bind client-data-json, from-text('client-data')
+      bind signature, from-text('sig-bytes')
+      bind sign-count, 2
+
+  firm replay-verify, verify-passkey-assertion(dir, 'webauthn://app.example.com', 'cred-1', replay-assertion, always-ok, 1060)
+  flex replay-code, ''
+  sift replay-verify
+    case okay
+      save replay-code, 'ok'
+    case error
+      link reason
+      save replay-code, reason
+  want hold, is-equal(replay-code, 'passkey-challenge-replayed')
+
+test 'security: bound CSRF enforces session binding and expiry'
+  firm secret, 'super-secret-csrf-key-310'
+  firm token, create-bound-csrf-token(secret, 'sess-A', 1000, 60, wait true)
+
+  want hold, is-equal(verify-bound-csrf-token(secret, token, 'sess-A', 1030, wait true), true)
+  want hold, is-equal(verify-bound-csrf-token(secret, token, 'sess-B', 1030, wait true), false)
+  want hold, is-equal(verify-bound-csrf-token(secret, token, 'sess-A', 1061, wait true), false)
+
+test 'security: D1 SQL placeholder tokenizer skips strings and comments'
+  firm sql, 'SELECT \'$1\', "$2" FROM items -- $3\nWHERE id = $1 /* $4 */ AND name = $2'
+  firm rewritten, rewrite-d1-placeholders(sql)
+  want hold, is-equal(rewritten, 'SELECT \'$1\', "$2" FROM items -- $3\nWHERE id = ?1 /* $4 */ AND name = ?2')
+
+test 'security: native scope rejects NUL bytes and preserves Windows drive roots'
+  want hold, is-equal(in-scope('/data/file.txt\0.png', '$data/**', 'path', '/data', '/bundle', '/home'), false)
+  want hold, is-equal(in-scope('C:/data/../../etc/passwd', '$data/**', 'path', 'C:/data', 'C:/bundle', 'C:/home'), false)
+  want hold, is-equal(in-scope('C:/data/sub/ok.txt', '$data/**', 'path', 'C:/data', 'C:/bundle', 'C:/home'), true)
+  want hold, is-equal(in-scope('/data/a/b/c/file.txt', '$data/**/**/**/**/**/file.txt', 'path', '/data', '/bundle', '/home'), true)
+
+test 'security: OTA updater enforces valid IDs, HTTPS-only URLs, platform/channel match, and monotonic builds'
+  want hold, is-equal(is-valid-update-id('release-2026-12-14'), true)
+  want hold, is-equal(is-valid-update-id('../escape'), false)
+  want hold, is-equal(is-valid-update-id('.hidden'), false)
+  want hold, is-equal(is-safe-update-asset-path('assets/app.js'), true)
+  want hold, is-equal(is-safe-update-asset-path('../outside.js'), false)
+  want hold, is-equal(is-safe-update-asset-path('http://evil.com/x.js'), false)
+  want hold, is-equal(is-allowed-update-url('https://updates.example.com/'), true)
+  want hold, is-equal(is-allowed-update-url('http://updates.example.com/'), false)
+  want hold, is-equal(is-allowed-update-url('file:///tmp/updates/', false), false)
+  want hold, is-equal(is-allowed-update-url('file:///tmp/updates/', true), true)
+  want hold, is-equal(is-monotonic-update-build(10, 11), true)
+  want hold, is-equal(is-monotonic-update-build(10, 10), true)
+  want hold, is-equal(is-monotonic-update-build(10, 9), false)
+  want hold, is-equal(verify-update-manifest-metadata('../evil', 'macos', 'macos', 'prod', 'prod', 5, 6), 'refused: invalid manifest id')
+  want hold, is-equal(verify-update-manifest-metadata('rel-6', 'linux', 'macos', 'prod', 'prod', 5, 6), 'refused: built for another platform')
+  want hold, is-equal(verify-update-manifest-metadata('rel-6', 'macos', 'macos', 'beta', 'prod', 5, 6), 'refused: built for another channel')
+  want hold, is-equal(verify-update-manifest-metadata('rel-4', 'macos', 'macos', 'prod', 'prod', 5, 4), 'refused: downgrade rejected')
+  want hold, is-equal(verify-update-manifest-metadata('rel-6', 'macos', 'macos', 'prod', 'prod', 5, 6), 'ok')

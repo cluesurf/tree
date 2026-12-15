@@ -1,0 +1,551 @@
+# System authority, capability discovery, lifecycle, health, and
+# the four-implementation seam (`@term/robotics/system/seam`).
+#
+# Enforces two architectural boundaries from Spec 10:
+#
+# 1. Four interchangeable implementations behind identical masks:
+#    `physical`, `simulated`, `recorded`, and `mock`.
+# 2. Simulated ground truth (`simulation-truth-handle`) is
+#    structurally isolated off production `robot-handle` values
+#    so application code can never accidentally depend on
+#    simulated truth in production.
+mark stable
+
+load @term/base/duration
+  find duration
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load ../base/mask
+  find version-tag
+
+load ../base/safety
+  find evaluate-protection-state
+  find fault-code
+  find hardware-emergency-stop-status
+  find lease
+  find lease-is-valid-at
+  find make-clock-mismatch-fault
+  find make-robotics-fault
+  find protection-state
+  find robotics-fault
+
+load ../base/time
+  find advance-time-stamp
+  find is-past-deadline
+  find time-stamp
+
+load ../base/units
+  find pose
+  find twist
+
+load ../base/wire
+  find blob-reference
+
+# The four interchangeable execution implementations behind
+# every `@term/robotics` capability mask.
+form implementation-mode
+  case physical
+  case simulated
+  case recorded
+  case mock
+
+# Descriptor published by a robot's capability discovery query.
+form capability-descriptor
+  link resource-identifier, like text
+  link kind, like text
+  link version, like version-tag
+  link schema, like blob-reference
+  link revision, like text
+  link features, like list, like text
+  link dependencies, like list, like text
+
+# Managed component lifecycle state (ROS 2 / managed-node
+# style).
+form lifecycle-state
+  case offline
+  case unconfigured
+  case inactive
+  case active
+  case faulted
+  case finalized
+
+# Severity level of a subsystem health report.
+form health-severity
+  case nominal
+  case warning
+  case fault
+
+# Periodic health diagnostic emitted by a robot subsystem.
+form health-report
+  link source-identifier, like text
+  link severity, like health-severity
+  link summary, like text
+  link observed-at, like time-stamp
+
+# Query parameters for looking up a rigid transform at physical
+# exposure time `at` with bounded interpolation `tolerance`.
+form transform-lookup
+  link from-frame, like text
+  link to-frame, like text
+  link at, like time-stamp
+  link tolerance, like duration
+
+# Bounded configuration write payload for a robot resource.
+form configuration-update
+  link resource-identifier, like text
+  link parameter-values
+    like hash
+      like text
+      like text
+  link expected-revision, like maybe, like text
+    fall make none
+
+# Authority mask granting exclusive monotonic-fenced leases over
+# one or more robot resources.
+mask authority
+  task acquire, mark async
+    take self
+    take owner-identifier, like text
+    take resources, like list, like text
+    take lease-duration, like duration
+    like result
+      like lease
+      like robotics-fault
+  task renew, mark async
+    take self
+    take current, like lease
+    take lease-duration, like duration
+    like result
+      like lease
+      like robotics-fault
+  task release, mark async
+    take self
+    take current, like lease
+    like result
+      like boolean
+      like robotics-fault
+
+# Deterministic in-memory authority manager issuing monotonic
+# fencing tokens and preventing overlapping exclusive leases.
+form authority-manager, mark shared
+  link next-fence, like number
+    fall 1
+  link next-lease-sequence, like number
+    fall 1
+  link active-leases
+    like hash
+      like text
+      like lease
+
+  # Acquire an exclusive lease covering `resources` at `now` for
+  # `lease-duration`. Fails with `fault-code.busy` if any
+  # requested resource is already held by an unexpired lease.
+  task acquire-at
+    take self
+    take owner-identifier, like text
+    take resources, like list, like text
+    take lease-duration, like duration
+    take now, like time-stamp
+    like result
+      like lease
+      like robotics-fault
+
+    fork test
+      hook test
+        or
+          is-equal(owner-identifier, '')
+          is-equal(resources.length, 0)
+      hold
+        firm no-source, like maybe, like text
+          make none
+
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.invalid
+                bind detail
+                  'lease acquire requires owner identifier and at least one resource'
+                bind source-identifier, no-source
+
+    fork test
+      hook test, is-maximum(lease-duration.nanoseconds, 0)
+      hold
+        firm no-source, like maybe, like text
+          make none
+
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.invalid
+                bind detail, 'lease duration must be strictly positive'
+                bind source-identifier, no-source
+
+    # Verify no requested resource is already leased by an
+    # active unexpired holder.
+    walk keys(self.active-leases)
+      take site, name existing-identifier
+      firm existing, self.active-leases.get(existing-identifier)
+      firm expired-result, is-past-deadline(now, existing.expires)
+
+      sift expired-result
+        case error
+          link value, name clock-message
+          back make error, bind value, make-clock-mismatch-fault(clock-message)
+
+        case okay
+          link value, name is-expired
+
+          fork test
+            hook test, not(is-expired)
+            hold
+              walk resources
+                take site, name requested
+
+                walk existing.resources
+                  take site, name held
+
+                  fork test
+                    hook test, is-equal(requested, held)
+                    hold
+                      back
+                        make error
+                          bind value
+                            make-robotics-fault
+                              bind code, make fault-code.busy
+                              bind detail, 'resource is already held by an active lease'
+                              bind source-identifier, make some, bind value, requested
+
+    firm lease-sequence, self.next-lease-sequence
+    firm fence-token, self.next-fence
+
+    save self.next-lease-sequence, add(lease-sequence, 1)
+    save self.next-fence, add(fence-token, 1)
+    firm lease-identifier, 'lease-{lease-sequence}'
+    firm expires, advance-time-stamp(now, lease-duration.nanoseconds)
+    firm issued
+      make lease
+        bind identifier, lease-identifier
+        bind owner-identifier, owner-identifier
+        bind resources, resources
+        bind expires, expires
+        bind fence, fence-token
+
+    self.active-leases.set(lease-identifier, issued)
+    back make okay, bind value, issued
+
+  # Renew an existing unexpired lease, extending its expiry
+  # while keeping its monotonic fence token intact.
+  task renew-at
+    take self
+    take current, like lease
+    take lease-duration, like duration
+    take now, like time-stamp
+    like result
+      like lease
+      like robotics-fault
+
+    fork test
+      hook test, not(self.active-leases.has(current.identifier))
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.missing
+                bind detail, 'lease not found for renewal'
+                bind source-identifier, make some, bind value, current.identifier
+
+    firm stored, self.active-leases.get(current.identifier)
+    firm valid-result, lease-is-valid-at(stored, now)
+
+    sift valid-result
+      case error
+        link value, name fault
+        back make error, bind value, fault
+
+      case okay
+        link value, name is-valid
+
+        fork test
+          hook test, not(is-valid)
+          hold
+            self.active-leases.remove(current.identifier)
+
+            back
+              make error
+                bind value
+                  make-robotics-fault
+                    bind code, make fault-code.expired
+                    bind detail, 'cannot renew an already expired lease'
+                    bind source-identifier, make some, bind value, current.identifier
+
+    firm renewed
+      make lease
+        bind identifier, stored.identifier
+        bind owner-identifier, stored.owner-identifier
+        bind resources, stored.resources
+        bind expires, advance-time-stamp(now, lease-duration.nanoseconds)
+        bind fence, stored.fence
+
+    self.active-leases.set(renewed.identifier, renewed)
+    back make okay, bind value, renewed
+
+  # Release an active lease early so other callers may acquire
+  # its resources.
+  task release-lease
+    take self
+    take current, like lease
+    like result
+      like boolean
+      like robotics-fault
+
+    fork test
+      hook test, not(self.active-leases.has(current.identifier))
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.missing
+                bind detail, 'lease not found for release'
+                bind source-identifier, make some, bind value, current.identifier
+
+    self.active-leases.remove(current.identifier)
+    back make okay, bind value, true
+
+# Production robot handle exposed to application, workflow, and
+# fleet code. Intentionally holds ZERO reference to simulated
+# ground truth (`truth`) so simulated cheats can never leak onto
+# production handles.
+form robot-handle, mark shared
+  link robot-identifier, like text
+  link mode, like implementation-mode
+  link clock-identifier, like text
+  link epoch-identifier, like text
+  link lifecycle, like lifecycle-state
+  link capabilities
+    like hash
+      like text
+      like capability-descriptor
+  link emergency-stop, like hardware-emergency-stop-status
+  link active-interlocks, like list, like text
+
+  # Register a capability descriptor on this robot handle.
+  task register-capability
+    take self
+    take descriptor, like capability-descriptor
+    like void
+
+    self.capabilities.set(descriptor.resource-identifier, descriptor)
+
+  # Discover registered capabilities, optionally filtered by
+  # `kind-filter`.
+  task discover
+    take self
+    take kind-filter, like maybe, like text
+    like list, like capability-descriptor
+
+    flex matched, make list
+
+    walk keys(self.capabilities)
+      take site, name resource-identifier
+      firm descriptor, self.capabilities.get(resource-identifier)
+
+      sift kind-filter
+        case none
+          matched.push(descriptor)
+
+        case some
+          link value, name desired-kind
+
+          fork test
+            hook test, is-equal(descriptor.kind, desired-kind)
+            hold
+              matched.push(descriptor)
+
+    back matched
+
+  # Open a named capability descriptor by `resource-identifier`.
+  task open-capability
+    take self
+    take resource-identifier, like text
+    like result
+      like capability-descriptor
+      like robotics-fault
+
+    fork test
+      hook test, not(self.capabilities.has(resource-identifier))
+      hold
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.missing
+                bind detail
+                  'capability resource is not registered on this robot handle'
+                bind source-identifier, make some, bind value, resource-identifier
+
+    back make okay, bind value, self.capabilities.get(resource-identifier)
+
+  # Evaluate the current combined protection state from the
+  # read-only hardware emergency stop and active interlocks.
+  task protection
+    take self
+    like protection-state
+
+    back evaluate-protection-state(self.emergency-stop, self.active-interlocks)
+
+  # True when this handle is backed by physical hardware.
+  task is-physical
+    take self
+    like boolean
+
+    sift self.mode
+      case physical
+        back true
+      miss back false
+
+# Ground-truth physical state returned ONLY by
+# `simulation-truth-handle` in simulation and test harnesses.
+form ground-truth-snapshot
+  link at, like time-stamp
+  link world-pose, like pose
+  link world-twist, like twist
+  link entity-poses
+    like hash
+      like text
+      like pose
+  link scalar-values
+    like hash
+      like text
+      like float
+  link active-fault-count, like number
+
+# Strictly isolated simulation-only handle exposing ground
+# truth. Never exposed on or derivable from `robot-handle`.
+form simulation-truth-handle
+  link scenario-name, like text
+  link mode, like implementation-mode
+  link reader
+    like task
+      take at, like time-stamp
+      like result
+        like ground-truth-snapshot
+        like robotics-fault
+
+  # Query exact simulated ground truth at `at`. Refuses any
+  # non-simulated mode defensively.
+  task truth
+    take self
+    take at, like time-stamp
+    like result
+      like ground-truth-snapshot
+      like robotics-fault
+
+    sift self.mode
+      case simulated
+        back self.reader(at)
+
+      miss
+        back
+          make error
+            bind value
+              make-robotics-fault
+                bind code, make fault-code.unsupported
+                bind detail, 'ground truth is strictly restricted to simulated handles'
+                bind source-identifier, make some, bind value, self.scenario-name
+
+# Construct a fresh `authority-manager`.
+task make-authority-manager
+  like authority-manager
+
+  flex leases, make hash
+
+  back
+    make authority-manager
+      bind next-fence, 1
+      bind next-lease-sequence, 1
+      bind active-leases, leases
+
+# Construct a production-safe `robot-handle` for any of the four
+# implementation modes (`physical`, `simulated`, `recorded`,
+# `mock`).
+task make-robot-handle
+  take robot-identifier, like text
+  take mode, like implementation-mode
+  take clock-identifier, like text
+  take epoch-identifier, like text
+  take initial-time, like time-stamp
+  like robot-handle
+
+  flex capabilities, make hash
+  flex active-interlocks, make list
+  firm no-reason, like maybe, like text
+    make none
+  firm nominal-stop
+    make hardware-emergency-stop-status
+      bind engaged, false
+      bind circuit-identifier, 'safety-circuit-primary'
+      bind energy-isolated, false
+      bind observed-at, initial-time
+      bind reason, no-reason
+
+  back
+    make robot-handle
+      bind robot-identifier, robot-identifier
+      bind mode, mode
+      bind clock-identifier, clock-identifier
+      bind epoch-identifier, epoch-identifier
+      bind lifecycle, make lifecycle-state.unconfigured
+      bind capabilities, capabilities
+      bind emergency-stop, nominal-stop
+      bind active-interlocks, active-interlocks
+
+# Construct an isolated `simulation-truth-handle`. Rejects any
+# mode other than `implementation-mode.simulated`.
+task make-simulation-truth-handle
+  take scenario-name, like text
+  take mode, like implementation-mode
+  take reader
+    like task
+      take at, like time-stamp
+      like result
+        like ground-truth-snapshot
+        like robotics-fault
+  like result
+    like simulation-truth-handle
+    like robotics-fault
+
+  sift mode
+    case simulated
+      back
+        make okay
+          bind value
+            make simulation-truth-handle
+              bind scenario-name, scenario-name
+              bind mode, mode
+              bind reader, reader
+
+    miss
+      back
+        make error
+          bind value
+            make-robotics-fault
+              bind code, make fault-code.denied
+              bind detail
+                'cannot create a simulation truth handle for a non-simulated mode'
+              bind source-identifier, make some, bind value, scenario-name

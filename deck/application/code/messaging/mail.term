@@ -1,0 +1,509 @@
+# Transactional email envelope, versioned localized templates,
+# separate HTML escaping vs plain-text rendering, and pluggable
+# host mail adapter boundary.
+#
+# Templates substitute `{{variable}}` placeholders from a typed
+# value map while HTML-escaping every interpolated value in the
+# HTML body so untrusted user text can never inject markup,
+# leaving the plain-text body uncorrupted by HTML entities.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/text
+  find replace-all
+  find contains
+  find trim
+  find to-lower-case
+
+load @term/base/text/unicode
+  find from-runes
+
+load @term/base/exception
+  find defect
+
+load ../http/session
+  find random-secret-hex
+
+# One versioned email template for a specific
+# `(template-name, locale)`.
+form mail-template
+  link template-name, like text
+  link template-version, like number
+  link locale, like text
+  link required-variables, like list, like text
+  link subject-template, like text
+  link text-template, like text
+  link html-template, like text
+
+# Rendered subject, plain-text alternative, and HTML
+# alternative.
+form rendered-mail
+  link template-name, like text
+  link template-version, like number
+  link locale, like text
+  link subject, like text
+  link text-body, like text
+  link html-body, like text
+
+# Outcome of rendering a versioned template against variables.
+form mail-render-result
+  case mail-rendered
+    link mail, like rendered-mail
+  case mail-render-failed
+    link reason, like text
+    link missing-variables, like list, like text
+
+# Transactional outbound email envelope passed to a host mail
+# provider adapter.
+form mail-envelope
+  link message-identifier, like text
+  link receipt-key, like text
+  link from-address, like text
+  link to-address, like text
+  link reply-to-address, like maybe, like text
+  link subject, like text
+  link text-body, like text
+  link html-body, like text
+  link headers
+    like hash
+      like text
+      like text
+
+# Delivery state recorded for each dispatched email envelope.
+form mail-delivery-status
+  case mail-delivered
+    link provider-message-identifier, like text
+  case mail-suppressed
+    link reason, like text
+  case mail-failed
+    link reason, like text
+
+# Recorded delivery history entry independent from domain
+# records.
+form mail-delivery-record
+  link message-identifier, like text
+  link receipt-key, like text
+  link to-address, like text
+  link subject, like text
+  link status, like mail-delivery-status
+  link sent-at-seconds, like number
+
+# Pluggable host mail transport adapter wrapping SMTP or
+# provider SDKs.
+form mail-adapter
+  link provider-name, like text
+  link deliver
+    like task
+      take envelope, like mail-envelope
+      like mail-delivery-status
+
+# Shared transactional mail gateway holding templates,
+# suppressions, receipt deduplication, and delivery logs.
+form mail-gateway, mark shared
+  link templates
+    like hash
+      like text
+      like mail-template
+  link suppressed-addresses
+    like hash
+      like text
+      like text
+  link deliveries-by-receipt
+    like hash
+      like text
+      like mail-delivery-record
+  link delivery-history, like list, like mail-delivery-record
+  link default-locale, like text
+  link adapter, like mail-adapter
+
+  # Register a versioned localized template.
+  task register-template
+    take self
+    take template, like mail-template
+    like void
+
+    register-mail-template(self, template)
+
+  # Suppress future sends to `address`.
+  task suppress
+    take self
+    take address, like text
+    take reason, like text
+    like void
+
+    suppress-mail-address(self, address, reason)
+
+  # Render a registered template for `(template-name, locale)`.
+  task render
+    take self
+    take template-name, like text
+    take locale, like text
+    take variables
+      like hash
+        like text
+        like text
+    like mail-render-result
+
+    back render-mail-template(self, template-name, locale, variables)
+
+  # Dispatch a rendered email with deduplication and suppression check.
+  task send
+    take self
+    take receipt-key, like text
+    take from-address, like text
+    take to-address, like text
+    take rendered, like rendered-mail
+    take now-seconds, like number
+    like mail-delivery-record
+
+    back send-mail(self, receipt-key, from-address, to-address, rendered, now-seconds)
+
+  # List all recorded deliveries.
+  task deliveries
+    take self
+    like list, like mail-delivery-record
+
+    back list-mail-deliveries(self)
+
+# Default in-memory recording adapter suitable for tests and
+# local development.
+task make-memory-mail-adapter
+  take provider-name, like text
+    fall text 'memory'
+  like mail-adapter
+
+  back
+    make mail-adapter
+      bind provider-name, provider-name
+      bind deliver
+        task deliver-in-memory
+          take envelope, like mail-envelope
+          like mail-delivery-status
+
+          back
+            make mail-delivered
+              bind provider-message-identifier, 'mem-{envelope.message-identifier}'
+
+# Create a `mail-gateway` backed by `adapter`.
+task make-mail-gateway
+  take adapter, like mail-adapter
+  take default-locale, like text
+    fall text 'en'
+  like mail-gateway
+
+  flex templates
+    like hash
+      like text
+      like mail-template
+    make hash
+  flex suppressed-addresses
+    like hash
+      like text
+      like text
+    make hash
+  flex deliveries-by-receipt
+    like hash
+      like text
+      like mail-delivery-record
+    make hash
+  flex delivery-history, like list, like mail-delivery-record
+    make list
+
+  back
+    make mail-gateway
+      bind templates, templates
+      bind suppressed-addresses, suppressed-addresses
+      bind deliveries-by-receipt, deliveries-by-receipt
+      bind delivery-history, delivery-history
+      bind default-locale, default-locale
+      bind adapter, adapter
+
+# Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) in
+# user-supplied text.
+task escape-html-text
+  take value, like text
+  like text
+
+  flex out, replace-all(value, '&', '&amp;')
+  save out, replace-all(out, '<', '&lt;')
+  save out, replace-all(out, '>', '&gt;')
+  save out, replace-all(out, '"', '&quot;')
+  save out, replace-all(out, '\'', '&#39;')
+
+  back out
+
+# Strip CR/LF from email header and subject values to prevent
+# header injection.
+task sanitize-mail-header
+  take value, like text
+  like text
+
+  firm cleaned, replace-all(value, '\r', '')
+  back replace-all(cleaned, '\n', '')
+
+# Composite lookup key for `(template-name, locale)`.
+task mail-template-key, mark private
+  take template-name, like text
+  take locale, like text
+  like text
+
+  back '{template-name}::{to-lower-case(trim(locale))}'
+
+# Register a versioned localized `mail-template` on `gateway`.
+task register-mail-template
+  take gateway, like mail-gateway
+  take template, like mail-template
+  like void
+
+  fork test
+    or
+      is-equal(template.template-name, '')
+      is-equal(template.locale, '')
+    hold
+      halt defect
+        bind thing, 'mail-template'
+        bind expected, 'non-empty template-name and locale'
+
+  gateway.templates.set mail-template-key(template.template-name, template.locale)
+    template
+
+# Add an email address to the suppression/bounce list so future
+# sends are skipped.
+task suppress-mail-address
+  take gateway, like mail-gateway
+  take address, like text
+  take reason, like text
+  like void
+
+  gateway.suppressed-addresses.set(to-lower-case(trim(address)), reason)
+
+# Format a `{{variable-name}}` template placeholder token safely
+# without colliding with Term string interpolation syntax.
+task mail-placeholder
+  take variable-name, like text
+  like text
+
+  flex open-runes, like list, like number
+    make list
+
+  open-runes.push(123)
+  open-runes.push(123)
+
+  flex close-runes, like list, like number
+    make list
+
+  close-runes.push(125)
+  close-runes.push(125)
+
+  firm open-tag, from-runes(open-runes)
+  firm close-tag, from-runes(close-runes)
+
+  back '{open-tag}{variable-name}{close-tag}'
+
+# Substitute `{{key}}` placeholders in `source` using `values`,
+# optionally HTML-escaping each substituted value.
+task interpolate-mail-template, mark private
+  take source, like text
+  take values
+    like hash
+      like text
+      like text
+  take escape-html, like boolean
+  like text
+
+  flex out, source
+  firm value-keys, keys(values)
+
+  walk value-keys
+    take key
+    firm raw-val, values.get(key)
+    flex inserted, raw-val
+
+    fork test, escape-html
+      hold
+        save inserted, escape-html-text(raw-val)
+
+    save out, replace-all(out, mail-placeholder(key), inserted)
+
+  back out
+
+# Render a registered template for `(template-name, locale)`
+# with fallback to `gateway.default-locale`. Validates all
+# required variables and escapes HTML variables separately from
+# plain text.
+task render-mail-template
+  take gateway, like mail-gateway
+  take template-name, like text
+  take locale, like text
+  take variables
+    like hash
+      like text
+      like text
+  like mail-render-result
+
+  flex empty-missing, like list, like text
+    make list
+  firm exact-key, mail-template-key(template-name, locale)
+  firm fallback-key, mail-template-key(template-name, gateway.default-locale)
+  flex chosen-key, ''
+
+  fork test, gateway.templates.has(exact-key)
+    hold
+      save chosen-key, exact-key
+    miss
+      fork test, gateway.templates.has(fallback-key)
+        hold
+          save chosen-key, fallback-key
+        miss
+          back
+            make mail-render-failed
+              bind reason, 'template-not-found'
+              bind missing-variables, empty-missing
+
+  firm template, gateway.templates.get(chosen-key)
+  flex missing, like list, like text
+    make list
+
+  walk template.required-variables
+    take required-name
+
+    fork test, not(variables.has(required-name))
+      hold
+        missing.push(required-name)
+
+  fork test, is-above(missing.length, 0)
+    hold
+      back
+        make mail-render-failed
+          bind reason, 'missing-template-variables'
+          bind missing-variables, missing
+
+  firm rendered-subject
+    sanitize-mail-header
+      interpolate-mail-template(template.subject-template, variables, false)
+  firm rendered-text
+    interpolate-mail-template(template.text-template, variables, false)
+  firm rendered-html, interpolate-mail-template(template.html-template, variables, true)
+
+  back
+    make mail-rendered
+      bind mail
+        make rendered-mail
+          bind template-name, template.template-name
+          bind template-version, template.template-version
+          bind locale, template.locale
+          bind subject, rendered-subject
+          bind text-body, rendered-text
+          bind html-body, rendered-html
+
+# Dispatch an email through `gateway.adapter`. Deduplicates by
+# `receipt-key`, checks the suppression list, sanitizes headers,
+# and records delivery history.
+task send-mail
+  take gateway, like mail-gateway
+  take receipt-key, like text
+  take from-address, like text
+  take to-address, like text
+  take rendered, like rendered-mail
+  take now-seconds, like number
+  like mail-delivery-record
+
+  fork test
+    and
+      is-unequal(receipt-key, '')
+      gateway.deliveries-by-receipt.has(receipt-key)
+    hold back gateway.deliveries-by-receipt.get(receipt-key)
+
+  firm normalized-to, to-lower-case(trim(to-address))
+  firm message-id, 'mail-{random-secret-hex(8)}'
+
+  fork test
+    or
+      is-equal(normalized-to, '')
+      not(contains(normalized-to, '@'))
+    hold
+      firm invalid-record
+        make mail-delivery-record
+          bind message-identifier, message-id
+          bind receipt-key, receipt-key
+          bind to-address, to-address
+          bind subject, rendered.subject
+          bind status, make mail-failed, bind reason, 'invalid-recipient-address'
+          bind sent-at-seconds, now-seconds
+
+      gateway.delivery-history.push(invalid-record)
+      back invalid-record
+
+  fork test, gateway.suppressed-addresses.has(normalized-to)
+    hold
+      firm suppression-reason, gateway.suppressed-addresses.get(normalized-to)
+      firm suppressed-record
+        make mail-delivery-record
+          bind message-identifier, message-id
+          bind receipt-key, receipt-key
+          bind to-address, normalized-to
+          bind subject, rendered.subject
+          bind status, make mail-suppressed, bind reason, suppression-reason
+          bind sent-at-seconds, now-seconds
+
+      gateway.delivery-history.push(suppressed-record)
+
+      fork test, is-unequal(receipt-key, '')
+        hold
+          gateway.deliveries-by-receipt.set(receipt-key, suppressed-record)
+
+      back suppressed-record
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('X-Template-Name', sanitize-mail-header(rendered.template-name))
+  headers.set('X-Template-Version', '{rendered.template-version}')
+
+  firm envelope
+    make mail-envelope
+      bind message-identifier, message-id
+      bind receipt-key, receipt-key
+      bind from-address, sanitize-mail-header(from-address)
+      bind to-address, sanitize-mail-header(normalized-to)
+      bind reply-to-address, make none
+      bind subject, sanitize-mail-header(rendered.subject)
+      bind text-body, rendered.text-body
+      bind html-body, rendered.html-body
+      bind headers, headers
+  firm status, gateway.adapter.deliver(envelope)
+  firm record
+    make mail-delivery-record
+      bind message-identifier, message-id
+      bind receipt-key, receipt-key
+      bind to-address, normalized-to
+      bind subject, rendered.subject
+      bind status, status
+      bind sent-at-seconds, now-seconds
+
+  gateway.delivery-history.push(record)
+
+  fork test, is-unequal(receipt-key, '')
+    hold
+      gateway.deliveries-by-receipt.set(receipt-key, record)
+
+  back record
+
+# Return a copy of all recorded mail deliveries on `gateway`.
+task list-mail-deliveries
+  take gateway, like mail-gateway
+  like list, like mail-delivery-record
+
+  back gateway.delivery-history.copy()

@@ -1,0 +1,772 @@
+# End-to-end SQLite in-memory tests for Wave J2 typed SQL query algebra,
+# keyset pagination, request-scoped batch dataloader, checksummed migrations,
+# atomic conditional updates (412/404), idempotency receipts (replay/409), and
+# transactional outbox rollback on rejected `with-transaction-decision`.
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find contains
+
+load @term/base/database/sqlite
+  find sqlite-db
+  find open-sqlite
+
+load @term/base/database/value
+  find sql-param
+  find sql-text
+  find sql-number
+  find transaction-decision
+
+load @tree/application/access/membership
+  find workspace-role
+
+load @tree/application/access/policy
+  find make-policy-engine
+  find register-policy-rule
+  find make-actor-context
+  find build-row-scope
+  find policy-rule
+
+load @tree/application/data/query
+  find select-from
+  find filter-query
+  find apply-row-scope-to-query
+  find order-query
+  find group-query
+  find for-first
+  find for-exactly-one
+  find compile-select
+  find run-select-sqlite
+  find run-first-sqlite
+  find run-exactly-one-sqlite
+  find aggregate-measure
+
+load @tree/application/data/pagination
+  find keyset-cursor
+  find apply-keyset-page
+  find finalize-keyset-page
+  find decode-keyset-cursor
+
+load @tree/application/data/batch-reads
+  find make-batch-loader
+  find load-many-batched
+  find load-one-batched
+  find batch-loader-fetch-count
+  find clear-batch-loader
+
+load @tree/application/data/migration
+  find make-migration-step
+  find run-migrations-sqlite
+  find list-applied-migrations-sqlite
+
+load @tree/application/data/conditional-update
+  find column-assignment
+  find conditional-update-request
+  find execute-conditional-update-sqlite
+
+load @tree/application/data/receipt
+  find receipt-key
+  find ensure-receipt-table-sqlite
+  find claim-receipt-sqlite
+  find record-receipt-sqlite
+
+load @tree/application/data/outbox
+  find outbox-event-draft
+  find ensure-outbox-tables-sqlite
+  find with-outbox-transaction-sqlite
+  find append-outbox-event-sqlite
+  find read-partition-events-sqlite
+  find mark-outbox-dispatched-sqlite
+
+task seed-notes-database
+  like sqlite-db
+
+  firm db, open-sqlite(':memory:')
+  flex empty, like list, like sql-param
+    make list
+
+  db.run
+    'CREATE TABLE notes (workspace_id TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, secret_note TEXT NOT NULL, updated_at INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY (workspace_id, id))'
+    empty
+
+  firm rows-sql, 'INSERT INTO notes (workspace_id, id, title, secret_note, updated_at, revision) VALUES (?, ?, ?, ?, ?, ?)'
+
+  flex p1, like list, like sql-param
+    make list
+  p1.push(sql-text('red'))
+  p1.push(sql-text('n1'))
+  p1.push(sql-text('Alpha'))
+  p1.push(sql-text('private-1'))
+  p1.push(sql-number(100))
+  p1.push(sql-number(1))
+  db.run(rows-sql, p1)
+
+  flex p2, like list, like sql-param
+    make list
+  p2.push(sql-text('red'))
+  p2.push(sql-text('n2'))
+  p2.push(sql-text('Beta'))
+  p2.push(sql-text('private-2'))
+  p2.push(sql-number(100))
+  p2.push(sql-number(1))
+  db.run(rows-sql, p2)
+
+  flex p3, like list, like sql-param
+    make list
+  p3.push(sql-text('red'))
+  p3.push(sql-text('n3'))
+  p3.push(sql-text('Gamma'))
+  p3.push(sql-text('private-3'))
+  p3.push(sql-number(100))
+  p3.push(sql-number(1))
+  db.run(rows-sql, p3)
+
+  flex p4, like list, like sql-param
+    make list
+  p4.push(sql-text('red'))
+  p4.push(sql-text('n4'))
+  p4.push(sql-text('Delta'))
+  p4.push(sql-text('private-4'))
+  p4.push(sql-number(200))
+  p4.push(sql-number(1))
+  db.run(rows-sql, p4)
+
+  flex p5, like list, like sql-param
+    make list
+  p5.push(sql-text('red'))
+  p5.push(sql-text('n5'))
+  p5.push(sql-text('Epsilon'))
+  p5.push(sql-text('private-5'))
+  p5.push(sql-number(300))
+  p5.push(sql-number(1))
+  db.run(rows-sql, p5)
+
+  flex p6, like list, like sql-param
+    make list
+  p6.push(sql-text('blue'))
+  p6.push(sql-text('n1'))
+  p6.push(sql-text('Blue Secret'))
+  p6.push(sql-text('blue-private'))
+  p6.push(sql-number(100))
+  p6.push(sql-number(1))
+  db.run(rows-sql, p6)
+
+  back db
+
+test 'typed SQL pushes LIMIT 1 (first), LIMIT 2 (exactly-one multiplicity), column projection, and row-scope'
+  flex db, seed-notes-database()
+
+  flex projection, like list, like text
+    make list
+  projection.push('id')
+  projection.push('title')
+
+  flex allowed, like list, like text
+    make list
+  allowed.push('workspace_id')
+  allowed.push('id')
+  allowed.push('title')
+  allowed.push('updated_at')
+  allowed.push('revision')
+
+  # Policy row-scope injects workspace_id = 'red' before user filters & counts.
+  flex engine, make-policy-engine()
+  flex empty-scopes, like list, like text
+    make list
+  register-policy-rule engine
+    make policy-rule
+      bind name, 'read-notes'
+      bind resource-kind, 'note'
+      bind action, 'note.read'
+      bind minimum-role, make role-viewer
+      bind require-same-workspace, true
+      bind require-owner, false
+      bind required-scope, make none
+      bind readable-fields, projection
+      bind writable-fields, empty-scopes
+
+  flex viewer-role, make role-viewer
+  flex actor, make-actor-context('alex', 'red', viewer-role, empty-scopes, 1)
+  flex scope-pred, build-row-scope(engine, actor, 'note', 'note.read', 'workspace_id', make none)
+
+  flex base-q, select-from('notes', projection, allowed)
+  flex scoped-res, apply-row-scope-to-query(base-q, scope-pred)
+  want hold, scoped-res.is-okay()
+
+  flex scoped-q, base-q
+  sift scoped-res
+    case okay
+      link q
+      save scoped-q, q
+    case error
+      code 0
+
+  # Column projection excludes `secret_note` from SQL and returned rows.
+  flex ordered, order-query(scoped-q, 'id', make sort-ascending)
+  flex first-compiled, compile-select(for-first(ordered), make dialect-sqlite)
+  want hold, contains(first-compiled.sql, 'LIMIT 1')
+  want hold, not(contains(first-compiled.sql, 'secret_note'))
+
+  flex first-row, run-first-sqlite(db, ordered)
+  want hold, first-row.is-some()
+  flex got-title, ''
+  flex has-secret, true
+  sift first-row
+    case some
+      link row
+      save got-title, row.get-text('title').unwrap-or('')
+      save has-secret, row.has('secret_note')
+    case none
+      code 0
+  want hold, is-equal(got-title, 'Alpha')
+  want hold, not(has-secret)
+
+  # `for-exactly-one` compiles with LIMIT 2 and rejects 2+ matches cleanly.
+  flex exact-multi-compiled, compile-select(for-exactly-one(scoped-q), make dialect-sqlite)
+  want hold, contains(exact-multi-compiled.sql, 'LIMIT 2')
+
+  flex multi-count, 0
+  sift run-exactly-one-sqlite(db, scoped-q)
+    case exact-multiple
+      link count
+      save multi-count, count
+    miss
+      save multi-count, 0
+  want hold, is-equal(multi-count, 2)
+
+  # Filtering to id = 'n1' yields strictly 1 row in workspace 'red' (blue 'n1' excluded).
+  flex single-q
+    filter-query scoped-q
+      make predicate-compare
+        bind column, 'id'
+        bind operator, make operator-equal
+        bind value, sql-text('n1')
+  flex single-title, ''
+  sift run-exactly-one-sqlite(db, single-q)
+    case exact-one
+      link row
+      save single-title, row.get-text('title').unwrap-or('')
+    miss
+      save single-title, 'wrong'
+  want hold, is-equal(single-title, 'Alpha')
+
+  # Missing row returns exact-empty.
+  flex missing-q
+    filter-query scoped-q
+      make predicate-compare
+        bind column, 'id'
+        bind operator, make operator-equal
+        bind value, sql-text('does-not-exist')
+  flex was-empty, false
+  sift run-exactly-one-sqlite(db, missing-q)
+    case exact-empty
+      save was-empty, true
+    miss
+      save was-empty, false
+  want hold, was-empty
+
+  # Undeclared sort column is refused with a defect.
+  flex bad-sort-raised, false
+  fork
+    mark unsafe
+    order-query(scoped-q, 'secret_note', make sort-ascending)
+  halt take
+    take problem
+    read problem
+    save bad-sort-raised, true
+  want hold, bad-sort-raised
+
+  # Scoped aggregate count sees ONLY the 5 red rows, never the blue row.
+  flex empty-proj, like list, like text
+    make list
+  flex dims, like list, like text
+    make list
+  dims.push('workspace_id')
+  flex measures, like list, like aggregate-measure
+    make list
+  measures.push
+    make aggregate-measure
+      bind alias, 'total_notes'
+      bind function, make aggregate-count
+      bind column, make none
+  flex count-base, select-from('notes', empty-proj, allowed)
+  flex count-scoped, count-base
+  sift apply-row-scope-to-query(count-base, scope-pred)
+    case okay
+      link q
+      save count-scoped, q
+    case error
+      code 0
+  flex count-q, group-query(count-scoped, dims, measures)
+  flex count-rows, run-select-sqlite(db, count-q)
+  want hold, is-equal(count-rows.length, 1)
+  want hold, is-equal(get(count-rows, 0).get-number('total_notes').unwrap-or(0), 5)
+
+  db.close()
+
+test 'keyset pagination visits all 5 rows across equal timestamps with zero OFFSET, zero skips, and scope binding'
+  flex db, seed-notes-database()
+
+  flex proj, like list, like text
+    make list
+  proj.push('id')
+  proj.push('updated_at')
+
+  flex allowed, like list, like text
+    make list
+  allowed.push('workspace_id')
+  allowed.push('id')
+  allowed.push('updated_at')
+
+  flex base-q
+    filter-query select-from('notes', proj, allowed)
+      make predicate-compare
+        bind column, 'workspace_id'
+        bind operator, make operator-equal
+        bind value, sql-text('red')
+
+  flex scope-key, 'workspace:red|actor:alex'
+  flex asc, make sort-ascending
+  flex no-cursor, like maybe, like keyset-cursor
+    make none
+
+  # Page 1: n1(100), n2(100)
+  flex q1, apply-keyset-page(base-q, 'updated_at', 'id', asc, no-cursor, 2)
+  flex sql1, compile-select(q1, make dialect-sqlite)
+  want hold, not(contains(sql1.sql, 'OFFSET'))
+
+  flex rows1, run-select-sqlite(db, q1)
+  flex page1, finalize-keyset-page(rows1, 'updated_at', 'id', asc, 2, scope-key)
+  want hold, is-equal(page1.items.length, 2)
+  want hold, page1.has-more
+  want hold, is-equal(get(page1.items, 0).get-text('id').unwrap-or(''), 'n1')
+  want hold, is-equal(get(page1.items, 1).get-text('id').unwrap-or(''), 'n2')
+  want hold, page1.next-cursor.is-some()
+
+  # Cross-scope cursor reuse is rejected.
+  flex tok1, page1.next-cursor.unwrap-or('')
+  want hold, decode-keyset-cursor(tok1, 'workspace:blue|actor:sam').is-error()
+
+  flex cur1-res, decode-keyset-cursor(tok1, scope-key)
+  want hold, cur1-res.is-okay()
+  flex cur1-maybe, cur1-res.to-maybe()
+
+  # Page 2: n3(100) (same timestamp as n1/n2 — never skipped!) and n4(200)
+  flex q2, apply-keyset-page(base-q, 'updated_at', 'id', asc, cur1-maybe, 2)
+  flex rows2, run-select-sqlite(db, q2)
+  flex page2, finalize-keyset-page(rows2, 'updated_at', 'id', asc, 2, scope-key)
+  want hold, is-equal(page2.items.length, 2)
+  want hold, page2.has-more
+  want hold, is-equal(get(page2.items, 0).get-text('id').unwrap-or(''), 'n3')
+  want hold, is-equal(get(page2.items, 1).get-text('id').unwrap-or(''), 'n4')
+
+  flex cur2-res, decode-keyset-cursor(page2.next-cursor.unwrap-or(''), scope-key)
+  want hold, cur2-res.is-okay()
+
+  # Page 3: n5(300), has-more = false
+  flex q3, apply-keyset-page(base-q, 'updated_at', 'id', asc, cur2-res.to-maybe(), 2)
+  flex rows3, run-select-sqlite(db, q3)
+  flex page3, finalize-keyset-page(rows3, 'updated_at', 'id', asc, 2, scope-key)
+  want hold, is-equal(page3.items.length, 1)
+  want hold, not(page3.has-more)
+  want hold, is-equal(get(page3.items, 0).get-text('id').unwrap-or(''), 'n5')
+  want hold, page3.next-cursor.is-none()
+
+  db.close()
+
+test 'batch-reads dataloader deduplicates keys, preserves missing alignment, and avoids N+1 queries'
+  flex backend
+    like hash
+      like text
+      like text
+    make hash
+  backend.set('a', 'Alpha')
+  backend.set('c', 'Gamma')
+
+  flex fetcher
+    task load-batch
+      take keys, like list, like text
+      like hash
+        like text
+        like text
+      flex found
+        like hash
+          like text
+          like text
+        make hash
+      walk keys
+        take key
+        fork test, backend.has(key)
+          hold
+            found.set(key, backend.get(key))
+      back found
+
+  flex loader, make-batch-loader('workspace:red|actor:alex', 10, fetcher)
+
+  flex requested, like list, like text
+    make list
+  requested.push('a')
+  requested.push('missing-1')
+  requested.push('c')
+  requested.push('a')
+  requested.push('missing-1')
+  requested.push('c')
+
+  flex answers, load-many-batched(loader, requested)
+  want hold, is-equal(batch-loader-fetch-count(loader), 1)
+  want hold, is-equal(answers.length, 6)
+  want hold, is-equal(get(answers, 0).unwrap-or(''), 'Alpha')
+  want hold, get(answers, 1).is-none()
+  want hold, is-equal(get(answers, 2).unwrap-or(''), 'Gamma')
+  want hold, is-equal(get(answers, 3).unwrap-or(''), 'Alpha')
+  want hold, get(answers, 4).is-none()
+  want hold, is-equal(get(answers, 5).unwrap-or(''), 'Gamma')
+
+  # Repeat lookup served from request-scoped cache with 0 extra batch fetches.
+  want hold, is-equal(load-one-batched(loader, 'a').unwrap-or(''), 'Alpha')
+  want hold, load-one-batched(loader, 'missing-1').is-none()
+  want hold, is-equal(batch-loader-fetch-count(loader), 1)
+
+  clear-batch-loader(loader)
+  want hold, is-equal(load-one-batched(loader, 'c').unwrap-or(''), 'Gamma')
+  want hold, is-equal(batch-loader-fetch-count(loader), 2)
+
+test 'checksummed migrations apply atomically, skip applied versions, and refuse drifted checksums'
+  flex db, open-sqlite(':memory:')
+
+  flex s1-sql, like list, like text
+    make list
+  s1-sql.push('CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL)')
+  flex step-1, make-migration-step('0001', 'create-accounts', s1-sql)
+
+  flex s2-sql, like list, like text
+    make list
+  s2-sql.push('CREATE TABLE workspaces (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL)')
+  flex step-2, make-migration-step('0002', 'create-workspaces', s2-sql)
+
+  flex batch-1, like list, like migration-step
+    make list
+  batch-1.push(step-1)
+  batch-1.push(step-2)
+
+  flex applied-count, 0
+  sift run-migrations-sqlite(db, batch-1, 1000)
+    case migration-completed
+      link applied-versions
+      save applied-count, applied-versions.length
+    miss
+      save applied-count, 0
+  want hold, is-equal(applied-count, 2)
+  want hold, is-equal(list-applied-migrations-sqlite(db).length, 2)
+
+  # Re-running same migrations skips both cleanly.
+  flex skipped-count, 0
+  sift run-migrations-sqlite(db, batch-1, 1005)
+    case migration-completed
+      link applied-versions
+      link skipped-versions
+      want hold, is-equal(applied-versions.length, 0)
+      save skipped-count, skipped-versions.length
+    miss
+      save skipped-count, 0
+  want hold, is-equal(skipped-count, 2)
+
+  # Tampering with step 1's SQL causes checksum-drift and refuses step 3 cleanly.
+  flex tampered-sql, like list, like text
+    make list
+  tampered-sql.push('CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL, extra TEXT)')
+  flex tampered-1, make-migration-step('0001', 'create-accounts', tampered-sql)
+
+  flex s3-sql, like list, like text
+    make list
+  s3-sql.push('CREATE TABLE tags (id TEXT PRIMARY KEY)')
+  flex step-3, make-migration-step('0003', 'create-tags', s3-sql)
+
+  flex batch-drifted, like list, like migration-step
+    make list
+  batch-drifted.push(tampered-1)
+  batch-drifted.push(step-2)
+  batch-drifted.push(step-3)
+
+  flex drift-version, ''
+  sift run-migrations-sqlite(db, batch-drifted, 1010)
+    case migration-checksum-drift
+      link version
+      save drift-version, version
+    miss
+      save drift-version, ''
+  want hold, is-equal(drift-version, '0001')
+  # Step 3 MUST NOT have been applied.
+  want hold, is-equal(list-applied-migrations-sqlite(db).length, 2)
+
+  db.close()
+
+test 'conditional update enforces atomic revision check (412 conflict) and tenant scope (404 missing)'
+  flex db, seed-notes-database()
+
+  flex assignments, like list, like column-assignment
+    make list
+  assignments.push
+    make column-assignment
+      bind column, 'title'
+      bind value, sql-text('Updated Alpha')
+
+  flex req-ok
+    make conditional-update-request
+      bind table, 'notes'
+      bind workspace-column, 'workspace_id'
+      bind workspace-id, 'red'
+      bind id-column, 'id'
+      bind id, 'n1'
+      bind revision-column, 'revision'
+      bind expected-revision, 1
+      bind assignments, assignments
+
+  flex new-rev, 0
+  sift execute-conditional-update-sqlite(db, req-ok)
+    case update-applied
+      link new-revision
+      save new-rev, new-revision
+    miss
+      save new-rev, 0
+  want hold, is-equal(new-rev, 2)
+
+  # Second writer racing with stale revision 1 receives 412 with current revision 2.
+  flex conflict-status, 0
+  flex conflict-current, 0
+  sift execute-conditional-update-sqlite(db, req-ok)
+    case update-conflict
+      link status-code
+      link current-revision
+      save conflict-status, status-code
+      save conflict-current, current-revision
+    miss
+      code 0
+  want hold, is-equal(conflict-status, 412)
+  want hold, is-equal(conflict-current, 2)
+
+  # Cross-workspace target returns 404 without leaking existence.
+  flex req-wrong-space
+    make conditional-update-request
+      bind table, 'notes'
+      bind workspace-column, 'workspace_id'
+      bind workspace-id, 'green'
+      bind id-column, 'id'
+      bind id, 'n1'
+      bind revision-column, 'revision'
+      bind expected-revision, 1
+      bind assignments, assignments
+  flex missing-status, 0
+  sift execute-conditional-update-sqlite(db, req-wrong-space)
+    case update-missing
+      link status-code
+      save missing-status, status-code
+    miss
+      code 0
+  want hold, is-equal(missing-status, 404)
+
+  db.close()
+
+test 'idempotency receipt replays identical retry and rejects key reuse with mismatched payload (409)'
+  flex db, open-sqlite(':memory:')
+  ensure-receipt-table-sqlite(db)
+
+  flex key
+    make receipt-key
+      bind workspace-id, 'red'
+      bind principal-id, 'alex'
+      bind operation, 'edit-note.v1'
+      bind intent-key, 'intent-123'
+
+  flex payload-a, '{"id":"n1","revision":1,"title":"Final"}'
+  flex payload-b, '{"id":"n1","revision":1,"title":"Different"}'
+
+  flex first-hash, ''
+  sift claim-receipt-sqlite(db, key, payload-a, 1000)
+    case receipt-first
+      link payload-hash
+      save first-hash, payload-hash
+    miss
+      code 0
+  want hold, is-unequal(first-hash, '')
+
+  record-receipt-sqlite(db, key, first-hash, 200, '{"id":"n1","revision":2}', 1000, 3600)
+
+  # Exact retry replays stored outcome.
+  flex replay-body, ''
+  flex replay-status, 0
+  sift claim-receipt-sqlite(db, key, payload-a, 1010)
+    case receipt-replay
+      link receipt
+      save replay-body, receipt.response-body
+      save replay-status, receipt.status-code
+    miss
+      code 0
+  want hold, is-equal(replay-status, 200)
+  want hold, is-equal(replay-body, '{"id":"n1","revision":2}')
+
+  # Reused key with different payload returns 409 mismatch.
+  flex mismatch-status, 0
+  sift claim-receipt-sqlite(db, key, payload-b, 1015)
+    case receipt-mismatch
+      link status-code
+      save mismatch-status, status-code
+    miss
+      code 0
+  want hold, is-equal(mismatch-status, 409)
+
+  # After expiry, a new claim starts fresh.
+  flex after-expiry-first, false
+  sift claim-receipt-sqlite(db, key, payload-b, 5000)
+    case receipt-first
+      save after-expiry-first, true
+    miss
+      save after-expiry-first, false
+  want hold, after-expiry-first
+
+  db.close()
+
+test 'transactional outbox commits gap-free partition events and rolls back completely on rejected decision'
+  flex db, seed-notes-database()
+  ensure-outbox-tables-sqlite(db)
+
+  # 1. Committed transaction writes both note update and outbox event (seq 1).
+  flex committed-seq, 0
+  flex outcome-1
+    with-outbox-transaction-sqlite db
+      task do-commit
+        like transaction-decision
+          like number
+          like text
+        flex up-params, like list, like sql-param
+          make list
+        up-params.push(sql-text('Committed Title'))
+        up-params.push(sql-text('red'))
+        up-params.push(sql-text('n1'))
+        db.run('UPDATE notes SET title = ?, revision = revision + 1 WHERE workspace_id = ? AND id = ?', up-params)
+
+        flex ev
+          append-outbox-event-sqlite db
+            make outbox-event-draft
+              bind partition-key, 'workspace:red'
+              bind aggregate-kind, 'note'
+              bind aggregate-id, 'n1'
+              bind aggregate-revision, 2
+              bind event-type, 'note.updated'
+              bind payload-version, 1
+              bind payload-json, '{"id":"n1","revision":2}'
+            1000
+        back make commit, bind value, ev.partition-sequence
+
+  sift outcome-1
+    case committed
+      link value
+      save committed-seq, value
+    miss
+      code 0
+  want hold, is-equal(committed-seq, 1)
+
+  # 2. Rejected decision rolls back BOTH the note write AND the outbox event + journal head!
+  flex rejected-reason, ''
+  flex outcome-2
+    with-outbox-transaction-sqlite db
+      task do-reject
+        like transaction-decision
+          like number
+          like text
+        flex up-params, like list, like sql-param
+          make list
+        up-params.push(sql-text('Ghost Title That Must Roll Back'))
+        up-params.push(sql-text('red'))
+        up-params.push(sql-text('n1'))
+        db.run('UPDATE notes SET title = ?, revision = revision + 1 WHERE workspace_id = ? AND id = ?', up-params)
+
+        append-outbox-event-sqlite db
+          make outbox-event-draft
+            bind partition-key, 'workspace:red'
+            bind aggregate-kind, 'note'
+            bind aggregate-id, 'n1'
+            bind aggregate-revision, 3
+            bind event-type, 'note.updated'
+            bind payload-version, 1
+            bind payload-json, '{"id":"n1","revision":3}'
+          1010
+        back make reject, bind reason, 'domain-policy-rejected'
+
+  sift outcome-2
+    case rejected
+      link reason
+      save rejected-reason, reason
+    miss
+      code 0
+  want hold, is-equal(rejected-reason, 'domain-policy-rejected')
+
+  # Verify note title is still 'Committed Title' and only 1 outbox event exists.
+  flex check-params, like list, like sql-param
+    make list
+  check-params.push(sql-text('red'))
+  check-params.push(sql-text('n1'))
+  flex note-row, db.query-first('SELECT title, revision FROM notes WHERE workspace_id = ? AND id = ?', check-params)
+  flex current-title, ''
+  flex current-rev, 0
+  sift note-row
+    case some
+      link row
+      save current-title, row.get-text('title').unwrap-or('')
+      save current-rev, row.get-number('revision').unwrap-or(0)
+    case none
+      code 0
+  want hold, is-equal(current-title, 'Committed Title')
+  want hold, is-equal(current-rev, 2)
+
+  flex events-after-reject, read-partition-events-sqlite(db, 'workspace:red', 0, 10)
+  want hold, is-equal(events-after-reject.length, 1)
+
+  # 3. Next committed event gets gap-free sequence 2 (proving journal head rolled back too!).
+  flex next-seq, 0
+  flex outcome-3
+    with-outbox-transaction-sqlite db
+      task do-second-commit
+        like transaction-decision
+          like number
+          like text
+        flex ev
+          append-outbox-event-sqlite db
+            make outbox-event-draft
+              bind partition-key, 'workspace:red'
+              bind aggregate-kind, 'note'
+              bind aggregate-id, 'n2'
+              bind aggregate-revision, 2
+              bind event-type, 'note.updated'
+              bind payload-version, 1
+              bind payload-json, '{"id":"n2","revision":2}'
+            1020
+        back make commit, bind value, ev.partition-sequence
+
+  sift outcome-3
+    case committed
+      link value
+      save next-seq, value
+    miss
+      code 0
+  want hold, is-equal(next-seq, 2)
+
+  flex all-events, read-partition-events-sqlite(db, 'workspace:red', 0, 10)
+  want hold, is-equal(all-events.length, 2)
+  want hold, is-equal(get(all-events, 0).partition-sequence, 1)
+  want hold, is-equal(get(all-events, 1).partition-sequence, 2)
+
+  flex first-event-id, get(all-events, 0).event-id
+  want hold, mark-outbox-dispatched-sqlite(db, first-event-id)
+  want hold, not(mark-outbox-dispatched-sqlite(db, first-event-id))
+
+  db.close()

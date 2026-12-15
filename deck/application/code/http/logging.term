@@ -1,0 +1,1061 @@
+# Automatic standardized HTTP request logging, incoming
+# request/trace context extraction, async context propagation,
+# header redaction, and tell occurrence logging wired into
+# `@term/base/log`.
+mark stable
+
+load @term/base/clock
+  find now-monotonic
+
+load @term/base/environment
+  find has-variable
+  find variable
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/terminal
+  find has-environment
+
+load @term/base/text
+  find rune-code-at, name text-rune-code
+  find index-of
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find to-upper-case
+  find trim
+
+load @term/base/text/unicode
+  find from-runes
+  find to-runes
+
+load @term/base/log
+  find emit
+
+load @term/base/log/context
+  find current-context
+  find empty-context
+  find enter-context
+  find leave-context
+  find log-context
+  find merge-fields
+
+load @term/base/log/event
+  find field
+  find level-error
+  find level-info
+  find level-warn
+  find log-error
+  find log-event
+  find log-field
+  find log-level
+  find log-number
+  find log-text
+  find log-value
+  find no-log-error
+
+load @term/base/log/redact
+  find redact-field
+  find redact-text
+  find redacted-marker
+
+# Global configuration controlling automatic HTTP request
+# logging.
+form http-log-configuration
+  link enabled, like boolean
+  link scope, like text
+  link skip-paths, like list, like text
+  link header-request-identifier, like text
+  link header-traceparent, like text
+
+# State token pairing `begin-http-request-scope` and
+# `end-http-request-scope`.
+form http-request-scope
+  link span-identifier, like text
+  link previous-slot, like number
+  link started-milliseconds, like number
+  link already-active, like boolean
+
+form http-log-runtime-state, mark shared
+  link configuration, like http-log-configuration
+  link request-sequence, like number
+  link span-sequence, like number
+  link active-spans
+    like hash
+      like text
+      like boolean
+  link attached-fields
+    like hash
+      like text
+      like list, like log-field
+
+task empty-text-list, mark private
+  like list, like text
+
+  flex items, like list, like text
+    make list
+
+  back items
+
+task empty-field-list, mark private
+  like list, like log-field
+
+  flex items, like list, like log-field
+    make list
+
+  back items
+
+# Default HTTP request logging configuration: enabled under
+# scope `http` with W3C `traceparent` and `x-request-id`
+# extraction.
+task default-http-log-configuration
+  like http-log-configuration
+
+  back
+    make http-log-configuration
+      bind enabled, true
+      bind scope, 'http'
+      bind skip-paths, empty-text-list()
+      bind header-request-identifier, 'x-request-id'
+      bind header-traceparent, 'traceparent'
+
+firm http-log-state
+  make http-log-runtime-state
+    bind configuration, default-http-log-configuration()
+    bind request-sequence, 0
+    bind span-sequence, 0
+    bind active-spans, make hash
+    bind attached-fields, make hash
+
+# Replace the active HTTP request logging configuration.
+task configure-http-logging
+  take configuration, like http-log-configuration
+  like void
+
+  save http-log-state.configuration, configuration
+
+# Read the active HTTP request logging configuration.
+task current-http-log-configuration
+  like http-log-configuration
+
+  back http-log-state.configuration
+
+# Disable automatic HTTP access logging while preserving request
+# context propagation.
+task disable-http-logging
+  like void
+
+  firm current, http-log-state.configuration
+  save http-log-state.configuration
+    make http-log-configuration
+      bind enabled, false
+      bind scope, current.scope
+      bind skip-paths, current.skip-paths
+      bind header-request-identifier, current.header-request-identifier
+      bind header-traceparent, current.header-traceparent
+
+# Re-enable automatic HTTP access logging.
+task enable-http-logging
+  like void
+
+  firm current, http-log-state.configuration
+  save http-log-state.configuration
+    make http-log-configuration
+      bind enabled, true
+      bind scope, current.scope
+      bind skip-paths, current.skip-paths
+      bind header-request-identifier, current.header-request-identifier
+      bind header-traceparent, current.header-traceparent
+
+# Reset HTTP logging configuration, counters, and active
+# tracking tables.
+task reset-http-logging
+  like void
+
+  save http-log-state.configuration, default-http-log-configuration()
+  save http-log-state.request-sequence, 0
+  save http-log-state.span-sequence, 0
+  save http-log-state.active-spans, make hash
+  save http-log-state.attached-fields, make hash
+
+# ---- header lookup, sanitization, and secret redaction ----
+
+# Read a header case-insensitively from a header hash, returning
+# `''` when absent.
+task header-value-case-insensitive
+  take headers
+    like hash
+      like text
+      like text
+  take name, like text
+  like text
+
+  firm target, to-lower-case(name)
+
+  fork test, headers.has(target)
+    hold back headers.get-or(target, '')
+
+  walk keys(headers)
+    take header-name
+
+    fork test, is-equal(to-lower-case(header-name), target)
+      hold back headers.get-or(header-name, '')
+
+  back ''
+
+# Strip ASCII control runes (CR, LF, NUL, DEL, etc.) to prevent
+# log injection.
+task strip-control-runes, mark private
+  take input, like text
+  like text
+
+  fork test, is-equal(input, '')
+    hold back ''
+
+  firm runes, to-runes(input)
+  flex clean, like list, like number
+    make list
+
+  walk runes
+    take code-point
+
+    fork test
+      and
+        is-minimum(code-point, 32)
+        is-unequal(code-point, 127)
+      hold
+        clean.push(code-point)
+
+  back from-runes(clean)
+
+task is-header-value-boundary, mark private
+  take code-point, like number
+  like boolean
+
+  # Redact full cookie/authorization values through closing
+  # delimiters or end of line.
+  fork test
+    or
+      is-equal(code-point, 10)
+      is-equal(code-point, 13)
+      is-equal(code-point, 34)
+      is-equal(code-point, 39)
+    hold back true
+  fork test
+    or
+      is-equal(code-point, 41)
+      is-equal(code-point, 93)
+      is-equal(code-point, 125)
+    hold back true
+
+  back false
+
+# Scrub an inline HTTP header label such as `Authorization: ...`
+# or `Cookie: ...`.
+task scrub-inline-header, mark private
+  take input, like text
+  take header-prefix, like text
+  like text
+
+  firm lowered, to-lower-case(input)
+  firm needle, to-lower-case(header-prefix)
+  firm needle-length, needle.length
+  firm input-length, input.length
+
+  fork test, is-maximum(needle-length, 0)
+    hold back input
+
+  flex cursor, 0
+  flex output, ''
+
+  walk size
+    bind base, 0
+    bind head, input-length
+    hook next
+      fork test, is-minimum(cursor, input-length)
+        hold halt
+
+      firm found, index-of(lowered, needle, cursor)
+
+      fork test, is-below(found, 0)
+        hold
+          firm tail, substring(input, cursor, input-length)
+          save output, '{output}{tail}'
+          save cursor, input-length
+
+          halt
+
+      firm before, substring(input, cursor, found)
+      firm kept-prefix, substring(input, found, add(found, needle-length))
+      flex value-end, add(found, needle-length)
+
+      walk size
+        bind base, value-end
+        bind head, input-length
+        hook next
+          fork test, is-header-value-boundary(text-rune-code(input, value-end))
+            hold halt
+
+          save value-end, add(value-end, 1)
+
+      save output, '{output}{before}{kept-prefix} {redacted-marker}'
+      save cursor, value-end
+
+  back output
+
+# Sanitize untrusted HTTP text for safe log emission: strips
+# control runes and scrubs inline credentials, cookies,
+# authorization headers, and query tokens.
+task sanitize-http-text
+  take input, like text
+  like text
+
+  firm stripped, strip-control-runes(input)
+
+  fork test, is-equal(stripped, '')
+    hold back ''
+
+  flex cleaned, scrub-inline-header(stripped, 'authorization:')
+  save cleaned, scrub-inline-header(cleaned, 'proxy-authorization:')
+  save cleaned, scrub-inline-header(cleaned, 'set-cookie:')
+  save cleaned, scrub-inline-header(cleaned, 'cookie:')
+  save cleaned, scrub-inline-header(cleaned, 'x-api-key:')
+
+  back redact-text(cleaned)
+
+# Sanitize a short identifier token (request-id / trace-id) from
+# untrusted headers.
+task sanitize-identifier-token, mark private
+  take raw-value, like text
+  like text
+
+  firm trimmed, trim(strip-control-runes(raw-value))
+
+  fork test, is-equal(trimmed, '')
+    hold back ''
+
+  firm runes, to-runes(trimmed)
+  flex clean, like list, like number
+    make list
+
+  walk runes
+    take code-point
+
+    fork test, is-above(clean.length, 127)
+      hold halt
+
+    fork test
+      and
+        is-above(code-point, 32)
+        is-below(code-point, 127)
+      hold
+        clean.push(code-point)
+
+  back from-runes(clean)
+
+task is-lowercase-hex-text, mark private
+  take value, like text
+  like boolean
+
+  firm runes, to-runes(value)
+
+  fork test, is-equal(runes.length, 0)
+    hold back false
+
+  flex all-zeros, true
+
+  walk runes
+    take code-point
+    firm is-digit
+      and
+        is-minimum(code-point, 48)
+        is-maximum(code-point, 57)
+    firm is-hex-letter
+      and
+        is-minimum(code-point, 97)
+        is-maximum(code-point, 102)
+
+    fork test, not(or(is-digit, is-hex-letter))
+      hold back false
+
+    fork test, is-unequal(code-point, 48)
+      hold
+        save all-zeros, false
+
+  back not(all-zeros)
+
+# Parse the 32-hex trace identifier from a W3C `traceparent`
+# header (`00-<trace-id>-<parent-span-id>-<flags>`), returning
+# `''` when malformed.
+task parse-traceparent-trace
+  take raw-header, like text
+  like text
+
+  firm trimmed, to-lower-case(trim(strip-control-runes(raw-header)))
+
+  fork test, is-equal(trimmed, '')
+    hold back ''
+
+  firm parts, split(trimmed, '-')
+
+  fork test, is-below(parts.length, 4)
+    hold back ''
+
+  firm candidate, get(parts, 1)
+
+  fork test, is-unequal(candidate.length, 32)
+    hold back ''
+  fork test, not(is-lowercase-hex-text(candidate))
+    hold back ''
+
+  back candidate
+
+# Parse the 16-hex parent span identifier from a W3C
+# `traceparent` header
+# (`00-<trace-id>-<parent-span-id>-<flags>`), returning `''`
+# when malformed.
+task parse-traceparent-parent-span
+  take raw-header, like text
+  like text
+
+  firm trimmed, to-lower-case(trim(strip-control-runes(raw-header)))
+
+  fork test, is-equal(trimmed, '')
+    hold back ''
+
+  firm parts, split(trimmed, '-')
+
+  fork test, is-below(parts.length, 4)
+    hold back ''
+
+  firm candidate, get(parts, 2)
+
+  fork test, is-unequal(candidate.length, 16)
+    hold back ''
+  fork test, not(is-lowercase-hex-text(candidate))
+    hold back ''
+
+  back candidate
+
+# Format a canonical W3C `traceparent` header value from a
+# 32-hex trace identifier and 16-hex span identifier without
+# exposing any credentials.
+task format-traceparent
+  take trace-identifier, like text
+  take span-identifier, like text
+  take sampled, like boolean
+    fall true
+  like text
+
+  firm clean-trace, to-lower-case(trim(strip-control-runes(trace-identifier)))
+  firm clean-span, to-lower-case(trim(strip-control-runes(span-identifier)))
+
+  fork test
+    or
+      is-unequal(clean-trace.length, 32)
+      not(is-lowercase-hex-text(clean-trace))
+      is-unequal(clean-span.length, 16)
+      not(is-lowercase-hex-text(clean-span))
+    hold back ''
+
+  flex flags, '00'
+
+  fork test
+    hook test, sampled
+    hold
+      save flags, '01'
+
+  back '00-{clean-trace}-{clean-span}-{flags}'
+
+# Convert an HTTP header map into redacted `log-field` entries
+# so secrets (`Authorization`, `Cookie`, `Set-Cookie`,
+# `X-Api-Key`, `Bearer ...`) never leak.
+task redact-http-headers
+  take headers
+    like hash
+      like text
+      like text
+  like list, like log-field
+
+  flex fields, empty-field-list()
+
+  walk keys(headers)
+    take header-name
+    firm raw-value, headers.get-or(header-name, '')
+    firm cleaned-value, strip-control-runes(raw-value)
+    firm entry, field(to-lower-case(header-name), log-text(cleaned-value))
+
+    fields.push(redact-field(entry))
+
+  back fields
+
+# ---- request context allocation and propagation ----
+
+task next-request-identifier, mark private
+  like text
+
+  save http-log-state.request-sequence, add(http-log-state.request-sequence, 1)
+  firm number-value, http-log-state.request-sequence
+
+  back 'req-{number-value}'
+
+task next-http-span-identifier, mark private
+  like text
+
+  save http-log-state.span-sequence, add(http-log-state.span-sequence, 1)
+  firm number-value, http-log-state.span-sequence
+
+  back 'http-{number-value}'
+
+# Extract incoming `x-request-id` / `x-correlation-id` and W3C
+# `traceparent` / `x-trace-id` headers into a canonical
+# `log-context` under scope `http`.
+task extract-http-context
+  take headers
+    like hash
+      like text
+      like text
+  take scope-override, like text
+    fall ''
+  like log-context
+
+  firm configuration, http-log-state.configuration
+  flex request-identifier
+    sanitize-identifier-token
+      header-value-case-insensitive(headers, configuration.header-request-identifier)
+
+  fork test, is-equal(request-identifier, '')
+    hold
+      save request-identifier
+        sanitize-identifier-token
+          header-value-case-insensitive(headers, 'x-correlation-id')
+
+  fork test, is-equal(request-identifier, '')
+    hold
+      save request-identifier, next-request-identifier()
+
+  flex trace-identifier
+    parse-traceparent-trace
+      header-value-case-insensitive(headers, configuration.header-traceparent)
+
+  fork test, is-equal(trace-identifier, '')
+    hold
+      save trace-identifier
+        sanitize-identifier-token(header-value-case-insensitive(headers, 'x-trace-id'))
+
+  flex resolved-scope, scope-override
+
+  fork test, is-equal(resolved-scope, '')
+    hold
+      save resolved-scope, configuration.scope
+
+  back
+    make log-context
+      bind request-id, request-identifier
+      bind trace-id, trace-identifier
+      bind span-id, next-http-span-identifier()
+      bind scope, resolved-scope
+      bind fields, empty-field-list()
+
+task safe-current-context, mark private
+  like log-context
+
+  flex ambient, empty-context()
+
+  fork
+    mark unsafe
+    save ambient, current-context()
+
+  halt take
+    take problem
+    read problem
+
+  back ambient
+
+task safe-enter-context, mark private
+  take next-context, like log-context
+  like number
+
+  flex previous, 0
+
+  fork
+    mark unsafe
+    save previous, enter-context(next-context)
+
+  halt take
+    take problem
+    read problem
+
+  back previous
+
+task safe-leave-context, mark private
+  take previous, like number
+  like void
+
+  fork
+    mark unsafe
+    leave-context(previous)
+
+  halt take
+    take problem
+    read problem
+
+task safe-monotonic-now, mark private
+  like number
+
+  flex stamp, 0
+
+  fork
+    mark unsafe
+    save stamp, now-monotonic().to-milliseconds()
+
+  halt take
+    take problem
+    read problem
+
+  back stamp
+
+task safe-quiet-http-flag, mark private
+  like boolean
+
+  flex quiet, false
+
+  fork
+    mark unsafe
+    fork test, has-environment()
+      hold
+        fork test
+          and
+            has-variable('TERM_QUIET_HTTP')
+            is-equal(trim(variable('TERM_QUIET_HTTP')), '1')
+          hold
+            save quiet, true
+
+  halt take
+    take problem
+    read problem
+
+  back quiet
+
+# Attach one structured field to the currently active HTTP
+# request so the automatic HTTP request summary log carries it
+# (for example `user_id`).
+task attach-request-field
+  take key, like text
+  take value, like log-value
+  like void
+
+  flex ambient, safe-current-context()
+  firm span-identifier, ambient.span-id
+
+  fork test
+    or
+      is-equal(span-identifier, '')
+      not(http-log-state.active-spans.has(span-identifier))
+    hold back
+
+  firm existing
+    http-log-state.attached-fields.get-or(span-identifier, empty-field-list())
+  firm addition, empty-field-list()
+
+  addition.push(field(key, value))
+
+  firm merged, merge-fields(existing, addition)
+
+  http-log-state.attached-fields.set(span-identifier, merged)
+
+# Convenience helper to bind `user_id` onto the active HTTP
+# request log.
+task attach-request-user
+  take user-identifier, like text
+  like void
+
+  attach-request-field('user_id', log-text(sanitize-http-text(user-identifier)))
+
+# Convenience helper to bind `workspace_id` onto the active HTTP
+# request log.
+task attach-request-workspace
+  take workspace-identifier, like text
+  like void
+
+  attach-request-field 'workspace_id'
+    log-text(sanitize-http-text(workspace-identifier))
+
+# Convenience helper to bind `operation_id` onto the active HTTP
+# request log so retries correlate end-to-end without disclosing
+# tokens.
+task attach-request-operation
+  take operation-identifier, like text
+  like void
+
+  attach-request-field 'operation_id'
+    log-text(sanitize-http-text(operation-identifier))
+
+# ---- path filtering, severity mapping, and standardized emission ----
+
+# Map an HTTP response status code to its canonical log
+# severity: `2xx`/`3xx` -> `INFO`, `4xx` -> `WARN`, `5xx` ->
+# `ERROR`.
+task status-log-level
+  take status, like number
+  like log-level
+
+  fork test, is-minimum(status, 500)
+    hold back level-error()
+  fork test, is-minimum(status, 400)
+    hold back level-warn()
+
+  back level-info()
+
+task strip-query-string, mark private
+  take path, like text
+  like text
+
+  firm question-position, index-of(path, '?', 0)
+
+  fork test, is-minimum(question-position, 0)
+    hold back substring(path, 0, question-position)
+
+  back path
+
+task path-matches-skip-pattern, mark private
+  take clean-path, like text
+  take pattern, like text
+  like boolean
+
+  fork test, is-equal(clean-path, pattern)
+    hold back true
+
+  fork test
+    and
+      is-above(pattern.length, 1)
+      is-equal(substring(pattern, subtract(pattern.length, 1), pattern.length), '*')
+    hold
+      firm prefix, substring(pattern, 0, subtract(pattern.length, 1))
+      back starts-with(clean-path, prefix)
+
+  back false
+
+# True when automatic HTTP access logging should emit a record
+# for `path`.
+task should-log-http-request
+  take path, like text
+  like boolean
+
+  firm configuration, http-log-state.configuration
+
+  fork test, not(configuration.enabled)
+    hold back false
+  fork test, safe-quiet-http-flag()
+    hold back false
+
+  firm clean-path, strip-query-string(strip-control-runes(path))
+
+  walk configuration.skip-paths
+    take skip-pattern
+
+    fork test, path-matches-skip-pattern(clean-path, skip-pattern)
+      hold back false
+
+  back true
+
+# Format a compact single-line HTTP request summary
+# (`GET /users 200 12ms`).
+task format-http-summary
+  take method, like text
+  take path, like text
+  take status, like number
+  take duration-milliseconds, like number
+  like text
+
+  firm safe-method, to-upper-case(sanitize-http-text(method))
+  firm safe-path, sanitize-http-text(path)
+  flex elapsed, duration-milliseconds
+
+  fork test, is-below(elapsed, 0)
+    hold
+      save elapsed, 0
+
+  back '{safe-method} {safe-path} {status} {elapsed}ms'
+
+task resolve-http-event-scope, mark private
+  take target-scope, like text
+  like text
+
+  flex ambient, safe-current-context()
+
+  fork test, is-equal(ambient.scope, '')
+    hold back target-scope
+  fork test, is-equal(ambient.scope, target-scope)
+    hold back ''
+
+  firm suffix, '/{target-scope}'
+
+  fork test
+    and
+      is-minimum(ambient.scope.length, suffix.length)
+      is-equal(substring(ambient.scope, subtract(ambient.scope.length, suffix.length), ambient.scope.length), suffix)
+    hold back ''
+
+  back target-scope
+
+# Construct a redacted `log-error` for an unhandled HTTP or tell
+# exception.
+task make-http-log-error
+  take kind, like text
+  take code-text, like text
+  take message, like text
+  like log-error
+
+  firm empty-source, empty-text-list()
+  firm empty-frames, empty-text-list()
+
+  back
+    make log-error
+      bind kind, sanitize-http-text(kind)
+      bind code, sanitize-http-text(code-text)
+      bind message, sanitize-http-text(message)
+      bind hint, ''
+      bind file, ''
+      bind line, 0
+      bind column, 0
+      bind source-lines, empty-source
+      bind span-length, 0
+      bind frames, empty-frames
+      bind cause, no-log-error()
+
+# Emit one standardized HTTP request `log-event` through
+# `@term/base/log`.
+task emit-http-request-log
+  take method, like text
+  take path, like text
+  take status, like number
+  take duration-milliseconds, like number
+  take headers
+    like hash
+      like text
+      like text
+  take failure, like maybe, like log-error
+    fall no-log-error()
+  like void
+
+  fork test, not(should-log-http-request(path))
+    hold back
+
+  firm configuration, http-log-state.configuration
+  firm safe-method, to-upper-case(sanitize-http-text(method))
+  firm safe-path, sanitize-http-text(path)
+  flex elapsed, duration-milliseconds
+
+  fork test, is-below(elapsed, 0)
+    hold
+      save elapsed, 0
+
+  flex ambient, safe-current-context()
+  flex request-identifier, ambient.request-id
+  flex trace-identifier, ambient.trace-id
+  firm span-identifier, ambient.span-id
+
+  fork test, is-equal(request-identifier, '')
+    hold
+      firm extracted, extract-http-context(headers, configuration.scope)
+      save request-identifier, extracted.request-id
+
+      fork test, is-equal(trace-identifier, '')
+        hold
+          save trace-identifier, extracted.trace-id
+
+  flex fields, empty-field-list()
+
+  fields.push(field('method', log-text(safe-method)))
+  fields.push(field('path', log-text(safe-path)))
+  fields.push(field('status', log-number(status)))
+
+  fork test
+    and
+      is-unequal(span-identifier, '')
+      http-log-state.attached-fields.has(span-identifier)
+    hold
+      firm attached
+        http-log-state.attached-fields.get-or(span-identifier, empty-field-list())
+      save fields, merge-fields(attached, fields)
+
+  firm event
+    make log-event
+      bind time-ms, 0
+      bind time-iso, ''
+      bind level, status-log-level(status)
+      bind scope, resolve-http-event-scope(configuration.scope)
+      bind message, '{safe-method} {safe-path} {status}'
+      bind fields, fields
+      bind error, failure
+      bind request-id, request-identifier
+      bind trace-id, trace-identifier
+      bind span-id, span-identifier
+      bind duration-ms, elapsed
+      bind service, ''
+      bind version, ''
+      bind sequence, 0
+
+  fork
+    mark unsafe
+    emit(event)
+
+  halt take
+    take problem
+    read problem
+
+# Enter an automatic HTTP request logging and context scope
+# unless an outer transport or middleware already entered one
+# for this request.
+task begin-http-request-scope
+  take headers
+    like hash
+      like text
+      like text
+  like http-request-scope
+
+  flex ambient, safe-current-context()
+
+  fork test
+    and
+      is-unequal(ambient.span-id, '')
+      http-log-state.active-spans.has(ambient.span-id)
+    hold
+      back
+        make http-request-scope
+          bind span-identifier, ambient.span-id
+          bind previous-slot, 0
+          bind started-milliseconds, 0
+          bind already-active, true
+
+  firm request-context, extract-http-context(headers)
+  firm previous-slot, safe-enter-context(request-context)
+
+  http-log-state.active-spans.set(request-context.span-id, true)
+
+  back
+    make http-request-scope
+      bind span-identifier, request-context.span-id
+      bind previous-slot, previous-slot
+      bind started-milliseconds, safe-monotonic-now()
+      bind already-active, false
+
+# Emit the request summary log (if this scope owns the request)
+# and always clean up per-request state and restore the previous
+# ambient log context.
+task end-http-request-scope
+  take scope-state, like http-request-scope
+  take method, like text
+  take path, like text
+  take status, like number
+  take headers
+    like hash
+      like text
+      like text
+  take failure, like maybe, like log-error
+    fall no-log-error()
+  like void
+
+  fork test, scope-state.already-active
+    hold back
+
+  flex elapsed, subtract(safe-monotonic-now(), scope-state.started-milliseconds)
+
+  fork test, is-below(elapsed, 0)
+    hold
+      save elapsed, 0
+
+  emit-http-request-log(method, path, status, elapsed, headers, failure)
+  http-log-state.active-spans.remove(scope-state.span-identifier)
+  http-log-state.attached-fields.remove(scope-state.span-identifier)
+  safe-leave-context(scope-state.previous-slot)
+
+# Yield one async microtask frame so concurrent async HTTP
+# requests on Node.js execute in isolated `AsyncLocalStorage`
+# contexts without mutating the caller.
+task yield-async-frame, mark async
+  like void
+
+  firm yielded, true
+
+  read yielded
+
+# Route customer-visible (`told`) and internal (`private`)
+# exception occurrences from `http/tell` through
+# `@term/base/log` with strict secret redaction.
+task log-tell-occurrence
+  take visibility, like text
+  take public-case, like text
+  take family, like text
+  take form-name, like text
+  take host-name, like text
+  take occurrence-code, like text
+  take status, like number
+  take note-text, like text
+  like void
+
+  firm safe-visibility, sanitize-http-text(visibility)
+  firm safe-case, sanitize-http-text(public-case)
+  firm safe-family, sanitize-http-text(family)
+  firm safe-form, sanitize-http-text(form-name)
+  firm safe-host, sanitize-http-text(host-name)
+  firm safe-code, sanitize-http-text(occurrence-code)
+  firm safe-note, sanitize-http-text(note-text)
+  flex fields, empty-field-list()
+
+  fields.push(field('occurrence_code', log-text(safe-code)))
+  fields.push(field('visibility', log-text(safe-visibility)))
+  fields.push(field('case', log-text(safe-case)))
+  fields.push(field('family', log-text(safe-family)))
+  fields.push(field('form', log-text(safe-form)))
+  fields.push(field('host', log-text(safe-host)))
+  fields.push(field('status', log-number(status)))
+
+  firm failure, make-http-log-error(safe-family, safe-code, safe-note)
+
+  flex ambient, safe-current-context()
+  flex tell-scope, 'http/tell'
+
+  fork test, is-equal(ambient.scope, 'http')
+    hold
+      save tell-scope, 'tell'
+
+  fork test, is-equal(ambient.scope, 'http/tell')
+    hold
+      save tell-scope, ''
+
+  firm event
+    make log-event
+      bind time-ms, 0
+      bind time-iso, ''
+      bind level, status-log-level(status)
+      bind scope, tell-scope
+      bind message, '{safe-visibility} exception {safe-case}'
+      bind fields, fields
+      bind error, make some, bind value, failure
+      bind request-id, ambient.request-id
+      bind trace-id, ambient.trace-id
+      bind span-id, ambient.span-id
+      bind duration-ms, -1
+      bind service, ''
+      bind version, ''
+      bind sequence, 0
+
+  fork
+    mark unsafe
+    emit(event)
+
+  halt take
+    take problem
+    read problem

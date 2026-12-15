@@ -1,0 +1,212 @@
+# Font-ready registry — the core of the FOUC-prevention
+# typography layer. Tracks, per font family, whether the real
+# font is loaded + paintable, as a shared reactive signal so a
+# text node can hide until its font is ready and then reveal
+# without a flash of the fallback face. One cell per family,
+# shared across every text node, so a font load wakes only the
+# readers of THAT family (not the whole page).
+#
+# Faithful to the font-ready contract: never show the fallback
+# before the real font loads, except after a hard timeout (the
+# 2s deadline lives in the native `watch-font` runtime); render
+# warm-cached fonts instantly with no hidden frame (the
+# synchronous `check-font` fast path); skip the fade when the
+# font was already there (the `instant` flag). The full
+# seven-phase late-arrival crossfade in the React `use-text` is
+# intentionally reduced here to hidden -> (snap
+# | fade-in) -> real, plus the
+# timeout fallback, which covers those three goals for
+# single-font sites like form.surf.
+load @tree/application/view/reactive
+  find signal
+  find make-signal
+  find read-signal
+  find write-signal
+  find make-effect
+
+load @tree/application/dom/dom
+  find check-font
+  find watch-font
+  find watch-deadline
+  find add-class
+  find remove-class
+
+load ./native/{platform}/text-format
+  find now-ms
+
+load @term/base/list
+  find list
+  find push
+
+load @tree/application/dom/native/{platform}/view
+  find view
+
+# a per-family cell: the shared status signal ('pending' |
+# 'ready' | 'error'), whether the family was already loaded
+# synchronously at the first ask (warm cache -- text renders at
+# full opacity with no fade), and the first-ask perf timestamp
+# (ms). The first ask is the shared time reference every text
+# node of this family measures its snap / fade-in windows from,
+# so late-mounting nodes ride the same clock rather than each
+# carrying its own.
+form font-cell
+  link family, like text
+  link signal, like signal text
+  link instant, like boolean
+  link first-ask, like number
+
+# what `subscribe-font` hands back to a text node: the status
+# signal to gate opacity on, the instant flag that decides snap
+# (no transition) vs fade-in when the status is `ready`, and the
+# family's first-ask timestamp.
+form font-watch
+  link signal, like signal text
+  link instant, like boolean
+  link first-ask, like number
+
+# module-scope: one cell per font family, shared across the
+# whole document. Typed with its element, so a cell read back
+# out is a `font-cell` and not the gradual unknown (seam
+# decision 002, group C)
+firm font-cells, like list, like font-cell
+  make list
+
+# map a native terminal status to the shared signal's value:
+# only `ready` shows the real font; `error` / `timeout` reveal
+# the fallback (text must not stay hidden forever).
+task settle-status
+  take status, like text
+  like text
+
+  fork test
+    hook test, is-equal(status, 'ready')
+    hold back 'ready'
+    miss back 'error'
+
+# subscribe to a family's load status. idempotent per family:
+# the first caller creates the shared signal and (for a cold
+# load) starts the native watch; later callers share the same
+# signal. returns the status signal + instant flag.
+task subscribe-font
+  take family, like text
+  like font-watch
+
+  # already registered? share the existing family cell (same
+  # signal, instant flag, and first-ask reference).
+  walk font-cells
+    take site, name cell
+
+    fork test
+      hook test, is-equal(cell.family, family)
+      hold
+        back
+          make font-watch
+            bind signal, cell.signal
+            bind instant, cell.instant
+            bind first-ask, cell.first-ask
+
+  # new family: stamp the shared first-ask timestamp, then check
+  # whether it is already paintable (warm cache).
+  firm ask, now-ms()
+  firm ready, like boolean
+    check-font(family)
+  firm state, like text
+    fork test
+      hook test, ready
+      hold
+        text 'ready'
+      miss
+        text 'pending'
+  firm cell-signal, call make-signal, bind value, state
+
+  call push
+    bind list, font-cells
+    bind item
+      make font-cell
+        bind family, family
+        bind signal, cell-signal
+        bind instant, ready
+        bind first-ask, ask
+
+  # cold load: watch the real font, then flip the shared signal
+  # (waking only this family's readers).
+  fork test
+    hook test, ready
+    hold
+      firm skip, 0
+    miss
+      call watch-font
+        bind family, family
+        bind handler
+          task on-status
+            take status, like text
+
+            call write-signal
+              bind self, cell-signal
+              bind value, settle-status(status)
+
+  back
+    make font-watch
+      bind signal, cell-signal
+      bind instant, ready
+      bind first-ask, ask
+
+# subscribe to the shared per-family fallback deadline.
+# `handler` fires once when `first-ask + threshold` ms elapses
+# (regardless of load status), so a text node that has stayed
+# hidden past the ceiling can reveal the fallback face. One
+# shared timer per family lives in the native runtime (measured
+# from the family's first ask), so every node of the family
+# wakes on the same tick. Delegates straight to the dom's
+# `watch-deadline`, which keeps `handler` for the host loop and
+# reports its raise, so the slot takes any raise as that one
+# does (decision 096 rule 1)
+task subscribe-font-deadline
+  take family, like text
+  take threshold, like number
+  take handler, like task, halt exception
+
+  watch-deadline(family, threshold, handler)
+
+# gate a rendered node's visibility on its font family,
+# preventing FOUC. Warm cache (instant): leave the node visible,
+# nothing to do. Cold load: add class `fout-hidden` (CSS renders
+# it opacity 0, keeping layout so there is no jitter), then,
+# once the family resolves, swap to `fout-shown` (CSS fades
+# opacity 0 -> 1 over 200ms). Uses add-class / remove-class so
+# other classes on the node are untouched. The site's stylesheet
+# supplies the two rules:
+#   .fout-hidden { opacity: 0 }
+#   .fout-shown  { opacity: 1; transition: opacity 200ms ease }
+# The effect is owned by the current render scope, so it is
+# disposed when the node unmounts.
+task gate-font
+  take node, like view
+  take family, like text
+
+  firm watch, subscribe-font(family)
+
+  fork test
+    hook test, watch.instant
+    hold
+      firm skip, 0
+    miss
+      call add-class
+        bind node, node
+        bind name, 'fout-hidden'
+      call make-effect
+        bind run
+          task sync-font-class
+            firm status, call read-signal, bind self, watch.signal
+
+            fork test
+              hook test, is-equal(status, 'pending')
+              hold
+                firm skip, 0
+              miss
+                call remove-class
+                  bind node, node
+                  bind name, 'fout-hidden'
+                call add-class
+                  bind node, node
+                  bind name, 'fout-shown'

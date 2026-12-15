@@ -1,0 +1,448 @@
+# Daylight Saving Time (DST) aware civil calendar scheduler with
+# explicit gap, fold, missed-occurrence, and overlap policies.
+#
+# Recurring schedules store civil wall-clock hour/minute plus
+# timezone rules rather than fixed UTC intervals so
+# spring-forward skipped wall times (gaps) and fall-back
+# repeated wall times (folds) resolve deterministically without
+# silent missed runs or accidental duplicate execution.
+mark unstable
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find pad-left
+
+load @term/base/calendar/civil
+  find days-from-civil
+  find days-in-month, name civil-days-in-month
+
+load @term/base/exception
+  find defect
+
+# Policy when a wall-clock time falls inside a spring-forward
+# DST gap (skipped clock hour, such as 02:30 on US
+# spring-forward Sunday).
+form dst-gap-policy
+  case gap-skip
+  case gap-shift-forward
+
+# Policy when a wall-clock time falls inside a fall-back DST
+# fold (repeated clock hour, such as 01:30 on US fall-back
+# Sunday).
+form dst-fold-policy
+  case fold-first
+  case fold-second
+  case fold-both
+
+# Policy when multiple occurrences were missed while the
+# scheduler was offline.
+form missed-occurrence-policy
+  case missed-skip
+  case missed-run-latest-once
+  case missed-catch-up-all
+
+# Policy when a previous scheduled run is still executing at the
+# next trigger.
+form overlap-policy
+  case overlap-allow
+  case overlap-skip
+  case overlap-queue
+
+# Classification of how a civil occurrence resolved against DST
+# rules.
+form occurrence-resolution-kind
+  case resolution-normal
+  case resolution-gap-shifted
+  case resolution-fold-first
+  case resolution-fold-second
+
+# Explicit daylight saving transition rule for a civil date.
+#
+# - `before-offset-minutes`: UTC offset before the transition (e.g. -480 for PST)
+# - `after-offset-minutes`: UTC offset after the transition (e.g. -420 for PDT)
+# - `transition-utc-seconds`: exact UTC epoch second of the clock jump
+form dst-transition-rule
+  link timezone-name, like text
+  link before-offset-minutes, like number
+  link after-offset-minutes, like number
+  link transition-utc-seconds, like number
+
+# Daily civil schedule specification bound to a versioned rule
+# and timezone.
+form civil-schedule-rule
+  link schedule-identifier, like text
+  link schedule-version, like number
+  link timezone-name, like text
+  link wall-hour, like number
+  link wall-minute, like number
+  link base-offset-minutes, like number
+  link gap-policy, like dst-gap-policy
+  link fold-policy, like dst-fold-policy
+  link missed-policy, like missed-occurrence-policy
+  link overlap-policy, like overlap-policy
+  link transitions, like list, like dst-transition-rule
+
+# One concrete scheduled occurrence uniquely keyed by schedule
+# version and intended civil occurrence key.
+form scheduled-occurrence
+  link occurrence-key, like text
+  link schedule-identifier, like text
+  link schedule-version, like number
+  link civil-year, like number
+  link civil-month, like number
+  link civil-day, like number
+  link intended-hour, like number
+  link intended-minute, like number
+  link effective-utc-seconds, like number
+  link applied-offset-minutes, like number
+  link resolution, like occurrence-resolution-kind
+
+# Shared registry tracking claimed occurrence keys and active
+# run flags so duplicate claims and disallowed overlaps are
+# rejected deterministically.
+form schedule-ledger, mark shared
+  link claimed-keys
+    like hash
+      like text
+      like number
+  link active-runs
+    like hash
+      like text
+      like boolean
+
+# Create an empty `schedule-ledger`.
+task make-schedule-ledger
+  like schedule-ledger
+
+  flex claimed-keys
+    like hash
+      like text
+      like number
+    make hash
+  flex active-runs
+    like hash
+      like text
+      like boolean
+    make hash
+
+  back
+    make schedule-ledger
+      bind claimed-keys, claimed-keys
+      bind active-runs, active-runs
+
+# Convert a civil date `(year, month, day)` to days since Unix
+# epoch 1970-01-01 delegating directly to `@term/base/calendar/civil`.
+task civil-date-to-epoch-days
+  take year, like number
+  take month, like number
+  take day, like number
+  like number
+
+  back days-from-civil(year, month, day)
+
+# Format a 2-digit zero-padded integer string.
+task two-digits, mark private
+  take value, like number
+  like text
+
+  back pad-left('{value}', 2, '0')
+
+# Build a deterministic unique occurrence key including schedule
+# ID, version, civil date/time, and fold/gap suffix.
+task make-occurrence-key, mark private
+  take schedule-identifier, like text
+  take schedule-version, like number
+  take year, like number
+  take month, like number
+  take day, like number
+  take hour, like number
+  take minute, like number
+  take suffix, like text
+  like text
+
+  firm date-part, '{year}-{two-digits(month)}-{two-digits(day)}'
+  firm time-part, '{two-digits(hour)}:{two-digits(minute)}'
+
+  back '{schedule-identifier}:v{schedule-version}:{date-part}T{time-part}:{suffix}'
+
+# Resolve a single civil day's scheduled wall time
+# `(year, month, day, rule.wall-hour,
+# rule.wall-minute)` against `rule.transitions`, applying
+# explicit `gap-policy` and `fold-policy`. Returns 0, 1, or 2
+# occurrences.
+task resolve-day-occurrences
+  take rule, like civil-schedule-rule
+  take year, like number
+  take month, like number
+  take day, like number
+  like list, like scheduled-occurrence
+
+  fork test, or(is-below(rule.wall-hour, 0), is-above(rule.wall-hour, 23))
+    hold
+      halt defect
+        bind thing, 'wall-hour'
+        bind expected, 'hour between 0 and 23'
+  fork test, or(is-below(rule.wall-minute, 0), is-above(rule.wall-minute, 59))
+    hold
+      halt defect
+        bind thing, 'wall-minute'
+        bind expected, 'minute between 0 and 59'
+
+  flex out, like list, like scheduled-occurrence
+    make list
+  firm epoch-days, civil-date-to-epoch-days(year, month, day)
+  firm local-as-utc-seconds
+    add multiply(epoch-days, 86400)
+      add(multiply(rule.wall-hour, 3600), multiply(rule.wall-minute, 60))
+
+  # Check each transition rule to detect a spring-forward gap or
+  # fall-back fold.
+  flex active-offset, rule.base-offset-minutes
+  flex matched-special, false
+
+  walk rule.transitions
+    take transition
+    firm before-sec, multiply(transition.before-offset-minutes, 60)
+    firm after-sec, multiply(transition.after-offset-minutes, 60)
+    firm candidate-before-utc, subtract(local-as-utc-seconds, before-sec)
+    firm candidate-after-utc, subtract(local-as-utc-seconds, after-sec)
+
+    # Spring-forward gap: after-offset > before-offset, and wall
+    # time sits in [transition_local_before,
+    # transition_local_after).
+    fork test, is-above(after-sec, before-sec)
+      hold
+        firm gap-start-local, add(transition.transition-utc-seconds, before-sec)
+        firm gap-end-local, add(transition.transition-utc-seconds, after-sec)
+
+        fork test
+          and
+            is-minimum(local-as-utc-seconds, gap-start-local)
+            is-below(local-as-utc-seconds, gap-end-local)
+          hold
+            save matched-special, true
+
+            sift rule.gap-policy
+              case gap-skip
+                code 0
+
+              case gap-shift-forward
+                firm key
+                  make-occurrence-key rule.schedule-identifier
+                    rule.schedule-version
+                    year
+                    month
+                    day
+                    rule.wall-hour
+                    rule.wall-minute
+                    'gap-shifted'
+
+                out.push
+                  make scheduled-occurrence
+                    bind occurrence-key, key
+                    bind schedule-identifier, rule.schedule-identifier
+                    bind schedule-version, rule.schedule-version
+                    bind civil-year, year
+                    bind civil-month, month
+                    bind civil-day, day
+                    bind intended-hour, rule.wall-hour
+                    bind intended-minute, rule.wall-minute
+                    bind effective-utc-seconds, transition.transition-utc-seconds
+                    bind applied-offset-minutes, transition.after-offset-minutes
+                    bind resolution, make resolution-gap-shifted
+          miss
+            fork test
+              is-minimum(candidate-after-utc, transition.transition-utc-seconds)
+              hold
+                save active-offset, transition.after-offset-minutes
+
+    # Fall-back fold: after-offset < before-offset, and wall
+    # time occurs twice in [transition_local_after,
+    # transition_local_before).
+    fork test, is-below(after-sec, before-sec)
+      hold
+        firm fold-start-local, add(transition.transition-utc-seconds, after-sec)
+        firm fold-end-local, add(transition.transition-utc-seconds, before-sec)
+
+        fork test
+          and
+            is-minimum(local-as-utc-seconds, fold-start-local)
+            is-below(local-as-utc-seconds, fold-end-local)
+          hold
+            save matched-special, true
+            firm first-key
+              make-occurrence-key rule.schedule-identifier
+                rule.schedule-version
+                year
+                month
+                day
+                rule.wall-hour
+                rule.wall-minute
+                'fold-first'
+            firm second-key
+              make-occurrence-key rule.schedule-identifier
+                rule.schedule-version
+                year
+                month
+                day
+                rule.wall-hour
+                rule.wall-minute
+                'fold-second'
+            firm first-occurrence
+              make scheduled-occurrence
+                bind occurrence-key, first-key
+                bind schedule-identifier, rule.schedule-identifier
+                bind schedule-version, rule.schedule-version
+                bind civil-year, year
+                bind civil-month, month
+                bind civil-day, day
+                bind intended-hour, rule.wall-hour
+                bind intended-minute, rule.wall-minute
+                bind effective-utc-seconds, candidate-before-utc
+                bind applied-offset-minutes, transition.before-offset-minutes
+                bind resolution, make resolution-fold-first
+            firm second-occurrence
+              make scheduled-occurrence
+                bind occurrence-key, second-key
+                bind schedule-identifier, rule.schedule-identifier
+                bind schedule-version, rule.schedule-version
+                bind civil-year, year
+                bind civil-month, month
+                bind civil-day, day
+                bind intended-hour, rule.wall-hour
+                bind intended-minute, rule.wall-minute
+                bind effective-utc-seconds, candidate-after-utc
+                bind applied-offset-minutes, transition.after-offset-minutes
+                bind resolution, make resolution-fold-second
+
+            sift rule.fold-policy
+              case fold-first
+                out.push(first-occurrence)
+              case fold-second
+                out.push(second-occurrence)
+              case fold-both
+                out.push(first-occurrence)
+                out.push(second-occurrence)
+          miss
+            fork test
+              is-minimum(candidate-after-utc, transition.transition-utc-seconds)
+              hold
+                save active-offset, transition.after-offset-minutes
+
+  fork test, not(matched-special)
+    hold
+      firm key
+        make-occurrence-key rule.schedule-identifier
+          rule.schedule-version
+          year
+          month
+          day
+          rule.wall-hour
+          rule.wall-minute
+          'normal'
+
+      out.push
+        make scheduled-occurrence
+          bind occurrence-key, key
+          bind schedule-identifier, rule.schedule-identifier
+          bind schedule-version, rule.schedule-version
+          bind civil-year, year
+          bind civil-month, month
+          bind civil-day, day
+          bind intended-hour, rule.wall-hour
+          bind intended-minute, rule.wall-minute
+          bind effective-utc-seconds
+            subtract(local-as-utc-seconds, multiply(active-offset, 60))
+          bind applied-offset-minutes, active-offset
+          bind resolution, make resolution-normal
+
+  back out
+
+# Select which missed occurrences from `candidates` should run
+# according to `rule.missed-policy` when the scheduler resumes
+# at `now-seconds`.
+task apply-missed-policy
+  take rule, like civil-schedule-rule
+  take candidates, like list, like scheduled-occurrence
+  take last-checked-utc-seconds, like number
+  take now-seconds, like number
+  like list, like scheduled-occurrence
+
+  flex due, like list, like scheduled-occurrence
+    make list
+
+  walk candidates
+    take item
+
+    fork test
+      and
+        is-above(item.effective-utc-seconds, last-checked-utc-seconds)
+        is-maximum(item.effective-utc-seconds, now-seconds)
+      hold
+        due.push(item)
+
+  fork test, is-maximum(due.length, 1)
+    hold back due
+
+  sift rule.missed-policy
+    case missed-skip
+      flex empty, like list, like scheduled-occurrence
+        make list
+
+      back empty
+    case missed-run-latest-once
+      flex latest, like list, like scheduled-occurrence
+        make list
+
+      latest.push(due.get(subtract(due.length, 1)))
+      back latest
+    case missed-catch-up-all
+      back due
+
+# Attempt to claim a scheduled occurrence in `ledger`, enforcing
+# both unique occurrence deduplication and
+# `rule.overlap-policy`. Returns `true` if claimed.
+task claim-scheduled-occurrence
+  take ledger, like schedule-ledger
+  take rule, like civil-schedule-rule
+  take occurrence, like scheduled-occurrence
+  take now-seconds, like number
+  like boolean
+
+  fork test, ledger.claimed-keys.has(occurrence.occurrence-key)
+    hold back false
+
+  flex is-running, false
+
+  fork test, ledger.active-runs.has(rule.schedule-identifier)
+    hold
+      save is-running, ledger.active-runs.get(rule.schedule-identifier)
+
+  fork test, is-running
+    hold
+      sift rule.overlap-policy
+        case overlap-skip
+          back false
+        case overlap-allow
+          code 0
+        case overlap-queue
+          code 0
+
+  ledger.claimed-keys.set(occurrence.occurrence-key, now-seconds)
+  ledger.active-runs.set(rule.schedule-identifier, true)
+
+  back true
+
+# Mark the active run of `schedule-identifier` completed in
+# `ledger`.
+task finish-scheduled-run
+  take ledger, like schedule-ledger
+  take schedule-identifier, like text
+  like void
+
+  ledger.active-runs.set(schedule-identifier, false)

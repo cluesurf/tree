@@ -1,0 +1,195 @@
+# Cloudflare Workers WebSocket server transport wrapping native
+# `new WebSocketPair()` (`status: 101, webSocket: client`,
+# `server.accept()`). Zero hand-rolled RFC 6455 binary framing.
+load ../../http
+  find request
+
+load ../../websocket
+  find websocket-socket
+  find websocket-handler
+  find make-websocket-socket
+  find dispatch-websocket-open
+  find dispatch-websocket-message
+  find dispatch-websocket-binary
+  find dispatch-websocket-close
+  find dispatch-websocket-error
+
+# Allocate a Cloudflare `WebSocketPair` and accept the server
+# side.
+bind cloud-make-ws-pair
+  like dynamic
+
+  case cloudflare
+    role typescript
+      (() => {
+        const PairCtor = (globalThis as any).WebSocketPair;
+        if (typeof PairCtor !== 'function') {
+          throw new Error('WebSocketPair is not available in this runtime');
+        }
+        const pair = new PairCtor();
+        const client = pair[0];
+        const server = pair[1];
+        server.accept();
+        return { client, server };
+      })()
+
+bind cloud-pair-server
+  take pair, like dynamic
+  like dynamic
+
+  case cloudflare
+    role typescript
+      ({pair} as any).server
+
+bind cloud-pair-response
+  take pair, like dynamic
+  like dynamic
+
+  case cloudflare
+    role typescript
+      new Response(null, { status: 101, webSocket: ({pair} as any).client } as any)
+
+bind cloud-ws-send-text
+  take ws, like dynamic
+  take data, like text
+  like void
+
+  case cloudflare
+    role typescript
+      ({ws} as any).send({data})
+
+bind cloud-ws-send-bytes
+  take ws, like dynamic
+  take data, like bytes
+  like void
+
+  case cloudflare
+    role typescript
+      ({ws} as any).send({data})
+
+bind cloud-ws-close
+  take ws, like dynamic
+  take code, like number
+  take reason, like text
+  like void
+
+  case cloudflare
+    role typescript
+      ((ws: any, code: number, reason: string): void => {
+        try {
+          ws.close(code, reason);
+        } catch {}
+      })({ws}, {code}, {reason})
+
+bind cloud-ws-wire-events
+  take ws, like dynamic
+  take on-text
+    like task
+      take data, like text
+      like void
+  take on-bin
+    like task
+      take data, like bytes
+      like void
+  take on-closed
+    like task
+      take code, like number
+      take reason, like text
+      like void
+  take on-err
+    like task
+      take message, like text
+      like void
+  like void
+
+  case cloudflare
+    role typescript
+      ((ws: any, onText: (d: string) => void, onBin: (d: Uint8Array) => void, onClosed: (c: number, r: string) => void, onErr: (m: string) => void): void => {
+        ws.addEventListener('message', (ev: any) => {
+          const raw = ev?.data;
+          if (typeof raw === 'string') {
+            onText(raw);
+            return;
+          }
+          if (raw instanceof ArrayBuffer) {
+            onBin(new Uint8Array(raw));
+            return;
+          }
+          if (ArrayBuffer.isView(raw)) {
+            onBin(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+            return;
+          }
+          onText(String(raw ?? ''));
+        });
+        ws.addEventListener('close', (ev: any) => {
+          onClosed(Number(ev?.code ?? 1000), String(ev?.reason ?? ''));
+        });
+        ws.addEventListener('error', (ev: any) => {
+          onErr(String(ev?.message ?? ev?.error?.message ?? 'websocket error'));
+        });
+      })({ws}, {on-text}, {on-bin}, {on-closed}, {on-err})
+
+# Upgrade an incoming Cloudflare Workers request into a
+# `status: 101` WebSocket `Response` backed by `WebSocketPair`,
+# wiring Term lifecycle handlers before returning the response.
+task upgrade-cloudflare-websocket
+  take upgrade, like websocket-handler
+  take req, like request
+  like dynamic
+
+  firm pair, cloud-make-ws-pair()
+  firm server-ws, cloud-pair-server(pair)
+  firm sock
+    call make-websocket-socket
+      bind path, req.path
+      bind dock, server-ws
+      bind send-text-fn
+        task send-t
+          take data, like text
+          like void
+
+          cloud-ws-send-text(server-ws, data)
+      bind send-bytes-fn
+        task send-b
+          take data, like bytes
+          like void
+
+          cloud-ws-send-bytes(server-ws, data)
+      bind close-fn
+        task do-close
+          take code, like number
+          take reason, like text
+          like void
+
+          cloud-ws-close(server-ws, read(code), reason)
+
+  call cloud-ws-wire-events
+    bind ws, server-ws
+    bind on-text
+      task handle-text
+        take data, like text
+        like void
+
+        dispatch-websocket-message(sock, data)
+    bind on-bin
+      task handle-bin
+        take data, like bytes
+        like void
+
+        dispatch-websocket-binary(sock, data)
+    bind on-closed
+      task handle-close
+        take code, like number
+        take reason, like text
+        like void
+
+        dispatch-websocket-close(sock, read(code), reason)
+    bind on-err
+      task handle-err
+        take message, like text
+        like void
+
+        dispatch-websocket-error(sock, message)
+  dispatch-websocket-open(upgrade, sock, req)
+
+  back cloud-pair-response(pair)

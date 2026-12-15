@@ -1,0 +1,553 @@
+# Thin typed contracts for OIDC, OAuth2 PKCE, and WebAuthn
+# passkey identity verification and explicit account linking.
+#
+# Cryptographic operations delegate exclusively to
+# `@term/base/cryptography/*`, `@tree/application/http/session`,
+# and caller-supplied standard provider verifiers. Two external
+# providers that merely share an email address are never
+# silently merged into the same account.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/bytes
+  find from-text
+  find to-base64
+
+load @term/base/cryptography/digest
+  find sha256
+
+load @term/base/text
+  find replace-all
+  find ends-with
+  find substring
+  find rune-count
+
+load @term/base/uuid
+  find version4
+
+load @term/base/exception
+  find defect
+
+load ../http/session
+  find constant-time-match
+  find random-secret-hex
+  find random-secret-base64url
+
+# Supported external authentication provider categories.
+form identity-provider-kind
+  case provider-oidc
+  case provider-oauth2-pkce
+  case provider-webauthn-passkey
+
+# Single-use OAuth2 PKCE (`S256`) authorization challenge.
+form pkce-challenge
+  link verifier, like text
+  link challenge, like text
+  link method, like text
+  link state, like text
+  link nonce, like text
+  link created-at-seconds, like number
+  link expires-at-seconds, like number
+
+# Verified claim handed back by an OIDC, OAuth2, or WebAuthn
+# library adapter.
+form external-identity-claim
+  link issuer, like text
+  link subject, like text
+  link provider-kind, like identity-provider-kind
+  link email, like maybe, like text
+  link email-verified, like boolean
+  link credential-id, like maybe, like text
+  link sign-count, like number
+
+# Incoming WebAuthn passkey assertion payload handed to a
+# wrapped platform WebAuthn verifier.
+form passkey-assertion
+  link credential-id, like text
+  link challenge, like text
+  link origin, like text
+  link relying-party-id, like text
+  link authenticator-data, like bytes
+  link client-data-json, like bytes
+  link signature, like bytes
+  link sign-count, like number
+
+# Persisted binding between an internal `account-id` and an
+# external `(issuer, subject)` pair.
+form linked-identity
+  link identity-id, like text
+  link account-id, like text
+  link issuer, like text
+  link subject, like text
+  link provider-kind, like identity-provider-kind
+  link credential-id, like maybe, like text
+  link sign-count, like number
+  link linked-at-seconds, like number
+
+# Outcome of attempting to link an external identity to an
+# account.
+form identity-link-outcome
+  case identity-linked
+    link identity, like linked-identity
+  case identity-already-linked
+    link identity, like linked-identity
+  case identity-account-conflict
+    link existing-account-id, like text
+  case identity-link-rejected
+    link reason, like text
+
+# Directory of linked external identities and single-use PKCE
+# and WebAuthn passkey challenges.
+form identity-directory, mark shared
+  link by-issuer-subject
+    like hash
+      like text
+      like linked-identity
+  link by-account
+    like hash
+      like text
+      like list, like text
+  link pending-challenges
+    like hash
+      like text
+      like pkce-challenge
+  link pending-passkey-challenges
+    like hash
+      like text
+      like number
+    fall make hash
+  link consumed-passkey-challenges
+    like hash
+      like text
+      like number
+    fall make hash
+
+# Convert standard Base64 into unpadded RFC 4648 URL-safe
+# Base64.
+task base64-to-base64url, mark private
+  take encoded, like text
+  like text
+
+  firm step1, replace-all(encoded, '+', '-')
+  firm step2, replace-all(step1, '/', '_')
+  flex clean, step2
+
+  walk test
+    hook test, ends-with(clean, '=')
+    hook hold
+      save clean, substring(clean, 0, subtract(rune-count(clean), 1))
+
+  back clean
+
+# Canonical composite lookup key for `(issuer, subject)`
+# ensuring distinct issuers never collide.
+task issuer-subject-key, mark private
+  take issuer, like text
+  take subject, like text
+  like text
+
+  back '{rune-count(issuer)}:{issuer}|{subject}'
+
+# Create an empty `identity-directory`.
+task make-identity-directory
+  like identity-directory
+
+  flex by-issuer-subject
+    like hash
+      like text
+      like linked-identity
+    make hash
+  flex by-account
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex pending-challenges
+    like hash
+      like text
+      like pkce-challenge
+    make hash
+  flex pending-passkey-challenges
+    like hash
+      like text
+      like number
+    make hash
+  flex consumed-passkey-challenges
+    like hash
+      like text
+      like number
+    make hash
+
+  back
+    make identity-directory
+      bind by-issuer-subject, by-issuer-subject
+      bind by-account, by-account
+      bind pending-challenges, pending-challenges
+      bind pending-passkey-challenges, pending-passkey-challenges
+      bind consumed-passkey-challenges, consumed-passkey-challenges
+
+# Evict expired PKCE and WebAuthn passkey challenges from
+# `directory` to bound in-memory growth.
+task evict-expired-challenges
+  take directory, like identity-directory
+  take now-seconds, like number
+  like number
+
+  flex evicted, 0
+
+  walk keys(directory.pending-challenges)
+    take state
+    firm item, directory.pending-challenges.get(state)
+
+    fork test, is-minimum(now-seconds, item.expires-at-seconds)
+      hold
+        directory.pending-challenges.remove(state)
+        save evicted, add(evicted, 1)
+
+  walk keys(directory.pending-passkey-challenges)
+    take challenge
+    firm expires-at, directory.pending-passkey-challenges.get(challenge)
+
+    fork test, is-minimum(now-seconds, expires-at)
+      hold
+        directory.pending-passkey-challenges.remove(challenge)
+        save evicted, add(evicted, 1)
+
+  back evicted
+
+# Issue a single-use, time-bounded WebAuthn passkey challenge
+# stored in `directory`.
+task begin-passkey-challenge
+  take directory, like identity-directory
+  take lifetime-seconds, like number
+  take now-seconds, like number
+  like text
+
+  fork test, is-maximum(lifetime-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'lifetime-seconds'
+        bind expected, 'positive passkey challenge lifetime in seconds'
+
+  evict-expired-challenges(directory, now-seconds)
+
+  firm challenge, random-secret-base64url(32)
+
+  directory.pending-passkey-challenges.set(challenge, add(now-seconds, lifetime-seconds))
+  back challenge
+
+# Compute an RFC 7636 PKCE `S256` challenge
+# (`BASE64URL(SHA256(verifier))`) using the platform SHA-256
+# implementation.
+task compute-pkce-s256-challenge, mark async
+  take verifier, like text
+  like text
+
+  firm digest, sha256(from-text(verifier), wait true)
+  back base64-to-base64url(to-base64(digest))
+
+# Begin an OAuth2 / OIDC PKCE (`S256`) flow with CSPRNG
+# verifier, state, and nonce, stored as single-use in
+# `directory`.
+task begin-pkce-challenge, mark async
+  take directory, like identity-directory
+  take lifetime-seconds, like number
+  take now-seconds, like number
+  like pkce-challenge
+
+  fork test, is-maximum(lifetime-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'lifetime-seconds'
+        bind expected, 'positive PKCE challenge lifetime in seconds'
+
+  evict-expired-challenges(directory, now-seconds)
+
+  firm verifier, random-secret-base64url(32)
+  firm challenge, compute-pkce-s256-challenge(verifier)
+  firm state, random-secret-hex(24)
+  firm nonce, random-secret-hex(24)
+  firm created
+    make pkce-challenge
+      bind verifier, verifier
+      bind challenge, challenge
+      bind method, 'S256'
+      bind state, state
+      bind nonce, nonce
+      bind created-at-seconds, now-seconds
+      bind expires-at-seconds, add(now-seconds, lifetime-seconds)
+
+  directory.pending-challenges.set(state, created)
+  back created
+
+# Verify and consume a single-use PKCE challenge by `state` and
+# `verifier`. Replays or expired challenges always return
+# `false`.
+task verify-pkce-challenge, mark async
+  take directory, like identity-directory
+  take state, like text
+  take verifier, like text
+  take now-seconds, like number
+  like boolean
+
+  fork test, not(directory.pending-challenges.has(state))
+    hold back false
+
+  firm pending, directory.pending-challenges.get(state)
+
+  directory.pending-challenges.remove(state)
+
+  fork test, is-minimum(now-seconds, pending.expires-at-seconds)
+    hold back false
+
+  firm recomputed, compute-pkce-s256-challenge(verifier)
+  back constant-time-match(pending.challenge, recomputed)
+
+# Link a verified external `(issuer, subject)` claim to
+# `account-id`. Requires explicit `verified-session-ownership`
+# and rejects silent merges across accounts even when two
+# providers share an email address.
+task link-external-identity
+  take directory, like identity-directory
+  take account-id, like text
+  take claim, like external-identity-claim
+  take verified-session-ownership, like boolean
+  take now-seconds, like number
+  like identity-link-outcome
+
+  fork test, not(verified-session-ownership)
+    hold
+      back make identity-link-rejected, bind reason, 'unverified-linking-flow'
+  fork test
+    or
+      is-equal(account-id, '')
+      is-equal(claim.issuer, '')
+      is-equal(claim.subject, '')
+    hold
+      back make identity-link-rejected, bind reason, 'missing-identity-fields'
+
+  firm composite-key, issuer-subject-key(claim.issuer, claim.subject)
+
+  fork test, directory.by-issuer-subject.has(composite-key)
+    hold
+      firm existing, directory.by-issuer-subject.get(composite-key)
+
+      fork test, is-equal(existing.account-id, account-id)
+        hold
+          back make identity-already-linked, bind identity, existing
+        miss
+          back
+            make identity-account-conflict
+              bind existing-account-id, existing.account-id
+
+  firm linked
+    make linked-identity
+      bind identity-id, version4()
+      bind account-id, account-id
+      bind issuer, claim.issuer
+      bind subject, claim.subject
+      bind provider-kind, claim.provider-kind
+      bind credential-id, claim.credential-id
+      bind sign-count, claim.sign-count
+      bind linked-at-seconds, now-seconds
+
+  directory.by-issuer-subject.set(composite-key, linked)
+
+  fork test, directory.by-account.has(account-id)
+    hold
+      firm keys, directory.by-account.get(account-id)
+
+      keys.push(composite-key)
+    miss
+      flex keys, like list, like text
+        make list
+
+      keys.push(composite-key)
+      directory.by-account.set(account-id, keys)
+
+  back make identity-linked, bind identity, linked
+
+# Look up an already-linked external identity strictly by
+# `(issuer, subject)`.
+task find-linked-identity
+  take directory, like identity-directory
+  take issuer, like text
+  take subject, like text
+  like maybe, like linked-identity
+
+  firm composite-key, issuer-subject-key(issuer, subject)
+
+  fork test, directory.by-issuer-subject.has(composite-key)
+    hold
+      back make some, bind value, directory.by-issuer-subject.get(composite-key)
+    miss back make none
+
+# Verify a WebAuthn passkey assertion using a caller-supplied
+# standard WebAuthn cryptographic verifier, consume single-use
+# challenges against replay (enforcing expiry when issued via
+# `begin-passkey-challenge`), and enforce monotonic
+# authenticator sign counts.
+task verify-passkey-assertion
+  take directory, like identity-directory
+  take issuer, like text
+  take subject, like text
+  take assertion, like passkey-assertion
+  take verify-signature
+    like task
+      take stored, like linked-identity
+      take incoming, like passkey-assertion
+      like boolean
+  take now-seconds, like number
+    fall 0
+  like result
+    like linked-identity
+    like text
+
+  fork test, is-equal(assertion.challenge, '')
+    hold back make error, bind value, 'missing-passkey-challenge'
+
+  fork test, directory.consumed-passkey-challenges.has(assertion.challenge)
+    hold back make error, bind value, 'passkey-challenge-replayed'
+
+  fork test, directory.pending-passkey-challenges.has(assertion.challenge)
+    hold
+      firm expires-at, directory.pending-passkey-challenges.get(assertion.challenge)
+
+      directory.pending-passkey-challenges.remove(assertion.challenge)
+
+      fork test
+        and
+          is-above(now-seconds, 0)
+          is-minimum(now-seconds, expires-at)
+        hold
+          directory.consumed-passkey-challenges.set(assertion.challenge, now-seconds)
+          back make error, bind value, 'passkey-challenge-expired'
+
+  firm composite-key, issuer-subject-key(issuer, subject)
+
+  fork test, not(directory.by-issuer-subject.has(composite-key))
+    hold back make error, bind value, 'passkey-not-linked'
+
+  firm stored, directory.by-issuer-subject.get(composite-key)
+
+  flex expected-credential, ''
+  flex has-credential, false
+
+  sift stored.credential-id
+    case some
+      link value
+      save expected-credential, value
+      save has-credential, true
+    case none
+      save has-credential, false
+
+  fork test
+    or
+      not(has-credential)
+      not(constant-time-match(expected-credential, assertion.credential-id))
+    hold back make error, bind value, 'credential-id-mismatch'
+  fork test
+    not call verify-signature, stored, assertion
+    hold
+      back make error, bind value, 'invalid-passkey-signature'
+  fork test
+    and
+      is-above(stored.sign-count, 0)
+      is-maximum(assertion.sign-count, stored.sign-count)
+    hold
+      back make error, bind value, 'passkey-sign-count-regression'
+
+  directory.consumed-passkey-challenges.set(assertion.challenge, now-seconds)
+
+  firm updated
+    make linked-identity
+      bind identity-id, stored.identity-id
+      bind account-id, stored.account-id
+      bind issuer, stored.issuer
+      bind subject, stored.subject
+      bind provider-kind, stored.provider-kind
+      bind credential-id, stored.credential-id
+      bind sign-count, assertion.sign-count
+      bind linked-at-seconds, stored.linked-at-seconds
+
+  directory.by-issuer-subject.set(composite-key, updated)
+  back make okay, bind value, updated
+
+# Return all external identities currently linked to
+# `account-id`.
+task list-account-identities
+  take directory, like identity-directory
+  take account-id, like text
+  like list, like linked-identity
+
+  flex out, like list, like linked-identity
+    make list
+
+  fork test, not(directory.by-account.has(account-id))
+    hold back out
+
+  firm keys, directory.by-account.get(account-id)
+
+  walk keys
+    take composite-key
+
+    fork test, directory.by-issuer-subject.has(composite-key)
+      hold
+        out.push(directory.by-issuer-subject.get(composite-key))
+
+  back out
+
+# Unlink an external identity from `account-id`, refusing to
+# remove the account's last remaining sign-in identity.
+task unlink-external-identity
+  take directory, like identity-directory
+  take account-id, like text
+  take issuer, like text
+  take subject, like text
+  like result
+    like boolean
+    like text
+
+  firm linked-list, list-account-identities(directory, account-id)
+
+  fork test, is-maximum(linked-list.length, 1)
+    hold back make error, bind value, 'last-identity-protected'
+
+  firm composite-key, issuer-subject-key(issuer, subject)
+
+  fork test, not(directory.by-issuer-subject.has(composite-key))
+    hold back make error, bind value, 'identity-not-found'
+
+  firm existing, directory.by-issuer-subject.get(composite-key)
+
+  fork test, is-unequal(existing.account-id, account-id)
+    hold
+      back make error, bind value, 'identity-owned-by-other-account'
+
+  directory.by-issuer-subject.remove(composite-key)
+
+  flex kept, like list, like text
+    make list
+  firm keys, directory.by-account.get(account-id)
+
+  walk keys
+    take item
+
+    fork test, is-unequal(item, composite-key)
+      hold
+        kept.push(item)
+
+  directory.by-account.set(account-id, kept)
+  back make okay, bind value, true

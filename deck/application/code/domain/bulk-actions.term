@@ -1,0 +1,278 @@
+# Bounded, per-item policy-checked bulk mutation coordinator
+# returning stable per-key partial success/failure reports and
+# supporting explicit dry-run, per-item, or atomic-precheck
+# modes.
+mark unstable
+
+load @term/base/list
+  find list
+
+load @term/base/exception
+  find defect
+
+load ../access/policy
+  find policy-engine
+  find actor-context
+  find resource-descriptor
+  find evaluate-policy
+
+# Execution mode for a bulk action batch.
+form bulk-execution-mode
+  case bulk-per-item
+  case bulk-atomic-precheck
+  case bulk-dry-run
+
+# One item submitted inside a bulk mutation batch.
+form bulk-item-request
+  link item-key, like text
+  link resource, like resource-descriptor
+  link payload-json, like text
+
+# Outcome returned by a caller-supplied per-item mutation
+# handler.
+form bulk-handler-result
+  case bulk-handler-succeeded
+    link summary, like text
+  case bulk-handler-failed
+    link code, like text
+    link message, like text
+
+# Per-item outcome attributed cleanly to its stable `item-key`.
+form bulk-item-outcome
+  link item-key, like text
+  link succeeded, like boolean
+  link skipped, like boolean
+  link status-code, like text
+  link message, like text
+
+# Complete report for one bounded bulk action batch.
+form bulk-action-report
+  link mode, like bulk-execution-mode
+  link total-requested, like number
+  link succeeded-count, like number
+  link failed-count, like number
+  link denied-count, like number
+  link skipped-count, like number
+  link outcomes, like list, like bulk-item-outcome
+  link batch-refused-reason, like text
+
+# Execute a bounded bulk mutation checking `engine` policy on
+# EVERY item before mutating it.
+#
+# - Rejects batches exceeding `maximum-batch-size`.
+# - In `bulk-dry-run`, evaluates policy for all items without invoking `apply-item`.
+# - In `bulk-atomic-precheck`, refuses to invoke `apply-item` for ANY item if
+#   any single item fails authorization.
+# - In `bulk-per-item`, applies authorized items and attributes denials or
+#   domain errors directly to each stable `item-key`.
+task execute-bulk-action
+  take engine, like policy-engine
+  take actor, like actor-context
+  take action, like text
+  take items, like list, like bulk-item-request
+  take mode, like bulk-execution-mode
+  take maximum-batch-size, like number
+  take apply-item
+    like task
+      take item, like bulk-item-request
+      like bulk-handler-result
+  like bulk-action-report
+
+  fork test, is-maximum(maximum-batch-size, 0)
+    hold
+      halt defect
+        bind thing, 'maximum-batch-size'
+        bind expected, 'positive maximum bulk batch size'
+
+  flex empty-outcomes, like list, like bulk-item-outcome
+    make list
+
+  fork test, is-above(items.length, maximum-batch-size)
+    hold
+      back
+        make bulk-action-report
+          bind mode, mode
+          bind total-requested, items.length
+          bind succeeded-count, 0
+          bind failed-count, 0
+          bind denied-count, 0
+          bind skipped-count, items.length
+          bind outcomes, empty-outcomes
+          bind batch-refused-reason, 'batch-size-exceeds-limit'
+
+  # Pre-evaluate policy for every item in order.
+  flex policy-reasons, like list, like text
+    make list
+  flex any-denied, false
+
+  walk items
+    take item
+
+    sift evaluate-policy(engine, actor, action, item.resource)
+      case policy-allow
+        policy-reasons.push('')
+      case policy-deny
+        link reason
+        policy-reasons.push(reason)
+
+        save any-denied, true
+
+  flex outcomes, like list, like bulk-item-outcome
+    make list
+  flex succeeded-count, 0
+  flex failed-count, 0
+  flex denied-count, 0
+  flex skipped-count, 0
+
+  sift mode
+    case bulk-dry-run
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, items.length)
+        hook hold
+          firm item, items.get(i)
+          firm deny-reason, policy-reasons.get(i)
+
+          fork test, is-equal(deny-reason, '')
+            hold
+              save skipped-count, add(skipped-count, 1)
+
+              outcomes.push
+                make bulk-item-outcome
+                  bind item-key, item.item-key
+                  bind succeeded, true
+                  bind skipped, true
+                  bind status-code, 'dry_run_allowed'
+                  bind message, 'authorized'
+            miss
+              save denied-count, add(denied-count, 1)
+
+              outcomes.push
+                make bulk-item-outcome
+                  bind item-key, item.item-key
+                  bind succeeded, false
+                  bind skipped, true
+                  bind status-code, 'policy_denied'
+                  bind message, deny-reason
+
+          save i, add(i, 1)
+
+      back
+        make bulk-action-report
+          bind mode, mode
+          bind total-requested, items.length
+          bind succeeded-count, 0
+          bind failed-count, 0
+          bind denied-count, denied-count
+          bind skipped-count, skipped-count
+          bind outcomes, outcomes
+          bind batch-refused-reason, ''
+
+    case bulk-atomic-precheck
+      fork test, any-denied
+        hold
+          flex i, 0
+
+          walk test
+            hook test, is-below(i, items.length)
+            hook hold
+              firm item, items.get(i)
+              firm deny-reason, policy-reasons.get(i)
+
+              fork test, is-equal(deny-reason, '')
+                hold
+                  save skipped-count, add(skipped-count, 1)
+
+                  outcomes.push
+                    make bulk-item-outcome
+                      bind item-key, item.item-key
+                      bind succeeded, false
+                      bind skipped, true
+                      bind status-code, 'atomic_aborted'
+                      bind message, 'aborted because another item in batch was denied'
+                miss
+                  save denied-count, add(denied-count, 1)
+
+                  outcomes.push
+                    make bulk-item-outcome
+                      bind item-key, item.item-key
+                      bind succeeded, false
+                      bind skipped, true
+                      bind status-code, 'policy_denied'
+                      bind message, deny-reason
+
+              save i, add(i, 1)
+
+          back
+            make bulk-action-report
+              bind mode, mode
+              bind total-requested, items.length
+              bind succeeded-count, 0
+              bind failed-count, 0
+              bind denied-count, denied-count
+              bind skipped-count, skipped-count
+              bind outcomes, outcomes
+              bind batch-refused-reason, 'atomic-policy-precheck-failed'
+
+    case bulk-per-item
+      code 0
+
+  flex i, 0
+
+  walk test
+    hook test, is-below(i, items.length)
+    hook hold
+      firm item, items.get(i)
+      firm deny-reason, policy-reasons.get(i)
+
+      fork test, is-unequal(deny-reason, '')
+        hold
+          save denied-count, add(denied-count, 1)
+
+          outcomes.push
+            make bulk-item-outcome
+              bind item-key, item.item-key
+              bind succeeded, false
+              bind skipped, true
+              bind status-code, 'policy_denied'
+              bind message, deny-reason
+        miss
+          sift apply-item(item)
+            case bulk-handler-succeeded
+              link summary
+              save succeeded-count, add(succeeded-count, 1)
+
+              outcomes.push
+                make bulk-item-outcome
+                  bind item-key, item.item-key
+                  bind succeeded, true
+                  bind skipped, false
+                  bind status-code, 'ok'
+                  bind message, summary
+
+            case bulk-handler-failed
+              link code
+              link message
+              save failed-count, add(failed-count, 1)
+
+              outcomes.push
+                make bulk-item-outcome
+                  bind item-key, item.item-key
+                  bind succeeded, false
+                  bind skipped, false
+                  bind status-code, code
+                  bind message, message
+
+      save i, add(i, 1)
+
+  back
+    make bulk-action-report
+      bind mode, mode
+      bind total-requested, items.length
+      bind succeeded-count, succeeded-count
+      bind failed-count, failed-count
+      bind denied-count, denied-count
+      bind skipped-count, skipped-count
+      bind outcomes, outcomes
+      bind batch-refused-reason, ''

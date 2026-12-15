@@ -1,0 +1,212 @@
+# Opt-in subscription billing entitlement projection driven by
+# authoritative provider events.
+#
+# Projects idempotent provider events into workspace
+# entitlements while enforcing monotonic `provider-sequence` /
+# `occurred-at-seconds` ordering so delayed or out-of-order
+# notices can NEVER restore an already expired or cancelled
+# subscription.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/exception
+  find defect
+
+# Lifecycle status of a workspace subscription.
+form subscription-status
+  case subscription-trialing
+  case subscription-active
+  case subscription-past-due
+  case subscription-cancelled
+  case subscription-expired
+
+# Authoritative provider event delivered via signed webhook or
+# reconciliation.
+form billing-provider-event
+  link provider-event-identifier, like text
+  link workspace-identifier, like text
+  link plan-code, like text
+  link status, like subscription-status
+  link seat-limit, like number
+  link features, like list, like text
+  link provider-sequence, like number
+  link occurred-at-seconds, like number
+  link period-ends-at-seconds, like number
+
+# Current projected entitlement for a workspace.
+form workspace-entitlement
+  link workspace-identifier, like text
+  link plan-code, like text
+  link status, like subscription-status
+  link seat-limit, like number
+  link features, like list, like text
+  link last-provider-sequence, like number
+  link last-event-at-seconds, like number
+  link period-ends-at-seconds, like number
+
+# Outcome of projecting a provider billing event.
+form billing-apply-result
+  case billing-projected
+    link entitlement, like workspace-entitlement
+  case billing-duplicate-event
+    link entitlement, like workspace-entitlement
+  case billing-stale-event-ignored
+    link current-sequence, like number
+    link event-sequence, like number
+
+# Shared billing projection store.
+form billing-projection-store, mark shared
+  link entitlements
+    like hash
+      like text
+      like workspace-entitlement
+  link processed-event-identifiers
+    like hash
+      like text
+      like text
+
+# Create an empty `billing-projection-store`.
+task make-billing-projection-store
+  like billing-projection-store
+
+  flex entitlements
+    like hash
+      like text
+      like workspace-entitlement
+    make hash
+  flex processed-event-identifiers
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make billing-projection-store
+      bind entitlements, entitlements
+      bind processed-event-identifiers, processed-event-identifiers
+
+# Whether `status` grants active plan entitlements.
+task is-subscription-entitled
+  take status, like subscription-status
+  take period-ends-at-seconds, like number
+  take now-seconds, like number
+  like boolean
+
+  sift status
+    case subscription-active
+      back true
+    case subscription-trialing
+      back is-below(now-seconds, period-ends-at-seconds)
+    case subscription-past-due
+      back is-below(now-seconds, period-ends-at-seconds)
+    case subscription-cancelled
+      back false
+    case subscription-expired
+      back false
+
+# Apply one authoritative `billing-provider-event` idempotently
+# and monotonically. Rejects duplicate event IDs and ignores
+# older out-of-order events whose `provider-sequence` is behind
+# the workspace's latest projection.
+task apply-billing-event
+  take store, like billing-projection-store
+  take event, like billing-provider-event
+  like billing-apply-result
+
+  fork test
+    or
+      is-equal(event.provider-event-identifier, '')
+      is-equal(event.workspace-identifier, '')
+    hold
+      halt defect
+        bind thing, 'billing-provider-event'
+        bind expected, 'non-empty provider-event-identifier and workspace-identifier'
+
+  fork test, store.processed-event-identifiers.has(event.provider-event-identifier)
+    hold
+      firm current, store.entitlements.get(event.workspace-identifier)
+      back make billing-duplicate-event, bind entitlement, current
+
+  fork test, store.entitlements.has(event.workspace-identifier)
+    hold
+      firm existing, store.entitlements.get(event.workspace-identifier)
+
+      fork test, is-below(event.provider-sequence, existing.last-provider-sequence)
+        hold
+          store.processed-event-identifiers.set event.provider-event-identifier
+            event.workspace-identifier
+
+          back
+            make billing-stale-event-ignored
+              bind current-sequence, existing.last-provider-sequence
+              bind event-sequence, event.provider-sequence
+
+      fork test
+        and
+          is-equal(event.provider-sequence, existing.last-provider-sequence)
+          is-below(event.occurred-at-seconds, existing.last-event-at-seconds)
+        hold
+          store.processed-event-identifiers.set event.provider-event-identifier
+            event.workspace-identifier
+
+          back
+            make billing-stale-event-ignored
+              bind current-sequence, existing.last-provider-sequence
+              bind event-sequence, event.provider-sequence
+
+  firm projected
+    make workspace-entitlement
+      bind workspace-identifier, event.workspace-identifier
+      bind plan-code, event.plan-code
+      bind status, event.status
+      bind seat-limit, event.seat-limit
+      bind features, event.features.copy()
+      bind last-provider-sequence, event.provider-sequence
+      bind last-event-at-seconds, event.occurred-at-seconds
+      bind period-ends-at-seconds, event.period-ends-at-seconds
+
+  store.entitlements.set(event.workspace-identifier, projected)
+  store.processed-event-identifiers.set event.provider-event-identifier
+    event.workspace-identifier
+
+  back make billing-projected, bind entitlement, projected
+
+# Read the current entitlement projection for
+# `workspace-identifier`.
+task read-workspace-entitlement
+  take store, like billing-projection-store
+  take workspace-identifier, like text
+  like maybe, like workspace-entitlement
+
+  fork test, store.entitlements.has(workspace-identifier)
+    hold
+      back make some, bind value, store.entitlements.get(workspace-identifier)
+    miss back make none
+
+# Check whether `workspace-identifier` currently holds an active
+# entitlement granting `feature-name` at `now-seconds`.
+task workspace-has-entitlement-feature
+  take store, like billing-projection-store
+  take workspace-identifier, like text
+  take feature-name, like text
+  take now-seconds, like number
+  like boolean
+
+  fork test, not(store.entitlements.has(workspace-identifier))
+    hold back false
+
+  firm ent, store.entitlements.get(workspace-identifier)
+
+  fork test
+    not(is-subscription-entitled(ent.status, ent.period-ends-at-seconds, now-seconds))
+    hold back false
+
+  back ent.features.contains(feature-name)

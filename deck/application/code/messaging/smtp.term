@@ -1,0 +1,625 @@
+# Production transactional email wire protocols:
+#
+# - RFC 5321 SMTP command session generator, dot-stuffing, and
+#   numeric reply parser (`EHLO`, `STARTTLS`, `AUTH PLAIN`,
+#   `MAIL FROM`, `RCPT TO`, `DATA`, `QUIT`)
+# - RFC 2045 / 2046 MIME multipart builder (`multipart/alternative`
+#   for text+HTML and `multipart/mixed` for Base64-encoded
+#   attachments with 76-column RFC 2045 line folding and CRLF
+#   header-injection protection)
+# - Real Resend and AWS SES v2 HTTP JSON API request builders and
+#   HTTP transport adapters
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/bytes
+  find from-text
+  find to-base64
+
+load @term/base/text
+  find trim
+  find split
+  find starts-with
+  find substring
+  find rune-count
+  find replace-all
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/json
+  find format, name format-json
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text, name json-from-text
+
+load @term/base/network/http
+  find request
+
+load @term/base/exception
+  find defect
+
+load ./mail
+  find mail-envelope
+  find mail-delivery-status
+  find mail-adapter
+  find sanitize-mail-header
+
+# File attachment embedded inside a MIME `multipart/mixed` email.
+form email-attachment
+  link filename, like text
+  link content-type, like text
+  link content-bytes, like bytes
+
+# Rich outbound email supporting multiple recipients, plain-text
+# and HTML alternatives, custom headers, and binary attachments.
+form mime-email-message
+  link message-identifier, like text
+  link from-address, like text
+  link to-addresses, like list, like text
+  link reply-to-address, like maybe, like text
+    fall make none
+  link subject, like text
+  link text-body, like maybe, like text
+    fall make none
+  link html-body, like maybe, like text
+    fall make none
+  link attachments, like list, like email-attachment
+    fall make list
+  link custom-headers
+    like hash
+      like text
+      like text
+    fall make hash
+
+# Parsed RFC 5321 numeric SMTP server reply (e.g. `250-PIPELINING`
+# or `250 OK`).
+form smtp-reply
+  link status-code, like number
+  link is-multiline, like boolean
+  link text, like text
+
+# SMTP client connection and authentication configuration.
+form smtp-configuration
+  link host, like text
+  link port, like number
+    fall 587
+  link client-domain, like text
+    fall text 'localhost'
+  link username, like maybe, like text
+    fall make none
+  link password, like maybe, like text
+    fall make none
+  link require-starttls, like boolean
+    fall true
+
+# Prepared HTTP API request for external transactional email
+# providers (Resend, AWS SES v2).
+form email-http-request
+  link provider-name, like text
+  link method, like text
+  link url, like text
+  link headers
+    like hash
+      like text
+      like text
+  link body-json, like text
+
+# Fold a Base64 string to 76-character CRLF-delimited lines per
+# RFC 2045 section 6.8.
+task fold-base64-lines
+  take encoded, like text
+  like text
+
+  firm total, rune-count(encoded)
+  fork test, is-maximum(total, 76)
+    hold back encoded
+
+  flex lines, like list, like text
+    make list
+  flex offset, 0
+
+  walk test
+    hook test, is-below(offset, total)
+    hook hold
+      flex end, add(offset, 76)
+      fork test, is-above(end, total)
+        hold
+          save end, total
+      lines.push(substring(encoded, offset, end))
+      save offset, end
+
+  back lines.join('\r\n')
+
+# Escape quotes and strip CR/LF from an attachment filename so
+# Content-Disposition parameters can never break out.
+task sanitize-mime-filename, mark private
+  take filename, like text
+  like text
+
+  firm cleaned, sanitize-mail-header(trim(filename))
+  firm no-backslash, replace-all(cleaned, '\\', '_')
+  back replace-all(no-backslash, '"', '_')
+
+# Build a full RFC 5322 + RFC 2045/2046 MIME message with
+# `multipart/alternative` (when both text and HTML are present)
+# and `multipart/mixed` (when attachments are present).
+task build-mime-message
+  take message, like mime-email-message
+  take boundary-seed, like text
+    fall text 'term-mime-boundary'
+  like text
+
+  fork test, or(is-equal(trim(message.from-address), ''), is-equal(message.to-addresses.length, 0))
+    hold
+      halt defect
+        bind thing, 'mime-email-message'
+        bind expected, 'non-empty from-address and at least one recipient'
+
+  flex clean-recipients, like list, like text
+    make list
+
+  walk message.to-addresses
+    take addr
+    clean-recipients.push(sanitize-mail-header(trim(addr)))
+
+  flex lines, like list, like text
+    make list
+
+  firm to-header, clean-recipients.join(', ')
+  lines.push('From: {sanitize-mail-header(trim(message.from-address))}')
+  lines.push('To: {to-header}')
+
+  sift message.reply-to-address
+    case some
+      link reply-to
+      lines.push('Reply-To: {sanitize-mail-header(trim(reply-to))}')
+    case none
+      code 0
+
+  lines.push('Subject: {sanitize-mail-header(message.subject)}')
+  lines.push('Message-ID: <{sanitize-mail-header(message.message-identifier)}>')
+  lines.push('MIME-Version: 1.0')
+
+  walk keys(message.custom-headers)
+    take header-name
+    firm safe-name, sanitize-mail-header(trim(header-name))
+    firm safe-val, sanitize-mail-header(message.custom-headers.get(header-name))
+    fork test, is-unequal(safe-name, '')
+      hold
+        lines.push('{safe-name}: {safe-val}')
+
+  firm has-text, message.text-body.is-some()
+  firm has-html, message.html-body.is-some()
+  firm has-attachments, is-above(message.attachments.length, 0)
+  firm mixed-boundary, 'mixed-{boundary-seed}'
+  firm alt-boundary, 'alt-{boundary-seed}'
+
+  # Build the content section (single part or multipart/alternative).
+  flex body-lines, like list, like text
+    make list
+
+  fork test, and(has-text, has-html)
+    hold
+      body-lines.push('Content-Type: multipart/alternative; boundary="{alt-boundary}"')
+      body-lines.push('')
+      sift message.text-body
+        case some
+          link plain-text
+          body-lines.push('--{alt-boundary}')
+          body-lines.push('Content-Type: text/plain; charset=utf-8')
+          body-lines.push('Content-Transfer-Encoding: 8bit')
+          body-lines.push('')
+          body-lines.push(plain-text)
+        case none
+          code 0
+      sift message.html-body
+        case some
+          link html-text
+          body-lines.push('--{alt-boundary}')
+          body-lines.push('Content-Type: text/html; charset=utf-8')
+          body-lines.push('Content-Transfer-Encoding: 8bit')
+          body-lines.push('')
+          body-lines.push(html-text)
+        case none
+          code 0
+      body-lines.push('--{alt-boundary}--')
+    miss
+      fork test, has-html
+        hold
+          sift message.html-body
+            case some
+              link html-text
+              body-lines.push('Content-Type: text/html; charset=utf-8')
+              body-lines.push('Content-Transfer-Encoding: 8bit')
+              body-lines.push('')
+              body-lines.push(html-text)
+            case none
+              code 0
+        miss
+          flex plain-value, ''
+          sift message.text-body
+            case some
+              link plain-text
+              save plain-value, plain-text
+            case none
+              code 0
+          body-lines.push('Content-Type: text/plain; charset=utf-8')
+          body-lines.push('Content-Transfer-Encoding: 8bit')
+          body-lines.push('')
+          body-lines.push(plain-value)
+
+  fork test, has-attachments
+    hold
+      lines.push('Content-Type: multipart/mixed; boundary="{mixed-boundary}"')
+      lines.push('')
+      lines.push('--{mixed-boundary}')
+
+      walk body-lines
+        take line
+        lines.push(line)
+
+      walk message.attachments
+        take attachment
+        firm safe-name, sanitize-mime-filename(attachment.filename)
+        firm safe-type, sanitize-mail-header(trim(attachment.content-type))
+        firm encoded-data, fold-base64-lines(to-base64(attachment.content-bytes))
+        lines.push('--{mixed-boundary}')
+        lines.push('Content-Type: {safe-type}; name="{safe-name}"')
+        lines.push('Content-Disposition: attachment; filename="{safe-name}"')
+        lines.push('Content-Transfer-Encoding: base64')
+        lines.push('')
+        lines.push(encoded-data)
+
+      lines.push('--{mixed-boundary}--')
+    miss
+      walk body-lines
+        take line
+        lines.push(line)
+
+  back lines.join('\r\n')
+
+# Apply RFC 5321 section 4.5.2 transparency dot-stuffing to a
+# MIME payload for SMTP `DATA` transmission, terminating with
+# `\r\n.\r\n`.
+task smtp-dot-stuff
+  take raw-mime, like text
+  like text
+
+  firm normalized, replace-all(replace-all(raw-mime, '\r\n', '\n'), '\r', '\n')
+  firm raw-lines, split(normalized, '\n')
+  flex stuffed, like list, like text
+    make list
+
+  walk raw-lines
+    take line
+    fork test, starts-with(line, '.')
+      hold
+        stuffed.push('.{line}')
+      miss
+        stuffed.push(line)
+
+  firm joined, stuffed.join('\r\n')
+  back '{joined}\r\n.\r\n'
+
+# Parse an RFC 5321 SMTP reply line (e.g. `250 OK` or `250-SIZE 35882577`).
+task parse-smtp-reply
+  take line, like text
+  like result
+    like smtp-reply
+    like text
+
+  firm trimmed, trim(line)
+
+  fork test, is-below(rune-count(trimmed), 3)
+    hold back make error, bind value, 'smtp-reply-too-short'
+
+  firm code-text, substring(trimmed, 0, 3)
+  flex code-value, 0
+  flex code-ok, false
+
+  fork
+    mark unsafe
+    save code-value, parse-integer(code-text, 10)
+    save code-ok, true
+
+  halt take
+    take problem
+    read problem
+
+  fork test, or(not(code-ok), is-below(code-value, 100), is-above(code-value, 599))
+    hold back make error, bind value, 'invalid-smtp-status-code'
+
+  flex multiline, false
+  flex body-text, ''
+
+  fork test, is-above(rune-count(trimmed), 3)
+    hold
+      firm sep, substring(trimmed, 3, 4)
+      fork test, is-equal(sep, '-')
+        hold
+          save multiline, true
+          save body-text, substring(trimmed, 4)
+        miss
+          fork test, is-equal(sep, ' ')
+            hold
+              save body-text, substring(trimmed, 4)
+            miss
+              back make error, bind value, 'invalid-smtp-separator'
+
+  back
+    make okay
+      bind value
+        make smtp-reply
+          bind status-code, code-value
+          bind is-multiline, multiline
+          bind text, body-text
+
+# Build the exact sequence of RFC 5321 SMTP wire commands
+# (`EHLO`, optional `STARTTLS`, optional `AUTH PLAIN`, `MAIL FROM`,
+# `RCPT TO`, `DATA`, dot-stuffed MIME payload, `QUIT`).
+task build-smtp-session-commands
+  take configuration, like smtp-configuration
+  take message, like mime-email-message
+  take boundary-seed, like text
+    fall text 'term-smtp-boundary'
+  like list, like text
+
+  flex commands, like list, like text
+    make list
+
+  commands.push('EHLO {sanitize-mail-header(trim(configuration.client-domain))}\r\n')
+
+  fork test, configuration.require-starttls
+    hold
+      commands.push('STARTTLS\r\n')
+      commands.push('EHLO {sanitize-mail-header(trim(configuration.client-domain))}\r\n')
+
+  sift configuration.username
+    case some
+      link user
+      sift configuration.password
+        case some
+          link pass
+          firm auth-raw, '\0{user}\0{pass}'
+          firm auth-b64, to-base64(from-text(auth-raw))
+          commands.push('AUTH PLAIN {auth-b64}\r\n')
+        case none
+          code 0
+    case none
+      code 0
+
+  commands.push('MAIL FROM:<{sanitize-mail-header(trim(message.from-address))}>\r\n')
+
+  walk message.to-addresses
+    take recipient
+    commands.push('RCPT TO:<{sanitize-mail-header(trim(recipient))}>\r\n')
+
+  commands.push('DATA\r\n')
+  commands.push(smtp-dot-stuff(build-mime-message(message, boundary-seed)))
+  commands.push('QUIT\r\n')
+
+  back commands
+
+# Build an HTTP JSON request targeting the Resend Emails API
+# (`POST https://api.resend.com/emails`).
+task build-resend-request
+  take api-key, like text
+  take message, like mime-email-message
+  take endpoint-url, like text
+    fall text 'https://api.resend.com/emails'
+  like email-http-request
+
+  fork test, is-equal(trim(api-key), '')
+    hold
+      halt defect
+        bind thing, 'api-key'
+        bind expected, 'non-empty Resend API key'
+
+  flex payload, make-object()
+  save payload, set-field(payload, 'from', json-from-text(sanitize-mail-header(message.from-address)))
+
+  flex to-arr, make-array()
+  walk message.to-addresses
+    take recipient
+    save to-arr, push-item(to-arr, json-from-text(sanitize-mail-header(recipient)))
+  save payload, set-field(payload, 'to', to-arr)
+  save payload, set-field(payload, 'subject', json-from-text(sanitize-mail-header(message.subject)))
+
+  sift message.reply-to-address
+    case some
+      link reply-to
+      save payload, set-field(payload, 'reply_to', json-from-text(sanitize-mail-header(reply-to)))
+    case none
+      code 0
+
+  sift message.text-body
+    case some
+      link text-val
+      save payload, set-field(payload, 'text', json-from-text(text-val))
+    case none
+      code 0
+
+  sift message.html-body
+    case some
+      link html-val
+      save payload, set-field(payload, 'html', json-from-text(html-val))
+    case none
+      code 0
+
+  fork test, is-above(message.attachments.length, 0)
+    hold
+      flex att-arr, make-array()
+      walk message.attachments
+        take attachment
+        flex att-obj, make-object()
+        save att-obj, set-field(att-obj, 'filename', json-from-text(sanitize-mime-filename(attachment.filename)))
+        save att-obj, set-field(att-obj, 'content', json-from-text(to-base64(attachment.content-bytes)))
+        save att-arr, push-item(att-arr, att-obj)
+      save payload, set-field(payload, 'attachments', att-arr)
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('authorization', 'Bearer {trim(api-key)}')
+  headers.set('content-type', 'application/json')
+
+  back
+    make email-http-request
+      bind provider-name, 'resend'
+      bind method, 'POST'
+      bind url, endpoint-url
+      bind headers, headers
+      bind body-json, format-json(payload)
+
+# Build an HTTP JSON request targeting the AWS SES v2 SendEmail
+# API (`POST https://email.<region>.amazonaws.com/v2/email/outbound-emails`).
+task build-ses-request
+  take region, like text
+  take message, like mime-email-message
+  like email-http-request
+
+  fork test, is-equal(trim(region), '')
+    hold
+      halt defect
+        bind thing, 'region'
+        bind expected, 'non-empty AWS SES region'
+
+  flex dest, make-object()
+  flex to-arr, make-array()
+  walk message.to-addresses
+    take recipient
+    save to-arr, push-item(to-arr, json-from-text(sanitize-mail-header(recipient)))
+  save dest, set-field(dest, 'ToAddresses', to-arr)
+
+  flex subj-obj, make-object()
+  save subj-obj, set-field(subj-obj, 'Data', json-from-text(sanitize-mail-header(message.subject)))
+  save subj-obj, set-field(subj-obj, 'Charset', json-from-text('UTF-8'))
+
+  flex body-obj, make-object()
+  sift message.text-body
+    case some
+      link plain-val
+      flex text-part, make-object()
+      save text-part, set-field(text-part, 'Data', json-from-text(plain-val))
+      save text-part, set-field(text-part, 'Charset', json-from-text('UTF-8'))
+      save body-obj, set-field(body-obj, 'Text', text-part)
+    case none
+      code 0
+
+  sift message.html-body
+    case some
+      link html-val
+      flex html-part, make-object()
+      save html-part, set-field(html-part, 'Data', json-from-text(html-val))
+      save html-part, set-field(html-part, 'Charset', json-from-text('UTF-8'))
+      save body-obj, set-field(body-obj, 'Html', html-part)
+    case none
+      code 0
+
+  flex simple-obj, make-object()
+  save simple-obj, set-field(simple-obj, 'Subject', subj-obj)
+  save simple-obj, set-field(simple-obj, 'Body', body-obj)
+
+  flex content-obj, make-object()
+  save content-obj, set-field(content-obj, 'Simple', simple-obj)
+
+  flex payload, make-object()
+  save payload, set-field(payload, 'FromEmailAddress', json-from-text(sanitize-mail-header(message.from-address)))
+  save payload, set-field(payload, 'Destination', dest)
+  save payload, set-field(payload, 'Content', content-obj)
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('content-type', 'application/json')
+
+  back
+    make email-http-request
+      bind provider-name, 'aws-ses-v2'
+      bind method, 'POST'
+      bind url, 'https://email.{trim(region)}.amazonaws.com/v2/email/outbound-emails'
+      bind headers, headers
+      bind body-json, format-json(payload)
+
+# Send a prepared `email-http-request` over `@term/base/network/http`.
+task dispatch-email-http-request, mark async
+  take http-request, like email-http-request
+  take timeout-milliseconds, like number
+    fall 15000
+  like mail-delivery-status
+
+  flex status-code, 0
+  flex body-text, ''
+  flex error-note, ''
+
+  fork
+    mark unsafe
+    firm response
+      request http-request.method
+        http-request.url
+        http-request.body-json
+        http-request.headers
+        timeout-milliseconds
+        wait true
+    save status-code, response.status
+    save body-text, response.body
+
+  halt take
+    take problem
+    save error-note, problem.note
+
+  fork test, is-unequal(error-note, '')
+    hold back make mail-failed, bind reason, error-note
+
+  fork test, and(is-minimum(status-code, 200), is-below(status-code, 300))
+    hold
+      back
+        make mail-delivered
+          bind provider-message-identifier, '{http-request.provider-name}:{status-code}'
+
+  back make mail-failed, bind reason, 'http-{status-code}:{body-text}'
+
+# Convert a legacy `mail-envelope` into a rich `mime-email-message`.
+task envelope-to-mime-message
+  take envelope, like mail-envelope
+  like mime-email-message
+
+  flex recipients, like list, like text
+    make list
+  recipients.push(envelope.to-address)
+
+  flex empty-attachments, like list, like email-attachment
+    make list
+
+  back
+    make mime-email-message
+      bind message-identifier, envelope.message-identifier
+      bind from-address, envelope.from-address
+      bind to-addresses, recipients
+      bind reply-to-address, envelope.reply-to-address
+      bind subject, envelope.subject
+      bind text-body, make some, bind value, envelope.text-body
+      bind html-body, make some, bind value, envelope.html-body
+      bind attachments, empty-attachments
+      bind custom-headers, envelope.headers

@@ -1,0 +1,1262 @@
+# Motion planning, navigation, mobile-base deadman safety, and
+# arm manipulation kinematics for @term/robotics: A* grid planning,
+# boustrophedon coverage with exclusion zones, deterministic RRT*
+# and PRM waypoint planners, dock/undock trajectories, deadman
+# velocity evaluation, 2D and 3D arm forward/inverse kinematics
+# with Jacobian and damped least squares, AABB collision checks,
+# and manipulation task validation.
+mark stable
+
+load @term/base/float
+  find absolute
+  find cosine
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+# Integer grid cell coordinates for discrete 2D planning.
+form grid-cell
+  link column, like number
+  link row, like number
+
+# Two-dimensional metric waypoint with heading in radians.
+form waypoint-2d
+  link x-meters, like float
+  link y-meters, like float
+  link heading-radians, like float
+
+# Three-dimensional end-effector pose in meters and radians.
+form pose-3d
+  link x-meters, like float
+  link y-meters, like float
+  link z-meters, like float
+  link roll-radians, like float
+  link pitch-radians, like float
+  link yaw-radians, like float
+
+# Planned 2D path with map revision binding and total length.
+form planned-path
+  link identifier, like text
+  link map-revision, like number
+  link waypoints, like list, like waypoint-2d
+  link length-meters, like float
+  link reachable, like boolean
+
+# Rectangular exclusion zone skipped by coverage and waypoint planners.
+form exclusion-zone
+  link minimum-x-meters, like float
+  link minimum-y-meters, like float
+  link maximum-x-meters, like float
+  link maximum-y-meters, like float
+
+# Deadman-stamped mobile-base velocity command.
+form mobile-base-command
+  link lease-identifier, like text
+  link fence, like number
+  link linear-x-meters-per-second, like float
+  link linear-y-meters-per-second, like float
+  link angular-z-radians-per-second, like float
+  link valid-until-nanoseconds, like number
+
+# Applied mobile-base twist after deadman, clamp, and protection checks.
+form mobile-base-twist
+  link linear-x-meters-per-second, like float
+  link linear-y-meters-per-second, like float
+  link angular-z-radians-per-second, like float
+  link deadman-expired, like boolean
+  link stopped-by-protection, like boolean
+
+# Joint motion type for arm descriptions.
+form joint-kind
+  case rotary
+  case linear
+
+# Kinematic specification for one arm link and joint.
+form joint-specification
+  link name, like text
+  link kind, like joint-kind
+  link link-length-meters, like float
+  link minimum-limit, like float
+  link maximum-limit, like float
+
+# Two-by-two planar Jacobian matrix entries.
+form planar-jacobian
+  link dx-dtheta-1, like float
+  link dx-dtheta-2, like float
+  link dy-dtheta-1, like float
+  link dy-dtheta-2, like float
+
+# Result of damped-least-squares inverse kinematics solver.
+form inverse-kinematics-result
+  link joint-angles-radians, like list, like float
+  link final-error-meters, like float
+  link iterations-used, like number
+  link converged, like boolean
+
+# Axis-aligned 3D bounding box for collision checks.
+form bounding-box-3d
+  link minimum-x-meters, like float
+  link minimum-y-meters, like float
+  link minimum-z-meters, like float
+  link maximum-x-meters, like float
+  link maximum-y-meters, like float
+  link maximum-z-meters, like float
+
+# High-level manipulation task variants.
+form manipulation-task
+  case pick
+    link object-identifier, like text
+    link grasp-confirmed, like boolean
+    link target-pose, like pose-3d
+  case place
+    link object-identifier, like text
+    link target-pose, like pose-3d
+  case inspect
+    link target-identifier, like text
+    link viewpoint-pose, like pose-3d
+  case bimanual
+    link object-identifier, like text
+    link left-target-pose, like pose-3d
+    link right-target-pose, like pose-3d
+    link synchronized-force-newtons, like float
+
+# Validation outcome for a manipulation task request.
+form manipulation-check-result
+  link permitted, like boolean
+  link attach-to-scene, like boolean
+  link detail, like text
+
+# Clamp a float value into [minimum-value, maximum-value].
+task clamp-float
+  mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  fork test, is-below(value, minimum-value)
+    hold back minimum-value
+
+  fork test, is-above(value, maximum-value)
+    hold back maximum-value
+
+  back value
+
+# Euclidean distance between two 2D waypoints.
+task waypoint-distance-meters
+  take first, like waypoint-2d
+  take second, like waypoint-2d
+  like float
+
+  firm delta-x, subtract(second.x-meters, first.x-meters)
+  firm delta-y, subtract(second.y-meters, first.y-meters)
+
+  back square-root(add(multiply(delta-x, delta-x), multiply(delta-y, delta-y)))
+
+# Compute total polyline length of a waypoint sequence in meters.
+task path-length-meters
+  take waypoints, like list, like waypoint-2d
+  like float
+
+  fork test, is-below(waypoints.length, 2)
+    hold back 0.0
+
+  flex total, 0.0
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, waypoints.length)
+    hook hold
+      firm previous, get(waypoints, subtract(index, 1))
+      firm current, get(waypoints, index)
+
+      save total, add(total, waypoint-distance-meters(previous, current))
+      save index, add(index, 1)
+
+  back total
+
+# Reverse a list of 2D waypoints.
+task reverse-waypoints
+  mark private
+  take waypoints, like list, like waypoint-2d
+  like list, like waypoint-2d
+
+  flex output, make list
+  flex index, subtract(waypoints.length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      output.push(get(waypoints, index))
+      save index, subtract(index, 1)
+
+  back output
+
+# Plan a shortest collision-free path on a 2D boolean obstacle grid using A*.
+# `blocked-cells` has length `width-cells * height-cells` (row-major).
+task plan-astar-path
+  take identifier, like text
+  take map-revision, like number
+  take width-cells, like number
+  take height-cells, like number
+  take resolution-meters, like float
+  take blocked-cells, like list, like boolean
+  take start, like grid-cell
+  take goal, like grid-cell
+  like planned-path
+
+  firm total-cells, multiply(width-cells, height-cells)
+
+  fork test
+    hook test
+      or
+        is-below(start.column, 0)
+        is-minimum(start.column, width-cells)
+        is-below(start.row, 0)
+        is-minimum(start.row, height-cells)
+        is-below(goal.column, 0)
+        is-minimum(goal.column, width-cells)
+        is-below(goal.row, 0)
+        is-minimum(goal.row, height-cells)
+        is-below(blocked-cells.length, total-cells)
+    hold
+      back
+        make planned-path
+          bind identifier, identifier
+          bind map-revision, map-revision
+          bind waypoints, make list
+          bind length-meters, 0.0
+          bind reachable, false
+
+  firm start-index, add(multiply(start.row, width-cells), start.column)
+  firm goal-index, add(multiply(goal.row, width-cells), goal.column)
+
+  fork test
+    hook test
+      or
+        get(blocked-cells, start-index)
+        get(blocked-cells, goal-index)
+    hold
+      back
+        make planned-path
+          bind identifier, identifier
+          bind map-revision, map-revision
+          bind waypoints, make list
+          bind length-meters, 0.0
+          bind reachable, false
+
+  flex open-list, make list
+  flex closed-set, make hash
+  flex g-scores, make hash
+  flex f-scores, make hash
+  flex came-from, make hash
+
+  open-list.push(start-index)
+  g-scores.set(start-index, 0.0)
+
+  firm initial-dx, subtract(to-decimal(goal.column), to-decimal(start.column))
+  firm initial-dy, subtract(to-decimal(goal.row), to-decimal(start.row))
+
+  f-scores.set(start-index, square-root(add(multiply(initial-dx, initial-dx), multiply(initial-dy, initial-dy))))
+
+  flex neighbor-dx, make list
+  neighbor-dx.push(1)
+  neighbor-dx.push(-1)
+  neighbor-dx.push(0)
+  neighbor-dx.push(0)
+
+  flex neighbor-dy, make list
+  neighbor-dy.push(0)
+  neighbor-dy.push(0)
+  neighbor-dy.push(1)
+  neighbor-dy.push(-1)
+
+  flex found, false
+  flex expansions, 0
+  firm maximum-expansions, multiply(total-cells, 4)
+
+  walk test
+    hook test
+      and
+        is-above(open-list.length, 0)
+        not(found)
+        is-below(expansions, maximum-expansions)
+    hook hold
+      flex best-open-slot, 0
+      flex best-node, get(open-list, 0)
+      flex best-f, f-scores.get-or(best-node, 1000000000.0)
+      flex scan-slot, 1
+
+      walk test
+        hook test, is-below(scan-slot, open-list.length)
+        hook hold
+          firm candidate-node, get(open-list, scan-slot)
+          firm candidate-f, f-scores.get-or(candidate-node, 1000000000.0)
+
+          fork test, is-below(candidate-f, best-f)
+            hold
+              save best-f, candidate-f
+              save best-node, candidate-node
+              save best-open-slot, scan-slot
+
+          save scan-slot, add(scan-slot, 1)
+
+      # Swap-remove best node from open-list.
+      firm last-slot, subtract(open-list.length, 1)
+
+      fork test, is-below(best-open-slot, last-slot)
+        hold open-list.set(best-open-slot, get(open-list, last-slot))
+
+      open-list.pop()
+      save expansions, add(expansions, 1)
+
+      fork test, is-equal(best-node, goal-index)
+        hold save found, true
+        miss
+          fork test, not(closed-set.has(best-node))
+            hold
+              closed-set.set(best-node, true)
+              firm current-row, divide(best-node, width-cells)
+              firm current-column, modulo(best-node, width-cells)
+              firm current-g, g-scores.get-or(best-node, 1000000000.0)
+              flex direction-index, 0
+
+              walk test
+                hook test, is-below(direction-index, 4)
+                hook hold
+                  firm next-column, add(current-column, get(neighbor-dx, direction-index))
+                  firm next-row, add(current-row, get(neighbor-dy, direction-index))
+
+                  fork test
+                    hook test
+                      and
+                        is-minimum(next-column, 0)
+                        is-below(next-column, width-cells)
+                        is-minimum(next-row, 0)
+                        is-below(next-row, height-cells)
+                    hold
+                      firm next-index, add(multiply(next-row, width-cells), next-column)
+
+                      fork test
+                        hook test
+                          and
+                            not(get(blocked-cells, next-index))
+                            not(closed-set.has(next-index))
+                        hold
+                          firm tentative-g, add(current-g, 1.0)
+                          firm existing-g, g-scores.get-or(next-index, 1000000000.0)
+
+                          fork test, is-below(tentative-g, existing-g)
+                            hold
+                              came-from.set(next-index, best-node)
+                              g-scores.set(next-index, tentative-g)
+
+                              firm heuristic-dx, subtract(to-decimal(goal.column), to-decimal(next-column))
+                              firm heuristic-dy, subtract(to-decimal(goal.row), to-decimal(next-row))
+                              firm heuristic
+                                square-root
+                                  add(multiply(heuristic-dx, heuristic-dx), multiply(heuristic-dy, heuristic-dy))
+
+                              f-scores.set(next-index, add(tentative-g, heuristic))
+                              open-list.push(next-index)
+
+                  save direction-index, add(direction-index, 1)
+
+  fork test, not(found)
+    hold
+      back
+        make planned-path
+          bind identifier, identifier
+          bind map-revision, map-revision
+          bind waypoints, make list
+          bind length-meters, 0.0
+          bind reachable, false
+
+  flex reversed, make list
+  flex cursor, goal-index
+  flex guard-steps, 0
+
+  walk test
+    hook test, is-maximum(guard-steps, total-cells)
+    hook hold
+      firm cell-row, divide(cursor, width-cells)
+      firm cell-column, modulo(cursor, width-cells)
+
+      reversed.push
+        make waypoint-2d
+          bind x-meters, multiply(add(to-decimal(cell-column), 0.5), resolution-meters)
+          bind y-meters, multiply(add(to-decimal(cell-row), 0.5), resolution-meters)
+          bind heading-radians, 0.0
+
+      fork test, is-equal(cursor, start-index)
+        hold save guard-steps, add(total-cells, 1)
+        miss
+          fork test, came-from.has(cursor)
+            hold
+              save cursor, came-from.get(cursor)
+              save guard-steps, add(guard-steps, 1)
+            miss
+              save guard-steps, add(total-cells, 1)
+
+  firm ordered, reverse-waypoints(reversed)
+
+  back
+    make planned-path
+      bind identifier, identifier
+      bind map-revision, map-revision
+      bind waypoints, ordered
+      bind length-meters, path-length-meters(ordered)
+      bind reachable, true
+
+# Check whether a 2D point lies inside any exclusion zone.
+task point-in-exclusions
+  take x-meters, like float
+  take y-meters, like float
+  take exclusions, like list, like exclusion-zone
+  like boolean
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, exclusions.length)
+    hook hold
+      firm zone, get(exclusions, index)
+
+      fork test
+        hook test
+          and
+            is-minimum(x-meters, zone.minimum-x-meters)
+            is-maximum(x-meters, zone.maximum-x-meters)
+            is-minimum(y-meters, zone.minimum-y-meters)
+            is-maximum(y-meters, zone.maximum-y-meters)
+        hold back true
+
+      save index, add(index, 1)
+
+  back false
+
+# Plan a boustrophedon (back-and-forth) coverage path over a rectangular
+# field with specified swath width, overlap fraction, and exclusion zones.
+task plan-coverage-path
+  take identifier, like text
+  take map-revision, like number
+  take minimum-x-meters, like float
+  take minimum-y-meters, like float
+  take maximum-x-meters, like float
+  take maximum-y-meters, like float
+  take swath-width-meters, like float
+  take overlap-fraction, like float
+  take sample-spacing-meters, like float
+  take exclusions, like list, like exclusion-zone
+  like planned-path
+
+  firm effective-swath
+    multiply(swath-width-meters, clamp-float(subtract(1.0, overlap-fraction), 0.1, 1.0))
+
+  fork test
+    hook test
+      or
+        is-maximum(effective-swath, 0.0)
+        is-maximum(sample-spacing-meters, 0.0)
+        is-maximum(maximum-x-meters, minimum-x-meters)
+        is-maximum(maximum-y-meters, minimum-y-meters)
+    hold
+      back
+        make planned-path
+          bind identifier, identifier
+          bind map-revision, map-revision
+          bind waypoints, make list
+          bind length-meters, 0.0
+          bind reachable, false
+
+  firm span-x, subtract(maximum-x-meters, minimum-x-meters)
+  firm span-y, subtract(maximum-y-meters, minimum-y-meters)
+  firm lane-count, add(to-number(round-down(divide(span-y, effective-swath))), 1)
+  firm sample-count, add(to-number(round-down(divide(span-x, sample-spacing-meters))), 1)
+
+  flex waypoints, make list
+  flex lane-index, 0
+
+  walk test
+    hook test, is-below(lane-index, lane-count)
+    hook hold
+      firm lane-y
+        clamp-float
+          bind value, add(minimum-y-meters, multiply(to-decimal(lane-index), effective-swath))
+          bind minimum-value, minimum-y-meters
+          bind maximum-value, maximum-y-meters
+      firm forward-lane, is-equal(modulo(lane-index, 2), 0)
+      flex sample-index, 0
+
+      walk test
+        hook test, is-below(sample-index, sample-count)
+        hook hold
+          flex offset-index, sample-index
+
+          fork test, not(forward-lane)
+            hold save offset-index, subtract(subtract(sample-count, 1), sample-index)
+
+          firm sample-x
+            clamp-float
+              bind value, add(minimum-x-meters, multiply(to-decimal(offset-index), sample-spacing-meters))
+              bind minimum-value, minimum-x-meters
+              bind maximum-value, maximum-x-meters
+
+          fork test, not(point-in-exclusions(sample-x, lane-y, exclusions))
+            hold
+              flex heading, 0.0
+
+              fork test, not(forward-lane)
+                hold save heading, 3.141592653589793
+
+              waypoints.push
+                make waypoint-2d
+                  bind x-meters, sample-x
+                  bind y-meters, lane-y
+                  bind heading-radians, heading
+
+          save sample-index, add(sample-index, 1)
+
+      save lane-index, add(lane-index, 1)
+
+  back
+    make planned-path
+      bind identifier, identifier
+      bind map-revision, map-revision
+      bind waypoints, waypoints
+      bind length-meters, path-length-meters(waypoints)
+      bind reachable, is-above(waypoints.length, 0)
+
+# Deterministic Van der Corput radical inverse in base `radix` (zero PRNGs).
+task radical-inverse
+  mark private
+  take index, like number
+  take radix, like number
+  like float
+
+  flex result-value, 0.0
+  flex factor, divide(1.0, to-decimal(radix))
+  flex remaining, index
+
+  walk test
+    hook test, is-above(remaining, 0)
+    hook hold
+      firm digit, modulo(remaining, radix)
+
+      save result-value, add(result-value, multiply(to-decimal(digit), factor))
+      save remaining, divide(remaining, radix)
+      save factor, divide(factor, to-decimal(radix))
+
+  back result-value
+
+# Check whether a 2D line segment intersects any exclusion zone by uniform sampling.
+task segment-clear-of-exclusions
+  take first, like waypoint-2d
+  take second, like waypoint-2d
+  take exclusions, like list, like exclusion-zone
+  take check-steps, like number
+  like boolean
+
+  flex step, 0
+
+  walk test
+    hook test, is-maximum(step, check-steps)
+    hook hold
+      firm fraction, divide(to-decimal(step), to-decimal(check-steps))
+      firm sample-x, add(first.x-meters, multiply(subtract(second.x-meters, first.x-meters), fraction))
+      firm sample-y, add(first.y-meters, multiply(subtract(second.y-meters, first.y-meters), fraction))
+
+      fork test, point-in-exclusions(sample-x, sample-y, exclusions)
+        hold back false
+
+      save step, add(step, 1)
+
+  back true
+
+# Deterministic Halton-sampled RRT waypoint planner avoiding exclusion zones.
+task plan-rrt-waypoints
+  take identifier, like text
+  take map-revision, like number
+  take start, like waypoint-2d
+  take goal, like waypoint-2d
+  take minimum-x-meters, like float
+  take minimum-y-meters, like float
+  take maximum-x-meters, like float
+  take maximum-y-meters, like float
+  take step-size-meters, like float
+  take maximum-iterations, like number
+  take exclusions, like list, like exclusion-zone
+  like planned-path
+
+  flex nodes, make list
+  flex parents, make list
+
+  nodes.push(start)
+  parents.push(-1)
+
+  flex goal-node-index, -1
+  flex iteration, 1
+
+  walk test
+    hook test
+      and
+        is-maximum(iteration, maximum-iterations)
+        is-below(goal-node-index, 0)
+    hook hold
+      flex sample-x, goal.x-meters
+      flex sample-y, goal.y-meters
+
+      fork test, is-unequal(modulo(iteration, 5), 0)
+        hold
+          firm u, radical-inverse(iteration, 2)
+          firm v, radical-inverse(iteration, 3)
+
+          save sample-x, add(minimum-x-meters, multiply(u, subtract(maximum-x-meters, minimum-x-meters)))
+          save sample-y, add(minimum-y-meters, multiply(v, subtract(maximum-y-meters, minimum-y-meters)))
+
+      firm target-sample
+        make waypoint-2d
+          bind x-meters, sample-x
+          bind y-meters, sample-y
+          bind heading-radians, 0.0
+
+      flex nearest-index, 0
+      flex nearest-distance, waypoint-distance-meters(get(nodes, 0), target-sample)
+      flex scan-index, 1
+
+      walk test
+        hook test, is-below(scan-index, nodes.length)
+        hook hold
+          firm candidate-distance, waypoint-distance-meters(get(nodes, scan-index), target-sample)
+
+          fork test, is-below(candidate-distance, nearest-distance)
+            hold
+              save nearest-distance, candidate-distance
+              save nearest-index, scan-index
+
+          save scan-index, add(scan-index, 1)
+
+      firm nearest-node, get(nodes, nearest-index)
+      flex stepped-x, target-sample.x-meters
+      flex stepped-y, target-sample.y-meters
+
+      fork test, is-above(nearest-distance, step-size-meters)
+        hold
+          firm scale, divide(step-size-meters, nearest-distance)
+
+          save stepped-x
+            add(nearest-node.x-meters, multiply(subtract(target-sample.x-meters, nearest-node.x-meters), scale))
+          save stepped-y
+            add(nearest-node.y-meters, multiply(subtract(target-sample.y-meters, nearest-node.y-meters), scale))
+
+      firm candidate-node
+        make waypoint-2d
+          bind x-meters, stepped-x
+          bind y-meters, stepped-y
+          bind heading-radians, 0.0
+
+      fork test, segment-clear-of-exclusions(nearest-node, candidate-node, exclusions, 8)
+        hold
+          firm new-index, nodes.length
+
+          nodes.push(candidate-node)
+          parents.push(nearest-index)
+
+          firm distance-to-goal, waypoint-distance-meters(candidate-node, goal)
+
+          fork test
+            hook test
+              and
+                is-maximum(distance-to-goal, step-size-meters)
+                segment-clear-of-exclusions(candidate-node, goal, exclusions, 8)
+            hold
+              save goal-node-index, nodes.length
+              nodes.push(goal)
+              parents.push(new-index)
+
+      save iteration, add(iteration, 1)
+
+  fork test, is-below(goal-node-index, 0)
+    hold
+      back
+        make planned-path
+          bind identifier, identifier
+          bind map-revision, map-revision
+          bind waypoints, make list
+          bind length-meters, 0.0
+          bind reachable, false
+
+  flex reversed, make list
+  flex cursor, goal-node-index
+  flex step-guard, 0
+
+  walk test
+    hook test
+      and
+        is-minimum(cursor, 0)
+        is-maximum(step-guard, nodes.length)
+    hook hold
+      reversed.push(get(nodes, cursor))
+      save cursor, get(parents, cursor)
+      save step-guard, add(step-guard, 1)
+
+  firm ordered, reverse-waypoints(reversed)
+
+  back
+    make planned-path
+      bind identifier, identifier
+      bind map-revision, map-revision
+      bind waypoints, ordered
+      bind length-meters, path-length-meters(ordered)
+      bind reachable, true
+
+# Plan a collision-free waypoint path using a deterministic Halton
+# Probabilistic Roadmap (PRM) with connection radius and Dijkstra search.
+task plan-prm-waypoints
+  take identifier, like text
+  take map-revision, like number
+  take start, like waypoint-2d
+  take goal, like waypoint-2d
+  take minimum-x-meters, like float
+  take minimum-y-meters, like float
+  take maximum-x-meters, like float
+  take maximum-y-meters, like float
+  take sample-count, like number
+  take connection-radius-meters, like float
+  take exclusions, like list, like exclusion-zone
+  like planned-path
+
+  flex samples, make list
+
+  samples.push(start)
+  samples.push(goal)
+
+  flex sample-index, 1
+
+  walk test
+    hook test, is-maximum(sample-index, sample-count)
+    hook hold
+      firm u, radical-inverse(sample-index, 2)
+      firm v, radical-inverse(sample-index, 3)
+      firm px, add(minimum-x-meters, multiply(u, subtract(maximum-x-meters, minimum-x-meters)))
+      firm py, add(minimum-y-meters, multiply(v, subtract(maximum-y-meters, minimum-y-meters)))
+
+      fork test, not(point-in-exclusions(px, py, exclusions))
+        hold
+          samples.push
+            make waypoint-2d
+              bind x-meters, px
+              bind y-meters, py
+              bind heading-radians, 0.0
+
+      save sample-index, add(sample-index, 1)
+
+  firm node-count, samples.length
+  flex distances, make list
+  flex visited, make list
+  flex previous, make list
+  flex init-index, 0
+
+  walk test
+    hook test, is-below(init-index, node-count)
+    hook hold
+      distances.push(1000000000.0)
+      visited.push(false)
+      previous.push(-1)
+      save init-index, add(init-index, 1)
+
+  distances.set(0, 0.0)
+
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, node-count)
+    hook hold
+      flex best-node, -1
+      flex best-distance, 1000000000.0
+      flex scan, 0
+
+      walk test
+        hook test, is-below(scan, node-count)
+        hook hold
+          fork test, not(get(visited, scan))
+            hold
+              firm dist, get(distances, scan)
+
+              fork test, is-below(dist, best-distance)
+                hold
+                  save best-distance, dist
+                  save best-node, scan
+
+          save scan, add(scan, 1)
+
+      fork test, is-below(best-node, 0)
+        hold save step, node-count
+        miss
+          visited.set(best-node, true)
+
+          fork test, is-equal(best-node, 1)
+            hold save step, node-count
+            miss
+              firm current-point, get(samples, best-node)
+              flex neighbor, 0
+
+              walk test
+                hook test, is-below(neighbor, node-count)
+                hook hold
+                  fork test, not(get(visited, neighbor))
+                    hold
+                      firm target-point, get(samples, neighbor)
+                      firm edge-length, waypoint-distance-meters(current-point, target-point)
+
+                      fork test
+                        hook test
+                          and
+                            is-maximum(edge-length, connection-radius-meters)
+                            segment-clear-of-exclusions(current-point, target-point, exclusions, 8)
+                        hold
+                          firm candidate-cost, add(best-distance, edge-length)
+
+                          fork test, is-below(candidate-cost, get(distances, neighbor))
+                            hold
+                              distances.set(neighbor, candidate-cost)
+                              previous.set(neighbor, best-node)
+
+                  save neighbor, add(neighbor, 1)
+
+              save step, add(step, 1)
+
+  fork test, is-minimum(get(distances, 1), 999999999.0)
+    hold
+      back
+        make planned-path
+          bind identifier, identifier
+          bind map-revision, map-revision
+          bind waypoints, make list
+          bind length-meters, 0.0
+          bind reachable, false
+
+  flex reversed, make list
+  flex cursor, 1
+  flex guard, 0
+
+  walk test
+    hook test
+      and
+        is-minimum(cursor, 0)
+        is-maximum(guard, node-count)
+    hook hold
+      reversed.push(get(samples, cursor))
+      save cursor, get(previous, cursor)
+      save guard, add(guard, 1)
+
+  firm ordered, reverse-waypoints(reversed)
+
+  back
+    make planned-path
+      bind identifier, identifier
+      bind map-revision, map-revision
+      bind waypoints, ordered
+      bind length-meters, path-length-meters(ordered)
+      bind reachable, true
+
+# Plan a straight-in final dock approach trajectory aligned to the dock heading.
+task plan-dock-approach
+  take dock-pose, like waypoint-2d
+  take standoff-meters, like float
+  take steps, like number
+  like planned-path
+
+  flex waypoints, make list
+  firm cos-heading, cosine(dock-pose.heading-radians)
+  firm sin-heading, sine(dock-pose.heading-radians)
+  flex index, 0
+
+  walk test
+    hook test, is-maximum(index, steps)
+    hook hold
+      firm remaining-fraction, subtract(1.0, divide(to-decimal(index), to-decimal(steps)))
+      firm offset, multiply(standoff-meters, remaining-fraction)
+
+      waypoints.push
+        make waypoint-2d
+          bind x-meters, subtract(dock-pose.x-meters, multiply(cos-heading, offset))
+          bind y-meters, subtract(dock-pose.y-meters, multiply(sin-heading, offset))
+          bind heading-radians, dock-pose.heading-radians
+
+      save index, add(index, 1)
+
+  back
+    make planned-path
+      bind identifier, 'dock-approach'
+      bind map-revision, 0
+      bind waypoints, waypoints
+      bind length-meters, path-length-meters(waypoints)
+      bind reachable, true
+
+# Plan a safe straight-back undock retreat trajectory away from the charger/dock.
+task plan-undock-retreat
+  take dock-pose, like waypoint-2d
+  take retreat-meters, like float
+  take steps, like number
+  like planned-path
+
+  flex waypoints, make list
+  firm cos-heading, cosine(dock-pose.heading-radians)
+  firm sin-heading, sine(dock-pose.heading-radians)
+  flex index, 0
+
+  walk test
+    hook test, is-maximum(index, steps)
+    hook hold
+      firm progress, divide(to-decimal(index), to-decimal(steps))
+      firm offset, multiply(retreat-meters, progress)
+
+      waypoints.push
+        make waypoint-2d
+          bind x-meters, subtract(dock-pose.x-meters, multiply(cos-heading, offset))
+          bind y-meters, subtract(dock-pose.y-meters, multiply(sin-heading, offset))
+          bind heading-radians, dock-pose.heading-radians
+
+      save index, add(index, 1)
+
+  back
+    make planned-path
+      bind identifier, 'undock-retreat'
+      bind map-revision, 0
+      bind waypoints, waypoints
+      bind length-meters, path-length-meters(waypoints)
+      bind reachable, true
+
+# Evaluate a deadman-stamped mobile-base velocity command at `now-nanoseconds`.
+# Forces safe zero velocity whenever the deadman stamp has expired or protection blocks motion.
+task evaluate-mobile-base-command
+  take command, like mobile-base-command
+  take now-nanoseconds, like number
+  take motion-permitted, like boolean
+  take maximum-linear-meters-per-second, like float
+  take maximum-angular-radians-per-second, like float
+  like mobile-base-twist
+
+  fork test, not(motion-permitted)
+    hold
+      back
+        make mobile-base-twist
+          bind linear-x-meters-per-second, 0.0
+          bind linear-y-meters-per-second, 0.0
+          bind angular-z-radians-per-second, 0.0
+          bind deadman-expired, false
+          bind stopped-by-protection, true
+
+  fork test, is-above(now-nanoseconds, command.valid-until-nanoseconds)
+    hold
+      back
+        make mobile-base-twist
+          bind linear-x-meters-per-second, 0.0
+          bind linear-y-meters-per-second, 0.0
+          bind angular-z-radians-per-second, 0.0
+          bind deadman-expired, true
+          bind stopped-by-protection, false
+
+  firm negative-linear, subtract(0.0, maximum-linear-meters-per-second)
+  firm negative-angular, subtract(0.0, maximum-angular-radians-per-second)
+
+  back
+    make mobile-base-twist
+      bind linear-x-meters-per-second
+        clamp-float(command.linear-x-meters-per-second, negative-linear, maximum-linear-meters-per-second)
+      bind linear-y-meters-per-second
+        clamp-float(command.linear-y-meters-per-second, negative-linear, maximum-linear-meters-per-second)
+      bind angular-z-radians-per-second
+        clamp-float(command.angular-z-radians-per-second, negative-angular, maximum-angular-radians-per-second)
+      bind deadman-expired, false
+      bind stopped-by-protection, false
+
+# Compute planar N-link forward kinematics in the XY plane.
+task forward-kinematics-planar
+  take joints, like list, like joint-specification
+  take joint-values, like list, like float
+  like waypoint-2d
+
+  flex position-x, 0.0
+  flex position-y, 0.0
+  flex cumulative-angle, 0.0
+  flex index, 0
+  firm count, joints.length
+
+  walk test
+    hook test
+      and
+        is-below(index, count)
+        is-below(index, joint-values.length)
+    hook hold
+      firm specification, get(joints, index)
+      firm clamped
+        clamp-float
+          bind value, get(joint-values, index)
+          bind minimum-value, specification.minimum-limit
+          bind maximum-value, specification.maximum-limit
+
+      sift specification.kind
+        case rotary
+          save cumulative-angle, add(cumulative-angle, clamped)
+          save position-x, add(position-x, multiply(specification.link-length-meters, cosine(cumulative-angle)))
+          save position-y, add(position-y, multiply(specification.link-length-meters, sine(cumulative-angle)))
+        case linear
+          firm extended-length, add(specification.link-length-meters, clamped)
+
+          save position-x, add(position-x, multiply(extended-length, cosine(cumulative-angle)))
+          save position-y, add(position-y, multiply(extended-length, sine(cumulative-angle)))
+
+      save index, add(index, 1)
+
+  back
+    make waypoint-2d
+      bind x-meters, position-x
+      bind y-meters, position-y
+      bind heading-radians, cumulative-angle
+
+# Compute 3D forward kinematics for a 3-DOF yaw-pitch-pitch manipulator arm.
+task forward-kinematics-3d
+  take base-height-meters, like float
+  take upper-arm-meters, like float
+  take forearm-meters, like float
+  take base-yaw-radians, like float
+  take shoulder-pitch-radians, like float
+  take elbow-pitch-radians, like float
+  like pose-3d
+
+  firm radial-reach
+    add
+      multiply(upper-arm-meters, cosine(shoulder-pitch-radians))
+      multiply(forearm-meters, cosine(add(shoulder-pitch-radians, elbow-pitch-radians)))
+  firm vertical-height
+    add
+      base-height-meters
+      add
+        multiply(upper-arm-meters, sine(shoulder-pitch-radians))
+        multiply(forearm-meters, sine(add(shoulder-pitch-radians, elbow-pitch-radians)))
+
+  back
+    make pose-3d
+      bind x-meters, multiply(radial-reach, cosine(base-yaw-radians))
+      bind y-meters, multiply(radial-reach, sine(base-yaw-radians))
+      bind z-meters, vertical-height
+      bind roll-radians, 0.0
+      bind pitch-radians, add(shoulder-pitch-radians, elbow-pitch-radians)
+      bind yaw-radians, base-yaw-radians
+
+# Compute the analytic 2x2 Jacobian for a 2-link planar revolute arm.
+task compute-planar-jacobian
+  take link-one-meters, like float
+  take link-two-meters, like float
+  take theta-one-radians, like float
+  take theta-two-radians, like float
+  like planar-jacobian
+
+  firm sum-angle, add(theta-one-radians, theta-two-radians)
+  firm s1, sine(theta-one-radians)
+  firm c1, cosine(theta-one-radians)
+  firm s12, sine(sum-angle)
+  firm c12, cosine(sum-angle)
+
+  back
+    make planar-jacobian
+      bind dx-dtheta-1, subtract(0.0, add(multiply(link-one-meters, s1), multiply(link-two-meters, s12)))
+      bind dx-dtheta-2, subtract(0.0, multiply(link-two-meters, s12))
+      bind dy-dtheta-1, add(multiply(link-one-meters, c1), multiply(link-two-meters, c12))
+      bind dy-dtheta-2, multiply(link-two-meters, c12)
+
+# Solve 2-link planar inverse kinematics using iterative Damped Least Squares (DLS).
+task inverse-kinematics-planar
+  take link-one-meters, like float
+  take link-two-meters, like float
+  take target-x-meters, like float
+  take target-y-meters, like float
+  take initial-theta-one-radians, like float
+  take initial-theta-two-radians, like float
+  take damping-lambda, like float
+  take tolerance-meters, like float
+  take maximum-iterations, like number
+  like inverse-kinematics-result
+
+  flex theta-one, initial-theta-one-radians
+  flex theta-two, initial-theta-two-radians
+  flex iterations-used, 0
+  flex final-error, 1000000.0
+  flex converged, false
+  firm lambda-squared, multiply(damping-lambda, damping-lambda)
+
+  walk test
+    hook test
+      and
+        is-below(iterations-used, maximum-iterations)
+        not(converged)
+    hook hold
+      firm sum-angle, add(theta-one, theta-two)
+      firm current-x
+        add(multiply(link-one-meters, cosine(theta-one)), multiply(link-two-meters, cosine(sum-angle)))
+      firm current-y
+        add(multiply(link-one-meters, sine(theta-one)), multiply(link-two-meters, sine(sum-angle)))
+      firm error-x, subtract(target-x-meters, current-x)
+      firm error-y, subtract(target-y-meters, current-y)
+
+      save final-error, square-root(add(multiply(error-x, error-x), multiply(error-y, error-y)))
+
+      fork test, is-maximum(final-error, tolerance-meters)
+        hold save converged, true
+        miss
+          firm jacobian, compute-planar-jacobian(link-one-meters, link-two-meters, theta-one, theta-two)
+          # Solve (J * J^T + lambda^2 I) * w = e, then delta-theta = J^T * w.
+          firm a11
+            add
+              add(multiply(jacobian.dx-dtheta-1, jacobian.dx-dtheta-1), multiply(jacobian.dx-dtheta-2, jacobian.dx-dtheta-2))
+              lambda-squared
+          firm a12
+            add(multiply(jacobian.dx-dtheta-1, jacobian.dy-dtheta-1), multiply(jacobian.dx-dtheta-2, jacobian.dy-dtheta-2))
+          firm a22
+            add
+              add(multiply(jacobian.dy-dtheta-1, jacobian.dy-dtheta-1), multiply(jacobian.dy-dtheta-2, jacobian.dy-dtheta-2))
+              lambda-squared
+          firm determinant, subtract(multiply(a11, a22), multiply(a12, a12))
+
+          fork test, is-maximum(absolute(determinant), 0.000000001)
+            hold save iterations-used, maximum-iterations
+            miss
+              firm w1, divide(subtract(multiply(a22, error-x), multiply(a12, error-y)), determinant)
+              firm w2, divide(subtract(multiply(a11, error-y), multiply(a12, error-x)), determinant)
+              firm delta-one, add(multiply(jacobian.dx-dtheta-1, w1), multiply(jacobian.dy-dtheta-1, w2))
+              firm delta-two, add(multiply(jacobian.dx-dtheta-2, w1), multiply(jacobian.dy-dtheta-2, w2))
+
+              save theta-one, add(theta-one, clamp-float(delta-one, -0.5, 0.5))
+              save theta-two, add(theta-two, clamp-float(delta-two, -0.5, 0.5))
+              save iterations-used, add(iterations-used, 1)
+
+  flex angles, make list
+  angles.push(theta-one)
+  angles.push(theta-two)
+
+  back
+    make inverse-kinematics-result
+      bind joint-angles-radians, angles
+      bind final-error-meters, final-error
+      bind iterations-used, iterations-used
+      bind converged, converged
+
+# Test whether two 3D axis-aligned bounding boxes intersect.
+task boxes-intersect
+  take first, like bounding-box-3d
+  take second, like bounding-box-3d
+  like boolean
+
+  back
+    and
+      is-maximum(first.minimum-x-meters, second.maximum-x-meters)
+      is-minimum(first.maximum-x-meters, second.minimum-x-meters)
+      is-maximum(first.minimum-y-meters, second.maximum-y-meters)
+      is-minimum(first.maximum-y-meters, second.minimum-y-meters)
+      is-maximum(first.minimum-z-meters, second.maximum-z-meters)
+      is-minimum(first.maximum-z-meters, second.minimum-z-meters)
+
+# Test whether a 3D end-effector point inflated by a tool radius collides with any obstacle AABB.
+task check-arm-collision
+  take tool-pose, like pose-3d
+  take tool-radius-meters, like float
+  take obstacles, like list, like bounding-box-3d
+  like boolean
+
+  firm tool-box
+    make bounding-box-3d
+      bind minimum-x-meters, subtract(tool-pose.x-meters, tool-radius-meters)
+      bind minimum-y-meters, subtract(tool-pose.y-meters, tool-radius-meters)
+      bind minimum-z-meters, subtract(tool-pose.z-meters, tool-radius-meters)
+      bind maximum-x-meters, add(tool-pose.x-meters, tool-radius-meters)
+      bind maximum-y-meters, add(tool-pose.y-meters, tool-radius-meters)
+      bind maximum-z-meters, add(tool-pose.z-meters, tool-radius-meters)
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, obstacles.length)
+    hook hold
+      fork test, boxes-intersect(tool-box, get(obstacles, index))
+        hold back true
+
+      save index, add(index, 1)
+
+  back false
+
+# Validate a manipulation task against obstacles and enforce grasp confirmation
+# before updating scene attachment.
+task validate-manipulation-task
+  take task-request, like manipulation-task
+  take tool-radius-meters, like float
+  take obstacles, like list, like bounding-box-3d
+  like manipulation-check-result
+
+  sift task-request
+    case pick
+      firm collides, check-arm-collision(task-request.target-pose, tool-radius-meters, obstacles)
+
+      fork test, collides
+        hold
+          back
+            make manipulation-check-result
+              bind permitted, false
+              bind attach-to-scene, false
+              bind detail, 'pick target collides with scene obstacle'
+
+      back
+        make manipulation-check-result
+          bind permitted, true
+          bind attach-to-scene, task-request.grasp-confirmed
+          bind detail, 'pick validated; scene attachment requires confirmed grasp'
+    case place
+      firm collides, check-arm-collision(task-request.target-pose, tool-radius-meters, obstacles)
+
+      fork test, collides
+        hold
+          back
+            make manipulation-check-result
+              bind permitted, false
+              bind attach-to-scene, false
+              bind detail, 'place target collides with scene obstacle'
+
+      back
+        make manipulation-check-result
+          bind permitted, true
+          bind attach-to-scene, false
+          bind detail, 'place target clear of obstacles'
+    case inspect
+      firm collides, check-arm-collision(task-request.viewpoint-pose, tool-radius-meters, obstacles)
+
+      back
+        make manipulation-check-result
+          bind permitted, not(collides)
+          bind attach-to-scene, false
+          bind detail, 'inspect viewpoint checked'
+    case bimanual
+      firm left-hit, check-arm-collision(task-request.left-target-pose, tool-radius-meters, obstacles)
+      firm right-hit, check-arm-collision(task-request.right-target-pose, tool-radius-meters, obstacles)
+      firm force-valid, is-above(task-request.synchronized-force-newtons, 0.0)
+
+      back
+        make manipulation-check-result
+          bind permitted, and(not(left-hit), not(right-hit), force-valid)
+          bind attach-to-scene, false
+          bind detail, 'bimanual targets and synchronized force checked'

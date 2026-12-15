@@ -1,0 +1,283 @@
+# Attachment ownership registry binding verified `upload-ready`
+# blobs to business records inside a workspace, enforcing
+# policy-checked access and reference-aware orphan detection.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load ../http/session
+  find random-secret-hex
+
+load ../access/policy
+  find policy-engine
+  find actor-context
+  find resource-descriptor
+  find evaluate-policy
+
+load ./storage
+  find object-store
+  find list-object-keys
+
+load ./upload
+  find upload-manager
+  find read-ready-upload
+
+# Database-backed attachment linking a business record to a
+# verified stored object.
+form attachment-record
+  link attachment-identifier, like text
+  link workspace-identifier, like text
+  link record-kind, like text
+  link record-identifier, like text
+  link owner-account-identifier, like text
+  link upload-identifier, like text
+  link object-key, like text
+  link content-type, like text
+  link content-digest, like text
+  link byte-size, like number
+  link attached-at-seconds, like number
+  link detached, like boolean
+
+# Outcome of binding an upload to a business record.
+form attachment-bind-result
+  case attachment-bound
+    link attachment, like attachment-record
+  case attachment-refused
+    link reason, like text
+
+# Typed input form for binding a ready upload to a business record.
+form attachment-bind-input
+  link workspace-identifier, like text
+  link record-kind, like text
+  link record-identifier, like text
+  link owner-account-identifier, like text
+  link upload-identifier, like text
+  link now-seconds, like number
+
+# Shared in-memory attachment store.
+form attachment-store, mark shared
+  link attachments
+    like hash
+      like text
+      like attachment-record
+
+  # Attach a ready upload to a business record.
+  task bind-upload
+    take self
+    take uploads, like upload-manager
+    take input, like attachment-bind-input
+    like attachment-bind-result
+
+    back
+      bind-attachment self
+        uploads
+        input.workspace-identifier
+        input.record-kind
+        input.record-identifier
+        input.owner-account-identifier
+        input.upload-identifier
+        input.now-seconds
+
+  # Read an active attachment only when `engine` authorizes `actor`.
+  task read-authorized
+    take self
+    take engine, like policy-engine
+    take actor, like actor-context
+    take attachment-identifier, like text
+    like maybe, like attachment-record
+
+    back read-authorized-attachment(self, engine, actor, attachment-identifier)
+
+  # Detach an attachment by identifier.
+  task detach
+    take self
+    take attachment-identifier, like text
+    like boolean
+
+    back detach-attachment(self, attachment-identifier)
+
+  # Count active non-detached references to `object-key`.
+  task count-references
+    take self
+    take object-key, like text
+    like number
+
+    back count-object-references(self, object-key)
+
+  # List orphan object keys with zero active attachment references.
+  task list-orphans
+    take self
+    take objects, like object-store
+    like list, like text
+
+    back list-orphan-object-keys(self, objects)
+
+# Create an empty `attachment-store`.
+task make-attachment-store
+  like attachment-store
+
+  flex attachments
+    like hash
+      like text
+      like attachment-record
+    make hash
+
+  back make attachment-store, bind attachments, attachments
+
+# Attach an `upload-ready` upload to
+# `(workspace-identifier, record-kind,
+# record-identifier)`. Refuses unfinalized/rejected uploads and cross-workspace
+# upload hijacking.
+task bind-attachment
+  take store, like attachment-store
+  take uploads, like upload-manager
+  take workspace-identifier, like text
+  take record-kind, like text
+  take record-identifier, like text
+  take owner-account-identifier, like text
+  take upload-identifier, like text
+  take now-seconds, like number
+  like attachment-bind-result
+
+  fork test, or(is-equal(workspace-identifier, ''), is-equal(record-identifier, ''))
+    hold
+      back make attachment-refused, bind reason, 'missing-workspace-or-record'
+
+  firm ready-upload, read-ready-upload(uploads, upload-identifier)
+
+  sift ready-upload
+    case none
+      back make attachment-refused, bind reason, 'upload-not-ready'
+
+    case some
+      link upload
+
+      fork test, is-unequal(upload.workspace-identifier, workspace-identifier)
+        hold
+          back make attachment-refused, bind reason, 'cross-workspace-upload-forbidden'
+
+      firm attachment-id, 'att-{random-secret-hex(8)}'
+      firm record
+        make attachment-record
+          bind attachment-identifier, attachment-id
+          bind workspace-identifier, workspace-identifier
+          bind record-kind, record-kind
+          bind record-identifier, record-identifier
+          bind owner-account-identifier, owner-account-identifier
+          bind upload-identifier, upload.upload-identifier
+          bind object-key, upload.object-key
+          bind content-type, upload.expected-content-type
+          bind content-digest, upload.content-digest
+          bind byte-size, upload.actual-bytes
+          bind attached-at-seconds, now-seconds
+          bind detached, false
+
+      store.attachments.set(attachment-id, record)
+      back make attachment-bound, bind attachment, record
+
+# Read an active attachment only when `engine` permits
+# `(actor, 'attachment.read',
+# attachment-resource)` in the same workspace.
+task read-authorized-attachment
+  take store, like attachment-store
+  take engine, like policy-engine
+  take actor, like actor-context
+  take attachment-identifier, like text
+  like maybe, like attachment-record
+
+  fork test, not(store.attachments.has(attachment-identifier))
+    hold back make none
+
+  firm entry, store.attachments.get(attachment-identifier)
+
+  fork test, entry.detached
+    hold back make none
+
+  firm descriptor
+    make resource-descriptor
+      bind kind, 'attachment'
+      bind workspace-id, entry.workspace-identifier
+      bind resource-id, entry.attachment-identifier
+      bind owner-account-id, entry.owner-account-identifier
+
+  sift evaluate-policy(engine, actor, 'attachment.read', descriptor)
+    case policy-allow
+      back make some, bind value, entry
+    case policy-deny
+      back make none
+
+# Detach an attachment record without immediately destroying a
+# blob that other active attachments may still reference.
+task detach-attachment
+  take store, like attachment-store
+  take attachment-identifier, like text
+  like boolean
+
+  fork test, not(store.attachments.has(attachment-identifier))
+    hold back false
+
+  firm entry, store.attachments.get(attachment-identifier)
+  firm updated
+    make attachment-record
+      bind attachment-identifier, entry.attachment-identifier
+      bind workspace-identifier, entry.workspace-identifier
+      bind record-kind, entry.record-kind
+      bind record-identifier, entry.record-identifier
+      bind owner-account-identifier, entry.owner-account-identifier
+      bind upload-identifier, entry.upload-identifier
+      bind object-key, entry.object-key
+      bind content-type, entry.content-type
+      bind content-digest, entry.content-digest
+      bind byte-size, entry.byte-size
+      bind attached-at-seconds, entry.attached-at-seconds
+      bind detached, true
+
+  store.attachments.set(attachment-identifier, updated)
+  back true
+
+# Count how many active (non-detached) attachments still
+# reference `object-key`.
+task count-object-references
+  take store, like attachment-store
+  take object-key, like text
+  like number
+
+  flex refs, 0
+  firm attachment-keys, keys(store.attachments)
+
+  walk attachment-keys
+    take attachment-identifier
+    firm entry, store.attachments.get(attachment-identifier)
+    fork test, and(not(entry.detached), is-equal(entry.object-key, object-key))
+      hold
+        save refs, add(refs, 1)
+
+  back refs
+
+# Discover object keys present in `objects` that have zero
+# active attachment references (collectible orphan blobs).
+task list-orphan-object-keys
+  take store, like attachment-store
+  take objects, like object-store
+  like list, like text
+
+  flex orphans, like list, like text
+    make list
+  firm all-keys, list-object-keys(objects)
+
+  walk all-keys
+    take object-key
+
+    fork test, is-equal(count-object-references(store, object-key), 0)
+      hold
+        orphans.push(object-key)
+
+  back orphans

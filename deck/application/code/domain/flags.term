@@ -1,0 +1,243 @@
+# Deterministic cohort-stable feature flags with owner/expiry
+# tracking and safe default fallback.
+#
+# Evaluates a reproducible 0..9999 rollout bucket from the
+# SHA-256 digest of
+# `(flag-key, flag-version, subject-identifier)` so repeated SSR
+# and client renders always agree without randomness. Feature
+# flags control rollout behavior only and NEVER grant
+# authorization.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find rune-code-at
+  find rune-count
+  find trim
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/exception
+  find defect
+
+# Feature flag definition with explicit rollout percentage
+# (0..10000 basis points), owner, expiry, safe default, and
+# explicit subject allow/deny overrides.
+form flag-definition
+  link flag-key, like text
+  link flag-version, like number
+  link owner-team, like text
+  link default-enabled, like boolean
+  link rollout-basis-points, like number
+  link expires-at-seconds, like number
+  link force-enabled-subjects, like list, like text
+  link force-disabled-subjects, like list, like text
+  link kill-switched, like boolean
+
+# Deterministic evaluation assignment returned for one
+# `(flag-key, subject)`.
+form flag-assignment
+  link flag-key, like text
+  link flag-version, like number
+  link subject-identifier, like text
+  link enabled, like boolean
+  link cohort-bucket, like number
+  link reason, like text
+
+# Shared feature flag registry.
+form flag-registry, mark shared
+  link flags
+    like hash
+      like text
+      like flag-definition
+
+  # Register or update a validated `flag-definition`.
+  task define
+    take self
+    take definition, like flag-definition
+    like void
+
+    define-flag(self, definition)
+
+  # Evaluate `flag-key` deterministically for `subject-identifier`.
+  task evaluate
+    take self
+    take flag-key, like text
+    take subject-identifier, like text
+    take now-seconds, like number
+    like flag-assignment
+
+    back evaluate-flag(self, flag-key, subject-identifier, now-seconds)
+
+# Create an empty `flag-registry`.
+task make-flag-registry
+  like flag-registry
+
+  flex flags
+    like hash
+      like text
+      like flag-definition
+    make hash
+
+  back make flag-registry, bind flags, flags
+
+# Convert one lowercase hex character code into 0..15.
+task flag-hex-nibble, mark private
+  take code, like number
+  like number
+
+  fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+    hold back subtract(code, 48)
+  fork test, and(is-minimum(code, 97), is-maximum(code, 102))
+    hold back add(subtract(code, 97), 10)
+
+  back 0
+
+# Compute a deterministic, cohort-stable 0..9999 basis-point
+# bucket from SHA-256 of
+# `(flag-key, flag-version, subject-identifier)`.
+task compute-cohort-bucket
+  take flag-key, like text
+  take flag-version, like number
+  take subject-identifier, like text
+  like number
+
+  firm digest
+    digest-sha256-text('flag-cohort-v1|{flag-key}|v{flag-version}|{subject-identifier}')
+
+  flex total, 0
+  flex index, 0
+  firm len, rune-count(digest)
+
+  walk test
+    hook test, and(is-below(index, 6), is-below(index, len))
+    hook hold
+      firm nibble, flag-hex-nibble(rune-code-at(digest, index))
+      save total, add(multiply(total, 16), nibble)
+      save index, add(index, 1)
+
+  back modulo(total, 10000)
+
+# Register or update a validated `flag-definition` in
+# `registry`.
+task define-flag
+  take registry, like flag-registry
+  take definition, like flag-definition
+  like void
+
+  fork test, is-equal(trim(definition.flag-key), '')
+    hold
+      halt defect
+        bind thing, 'flag-key'
+        bind expected, 'non-empty feature flag key'
+  fork test, is-equal(trim(definition.owner-team), '')
+    hold
+      halt defect
+        bind thing, 'owner-team'
+        bind expected, 'non-empty flag owner'
+  fork test
+    or
+      is-below(definition.rollout-basis-points, 0)
+      is-above(definition.rollout-basis-points, 10000)
+    hold
+      halt defect
+        bind thing, 'rollout-basis-points'
+        bind expected, 'rollout between 0 and 10000 basis points'
+
+  registry.flags.set(definition.flag-key, definition)
+
+# Evaluate `flag-key` for `subject-identifier` at `now-seconds`.
+# Priority order: unknown flag -> safe false, kill switch ->
+# safe default, expired flag -> safe default, explicit deny ->
+# false, explicit allow -> true, otherwise deterministic cohort
+# bucket `< rollout-basis-points`.
+task evaluate-flag
+  take registry, like flag-registry
+  take flag-key, like text
+  take subject-identifier, like text
+  take now-seconds, like number
+  like flag-assignment
+
+  fork test, not(registry.flags.has(flag-key))
+    hold
+      back
+        make flag-assignment
+          bind flag-key, flag-key
+          bind flag-version, 0
+          bind subject-identifier, subject-identifier
+          bind enabled, false
+          bind cohort-bucket, 0
+          bind reason, 'unknown-flag-default'
+
+  firm flag, registry.flags.get(flag-key)
+  firm bucket
+    compute-cohort-bucket(flag.flag-key, flag.flag-version, subject-identifier)
+
+  fork test, flag.kill-switched
+    hold
+      back
+        make flag-assignment
+          bind flag-key, flag.flag-key
+          bind flag-version, flag.flag-version
+          bind subject-identifier, subject-identifier
+          bind enabled, flag.default-enabled
+          bind cohort-bucket, bucket
+          bind reason, 'kill-switched-default'
+  fork test
+    and
+      is-above(flag.expires-at-seconds, 0)
+      is-minimum(now-seconds, flag.expires-at-seconds)
+    hold
+      back
+        make flag-assignment
+          bind flag-key, flag.flag-key
+          bind flag-version, flag.flag-version
+          bind subject-identifier, subject-identifier
+          bind enabled, flag.default-enabled
+          bind cohort-bucket, bucket
+          bind reason, 'expired-flag-default'
+  fork test, flag.force-disabled-subjects.contains(subject-identifier)
+    hold
+      back
+        make flag-assignment
+          bind flag-key, flag.flag-key
+          bind flag-version, flag.flag-version
+          bind subject-identifier, subject-identifier
+          bind enabled, false
+          bind cohort-bucket, bucket
+          bind reason, 'explicit-subject-deny'
+  fork test, flag.force-enabled-subjects.contains(subject-identifier)
+    hold
+      back
+        make flag-assignment
+          bind flag-key, flag.flag-key
+          bind flag-version, flag.flag-version
+          bind subject-identifier, subject-identifier
+          bind enabled, true
+          bind cohort-bucket, bucket
+          bind reason, 'explicit-subject-allow'
+
+  firm in-cohort, is-below(bucket, flag.rollout-basis-points)
+  flex reason, 'cohort-excluded'
+
+  fork test, in-cohort
+    hold
+      save reason, 'cohort-included'
+
+  back
+    make flag-assignment
+      bind flag-key, flag.flag-key
+      bind flag-version, flag.flag-version
+      bind subject-identifier, subject-identifier
+      bind enabled, in-cohort
+      bind cohort-bucket, bucket
+      bind reason, reason

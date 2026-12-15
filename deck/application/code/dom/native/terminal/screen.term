@@ -1,0 +1,315 @@
+# The parts of owning a terminal that are the same on every
+# platform (terminal-target-0006): the rows the terminal shows,
+# writing only the ones that changed, and one round of input
+# turned into keys and pressed on the tree. ./app wraps them in
+# raw mode, and ./loop/{platform} runs the rounds.
+load @term/base/terminal
+  find terminal-columns
+  find terminal-rows
+  find read-input
+  find write-output
+  find set-raw
+
+load @term/base/native/{platform}/signal
+  find take-signal
+  find suspend-self
+
+load ./view
+  find view
+
+load ./paint
+  find paint-screen
+
+load ./input
+  find press-key
+
+load ./keys
+  find decode-keys
+
+load ./speak
+  find describe-focus
+
+load @term/base/list
+  find list
+  find push
+
+load @term/base/text/unicode
+  find to-runes
+  find rune-to-text
+
+load @term/base/text/string
+  find concat
+
+# the rows the terminal shows now, so a repaint writes only what
+# changed. ONE record, shared, because every repaint reads and
+# replaces it
+form terminal-screen, mark shared
+  link lines, like list, like text
+  link width, like number
+  link height, like number
+  # line mode (native-accessibility-0005): every change written
+  # as plain lines a screen reader can follow, instead of rows
+  # placed by the cursor, and the last focus line said, so it is
+  # said again only when focus moves
+  link plain, like boolean
+  link spoken, like text
+
+task make-lines
+  like list, like text
+
+  back make list
+
+# a screen's rows: the text between its line breaks
+task split-lines
+  take value, like text
+  like list, like text
+
+  firm lines, make-lines()
+  flex line, ''
+
+  walk to-runes(value)
+    take site, name rune
+
+    fork test
+      hook test, is-equal(rune, 10)
+      hold
+        call push
+          bind list, lines
+          bind item, line
+
+        save line, ''
+      miss
+        save line, concat(line, rune-to-text(rune))
+
+  call push
+    bind list, lines
+    bind item, line
+
+  back lines
+
+# the escape sequence that starts a control: ESC `[`
+task control
+  take rest, like text
+  like text
+
+  back concat(concat(rune-to-text(27), '['), read rest)
+
+# the end of a line in raw mode, where a line feed alone moves
+# down without going back to the first column
+task line-break
+  like text
+
+  back concat(rune-to-text(13), rune-to-text(10))
+
+# the terminal's size, or 80 by 24 when it reports none
+task screen-width
+  like number
+
+  firm width, terminal-columns()
+
+  fork test
+    hook test, is-below(width, 1)
+    hold back 80
+
+  back width
+
+task screen-height
+  like number
+
+  firm height, terminal-rows()
+
+  fork test
+    hook test, is-below(height, 1)
+    hold back 24
+
+  back height
+
+# a screen record at the terminal's size, showing nothing yet
+task make-screen
+  like terminal-screen
+
+  back
+    make terminal-screen
+      bind lines, make-lines()
+      bind width, screen-width()
+      bind height, screen-height()
+      bind plain, false
+      bind spoken, ''
+
+# a terminal resized since the last paint: the new size taken,
+# and what it shows forgotten, so the paint writes every row
+# again at the new size. A full-screen app clears first; line
+# mode writes on below what it wrote
+task refit-screen
+  take shown, like terminal-screen
+
+  firm width, screen-width()
+  firm height, screen-height()
+
+  fork test
+    hook test
+      meet and
+        call is-equal, read(width), read shown.width
+        call is-equal, read(height), read shown.height
+    hold back
+
+  save shown.width, width
+  save shown.height, height
+  save shown.lines, make-lines()
+
+  fork test
+    hook test, is-equal(shown.plain, false)
+    hold
+      write-output(control('2J'))
+
+# paint the tree under `root` and write the rows that differ
+# from what the terminal shows, each placed at its row and
+# cleared to its end. The size is asked again first, so a
+# terminal resized while the app runs is painted at its new size
+task show-screen
+  take shown, like terminal-screen
+  take root, like view
+
+  refit-screen(shown)
+
+  firm lines, split-lines(paint-screen(root, shown.width, shown.height))
+
+  flex out, ''
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, shown.height)
+    hook step
+      flex line, ''
+      fork test
+        hook test, is-below(row, lines.length)
+        hold
+          save line, read lines.{row}
+      flex before, ''
+      fork test
+        hook test, is-below(row, shown.lines.length)
+        hold
+          save before, read shown.lines.{row}
+      firm changed
+        meet or
+          call is-unequal, read(line), read before
+          call is-minimum, read(row), read shown.lines.length
+      fork test
+        hook test, meet and, read(changed), read shown.plain
+        hold
+          # line mode: the row as a line of its own, an empty
+          # row left unsaid
+          fork test
+            hook test, is-unequal(line, '')
+            hold
+              save out, concat(concat(out, line), line-break())
+        hook test, changed
+        hold
+          firm at, add(row, 1)
+          save out, concat(concat(concat(out, control('{at};1H')), line), control('K'))
+      save row, add(row, 1)
+
+  # line mode: what has focus, said when it moves
+  fork test
+    hook test, shown.plain
+    hold
+      firm said, describe-focus(root)
+
+      fork test
+        hook test
+          meet and
+            call is-unequal, read(said), read shown.spoken
+            call is-unequal, read(said), text ''
+        hold
+          save out, concat(concat(out, 'focus: {said}'), line-break())
+
+      save shown.spoken, said
+
+  write-output(out)
+
+  save shown.lines, lines
+
+# what a signal means to the rounds: a resize keeps them going,
+# and the next paint takes the new size; SIGTERM or SIGHUP stops
+# them, so the terminal is given back as ctrl-c gives it back
+task keeps-running
+  take noticed, like number
+  like boolean
+
+  back is-equal(noticed, 28)
+
+# one read from the terminal, its keys pressed on the tree under
+# `root`. False when the program should stop: ctrl-c, a signal
+# that ends it, or the end of input. A signal that came while
+# the round was painting is answered before the read, so a
+# resize repaints now rather than after the next key
+task take-input
+  take root, like view
+  take shown, like terminal-screen
+  like boolean
+
+  firm noticed, take-signal()
+
+  fork test
+    hook test, is-above(noticed, 0)
+    hold back keeps-running(noticed)
+
+  back press-input(root, shown, read-input())
+
+# ctrl-z: the terminal given back as leaving gives it back (the
+# cursor shown under the screen, raw mode off), the program
+# stopped until the shell resumes it, then the terminal taken
+# again and every row written anew, because the shell has drawn
+# over the screen meanwhile. Where nothing can stop the program
+# (`suspend-self` false), it carries on
+task pause-terminal
+  take shown, like terminal-screen
+
+  fork test
+    hook test, is-equal(shown.plain, false)
+    hold
+      write-output
+        concat(concat(control('?25h'), control('{shown.height};1H')), line-break())
+
+  set-raw(false)
+  suspend-self()
+  set-raw(true)
+
+  fork test
+    hook test, is-equal(shown.plain, false)
+    hold
+      write-output(concat(control('?25l'), control('2J')))
+
+  save shown.lines, make-lines()
+
+# what one read brought, its keys pressed on the tree under
+# `root`. Empty text is a read a signal woke, or the end of
+# input (no signal); false when the program should stop. Ctrl-z
+# suspends the program to the shell (`pause-terminal`)
+task press-input
+  take root, like view
+  take shown, like terminal-screen
+  take input, like text
+  like boolean
+
+  fork test
+    hook test, is-equal(input, '')
+    hold back keeps-running(take-signal())
+
+  flex running, true
+
+  walk decode-keys(to-runes(input))
+    take site, name key
+
+    fork test
+      hook test, is-equal(key, 'ctrl-c')
+      hold
+        save running, false
+      hook test, meet and, read(running), call is-equal, read(key), text 'ctrl-z'
+      hold
+        pause-terminal(shown)
+      hook test, running
+      hold
+        press-key(root, key)
+
+  back running

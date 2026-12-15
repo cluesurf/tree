@@ -1,0 +1,264 @@
+# Single-use, time-bounded, hashed-token account recovery flows.
+#
+# Issuing a new challenge revokes older unconsumed challenges
+# for the same account and purpose. Confirming a valid challenge
+# consumes it atomically so replays fail, revokes all prior
+# account sessions, and issues one fresh session.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/uuid
+  find version4
+
+load @term/base/exception
+  find defect
+
+load ../http/session
+  find hash-session-token
+  find constant-time-match
+  find random-secret-hex
+
+load ./session-store
+  find session-store
+  find issued-session
+  find issue-session
+  find revoke-all-account-sessions
+  find is-account-disabled
+
+# Stored account recovery challenge. Never stores the raw token.
+form recovery-challenge
+  link challenge-id, like text
+  link account-id, like text
+  link token-hash, like text
+  link purpose, like text
+  link created-at-seconds, like number
+  link expires-at-seconds, like number
+  link consumed, like boolean
+  link revoked, like boolean
+
+# Freshly created recovery challenge paired with its one-time
+# raw token.
+form created-recovery-challenge
+  link challenge, like recovery-challenge
+  link raw-token, like text
+
+# Outcome of confirming an account recovery challenge.
+form recovery-confirmation
+  case recovery-confirmed
+    link account-id, like text
+    link revoked-session-count, like number
+    link fresh-session, like issued-session
+  case recovery-rejected
+    link reason, like text
+
+# In-memory store for single-use account recovery challenges.
+form recovery-store, mark shared
+  link by-id
+    like hash
+      like text
+      like recovery-challenge
+  link by-token-hash
+    like hash
+      like text
+      like text
+
+# Construct an empty `recovery-store`.
+task make-recovery-store
+  like recovery-store
+
+  flex by-id
+    like hash
+      like text
+      like recovery-challenge
+    make hash
+  flex by-token-hash
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make recovery-store
+      bind by-id, by-id
+      bind by-token-hash, by-token-hash
+
+# Evict expired recovery challenges from `store` to bound
+# in-memory store growth. Returns the count of evicted records.
+task evict-expired-recovery-challenges
+  take store, like recovery-store
+  take now-seconds, like number
+  like number
+
+  firm existing-ids, store.by-id.keys()
+  flex evicted, 0
+
+  walk existing-ids
+    take existing-id
+    firm item, store.by-id.get(existing-id)
+
+    fork test, is-minimum(now-seconds, item.expires-at-seconds)
+      hold
+        store.by-id.delete(existing-id)
+        store.by-token-hash.delete(item.token-hash)
+        save evicted, add(evicted, 1)
+
+  back evicted
+
+# Issue a new single-use recovery challenge for
+# `(account-id, purpose)` and revoke any prior unconsumed
+# challenges for the same account and purpose.
+task issue-recovery-challenge
+  take store, like recovery-store
+  take account-id, like text
+  take purpose, like text
+  take lifetime-seconds, like number
+  take now-seconds, like number
+  like created-recovery-challenge
+
+  fork test, is-equal(account-id, '')
+    hold
+      halt defect
+        bind thing, 'account-id'
+        bind expected, 'non-empty account identifier'
+  fork test, is-equal(purpose, '')
+    hold
+      halt defect
+        bind thing, 'purpose'
+        bind expected, 'non-empty recovery purpose'
+  fork test, is-maximum(lifetime-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'lifetime-seconds'
+        bind expected, 'positive lifetime in seconds'
+
+  evict-expired-recovery-challenges(store, now-seconds)
+
+  firm existing-ids, store.by-id.keys()
+
+  walk existing-ids
+    take existing-id
+    firm item, store.by-id.get(existing-id)
+    fork test
+      and
+        is-equal(item.account-id, account-id)
+        is-equal(item.purpose, purpose)
+        not(item.consumed)
+        not(item.revoked)
+      hold
+        firm superseded
+          make recovery-challenge
+            bind challenge-id, item.challenge-id
+            bind account-id, item.account-id
+            bind token-hash, item.token-hash
+            bind purpose, item.purpose
+            bind created-at-seconds, item.created-at-seconds
+            bind expires-at-seconds, item.expires-at-seconds
+            bind consumed, false
+            bind revoked, true
+
+        store.by-id.set(existing-id, superseded)
+
+  firm challenge-id, version4()
+  firm raw-token, random-secret-hex(32)
+  firm token-hash, hash-session-token(raw-token)
+  firm challenge
+    make recovery-challenge
+      bind challenge-id, challenge-id
+      bind account-id, account-id
+      bind token-hash, token-hash
+      bind purpose, purpose
+      bind created-at-seconds, now-seconds
+      bind expires-at-seconds, add(now-seconds, lifetime-seconds)
+      bind consumed, false
+      bind revoked, false
+
+  store.by-id.set(challenge-id, challenge)
+  store.by-token-hash.set(token-hash, challenge-id)
+
+  back
+    make created-recovery-challenge
+      bind challenge, challenge
+      bind raw-token, raw-token
+
+# Confirm a single-use recovery challenge: validates hash,
+# purpose (when `expected-purpose` is non-empty), disabled
+# account status, expiry, single-use consumption, revokes every
+# existing session for the account, and issues a fresh session.
+task confirm-recovery-challenge, mark async
+  take store, like recovery-store
+  take sessions, like session-store
+  take raw-token, like text
+  take now-seconds, like number
+  take expected-purpose, like text
+    fall text ''
+  like recovery-confirmation
+
+  fork test, is-equal(raw-token, '')
+    hold
+      back make recovery-rejected, bind reason, 'invalid-token'
+
+  firm token-hash, hash-session-token(raw-token)
+
+  fork test, not(store.by-token-hash.has(token-hash))
+    hold back make recovery-rejected, bind reason, 'not-found'
+
+  firm challenge-id, store.by-token-hash.get(token-hash)
+
+  fork test, not(store.by-id.has(challenge-id))
+    hold back make recovery-rejected, bind reason, 'not-found'
+
+  firm record, store.by-id.get(challenge-id)
+
+  fork test, not(constant-time-match(record.token-hash, token-hash))
+    hold
+      back make recovery-rejected, bind reason, 'invalid-token'
+  fork test
+    and
+      is-unequal(expected-purpose, '')
+      is-unequal(record.purpose, expected-purpose)
+    hold
+      back make recovery-rejected, bind reason, 'purpose-mismatch'
+  fork test, record.revoked
+    hold back make recovery-rejected, bind reason, 'revoked'
+  fork test, record.consumed
+    hold
+      back make recovery-rejected, bind reason, 'already-used'
+  fork test, is-minimum(now-seconds, record.expires-at-seconds)
+    hold back make recovery-rejected, bind reason, 'expired'
+  fork test, is-account-disabled(sessions, record.account-id)
+    hold back make recovery-rejected, bind reason, 'account-disabled'
+
+  firm consumed-record
+    make recovery-challenge
+      bind challenge-id, record.challenge-id
+      bind account-id, record.account-id
+      bind token-hash, record.token-hash
+      bind purpose, record.purpose
+      bind created-at-seconds, record.created-at-seconds
+      bind expires-at-seconds, record.expires-at-seconds
+      bind consumed, true
+      bind revoked, false
+
+  store.by-id.set(challenge-id, consumed-record)
+
+  firm revoked-count
+    revoke-all-account-sessions(sessions, record.account-id, 'account-recovery')
+  firm fresh
+    call issue-session
+      bind store, sessions
+      bind account-id, record.account-id
+      bind workspace-id, make none
+      bind privilege-level, 1
+      bind now-seconds, now-seconds
+      wait true
+
+  back
+    make recovery-confirmed
+      bind account-id, record.account-id
+      bind revoked-session-count, revoked-count
+      bind fresh-session, fresh

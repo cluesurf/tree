@@ -1,0 +1,300 @@
+# Multi-channel notification router honoring per-recipient
+# consent, channel preferences, quiet hours (including
+# midnight-wrapping windows), urgency overrides, and receipt-key
+# deduplication.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/exception
+  find defect
+
+# Supported notification delivery channels.
+form notification-channel
+  case channel-in-app
+  case channel-email
+  case channel-push
+  case channel-sms
+
+# Urgency classification controlling whether quiet hours defer
+# delivery.
+form notification-urgency
+  case urgency-normal
+  case urgency-critical
+
+# Quiet hours in recipient-local minutes from midnight
+# (0..1439). When `start-minute > end-minute` (e.g. 22:00 = 1320
+# to 07:00 = 420), the window wraps across midnight cleanly.
+form quiet-hours-window
+  link enabled, like boolean
+  link start-minute, like number
+  link end-minute, like number
+
+# Current consent and channel routing preferences for one
+# recipient account.
+form notification-preferences
+  link account-identifier, like text
+  link allow-in-app, like boolean
+  link allow-email, like boolean
+  link allow-push, like boolean
+  link allow-sms, like boolean
+  link muted-categories, like list, like text
+  link quiet-hours, like quiet-hours-window
+
+# Outbound notification plan evaluated against live recipient
+# preferences.
+form notification-plan
+  link receipt-key, like text
+  link recipient-account-identifier, like text
+  link category, like text
+  link title, like text
+  link body, like text
+  link urgency, like notification-urgency
+  link requested-channels, like list, like notification-channel
+  link recipient-local-minute, like number
+  link expires-at-seconds, like number
+
+# Per-channel dispatch decision produced by
+# `dispatch-notification`.
+form channel-delivery-outcome
+  case delivery-sent
+    link channel, like notification-channel
+  case delivery-deferred-quiet-hours
+    link channel, like notification-channel
+    link resume-at-local-minute, like number
+  case delivery-suppressed-preference
+    link channel, like notification-channel
+    link reason, like text
+  case delivery-duplicate
+    link channel, like notification-channel
+  case delivery-expired
+    link channel, like notification-channel
+
+# Shared notification router holding live recipient preferences
+# and dedupe keys.
+form notification-router, mark shared
+  link preferences
+    like hash
+      like text
+      like notification-preferences
+  link dispatched-receipts
+    like hash
+      like text
+      like list, like channel-delivery-outcome
+
+# Create an empty `notification-router`.
+task make-notification-router
+  like notification-router
+
+  flex preferences
+    like hash
+      like text
+      like notification-preferences
+    make hash
+  flex dispatched-receipts
+    like hash
+      like text
+      like list, like channel-delivery-outcome
+    make hash
+
+  back
+    make notification-router
+      bind preferences, preferences
+      bind dispatched-receipts, dispatched-receipts
+
+# Canonical lowercase tag for a `notification-channel`.
+task notification-channel-name
+  take channel, like notification-channel
+  like text
+
+  sift channel
+    case channel-in-app
+      back 'in_app'
+    case channel-email
+      back 'email'
+    case channel-push
+      back 'push'
+    case channel-sms
+      back 'sms'
+
+# Build default preferences for `account-identifier` (in-app and
+# email enabled, push and SMS opt-in, quiet hours disabled).
+task default-notification-preferences
+  take account-identifier, like text
+  like notification-preferences
+
+  flex muted, like list, like text
+    make list
+
+  back
+    make notification-preferences
+      bind account-identifier, account-identifier
+      bind allow-in-app, true
+      bind allow-email, true
+      bind allow-push, false
+      bind allow-sms, false
+      bind muted-categories, muted
+      bind quiet-hours
+        make quiet-hours-window
+          bind enabled, false
+          bind start-minute, 1320
+          bind end-minute, 420
+
+# Update live notification preferences for a recipient account.
+task set-notification-preferences
+  take router, like notification-router
+  take preferences, like notification-preferences
+  like void
+
+  fork test, is-equal(preferences.account-identifier, '')
+    hold
+      halt defect
+        bind thing, 'account-identifier'
+        bind expected, 'non-empty recipient account identifier'
+
+  router.preferences.set(preferences.account-identifier, preferences)
+
+# Read live preferences for `account-identifier`, falling back
+# to defaults.
+task read-notification-preferences
+  take router, like notification-router
+  take account-identifier, like text
+  like notification-preferences
+
+  fork test, router.preferences.has(account-identifier)
+    hold back router.preferences.get(account-identifier)
+    miss
+      back default-notification-preferences(account-identifier)
+
+# Determine whether `local-minute` (0..1439) falls inside
+# `window`. Handles both same-day windows (`start < end`) and
+# overnight windows (`start > end`, e.g. 22:00..07:00).
+task is-in-quiet-hours
+  take window, like quiet-hours-window
+  take local-minute, like number
+  like boolean
+
+  fork test, not(window.enabled)
+    hold back false
+  fork test, is-equal(window.start-minute, window.end-minute)
+    hold back false
+
+  fork test, is-below(window.start-minute, window.end-minute)
+    hold
+      back
+        and
+          is-minimum(local-minute, window.start-minute)
+          is-below(local-minute, window.end-minute)
+    miss
+      back
+        or
+          is-minimum(local-minute, window.start-minute)
+          is-below(local-minute, window.end-minute)
+
+# Check whether `preferences` consents to receiving messages on
+# `channel`.
+task channel-consented, mark private
+  take preferences, like notification-preferences
+  take channel, like notification-channel
+  like boolean
+
+  sift channel
+    case channel-in-app
+      back preferences.allow-in-app
+    case channel-email
+      back preferences.allow-email
+    case channel-push
+      back preferences.allow-push
+    case channel-sms
+      back preferences.allow-sms
+
+# Whether `urgency` is `urgency-critical` (bypasses quiet
+# hours).
+task is-critical-urgency, mark private
+  take urgency, like notification-urgency
+  like boolean
+
+  sift urgency
+    case urgency-critical
+      back true
+    case urgency-normal
+      back false
+
+# Evaluate and route a `notification-plan` across every
+# requested channel, checking receipt deduplication, expiry,
+# live recipient preferences, muted categories, and quiet hours
+# before dispatch.
+task dispatch-notification
+  take router, like notification-router
+  take plan, like notification-plan
+  take now-seconds, like number
+  like list, like channel-delivery-outcome
+
+  flex outcomes, like list, like channel-delivery-outcome
+    make list
+
+  fork test
+    and
+      is-unequal(plan.receipt-key, '')
+      router.dispatched-receipts.has(plan.receipt-key)
+    hold
+      walk plan.requested-channels
+        take channel
+        outcomes.push make delivery-duplicate, bind channel, channel
+
+      back outcomes
+
+  fork test
+    and
+      is-above(plan.expires-at-seconds, 0)
+      is-minimum(now-seconds, plan.expires-at-seconds)
+    hold
+      walk plan.requested-channels
+        take channel
+        outcomes.push make delivery-expired, bind channel, channel
+
+      back outcomes
+
+  firm prefs, read-notification-preferences(router, plan.recipient-account-identifier)
+  firm category-muted, prefs.muted-categories.contains(plan.category)
+  firm quiet-now, is-in-quiet-hours(prefs.quiet-hours, plan.recipient-local-minute)
+  firm bypass-quiet, is-critical-urgency(plan.urgency)
+
+  walk plan.requested-channels
+    take channel
+
+    fork test, and(category-muted, not(bypass-quiet))
+      hold
+        outcomes.push
+          make delivery-suppressed-preference
+            bind channel, channel
+            bind reason, 'category-muted'
+      miss
+        fork test, not(channel-consented(prefs, channel))
+          hold
+            outcomes.push
+              make delivery-suppressed-preference
+                bind channel, channel
+                bind reason, 'channel-disabled'
+          miss
+            fork test, and(quiet-now, not(bypass-quiet))
+              hold
+                outcomes.push
+                  make delivery-deferred-quiet-hours
+                    bind channel, channel
+                    bind resume-at-local-minute, prefs.quiet-hours.end-minute
+              miss
+                outcomes.push make delivery-sent, bind channel, channel
+
+  fork test, is-unequal(plan.receipt-key, '')
+    hold
+      router.dispatched-receipts.set(plan.receipt-key, outcomes.copy())
+
+  back outcomes

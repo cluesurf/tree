@@ -1,0 +1,341 @@
+# Immutable append-only audit trail with automatic secret
+# redaction.
+#
+# Records actor, workspace, action, target, outcome, trace
+# reference, changed field names, and redacted before/after
+# summaries. Sensitive fields (`password`, `secret`, `token`,
+# `api-key`, `authorization`, `cookie`, `credential`,
+# `private-key`) are always replaced with `[REDACTED]` before
+# persistence, and reads return defensive copies so history
+# cannot be mutated.
+mark unstable
+
+load @term/base/list
+  find list
+  find sort
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/text
+  find to-lower-case
+  find contains
+
+load @term/base/uuid
+  find version4
+
+# Outcome classification for an audited business or security
+# operation.
+form audit-outcome
+  case audit-succeeded
+  case audit-denied
+  case audit-failed
+
+# One immutable entry in the privileged audit trail.
+form audit-entry
+  link sequence-number, like number
+  link audit-id, like text
+  link occurred-at-seconds, like number
+  link actor-account-id, like text
+  link workspace-id, like text
+  link action, like text
+  link target-kind, like text
+  link target-id, like text
+  link outcome, like audit-outcome
+  link trace-id, like text
+  link before-summary
+    like hash
+      like text
+      like text
+  link after-summary
+    like hash
+      like text
+      like text
+  link changed-fields, like list, like text
+
+# Typed input form for appending one redacted audit entry (replaces
+# the 11-parameter positional `append-audit-entry` signature).
+form audit-entry-input
+  link actor-account-identifier, like text
+  link workspace-identifier, like text
+  link action, like text
+  link target-kind, like text
+  link target-identifier, like text
+  link outcome, like audit-outcome
+  link trace-identifier, like text
+    fall text ''
+  link before-summary
+    like hash
+      like text
+      like text
+    fall make hash
+  link after-summary
+    like hash
+      like text
+      like text
+    fall make hash
+  link now-seconds, like number
+
+# Append-only in-memory audit log with configurable extra
+# redaction patterns.
+form audit-log, mark shared
+  link entries, like list, like audit-entry
+  link extra-redacted-fields, like list, like text
+  link next-sequence, like number
+
+  # Append one redacted audit entry using `audit-entry-input`.
+  task append
+    take self
+    take input, like audit-entry-input
+    like audit-entry
+
+    back
+      append-audit-entry self
+        input.actor-account-identifier
+        input.workspace-identifier
+        input.action
+        input.target-kind
+        input.target-identifier
+        input.outcome
+        input.trace-identifier
+        input.before-summary
+        input.after-summary
+        input.now-seconds
+
+  # Add a custom sensitive field substring pattern to redact.
+  task redact-pattern
+    take self
+    take pattern, like text
+    like void
+
+    add-redacted-pattern(self, pattern)
+
+  # List a defensive copy of audit entries scoped to `workspace-identifier`.
+  task list-by-workspace
+    take self
+    take workspace-identifier, like text
+    like list, like audit-entry
+
+    back list-workspace-audit-entries(self, workspace-identifier)
+
+  # Total entries recorded in this audit log.
+  task length
+    take self
+    like number
+
+    back count-audit-entries(self)
+
+# Default lowercase substrings that mark a field name as secret
+# and require redaction in audit summaries.
+task default-redacted-patterns
+  like list, like text
+
+  flex patterns, like list, like text
+    make list
+
+  patterns.push('password')
+  patterns.push('secret')
+  patterns.push('token')
+  patterns.push('api-key')
+  patterns.push('api_key')
+  patterns.push('apikey')
+  patterns.push('authorization')
+  patterns.push('cookie')
+  patterns.push('credential')
+  patterns.push('private-key')
+  patterns.push('private_key')
+
+  back patterns
+
+# Create an empty `audit-log` using default secret-redaction
+# rules.
+task make-audit-log
+  like audit-log
+
+  flex entries, like list, like audit-entry
+    make list
+  flex extras, like list, like text
+    make list
+
+  back
+    make audit-log
+      bind entries, entries
+      bind extra-redacted-fields, extras
+      bind next-sequence, 1
+
+# Add an additional field-name substring pattern to redact in
+# future entries.
+task add-redacted-pattern
+  take log, like audit-log
+  take pattern, like text
+  like void
+
+  log.extra-redacted-fields.push(to-lower-case(pattern))
+
+# Return whether `field-name` matches any default or custom
+# secret pattern.
+task is-sensitive-audit-field
+  take field-name, like text
+  take extra-patterns, like list, like text
+  like boolean
+
+  firm lowered, to-lower-case(field-name)
+  firm defaults, default-redacted-patterns()
+
+  walk defaults
+    take pattern
+
+    fork test, contains(lowered, pattern)
+      hold back true
+
+  walk extra-patterns
+    take pattern
+
+    fork test, and(is-unequal(pattern, ''), contains(lowered, to-lower-case(pattern)))
+      hold back true
+
+  back false
+
+# Produce a fresh copy of `summary` with every sensitive field's
+# value replaced by `[REDACTED]`.
+task redact-audit-summary
+  take summary
+    like hash
+      like text
+      like text
+  take extra-patterns, like list, like text
+  like hash
+    like text
+    like text
+
+  flex redacted
+    like hash
+      like text
+      like text
+    make hash
+  firm summary-keys, keys(summary)
+
+  walk summary-keys
+    take key
+
+    fork test, is-sensitive-audit-field(key, extra-patterns)
+      hold
+        redacted.set(key, '[REDACTED]')
+      miss
+        redacted.set(key, summary.get(key))
+
+  back redacted
+
+# Compute sorted field names whose values changed between
+# `before` and `after`.
+task collect-changed-fields, mark private
+  take before-summary
+    like hash
+      like text
+      like text
+  take after-summary
+    like hash
+      like text
+      like text
+  like list, like text
+
+  flex changed, like list, like text
+    make list
+  firm before-keys, keys(before-summary)
+
+  walk before-keys
+    take key
+
+    fork test, not(after-summary.has(key))
+      hold
+        changed.push(key)
+      miss
+        fork test, is-unequal(before-summary.get(key), after-summary.get(key))
+          hold
+            changed.push(key)
+
+  firm after-keys, keys(after-summary)
+
+  walk after-keys
+    take key
+
+    fork test, not(before-summary.has(key))
+      hold
+        changed.push(key)
+
+  back sort(changed, from-texts)
+
+# Append one immutable redacted audit entry to `log`.
+task append-audit-entry
+  take log, like audit-log
+  take actor-account-id, like text
+  take workspace-id, like text
+  take action, like text
+  take target-kind, like text
+  take target-id, like text
+  take outcome, like audit-outcome
+  take trace-id, like text
+  take before-summary
+    like hash
+      like text
+      like text
+  take after-summary
+    like hash
+      like text
+      like text
+  take now-seconds, like number
+  like audit-entry
+
+  firm sequence-number, log.next-sequence
+  save log.next-sequence, add(sequence-number, 1)
+  firm changed-fields, collect-changed-fields(before-summary, after-summary)
+  firm redacted-before, redact-audit-summary(before-summary, log.extra-redacted-fields)
+  firm redacted-after, redact-audit-summary(after-summary, log.extra-redacted-fields)
+  firm entry
+    make audit-entry
+      bind sequence-number, sequence-number
+      bind audit-id, version4()
+      bind occurred-at-seconds, now-seconds
+      bind actor-account-id, actor-account-id
+      bind workspace-id, workspace-id
+      bind action, action
+      bind target-kind, target-kind
+      bind target-id, target-id
+      bind outcome, outcome
+      bind trace-id, trace-id
+      bind before-summary, redacted-before
+      bind after-summary, redacted-after
+      bind changed-fields, changed-fields
+
+  log.entries.push(entry)
+  back entry
+
+# Return a defensive copy of all audit entries scoped to
+# `workspace-id`.
+task list-workspace-audit-entries
+  take log, like audit-log
+  take workspace-id, like text
+  like list, like audit-entry
+
+  flex out, like list, like audit-entry
+    make list
+
+  walk log.entries
+    take entry
+
+    fork test, is-equal(entry.workspace-id, workspace-id)
+      hold
+        out.push(entry)
+
+  back out
+
+# Return total number of entries recorded in `log`.
+task count-audit-entries
+  take log, like audit-log
+  like number
+
+  back log.entries.length

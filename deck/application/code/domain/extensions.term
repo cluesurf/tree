@@ -1,0 +1,290 @@
+# Versioned capability-scoped extension/plugin manifest
+# validator and registry.
+#
+# Validates extension manifests before installation:
+#
+# - checks host framework major/minor API compatibility
+# - requires all declared adapter dependencies to exist in the host environment
+# - rejects undeclared or unapproved privileged capabilities
+# - detects duplicate route paths or duplicate operation identifiers across
+#   already-installed extensions
+mark unstable
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find trim
+  find to-lower-case
+
+load @term/base/exception
+  find defect
+
+# Explicit capability requested by an extension manifest.
+form extension-capability
+  case capability-read-routes
+  case capability-write-routes
+  case capability-background-jobs
+  case capability-outbound-webhooks
+  case capability-privileged-database
+  case capability-privileged-secrets
+
+# Named route contribution declared by an extension.
+form extension-route-contribution
+  link operation-identifier, like text
+  link http-method, like text
+  link path-pattern, like text
+
+# Versioned extension manifest submitted for installation.
+form extension-manifest
+  link extension-identifier, like text
+  link extension-version, like text
+  link minimum-host-major, like number
+  link maximum-host-major, like number
+  link required-adapters, like list, like text
+  link requested-capabilities, like list, like extension-capability
+  link routes, like list, like extension-route-contribution
+
+# Structured validation issue blocking extension installation.
+form extension-validation-issue
+  link code, like text
+  link message, like text
+
+# Result of validating and installing an extension manifest.
+form extension-install-result
+  case extension-installed
+    link extension-identifier, like text
+  case extension-rejected
+    link issues, like list, like extension-validation-issue
+
+# Shared host extension registry tracking host version,
+# adapters, approved privileged capabilities, and installed
+# route/operation ownership.
+form extension-registry, mark shared
+  link host-major-version, like number
+  link available-adapters, like list, like text
+  link approved-privileged-capabilities, like list, like text
+  link installed
+    like hash
+      like text
+      like extension-manifest
+  link claimed-operations
+    like hash
+      like text
+      like text
+  link claimed-routes
+    like hash
+      like text
+      like text
+
+# Create an `extension-registry` for a host running
+# `host-major-version` with explicit `available-adapters` and
+# optional `approved-privileged-capabilities`.
+task make-extension-registry
+  take host-major-version, like number
+  take available-adapters, like list, like text
+  take approved-privileged-capabilities, like list, like text
+  like extension-registry
+
+  fork test, is-maximum(host-major-version, 0)
+    hold
+      halt defect
+        bind thing, 'host-major-version'
+        bind expected, 'positive host major version'
+
+  flex installed
+    like hash
+      like text
+      like extension-manifest
+    make hash
+  flex claimed-ops
+    like hash
+      like text
+      like text
+    make hash
+  flex claimed-routes
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make extension-registry
+      bind host-major-version, host-major-version
+      bind available-adapters, available-adapters.copy()
+      bind approved-privileged-capabilities, approved-privileged-capabilities.copy()
+      bind installed, installed
+      bind claimed-operations, claimed-ops
+      bind claimed-routes, claimed-routes
+
+# Canonical lowercase label for an `extension-capability`.
+task extension-capability-name
+  take capability, like extension-capability
+  like text
+
+  sift capability
+    case capability-read-routes
+      back 'read_routes'
+    case capability-write-routes
+      back 'write_routes'
+    case capability-background-jobs
+      back 'background_jobs'
+    case capability-outbound-webhooks
+      back 'outbound_webhooks'
+    case capability-privileged-database
+      back 'privileged_database'
+    case capability-privileged-secrets
+      back 'privileged_secrets'
+
+# Whether `capability` requires explicit host operator approval.
+task is-privileged-capability
+  take capability, like extension-capability
+  like boolean
+
+  sift capability
+    case capability-privileged-database
+      back true
+    case capability-privileged-secrets
+      back true
+    case capability-read-routes
+      back false
+    case capability-write-routes
+      back false
+    case capability-background-jobs
+      back false
+    case capability-outbound-webhooks
+      back false
+
+# Validate `manifest` against `registry` without mutating
+# installed state. Returns all discovered compatibility,
+# adapter, capability, or collision issues.
+task validate-extension-manifest
+  take registry, like extension-registry
+  take manifest, like extension-manifest
+  like list, like extension-validation-issue
+
+  flex issues, like list, like extension-validation-issue
+    make list
+
+  fork test, is-equal(trim(manifest.extension-identifier), '')
+    hold
+      issues.push
+        make extension-validation-issue
+          bind code, 'missing-extension-identifier'
+          bind message, 'extension-identifier is required'
+
+  fork test, registry.installed.has(manifest.extension-identifier)
+    hold
+      issues.push
+        make extension-validation-issue
+          bind code, 'extension-already-installed'
+          bind message, 'extension {manifest.extension-identifier} is already installed'
+
+  fork test
+    or
+      is-below(registry.host-major-version, manifest.minimum-host-major)
+      is-above(registry.host-major-version, manifest.maximum-host-major)
+    hold
+      issues.push
+        make extension-validation-issue
+          bind code, 'incompatible-host-version'
+          bind message
+            'host major {registry.host-major-version} outside [{manifest.minimum-host-major}, {manifest.maximum-host-major}]'
+
+  walk manifest.required-adapters
+    take adapter
+
+    fork test, not(registry.available-adapters.contains(adapter))
+      hold
+        issues.push
+          make extension-validation-issue
+            bind code, 'missing-required-adapter'
+            bind message, 'required adapter {adapter} is not available in host'
+
+  walk manifest.requested-capabilities
+    take cap
+
+    fork test, is-privileged-capability(cap)
+      hold
+        firm cap-name, extension-capability-name(cap)
+
+        fork test, not(registry.approved-privileged-capabilities.contains(cap-name))
+          hold
+            issues.push
+              make extension-validation-issue
+                bind code, 'unapproved-privileged-capability'
+                bind message, 'privileged capability {cap-name} is not approved'
+
+  flex local-ops, like list, like text
+    make list
+  flex local-routes, like list, like text
+    make list
+
+  walk manifest.routes
+    take route
+    firm op-id, trim(route.operation-identifier)
+    firm route-key
+      '{to-lower-case(trim(route.http-method))} {trim(route.path-pattern)}'
+
+    fork test
+      or
+        registry.claimed-operations.has(op-id)
+        local-ops.contains(op-id)
+      hold
+        issues.push
+          make extension-validation-issue
+            bind code, 'duplicate-operation-identifier'
+            bind message, 'operation {op-id} is already registered'
+      miss
+        local-ops.push(op-id)
+
+    fork test
+      or
+        registry.claimed-routes.has(route-key)
+        local-routes.contains(route-key)
+      hold
+        issues.push
+          make extension-validation-issue
+            bind code, 'duplicate-route'
+            bind message, 'route {route-key} is already registered'
+      miss
+        local-routes.push(route-key)
+
+  back issues
+
+# Validate and install `manifest` into `registry` atomically
+# (rejecting with all issues and registering zero partial routes
+# on failure).
+task install-extension
+  take registry, like extension-registry
+  take manifest, like extension-manifest
+  like extension-install-result
+
+  firm issues, validate-extension-manifest(registry, manifest)
+
+  fork test, is-above(issues.length, 0)
+    hold back make extension-rejected, bind issues, issues
+
+  registry.installed.set(manifest.extension-identifier, manifest)
+
+  walk manifest.routes
+    take route
+    firm op-id, trim(route.operation-identifier)
+    firm route-key
+      '{to-lower-case(trim(route.http-method))} {trim(route.path-pattern)}'
+
+    registry.claimed-operations.set(op-id, manifest.extension-identifier)
+    registry.claimed-routes.set(route-key, manifest.extension-identifier)
+
+  back
+    make extension-installed, bind extension-identifier, manifest.extension-identifier
+
+# Return all installed extension identifiers.
+task list-installed-extensions
+  take registry, like extension-registry
+  like list, like text
+
+  back registry.installed.keys()

@@ -1,0 +1,513 @@
+# Text-visibility machine — the full per-instance font-loading
+# fade / cross-fade state machine, ported 1:1 from the React
+# typography stack (the React text hook +
+# component/type/text.tsx + shared.tsx). Every text node that
+# renders through the Type component drives its own copy of
+# this: it hides until its font status is known, then either
+# snaps to the real font (warm cache / very fast), fades the
+# real font in, or fades a metric-matched fallback in and later
+# cross-fades to the real font when it arrives -- all with real
+# inline opacity + a CSS opacity transition, never a coarse
+# class toggle. The registry (font-ready) supplies the shared
+# per-family status signal, first-ask reference, and the
+# fallback deadline; this file is the phase machine + the render
+# shell that paints the node.
+#
+# Seven phases (identical to use-text.ts), encoded as integer
+# codes so every reactive cell shares one element type
+# (signal<number>) -- the reactive `read-signal` is monomorphic
+# per module, so mixing a signal<string> phase with the
+# signal<number> transition would not type; a numeric phase
+# keeps them uniform: 0 hidden opacity 0, fallback class, no
+# transition (the start; waiting to learn the font status) 1
+# real-fade-in opacity 0 -> settled, real class, fade (real font
+# ready between snap floor and fade ceiling) 2 real opacity
+# settled, real class, no transition (committed to the real
+# font) 3 fallback-fade-in opacity 0 -> 1, fallback class, fade
+# (real missed the deadline / errored) 4 fallback opacity 1,
+# fallback class, no transition (committed to the fallback) 5
+# crossfade-out opacity 1 -> 0, fallback class, fade (real
+# arrived late; fading the fallback out) 6 crossfade-in opacity
+# 0 -> settled, real class, fade (then fading the real font in)
+#
+# Triggers (use-text's T1 / T2 / T3): T1 deadline while hidden,
+# at first-ask + fade-in ceiling, reveal the fallback
+# (fallback-fade-in) T2 ready-while-hidden real font terminal
+# while hidden -> snap (< snap floor) or real-fade-in; error ->
+# fallback T3 ready-while-fallback real font ready while showing
+# the fallback, within the late-arrival window -> cross-fade (D1
+# fallback still fading -> reverse over the elapsed time; D2
+# settled -> standard fade) The transitionend walker advances
+# real-fade-in / fallback-fade-in / crossfade-out / crossfade-in
+# as each opacity transition completes, guarded on propertyName
+# === 'opacity' so a color transition never advances the
+# machine.
+load @tree/application/view/reactive
+  find signal
+  find make-signal
+  find read-signal
+  find write-signal
+  find make-effect
+
+load @tree/application/dom/dom
+  find view
+  find set-style
+  find add-class
+  find remove-class
+  find listen-event
+
+load ./font-ready
+  find subscribe-font
+  find subscribe-font-deadline
+  find font-watch
+
+load ./native/{platform}/text-format
+  find opacity-text
+  find duration-text
+  find now-ms
+  find font-class-text
+
+# canonical timing contract (shared.tsx defaults), all
+# milliseconds: below the snap floor a fade reads as flicker, so
+# commit with no transition; past the ceiling reveal the
+# fallback; the real font still cross-fades if it lands within
+# the late-arrival window measured from when the fallback
+# fade-in started.
+firm snap-threshold, like number
+  160
+
+firm fade-in-threshold, like number
+  1000
+
+firm late-arrival-window, like number
+  16000
+
+firm fade-duration, like number
+  200
+
+# phase codes (see the header). Named constants so the machine
+# reads close to the React phase names.
+firm phase-hidden, like number
+  0
+
+firm phase-real-fade-in, like number
+  1
+
+firm phase-real, like number
+  2
+
+firm phase-fallback-fade-in, like number
+  3
+
+firm phase-fallback, like number
+  4
+
+firm phase-crossfade-out, like number
+  5
+
+firm phase-crossfade-in, like number
+  6
+
+# the display opacity for a phase: 0 while hidden / fading the
+# fallback out, 1 while the fallback is up, else the caller's
+# settled opacity (the real phases honour a ghost-text /
+# muted-caption opacity prop).
+task phase-opacity
+  take phase, like number
+  take settled, like number
+  like number
+
+  fork test
+    hook test
+      meet or
+        call is-equal, read(phase), read phase-hidden
+        call is-equal, read(phase), read phase-crossfade-out
+    hold back 0
+    miss
+      fork test
+        hook test
+          meet or
+            call is-equal, read(phase), read phase-fallback-fade-in
+            call is-equal, read(phase), read phase-fallback
+        hold back 1
+        miss back settled
+
+# does this phase paint the fallback class (vs the real class)?
+# true for hidden / fallback-fade-in / fallback / crossfade-out,
+# false for real-fade-in / real / crossfade-in.
+task phase-fallback-face
+  take phase, like number
+  like boolean
+
+  back
+    meet or
+      call is-equal, read(phase), read phase-hidden
+      call is-equal, read(phase), read phase-fallback-fade-in
+      call is-equal, read(phase), read phase-fallback
+      call is-equal, read(phase), read phase-crossfade-out
+
+# is the fallback being shown as a PLACEHOLDER for an incoming
+# real render (hidden / fallback-fade-in / crossfade-out),
+# rather than the committed final face? placeholder phases add
+# the `-waiting` class so the stylesheet can metric-match the
+# fallback to the real font's advance widths and keep prose
+# wrapping identical across the swap.
+task phase-placeholder
+  take phase, like number
+  like boolean
+
+  back
+    meet or
+      call is-equal, read(phase), read phase-hidden
+      call is-equal, read(phase), read phase-fallback-fade-in
+      call is-equal, read(phase), read phase-crossfade-out
+
+# the font class for a family + suffix: `font-<Family>` (real),
+# `font-<Family>-fallback`, `font-<Family>-waiting`. Delegates
+# to the format shim (string concat + whitespace strip),
+# matching React's buildFontClassName.
+task font-class
+  take family, like text
+  take suffix, like text
+  like text
+
+  back font-class-text(family, suffix)
+
+# the render shell (derivePhaseRender + text.tsx applied to the
+# node): write the phase's opacity, the opacity transition ONLY
+# while a fade is in flight (steady state clears it so it never
+# shadows other CSS transitions), and the phase's font class
+# (dropping the three known class tokens first, then adding the
+# current choice + any -waiting mark).
+task apply-render
+  take node, like view
+  take phase, like number
+  take trans, like number
+  take opacity, like number
+  take real-cls, like text
+  take fallback-cls, like text
+  take waiting-cls, like text
+
+  call set-style
+    bind node, node
+    bind property, 'opacity'
+    bind value, opacity-text(phase-opacity(phase, opacity))
+
+  fork test
+    hook test, is-above(trans, 0)
+    hold
+      call set-style
+        bind node, node
+        bind property, 'transition-property'
+        bind value, 'opacity'
+      call set-style
+        bind node, node
+        bind property, 'transition-duration'
+        bind value, duration-text(trans)
+      call set-style
+        bind node, node
+        bind property, 'transition-timing-function'
+        bind value, 'ease'
+    miss
+      call set-style
+        bind node, node
+        bind property, 'transition-property'
+        bind value, ''
+      call set-style
+        bind node, node
+        bind property, 'transition-duration'
+        bind value, ''
+      call set-style
+        bind node, node
+        bind property, 'transition-timing-function'
+        bind value, ''
+
+  call remove-class
+    bind node, node
+    bind name, real-cls
+  call remove-class
+    bind node, node
+    bind name, fallback-cls
+  call remove-class
+    bind node, node
+    bind name, waiting-cls
+
+  fork test
+    hook test, phase-fallback-face(phase)
+    hold
+      call add-class
+        bind node, node
+        bind name, fallback-cls
+
+      fork test
+        hook test, phase-placeholder(phase)
+        hold
+          call add-class
+            bind node, node
+            bind name, waiting-cls
+        miss
+          firm skip, 0
+    miss
+      call add-class
+        bind node, node
+        bind name, real-cls
+
+# drive one text node's visibility. Called from the Type
+# component with the built span, its font family, and the
+# settled opacity. Everything is inlined here (the effects +
+# handlers close over the per-instance signals, matching
+# gate-font's shape) so no signal crosses a task boundary:
+# subscribe the family, create the phase machine, install the
+# paint effect, make the mount decision (warm cache -> snap /
+# short fade straight to real; cold -> hidden + the T1 / T2 / T3
+# triggers), and wire the transitionend walker. The effects
+# register to the current render scope, disposed when the node
+# unmounts.
+task drive-visibility
+  take node, like view
+  take family, like text
+  take opacity, like number
+    fall 1
+
+  firm watch, subscribe-font(family)
+  firm phase-cell, call make-signal, bind value, phase-hidden
+  firm trans-cell, call make-signal, bind value, 0
+  firm fallback-at, call make-signal, bind value, 0
+  firm real-cls, font-class(family, '')
+  firm fallback-cls, font-class(family, '-fallback')
+  firm waiting-cls, font-class(family, '-waiting')
+
+  # paint effect: re-apply the render shell whenever phase /
+  # trans changes (reads both signals, so it re-runs on each).
+  call make-effect
+    bind run
+      task paint
+        firm phase, call read-signal, bind self, phase-cell
+        firm trans, call read-signal, bind self, trans-cell
+
+        call apply-render
+          bind node, node
+          bind phase, phase
+          bind trans, trans
+          bind opacity, opacity
+          bind real-cls, real-cls
+          bind fallback-cls, fallback-cls
+          bind waiting-cls, waiting-cls
+
+  # mount decision: warm cache commits straight to the real font
+  # (snap under the floor, else a quick fade-in); a cold family
+  # stays hidden and installs the three triggers.
+  fork test
+    hook test, watch.instant
+    hold
+      firm elapsed, subtract(now-ms(), watch.first-ask)
+
+      fork test
+        hook test, is-below(elapsed, snap-threshold)
+        hold
+          call write-signal
+            bind self, trans-cell
+            bind value, 0
+          call write-signal
+            bind self, phase-cell
+            bind value, phase-real
+        miss
+          call write-signal
+            bind self, trans-cell
+            bind value, fade-duration
+          call write-signal
+            bind self, phase-cell
+            bind value, phase-real-fade-in
+    miss
+      # T1 deadline: while still hidden at first-ask + ceiling,
+      # stamp the fallback-fade start and reveal the fallback.
+      call subscribe-font-deadline
+        bind family, family
+        bind threshold, fade-in-threshold
+        bind handler
+          task on-deadline
+            firm phase-d, call read-signal, bind self, phase-cell
+
+            fork test
+              hook test, is-equal(phase-d, phase-hidden)
+              hold
+                call write-signal
+                  bind self, fallback-at
+                  bind value, now-ms()
+                call write-signal
+                  bind self, trans-cell
+                  bind value, fade-duration
+                call write-signal
+                  bind self, phase-cell
+                  bind value, phase-fallback-fade-in
+              miss
+                firm skip-d, 0
+
+      # T2 ready-while-hidden: terminal status while hidden ->
+      # snap / real-fade-in on ready, fallback on error.
+      call make-effect
+        bind run
+          task check-ready
+            firm status-h, call read-signal, bind self, watch.signal
+            firm phase-h, call read-signal, bind self, phase-cell
+
+            fork test
+              hook test
+                meet and
+                  call is-unequal, read(status-h), text 'pending'
+                  call is-equal, read(phase-h), read phase-hidden
+              hold
+                firm elapsed-h, subtract(now-ms(), watch.first-ask)
+
+                fork test
+                  hook test, is-equal(status-h, 'ready')
+                  hold
+                    fork test
+                      hook test, is-below(elapsed-h, snap-threshold)
+                      hold
+                        call write-signal
+                          bind self, trans-cell
+                          bind value, 0
+                        call write-signal
+                          bind self, phase-cell
+                          bind value, phase-real
+                      miss
+                        call write-signal
+                          bind self, trans-cell
+                          bind value, fade-duration
+                        call write-signal
+                          bind self, phase-cell
+                          bind value, phase-real-fade-in
+                  miss
+                    call write-signal
+                      bind self, fallback-at
+                      bind value, now-ms()
+                    call write-signal
+                      bind self, trans-cell
+                      bind value, fade-duration
+                    call write-signal
+                      bind self, phase-cell
+                      bind value, phase-fallback-fade-in
+              miss
+                firm skip-h, 0
+
+      # T3 ready-while-fallback: real font loaded while the
+      # fallback shows, within the late-arrival window ->
+      # cross-fade. D1 (fallback still fading in) reverses over
+      # the elapsed fade time, floored at 1ms; D2 (settled)
+      # standard fade.
+      call make-effect
+        bind run
+          task check-late
+            firm status-l, call read-signal, bind self, watch.signal
+            firm phase-l, call read-signal, bind self, phase-cell
+
+            fork test
+              hook test
+                meet and
+                  call is-equal, read(status-l), text 'ready'
+                  meet or
+                    call is-equal, read(phase-l), read phase-fallback
+                    call is-equal, read(phase-l), read phase-fallback-fade-in
+              hold
+                firm started-l, call read-signal, bind self, fallback-at
+                firm since-l, subtract(now-ms(), started-l)
+
+                fork test
+                  hook test, is-maximum(since-l, late-arrival-window)
+                  hold
+                    fork test
+                      hook test, is-equal(phase-l, phase-fallback-fade-in)
+                      hold
+                        firm capped-l
+                          fork test
+                            hook test, is-below(since-l, fade-duration)
+                            hold
+                              read since-l
+                            miss
+                              read fade-duration
+                        firm reverse-l
+                          fork test
+                            hook test, is-below(capped-l, 1)
+                            hold
+                              code 1
+                            miss
+                              read capped-l
+
+                        call write-signal
+                          bind self, trans-cell
+                          bind value, reverse-l
+                        call write-signal
+                          bind self, phase-cell
+                          bind value, phase-crossfade-out
+                      miss
+                        call write-signal
+                          bind self, trans-cell
+                          bind value, fade-duration
+                        call write-signal
+                          bind self, phase-cell
+                          bind value, phase-crossfade-out
+                  miss
+                    firm skip-l2, 0
+              miss
+                firm skip-l, 0
+
+  # transitionend phase walker: advance as each opacity
+  # transition completes, guarded on propertyName === 'opacity'.
+  call listen-event
+    bind node, node
+    bind event, 'transitionend'
+    bind handler
+      task on-end
+        take event, like any
+
+        firm prop, event.property-name
+
+        fork test
+          hook test, is-equal(prop, 'opacity')
+          hold
+            firm phase-e, call read-signal, bind self, phase-cell
+
+            fork test
+              hook test, is-equal(phase-e, phase-real-fade-in)
+              hold
+                call write-signal
+                  bind self, trans-cell
+                  bind value, 0
+                call write-signal
+                  bind self, phase-cell
+                  bind value, phase-real
+              miss
+                fork test
+                  hook test, is-equal(phase-e, phase-fallback-fade-in)
+                  hold
+                    call write-signal
+                      bind self, trans-cell
+                      bind value, 0
+                    call write-signal
+                      bind self, phase-cell
+                      bind value, phase-fallback
+                  miss
+                    fork test
+                      hook test, is-equal(phase-e, phase-crossfade-out)
+                      hold
+                        call write-signal
+                          bind self, trans-cell
+                          bind value, fade-duration
+                        call write-signal
+                          bind self, phase-cell
+                          bind value, phase-crossfade-in
+                      miss
+                        fork test
+                          hook test, is-equal(phase-e, phase-crossfade-in)
+                          hold
+                            call write-signal
+                              bind self, trans-cell
+                              bind value, 0
+                            call write-signal
+                              bind self, phase-cell
+                              bind value, phase-real
+                          miss
+                            firm skip-e2, 0
+          miss
+            firm skip-e, 0

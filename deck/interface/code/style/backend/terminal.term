@@ -1,0 +1,1217 @@
+# Universal Style Backend — Terminal ANSI + Cell Layout
+# Lowering: Compiles canonical Style IR records and resolved
+# styles into 24-bit truecolor ANSI SGR sequences, terminal
+# layout containers ('row'/'column'/'box'), cell grid toolkit
+# declarations, and honest capability diagnostics for GUI-only
+# features (shadows, gradients, blurs, animations, 3D
+# transforms, cursors, font families).
+
+load @term/base/list
+  find list
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/float
+  find round
+  find to-number
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load ../ir/value
+  find default-length-metrics
+  find length-metrics
+  find resolve-edges
+
+load ../ir/color
+  find color
+  find format-hex
+  find srgb-color
+
+load ../ir/paint
+  find border-edge
+
+load ../ir/style
+  find style
+  find style-definition
+
+load ../ir/resolve
+  find resolve-style
+  find resolved-style
+  find style-context
+
+load ./contract
+  find backend-output
+  find diagnostic-severity
+  find make-backend-output
+  find make-diagnostic
+  find make-toolkit-property
+  find style-diagnostic
+  find support-level
+  find toolkit-property
+
+# ---- internal helpers ----
+
+task tm-noop, mark private
+  like boolean
+
+  back true
+
+task tm-esc, mark private
+  like text
+
+  back rune-to-text(27)
+
+task tm-channel-byte, mark private
+  take unit-val, like float
+  like number
+
+  flex c, unit-val
+
+  fork test, is-below(c, 0.0)
+    hold
+      save c, 0.0
+
+  fork test, is-above(c, 1.0)
+    hold
+      save c, 1.0
+
+  back to-number(round(multiply(c, 255.0)))
+
+task tm-cells-x, mark private
+  take px-val, like float
+  like number
+
+  fork test, is-maximum(px-val, 0.0)
+    hold back 0
+
+  firm cells, to-number(round(divide(px-val, 8.0)))
+
+  fork test, is-below(cells, 1)
+    hold back 1
+
+  back cells
+
+task tm-cells-y, mark private
+  take px-val, like float
+  like number
+
+  fork test, is-maximum(px-val, 0.0)
+    hold back 0
+
+  firm cells, to-number(round(divide(px-val, 16.0)))
+
+  fork test, is-below(cells, 1)
+    hold back 1
+
+  back cells
+
+task tm-push-decl, mark private
+  take decls, like list, like toolkit-property
+  take name, like text
+  take value, like text
+  like boolean
+
+  push(decls, make-toolkit-property(name, value))
+  back true
+
+task tm-maybe-text, mark private
+  take value, like text
+  like maybe, like text
+
+  fork test, is-equal(value, '')
+    hold back make none
+
+  back make some, bind value, value
+
+task tm-push-diag, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take level, like support-level
+  take severity, like diagnostic-severity
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm target, make target-terminal
+  firm fb, tm-maybe-text(fallback-text)
+
+  push(diags, make-diagnostic(target, property, level, severity, message, fb))
+  back true
+
+task tm-diag-emu, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-emulated
+  firm sev, make severity-info
+
+  back tm-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task tm-diag-apx-info, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-approximate
+  firm sev, make severity-info
+
+  back tm-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task tm-diag-apx-warn, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-approximate
+  firm sev, make severity-warning
+
+  back tm-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task tm-diag-uns-warn, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-unsupported
+  firm sev, make severity-warning
+
+  back tm-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task tm-output, mark private
+  take code, like text
+  take container, like maybe, like text
+  take decls, like list, like toolkit-property
+  take rules, like list, like text
+  take diags, like list, like style-diagnostic
+  like backend-output
+
+  firm target, make target-terminal
+  back make-backend-output(target, code, container, decls, rules, diags)
+
+task tm-check-color-gamut, mark private
+  take clr, like color
+  take prop, like text
+  take diags, like list, like style-diagnostic
+  like boolean
+
+  sift clr
+    case space-color
+      sift space
+        case space-srgb
+          back false
+
+        miss
+          tm-diag-apx-info diags
+            prop
+            'Color in {space} quantized to 24-bit sRGB ANSI truecolor'
+            ''
+
+          back true
+
+    case mix
+      tm-diag-apx-info diags
+        prop
+        'color-mix evaluated and quantized to 24-bit sRGB ANSI truecolor'
+        ''
+
+      back true
+
+    miss back false
+
+# ---- public ANSI SGR sequence builders ----
+
+task ansi-sgr-open
+  take rs, like resolved-style
+  like text
+
+  firm s, rs.computed
+  flex codes, make list
+
+  # bold (weight >= 600) and italic
+  sift s.typography
+    case some
+      link tp
+
+      sift tp.weight
+        case some
+          link wt
+
+          fork test, is-minimum(wt, 600.0)
+            hold
+              push(codes, '1')
+        case none
+          tm-noop()
+
+      sift tp.slant
+        case some
+          link sl
+
+          sift sl
+            case slant-normal
+              tm-noop()
+            case slant-italic
+              push(codes, '3')
+            case slant-oblique
+              push(codes, '3')
+
+        case none
+          tm-noop()
+
+    case none
+      tm-noop()
+
+  # dim (opacity < 0.6)
+  sift s.composite
+    case some
+      link cmp
+
+      sift cmp.opacity
+        case some
+          link op
+
+          fork test, is-below(op, 0.6)
+            hold
+              push(codes, '2')
+        case none
+          tm-noop()
+
+    case none
+      tm-noop()
+
+  # underline / strikethrough
+  sift s.text
+    case some
+      link tx
+
+      sift tx.decoration
+        case some
+          link dec
+
+          walk dec.lines
+            take ln
+
+            sift ln
+              case decoration-underline
+                push(codes, '4')
+              case decoration-line-through
+                push(codes, '9')
+              case decoration-overline
+                tm-noop()
+
+        case none
+          tm-noop()
+
+    case none
+      tm-noop()
+
+  # inverse video (filter-invert >= 0.5)
+  sift s.filters
+    case some
+      link flts
+
+      walk flts
+        take flt
+
+        sift flt
+          case filter-invert
+            fork test, is-minimum(amount, 0.5)
+              hold
+                push(codes, '7')
+          miss tm-noop()
+
+    case none
+      tm-noop()
+
+  # hidden (visibility-hidden)
+  sift s.appearance
+    case some
+      link ap
+
+      sift ap.visibility
+        case some
+          link vis
+
+          sift vis
+            case visibility-hidden
+              push(codes, '8')
+            miss tm-noop()
+
+        case none
+          tm-noop()
+
+    case none
+      tm-noop()
+
+  # 24-bit truecolor foreground (38;2;R;G;B)
+  sift rs.text-srgb
+    case some
+      link rgb
+
+      fork test, is-above(rgb.alpha, 0.0)
+        hold
+          firm r, tm-channel-byte(rgb.red)
+          firm g, tm-channel-byte(rgb.green)
+          firm b, tm-channel-byte(rgb.blue)
+
+          push(codes, '38;2;{r};{g};{b}')
+
+    case none
+      tm-noop()
+
+  # 24-bit truecolor background (48;2;R;G;B)
+  sift rs.background-srgb
+    case some
+      link rgb
+
+      fork test, is-above(rgb.alpha, 0.0)
+        hold
+          firm r, tm-channel-byte(rgb.red)
+          firm g, tm-channel-byte(rgb.green)
+          firm b, tm-channel-byte(rgb.blue)
+
+          push(codes, '48;2;{r};{g};{b}')
+
+    case none
+      tm-noop()
+
+  fork test, is-equal(codes.length, 0)
+    hold back ''
+
+  back '{tm-esc()}[{join(codes, ';')}m'
+
+task ansi-sgr-close
+  like text
+
+  back '{tm-esc()}[0m'
+
+task style-text-ansi
+  take rs, like resolved-style
+  take content, like text
+  like text
+
+  firm open, ansi-sgr-open(rs)
+
+  fork test, is-equal(open, '')
+    hold back content
+
+  back '{open}{content}{ansi-sgr-close()}'
+
+# ---- full terminal lowering ----
+
+task lower-resolved-terminal
+  take rs, like resolved-style
+  like backend-output
+
+  firm s, rs.computed
+
+  flex decls, make list
+  flex rules, make list
+  flex diags, make list
+  flex container, make none
+
+  # 1. layout container ('row' / 'column' / 'box' / 'none')
+  sift s.layout
+    case some
+      link lay
+
+      sift lay
+        case layout-flex
+          flex is-row, true
+
+          sift config.direction
+            case some
+              link dir
+
+              sift dir
+                case flex-column
+                  save is-row, false
+
+                case flex-column-reverse
+                  save is-row, false
+
+                  tm-diag-apx-info diags
+                    'layout.flex.direction'
+                    'Reversed flex direction approximated as standard column in terminal'
+                    'column'
+
+                case flex-row-reverse
+                  save is-row, true
+
+                  tm-diag-apx-info diags
+                    'layout.flex.direction'
+                    'Reversed flex direction approximated as standard row in terminal'
+                    'row'
+
+                case flex-row
+                  save is-row, true
+
+            case none
+              save is-row, true
+
+          fork test, is-row
+            hold
+              save container, make some, bind value, 'row'
+
+              tm-push-decl(decls, 'layout', 'row')
+            miss
+              save container, make some, bind value, 'column'
+
+              tm-push-decl(decls, 'layout', 'column')
+
+        case layout-inline
+          save container, make some, bind value, 'row'
+
+          tm-push-decl(decls, 'layout', 'row')
+        case layout-block
+          save container, make some, bind value, 'column'
+
+          tm-push-decl(decls, 'layout', 'column')
+
+        case layout-overlay
+          save container, make some, bind value, 'box'
+
+          tm-push-decl(decls, 'layout', 'box')
+          tm-diag-apx-info diags
+            'layout.overlay'
+            'Overlay stacking approximated as z-ordered terminal cell box'
+            'box'
+
+        case layout-grid
+          save container, make some, bind value, 'box'
+
+          tm-push-decl(decls, 'layout', 'box')
+          tm-diag-apx-warn diags
+            'layout.grid'
+            'CSS Grid approximated onto discrete terminal cell box'
+            'box'
+
+        case layout-table
+          save container, make some, bind value, 'box'
+
+          tm-push-decl(decls, 'layout', 'box')
+          tm-diag-apx-info diags
+            'layout.table'
+            'Table layout approximated via terminal column box'
+            'box'
+
+        case layout-masonry
+          save container, make some, bind value, 'box'
+
+          tm-push-decl(decls, 'layout', 'box')
+          tm-diag-uns-warn diags
+            'layout.masonry'
+            'Masonry layout is unsupported in terminal cell grid'
+            'box'
+
+        case layout-constraint
+          save container, make some, bind value, 'box'
+
+          tm-push-decl(decls, 'layout', 'box')
+          tm-diag-uns-warn diags
+            'layout.constraint'
+            'Linear constraint layout is unsupported in terminal cell grid'
+            'box'
+
+        case layout-none
+          save container, make some, bind value, 'none'
+
+          tm-push-decl(decls, 'layout', 'none')
+
+    case none
+      save container, make none
+
+  # 2. cell-unit spacing & gap declarations
+  firm pt-c, tm-cells-y(rs.padding.top)
+  firm pr-c, tm-cells-x(rs.padding.right)
+  firm pb-c, tm-cells-y(rs.padding.bottom)
+  firm pl-c, tm-cells-x(rs.padding.left)
+
+  fork test, is-above(pt-c, 0)
+    hold
+      tm-push-decl(decls, 'padding-top', '{pt-c}')
+
+  fork test, is-above(pr-c, 0)
+    hold
+      tm-push-decl(decls, 'padding-right', '{pr-c}')
+
+  fork test, is-above(pb-c, 0)
+    hold
+      tm-push-decl(decls, 'padding-bottom', '{pb-c}')
+
+  fork test, is-above(pl-c, 0)
+    hold
+      tm-push-decl(decls, 'padding-left', '{pl-c}')
+
+  firm mt-c, tm-cells-y(rs.margin.top)
+  firm mr-c, tm-cells-x(rs.margin.right)
+  firm mb-c, tm-cells-y(rs.margin.bottom)
+  firm ml-c, tm-cells-x(rs.margin.left)
+
+  fork test, is-above(mt-c, 0)
+    hold
+      tm-push-decl(decls, 'margin-top', '{mt-c}')
+
+  fork test, is-above(mr-c, 0)
+    hold
+      tm-push-decl(decls, 'margin-right', '{mr-c}')
+
+  fork test, is-above(mb-c, 0)
+    hold
+      tm-push-decl(decls, 'margin-bottom', '{mb-c}')
+
+  fork test, is-above(ml-c, 0)
+    hold
+      tm-push-decl(decls, 'margin-left', '{ml-c}')
+
+  firm gc, tm-cells-x(rs.metrics.gap-column)
+  firm gr, tm-cells-y(rs.metrics.gap-row)
+
+  fork test, is-above(gc, 0)
+    hold
+      tm-push-decl(decls, 'gap-column', '{gc}')
+
+  fork test, is-above(gr, 0)
+    hold
+      tm-push-decl(decls, 'gap-row', '{gr}')
+
+  # 3. cell-unit size declarations
+  sift s.size
+    case some
+      link sz
+
+      sift sz.width
+        case some
+          link wv
+
+          sift wv
+            case size-fill
+              tm-push-decl(decls, 'width', 'fill')
+
+            miss
+              sift rs.metrics.width
+                case some
+                  link w
+                  tm-push-decl(decls, 'width', '{tm-cells-x(w)}')
+                case none
+                  tm-noop()
+
+        case none
+          tm-noop()
+
+      sift sz.height
+        case some
+          link hv
+
+          sift hv
+            case size-fill
+              tm-push-decl(decls, 'height', 'fill')
+
+            miss
+              sift rs.metrics.height
+                case some
+                  link h
+                  tm-push-decl(decls, 'height', '{tm-cells-y(h)}')
+                case none
+                  tm-noop()
+
+        case none
+          tm-noop()
+
+      sift rs.metrics.minimum-width
+        case some
+          link mw
+          tm-push-decl(decls, 'min-width', '{tm-cells-x(mw)}')
+        case none
+          tm-noop()
+
+      sift rs.metrics.maximum-width
+        case some
+          link xw
+          tm-push-decl(decls, 'max-width', '{tm-cells-x(xw)}')
+        case none
+          tm-noop()
+
+      sift rs.metrics.minimum-height
+        case some
+          link mh
+          tm-push-decl(decls, 'min-height', '{tm-cells-y(mh)}')
+        case none
+          tm-noop()
+
+      sift rs.metrics.maximum-height
+        case some
+          link xh
+          tm-push-decl(decls, 'max-height', '{tm-cells-y(xh)}')
+        case none
+          tm-noop()
+
+      sift sz.aspect-ratio
+        case some
+          link ar
+
+          sift ar
+            case aspect-ratio
+              tm-diag-uns-warn diags
+                'size.aspect-ratio'
+                'Terminal character cells are non-square; aspect-ratio is unsupported'
+                ''
+            case aspect-auto
+              tm-noop()
+
+        case none
+          tm-noop()
+
+    case none
+      tm-noop()
+
+  # 4. background color & gradient/image diagnostics
+  sift s.background
+    case some
+      link bg
+
+      sift bg.color
+        case some
+          link clr
+          tm-check-color-gamut(clr, 'background.color', diags)
+          tm-push-decl(decls, 'bg', format-hex(clr))
+        case none
+          tm-noop()
+
+      fork test, is-above(bg.layers.length, 0)
+        hold
+          tm-diag-uns-warn diags
+            'background.layers'
+            'Terminal cells cannot render CSS gradients or background images'
+            ''
+
+    case none
+      tm-noop()
+
+  # 5. borders, radius, outline
+  sift s.border
+    case some
+      link bdr
+      flex has-round, false
+
+      sift bdr.radius
+        case some
+          link rad
+          save has-round, true
+
+          tm-diag-apx-info diags
+            'border.radius'
+            'Border radius approximated with rounded Unicode box-drawing corners'
+            'rounded'
+
+        case none
+          tm-noop()
+
+      sift bdr.edges
+        case some
+          link be
+          firm base-m, default-length-metrics()
+          firm empty-edge
+            make border-edge
+              bind width, make none
+              bind color, make none
+              bind pattern, make none
+          firm phys
+            resolve-edges(be, empty-edge, base-m.direction, base-m.writing-mode)
+          flex box-kind, 'single'
+
+          fork test, has-round
+            hold
+              save box-kind, 'rounded'
+
+          sift phys.top.pattern
+            case some
+              link pat
+
+              sift pat
+                case stroke-double
+                  save box-kind, 'double'
+                case stroke-dashed
+                  save box-kind, 'dashed'
+                case stroke-dotted
+                  save box-kind, 'dashed'
+                case stroke-none
+                  save box-kind, 'none'
+                miss tm-noop()
+
+            case none
+              tm-noop()
+
+          tm-push-decl(decls, 'border', box-kind)
+          tm-diag-apx-info diags
+            'border.edges'
+            'Border approximated with 1-cell Unicode box-drawing glyphs'
+            box-kind
+
+        case none
+          tm-noop()
+
+    case none
+      tm-noop()
+
+  sift s.outline
+    case some
+      link ol
+      tm-diag-uns-warn diags
+        'outline'
+        'Terminal cells cannot render CSS outlines outside the cell box'
+        ''
+
+    case none
+      tm-noop()
+
+  # 6. shadows (unsupported)
+  sift s.shadows
+    case some
+      link shs
+
+      fork test, is-above(shs.length, 0)
+        hold
+          tm-diag-uns-warn diags
+            'shadows'
+            'Terminal ANSI output cannot render box shadows'
+            ''
+
+    case none
+      tm-noop()
+
+  # 7. typography & text
+  sift s.typography
+    case some
+      link tp
+
+      fork test, is-above(tp.family.length, 0)
+        hold
+          tm-diag-uns-warn diags
+            'typography.family'
+            'Terminal uses the host monospace font; font-family is unsupported'
+            ''
+
+      sift tp.size
+        case some
+          link sz
+          tm-diag-uns-warn diags
+            'typography.size'
+            'Terminal renders fixed-size character cells; font-size is unsupported'
+            ''
+
+        case none
+          tm-noop()
+
+      sift tp.weight
+        case some
+          link wt
+          tm-diag-apx-info diags
+            'typography.weight'
+            'Numeric font-weight quantized to ANSI SGR bold (>= 600) or normal'
+            ''
+
+        case none
+          tm-noop()
+
+      sift tp.line-height
+        case some
+          link lh
+          tm-diag-uns-warn diags
+            'typography.line-height'
+            'Terminal row height is fixed by the terminal emulator'
+            ''
+
+        case none
+          tm-noop()
+
+      sift tp.letter-spacing
+        case some
+          link ls
+          tm-diag-uns-warn diags
+            'typography.letter-spacing'
+            'Terminal uses fixed-advance monospace cells; letter-spacing is unsupported'
+            ''
+
+        case none
+          tm-noop()
+
+      fork test, is-above(tp.variations.length, 0)
+        hold
+          tm-diag-uns-warn diags
+            'typography.variations'
+            'Variable font axes are unsupported in terminal output'
+            ''
+
+      fork test, is-above(tp.features.length, 0)
+        hold
+          tm-diag-uns-warn diags
+            'typography.features'
+            'OpenType font features are unsupported in terminal output'
+            ''
+
+    case none
+      tm-noop()
+
+  sift s.text
+    case some
+      link tx
+
+      sift tx.color
+        case some
+          link clr
+          tm-check-color-gamut(clr, 'text.color', diags)
+          tm-push-decl(decls, 'fg', format-hex(clr))
+        case none
+          tm-noop()
+
+      sift tx.align
+        case some
+          link al
+
+          sift al
+            case text-align-center
+              tm-push-decl(decls, 'align', 'center')
+            case text-align-right
+              tm-push-decl(decls, 'align', 'right')
+            case text-align-end
+              tm-push-decl(decls, 'align', 'right')
+
+            case text-align-justify
+              tm-push-decl(decls, 'align', 'left')
+              tm-diag-apx-info diags
+                'text.align'
+                'Justified text approximated as left-aligned in terminal'
+                'left'
+
+            miss tm-push-decl(decls, 'align', 'left')
+
+        case none
+          tm-noop()
+
+      sift tx.decoration
+        case some
+          link dec
+
+          walk dec.lines
+            take ln
+
+            sift ln
+              case decoration-overline
+                tm-diag-uns-warn diags
+                  'text.decoration'
+                  'ANSI SGR overline has uneven terminal support; omitted from SGR open'
+                  ''
+              miss tm-noop()
+
+        case none
+          tm-noop()
+
+      fork test, is-above(tx.shadows.length, 0)
+        hold
+          tm-diag-uns-warn diags
+            'text.shadows'
+            'Text shadows are unsupported in terminal ANSI output'
+            ''
+
+      sift tx.stroke
+        case some
+          link st
+          tm-diag-uns-warn diags
+            'text.stroke'
+            'Text stroke is unsupported in terminal ANSI output'
+            ''
+
+        case none
+          tm-noop()
+
+    case none
+      tm-noop()
+
+  # 8. transforms, filters, composite, interaction, scroll, motion, vector
+  sift s.transform
+    case some
+      link tr
+
+      fork test, is-above(tr.operations.length, 0)
+        hold
+          tm-diag-uns-warn diags
+            'transform'
+            '2D and 3D geometric transforms are unsupported in terminal cell grids'
+            ''
+
+    case none
+      tm-noop()
+
+  sift s.filters
+    case some
+      link flts
+
+      walk flts
+        take flt
+
+        sift flt
+          case filter-invert
+            tm-diag-emu diags
+              'filters.invert'
+              'Invert filter emulated using ANSI SGR inverse video (7)'
+              'SGR 7'
+          case filter-blur
+            tm-diag-uns-warn diags
+              'filters.blur'
+              'Blur filter is unsupported in terminal ANSI output'
+              ''
+          miss
+            tm-diag-uns-warn diags
+              'filters'
+              'Visual CSS filters are unsupported in terminal ANSI output'
+              ''
+
+    case none
+      tm-noop()
+
+  sift s.composite
+    case some
+      link cmp
+
+      sift cmp.opacity
+        case some
+          link op
+          tm-diag-apx-info diags
+            'composite.opacity'
+            'Opacity approximated as ANSI SGR dim (2) when below 0.6'
+            'SGR 2'
+
+        case none
+          tm-noop()
+
+      sift cmp.blend
+        case some
+          link bl
+          tm-diag-uns-warn diags
+            'composite.blend'
+            'Blend modes are unsupported in terminal ANSI output'
+            ''
+
+        case none
+          tm-noop()
+
+      sift cmp.clip
+        case some
+          link clp
+          tm-diag-uns-warn diags
+            'composite.clip'
+            'Clip shapes are unsupported in terminal cell grids'
+            ''
+
+        case none
+          tm-noop()
+
+      fork test, is-above(cmp.masks.length, 0)
+        hold
+          tm-diag-uns-warn diags
+            'composite.masks'
+            'Alpha/luminance masks are unsupported in terminal output'
+            ''
+
+      fork test, is-above(cmp.backdrop-filters.length, 0)
+        hold
+          tm-diag-uns-warn diags
+            'composite.backdrop-filters'
+            'Backdrop filters are unsupported in terminal output'
+            ''
+
+    case none
+      tm-noop()
+
+  sift s.interaction
+    case some
+      link inter
+
+      sift inter.cursor
+        case some
+          link cur
+          tm-diag-uns-warn diags
+            'interaction.cursor'
+            'Pointer cursor shape ({cur}) is unsupported in terminal output'
+            ''
+
+        case none
+          tm-noop()
+
+      sift inter.resize
+        case some
+          link rz
+          tm-diag-uns-warn diags
+            'interaction.resize'
+            'Interactive resize handles are unsupported in terminal output'
+            ''
+
+        case none
+          tm-noop()
+
+      sift inter.touch-action
+        case some
+          link ta
+          tm-diag-uns-warn diags
+            'interaction.touch-action'
+            'Touch action hints are unsupported in terminal output'
+            ''
+
+        case none
+          tm-noop()
+
+    case none
+      tm-noop()
+
+  sift s.position
+    case some
+      link pos
+
+      sift pos.kind
+        case some
+          link pk
+
+          sift pk
+            case position-fixed
+              tm-diag-uns-warn diags
+                'position.fixed'
+                'Fixed positioning is unsupported in streaming terminal output'
+                ''
+            case position-sticky
+              tm-diag-uns-warn diags
+                'position.sticky'
+                'Sticky positioning is unsupported in terminal output'
+                ''
+            case position-absolute
+              tm-diag-apx-info diags
+                'position.absolute'
+                'Absolute positioning requires full-screen cursor addressing in terminal'
+                ''
+            miss tm-noop()
+
+        case none
+          tm-noop()
+
+    case none
+      tm-noop()
+
+  sift s.scroll
+    case some
+      link scr
+
+      sift scr.snap
+        case some
+          link sn
+          tm-diag-uns-warn diags
+            'scroll.snap'
+            'Scroll snap is unsupported in terminal output'
+            ''
+
+        case none
+          tm-noop()
+
+      sift scr.behavior
+        case some
+          link bh
+          tm-diag-uns-warn diags
+            'scroll.behavior'
+            'Smooth scroll behavior is unsupported in terminal output'
+            ''
+
+        case none
+          tm-noop()
+
+    case none
+      tm-noop()
+
+  sift s.transitions
+    case some
+      link trs
+
+      fork test, is-above(trs.length, 0)
+        hold
+          tm-diag-uns-warn diags
+            'transitions'
+            'Property transitions are unsupported in ANSI terminal styling'
+            ''
+
+    case none
+      tm-noop()
+
+  sift s.animations
+    case some
+      link anims
+
+      fork test, is-above(anims.length, 0)
+        hold
+          tm-diag-uns-warn diags
+            'animations'
+            'Keyframe animations are unsupported in ANSI terminal styling'
+            ''
+
+    case none
+      tm-noop()
+
+  sift s.fill
+    case some
+      link fl
+      tm-diag-uns-warn diags
+        'fill'
+        'Vector SVG fill is unsupported in terminal output'
+        ''
+
+    case none
+      tm-noop()
+
+  sift s.stroke
+    case some
+      link st
+      tm-diag-uns-warn diags
+        'stroke'
+        'Vector SVG stroke is unsupported in terminal output'
+        ''
+
+    case none
+      tm-noop()
+
+  # 9. Emit ANSI SGR prefix/reset sequences
+  firm open, ansi-sgr-open(rs)
+  firm close, ansi-sgr-close()
+  flex code, ''
+
+  fork test, is-unequal(open, '')
+    hold
+      save code, '{open}{close}'
+
+      tm-push-decl(decls, 'sgr-open', open)
+      tm-push-decl(decls, 'sgr-close', close)
+      push(rules, open)
+      push(rules, close)
+
+  back tm-output(code, container, decls, rules, diags)
+
+task lower-style-terminal
+  take s, like style
+  take ctx, like style-context
+  like backend-output
+
+  flex empty-conds, make list
+  firm def
+    make style-definition
+      bind base, s
+      bind conditions, empty-conds
+  firm resolved, resolve-style(def, ctx)
+
+  back lower-resolved-terminal(resolved)

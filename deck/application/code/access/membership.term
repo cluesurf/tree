@@ -1,0 +1,423 @@
+# Workspace membership directory enforcing server-side tenant
+# membership, role ranks, authorization-generation invalidation
+# on role or status changes, and last-owner protection.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find to-lower-case
+  find rune-count
+
+# Role hierarchy inside a workspace.
+form workspace-role
+  case role-owner
+  case role-administrator
+  case role-editor
+  case role-member
+  case role-viewer
+
+# Lifecycle state of a workspace membership.
+form membership-status
+  case membership-active
+  case membership-suspended
+  case membership-revoked
+
+# Authoritative server-side membership record for one
+# `(workspace-id, account-id)`.
+form workspace-membership
+  link workspace-id, like text
+  link account-id, like text
+  link role, like workspace-role
+  link status, like membership-status
+  link authorization-generation, like number
+  link updated-at-seconds, like number
+
+# Outcome of creating, changing, or revoking a membership.
+form membership-change-result
+  case membership-updated
+    link membership, like workspace-membership
+  case membership-rejected
+    link reason, like text
+
+# In-memory workspace membership directory indexed by workspace
+# and account.
+form membership-directory, mark shared
+  link entries
+    like hash
+      like text
+      like workspace-membership
+  link workspace-accounts
+    like hash
+      like text
+      like list, like text
+  link next-generation, like number
+
+# Composite lookup key for `(workspace-id, account-id)`.
+task membership-key, mark private
+  take workspace-id, like text
+  take account-id, like text
+  like text
+
+  back '{rune-count(workspace-id)}:{workspace-id}|{account-id}'
+
+# Create an empty `membership-directory`.
+task make-membership-directory
+  like membership-directory
+
+  flex entries
+    like hash
+      like text
+      like workspace-membership
+    make hash
+  flex workspace-accounts
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  back
+    make membership-directory
+      bind entries, entries
+      bind workspace-accounts, workspace-accounts
+      bind next-generation, 1
+
+# Numeric privilege rank for a `workspace-role`.
+task workspace-role-rank
+  take role, like workspace-role
+  like number
+
+  sift role
+    case role-owner
+      back 50
+    case role-administrator
+      back 40
+    case role-editor
+      back 30
+    case role-member
+      back 20
+    case role-viewer
+      back 10
+
+# Canonical lowercase text name for a `workspace-role`.
+task workspace-role-name
+  take role, like workspace-role
+  like text
+
+  sift role
+    case role-owner
+      back 'owner'
+    case role-administrator
+      back 'administrator'
+    case role-editor
+      back 'editor'
+    case role-member
+      back 'member'
+    case role-viewer
+      back 'viewer'
+
+# Parse a canonical role name into a `workspace-role`.
+task parse-workspace-role
+  take name, like text
+  like maybe, like workspace-role
+
+  firm lower, to-lower-case(name)
+
+  fork test, is-equal(lower, 'owner')
+    hold back make some, bind value, make role-owner
+  fork test, is-equal(lower, 'administrator')
+    hold back make some, bind value, make role-administrator
+  fork test, is-equal(lower, 'editor')
+    hold back make some, bind value, make role-editor
+  fork test, is-equal(lower, 'member')
+    hold back make some, bind value, make role-member
+  fork test, is-equal(lower, 'viewer')
+    hold back make some, bind value, make role-viewer
+
+  back make none
+
+# Whether a `membership-status` is active.
+task is-membership-active
+  take status, like membership-status
+  like boolean
+
+  sift status
+    case membership-active
+      back true
+    case membership-suspended
+      back false
+    case membership-revoked
+      back false
+
+# Whether a `workspace-role` is `role-owner`.
+task is-role-owner
+  take role, like workspace-role
+  like boolean
+
+  sift role
+    case role-owner
+      back true
+    case role-administrator
+      back false
+    case role-editor
+      back false
+    case role-member
+      back false
+    case role-viewer
+      back false
+
+# Count how many active owners currently belong to
+# `workspace-id`.
+task count-active-owners
+  take directory, like membership-directory
+  take workspace-id, like text
+  like number
+
+  fork test, not(directory.workspace-accounts.has(workspace-id))
+    hold back 0
+
+  firm accounts, directory.workspace-accounts.get(workspace-id)
+  flex owners, 0
+
+  walk accounts
+    take account-id
+    firm key, membership-key(workspace-id, account-id)
+    fork test, directory.entries.has(key)
+      hold
+        firm entry, directory.entries.get(key)
+
+        fork test
+          and
+            is-membership-active(entry.status)
+            is-role-owner(entry.role)
+          hold
+            save owners, add(owners, 1)
+
+  back owners
+
+# Add a new active membership to `workspace-id`. Rejects
+# duplicate active memberships and increments the workspace
+# authorization generation.
+task add-membership
+  take directory, like membership-directory
+  take workspace-id, like text
+  take account-id, like text
+  take role, like workspace-role
+  take now-seconds, like number
+  like membership-change-result
+
+  fork test
+    or
+      is-equal(workspace-id, '')
+      is-equal(account-id, '')
+    hold
+      back make membership-rejected, bind reason, 'invalid-workspace-or-account'
+
+  firm key, membership-key(workspace-id, account-id)
+
+  fork test, directory.entries.has(key)
+    hold
+      firm existing, directory.entries.get(key)
+
+      fork test, is-membership-active(existing.status)
+        hold
+          back make membership-rejected, bind reason, 'already-member'
+
+  firm generation, directory.next-generation
+  save directory.next-generation, add(generation, 1)
+  firm record
+    make workspace-membership
+      bind workspace-id, workspace-id
+      bind account-id, account-id
+      bind role, role
+      bind status, make membership-active
+      bind authorization-generation, generation
+      bind updated-at-seconds, now-seconds
+
+  directory.entries.set(key, record)
+
+  fork test, directory.workspace-accounts.has(workspace-id)
+    hold
+      firm accounts, directory.workspace-accounts.get(workspace-id)
+
+      fork test, not(accounts.contains(account-id))
+        hold
+          accounts.push(account-id)
+    miss
+      flex accounts, like list, like text
+        make list
+
+      accounts.push(account-id)
+      directory.workspace-accounts.set(workspace-id, accounts)
+
+  back make membership-updated, bind membership, record
+
+# Read the active membership for `(workspace-id, account-id)`.
+# Suspended or revoked memberships return `none`.
+task read-membership
+  take directory, like membership-directory
+  take workspace-id, like text
+  take account-id, like text
+  like maybe, like workspace-membership
+
+  firm key, membership-key(workspace-id, account-id)
+
+  fork test, not(directory.entries.has(key))
+    hold back make none
+
+  firm entry, directory.entries.get(key)
+
+  fork test, is-membership-active(entry.status)
+    hold back make some, bind value, entry
+    miss back make none
+
+# Read the stored membership record regardless of status for
+# audit or administration inspection.
+task read-membership-record
+  take directory, like membership-directory
+  take workspace-id, like text
+  take account-id, like text
+  like maybe, like workspace-membership
+
+  firm key, membership-key(workspace-id, account-id)
+
+  fork test, directory.entries.has(key)
+    hold back make some, bind value, directory.entries.get(key)
+    miss back make none
+
+# Change a member's role. Protects the last active owner from
+# demotion and advances `authorization-generation` so cached
+# grants invalidate immediately.
+task change-membership-role
+  take directory, like membership-directory
+  take workspace-id, like text
+  take account-id, like text
+  take new-role, like workspace-role
+  take now-seconds, like number
+  like membership-change-result
+
+  firm key, membership-key(workspace-id, account-id)
+
+  fork test, not(directory.entries.has(key))
+    hold back make membership-rejected, bind reason, 'not-found'
+
+  firm existing, directory.entries.get(key)
+
+  fork test, not(is-membership-active(existing.status))
+    hold
+      back make membership-rejected, bind reason, 'membership-inactive'
+
+  fork test
+    and
+      is-role-owner(existing.role)
+      not(is-role-owner(new-role))
+    hold
+      fork test, is-maximum(count-active-owners(directory, workspace-id), 1)
+        hold
+          back make membership-rejected, bind reason, 'last-owner-protected'
+
+  firm generation, directory.next-generation
+  save directory.next-generation, add(generation, 1)
+  firm updated
+    make workspace-membership
+      bind workspace-id, existing.workspace-id
+      bind account-id, existing.account-id
+      bind role, new-role
+      bind status, existing.status
+      bind authorization-generation, generation
+      bind updated-at-seconds, now-seconds
+
+  directory.entries.set(key, updated)
+  back make membership-updated, bind membership, updated
+
+# Revoke a workspace membership. Protects the last active owner
+# from removal and advances `authorization-generation`.
+task revoke-membership
+  take directory, like membership-directory
+  take workspace-id, like text
+  take account-id, like text
+  take now-seconds, like number
+  like membership-change-result
+
+  firm key, membership-key(workspace-id, account-id)
+
+  fork test, not(directory.entries.has(key))
+    hold back make membership-rejected, bind reason, 'not-found'
+
+  firm existing, directory.entries.get(key)
+
+  fork test
+    and
+      is-membership-active(existing.status)
+      is-role-owner(existing.role)
+    hold
+      fork test, is-maximum(count-active-owners(directory, workspace-id), 1)
+        hold
+          back make membership-rejected, bind reason, 'last-owner-protected'
+
+  firm generation, directory.next-generation
+  save directory.next-generation, add(generation, 1)
+  firm updated
+    make workspace-membership
+      bind workspace-id, existing.workspace-id
+      bind account-id, existing.account-id
+      bind role, existing.role
+      bind status, make membership-revoked
+      bind authorization-generation, generation
+      bind updated-at-seconds, now-seconds
+
+  directory.entries.set(key, updated)
+  back make membership-updated, bind membership, updated
+
+# Verify that an actor's membership is still active at
+# `expected-generation` (catching role demotion or revocation
+# between page render and save).
+task is-membership-generation-current
+  take directory, like membership-directory
+  take workspace-id, like text
+  take account-id, like text
+  take expected-generation, like number
+  like boolean
+
+  firm active, read-membership(directory, workspace-id, account-id)
+
+  sift active
+    case some
+      link entry
+      back is-equal(entry.authorization-generation, expected-generation)
+    case none
+      back false
+
+# List all active memberships inside `workspace-id`.
+task list-workspace-members
+  take directory, like membership-directory
+  take workspace-id, like text
+  like list, like workspace-membership
+
+  flex out, like list, like workspace-membership
+    make list
+
+  fork test, not(directory.workspace-accounts.has(workspace-id))
+    hold back out
+
+  firm accounts, directory.workspace-accounts.get(workspace-id)
+
+  walk accounts
+    take account-id
+    firm key, membership-key(workspace-id, account-id)
+    fork test, directory.entries.has(key)
+      hold
+        firm entry, directory.entries.get(key)
+
+        fork test, is-membership-active(entry.status)
+          hold
+            out.push(entry)
+
+  back out

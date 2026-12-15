@@ -1,0 +1,339 @@
+# Opt-in audited operator administration console.
+#
+# Enforces default-deny editable fields, explicit operator
+# reason, policy verification through `policy-engine`, and
+# immutable redacted audit logging through
+# `@tree/application/access/audit` on EVERY attempted operator
+# action (both allowed and denied). Operators never bypass
+# domain invariants.
+mark unstable
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find trim
+
+load @term/base/exception
+  find defect
+
+load ../access/policy
+  find policy-engine
+  find actor-context
+  find resource-descriptor
+  find evaluate-policy
+  find check-writable-fields
+
+load ../access/audit
+  find audit-log
+  find audit-entry
+  find append-audit-entry
+
+# Declarative specification of one manageable administration
+# resource. Defaults to empty `editable-fields` so arbitrary
+# internal columns cannot be modified unless explicitly
+# allowlisted.
+form administration-resource-spec
+  link resource-kind, like text
+  link allowed-actions, like list, like text
+  link editable-fields, like list, like text
+  link require-reason, like boolean
+
+# Incoming operator administration action request.
+form administration-action-request
+  link operator, like actor-context
+  link action, like text
+  link resource, like resource-descriptor
+  link reason, like text
+  link trace-identifier, like text
+  link submitted-changes
+    like hash
+      like text
+      like text
+  link before-snapshot
+    like hash
+      like text
+      like text
+
+# Outcome of executing an audited administration action.
+form administration-action-result
+  case administration-succeeded
+    link audit, like audit-entry
+    link outcome-summary, like text
+  case administration-denied
+    link audit, like audit-entry
+    link reason, like text
+
+# Shared administration console holding registered resource
+# specs and audit log.
+form administration-console, mark shared
+  link resources
+    like hash
+      like text
+      like administration-resource-spec
+  link audit, like audit-log
+
+# Create an `administration-console` bound to `audit`.
+task make-administration-console
+  take audit, like audit-log
+  like administration-console
+
+  flex resources
+    like hash
+      like text
+      like administration-resource-spec
+    make hash
+
+  back
+    make administration-console
+      bind resources, resources
+      bind audit, audit
+
+# Register an explicit `administration-resource-spec` on
+# `console`.
+task register-administration-resource
+  take console, like administration-console
+  take spec, like administration-resource-spec
+  like void
+
+  fork test, is-equal(trim(spec.resource-kind), '')
+    hold
+      halt defect
+        bind thing, 'resource-kind'
+        bind expected, 'non-empty administration resource kind'
+
+  console.resources.set(spec.resource-kind, spec)
+
+# Execute an operator administration action:
+#
+# - verifies the resource kind and action are explicitly registered
+# - requires a non-empty operator `reason` when `spec.require-reason` is true
+# - checks `engine` authorization for `(operator, action, resource)`
+# - verifies every submitted field is in `spec.editable-fields` AND the policy
+#   decision's `writable-fields`
+# - invokes `apply-domain-operation` only after all checks pass
+# - records a redacted `audit-entry` for BOTH allowed and denied attempts
+task execute-administration-action
+  take console, like administration-console
+  take engine, like policy-engine
+  take request, like administration-action-request
+  take now-seconds, like number
+  take apply-domain-operation
+    like task
+      take changes
+        like hash
+          like text
+          like text
+      like text
+  like administration-action-result
+
+  flex after-denied
+    like hash
+      like text
+      like text
+    make hash
+
+  after-denied.set('operator_reason', request.reason)
+
+  fork test, not(console.resources.has(request.resource.kind))
+    hold
+      firm entry
+        append-audit-entry console.audit
+          request.operator.account-id
+          request.resource.workspace-id
+          'admin.{request.action}'
+          request.resource.kind
+          request.resource.resource-id
+          make audit-denied
+          request.trace-identifier
+          request.before-snapshot
+          after-denied
+          now-seconds
+
+      back
+        make administration-denied
+          bind audit, entry
+          bind reason, 'unregistered-administration-resource'
+
+  firm spec, console.resources.get(request.resource.kind)
+
+  fork test
+    and
+      spec.require-reason
+      is-equal(trim(request.reason), '')
+    hold
+      firm entry
+        append-audit-entry console.audit
+          request.operator.account-id
+          request.resource.workspace-id
+          'admin.{request.action}'
+          request.resource.kind
+          request.resource.resource-id
+          make audit-denied
+          request.trace-identifier
+          request.before-snapshot
+          after-denied
+          now-seconds
+
+      back
+        make administration-denied
+          bind audit, entry
+          bind reason, 'operator-reason-required'
+
+  fork test, not(spec.allowed-actions.contains(request.action))
+    hold
+      firm entry
+        append-audit-entry console.audit
+          request.operator.account-id
+          request.resource.workspace-id
+          'admin.{request.action}'
+          request.resource.kind
+          request.resource.resource-id
+          make audit-denied
+          request.trace-identifier
+          request.before-snapshot
+          after-denied
+          now-seconds
+
+      back
+        make administration-denied
+          bind audit, entry
+          bind reason, 'action-not-permitted-on-resource'
+
+  firm policy-decision
+    evaluate-policy(engine, request.operator, request.action, request.resource)
+
+  flex policy-writable, like list, like text
+    make list
+  flex policy-ok, false
+  flex policy-deny-reason, ''
+
+  sift policy-decision
+    case policy-allow
+      link matched-rule
+      link readable-fields
+      link writable-fields
+      read matched-rule
+      read readable-fields
+
+      save policy-ok, true
+      save policy-writable, writable-fields
+
+    case policy-deny
+      link reason
+      save policy-ok, false
+      save policy-deny-reason, reason
+
+  fork test, not(policy-ok)
+    hold
+      firm entry
+        append-audit-entry console.audit
+          request.operator.account-id
+          request.resource.workspace-id
+          'admin.{request.action}'
+          request.resource.kind
+          request.resource.resource-id
+          make audit-denied
+          request.trace-identifier
+          request.before-snapshot
+          after-denied
+          now-seconds
+
+      back
+        make administration-denied
+          bind audit, entry
+          bind reason, policy-deny-reason
+
+  firm submitted-keys, request.submitted-changes.keys()
+
+  fork test, is-above(submitted-keys.length, 0)
+    hold
+      sift check-writable-fields(submitted-keys, spec.editable-fields)
+        case fields-forbidden
+          link rejected-fields
+          read rejected-fields
+
+          firm entry
+            append-audit-entry console.audit
+              request.operator.account-id
+              request.resource.workspace-id
+              'admin.{request.action}'
+              request.resource.kind
+              request.resource.resource-id
+              make audit-denied
+              request.trace-identifier
+              request.before-snapshot
+              request.submitted-changes
+              now-seconds
+
+          back
+            make administration-denied
+              bind audit, entry
+              bind reason, 'non-editable-administration-field'
+
+        case fields-permitted
+          code 0
+
+      sift check-writable-fields(submitted-keys, policy-writable)
+        case fields-forbidden
+          link rejected-fields
+          read rejected-fields
+
+          firm entry
+            append-audit-entry console.audit
+              request.operator.account-id
+              request.resource.workspace-id
+              'admin.{request.action}'
+              request.resource.kind
+              request.resource.resource-id
+              make audit-denied
+              request.trace-identifier
+              request.before-snapshot
+              request.submitted-changes
+              now-seconds
+
+          back
+            make administration-denied
+              bind audit, entry
+              bind reason, 'policy-field-write-denied'
+
+        case fields-permitted
+          code 0
+
+  firm outcome-summary, apply-domain-operation(request.submitted-changes)
+  flex after-snapshot
+    like hash
+      like text
+      like text
+    make hash
+
+  walk request.before-snapshot.keys()
+    take key
+    after-snapshot.set(key, request.before-snapshot.get(key))
+
+  walk submitted-keys
+    take key
+    after-snapshot.set(key, request.submitted-changes.get(key))
+
+  after-snapshot.set('operator_reason', request.reason)
+
+  firm entry
+    append-audit-entry console.audit
+      request.operator.account-id
+      request.resource.workspace-id
+      'admin.{request.action}'
+      request.resource.kind
+      request.resource.resource-id
+      make audit-succeeded
+      request.trace-identifier
+      request.before-snapshot
+      after-snapshot
+      now-seconds
+
+  back
+    make administration-succeeded
+      bind audit, entry
+      bind outcome-summary, outcome-summary

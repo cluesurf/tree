@@ -1,0 +1,316 @@
+# Budgeted, read-only, audience-aware route prefetching with
+# cancellation.
+#
+# Refuses all mutating HTTP verbs (`POST`, `PUT`, `PATCH`,
+# `DELETE`) and single-verb `!` action URLs (such as
+# `/notes/1/delete!`) so hovering or focusing a link can never
+# trigger a mutation. Enforces concurrency, byte, and entry
+# quotas and cancels stale prefetches cleanly.
+mark stable
+
+load @term/base/hash
+  find hash
+  find get-or
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find ends-with
+  find index-of
+  find substring
+  find to-upper-case
+  find trim
+
+load ../scope/audience
+  find audience
+  find audience-satisfies
+
+load ../scope/cancellation
+  find cancellation-reason
+  find cancellation-token
+  find commit-guard
+  find make-cancellation-token
+  find is-commit-current
+
+# Quotas governing speculative prefetch concurrency and memory
+# usage.
+form prefetch-budget
+  link maximum-concurrent, like number
+  link maximum-bytes, like number
+  link maximum-entries, like number
+
+# Decision produced when requesting permission to prefetch a
+# URL.
+form prefetch-decision
+  case allowed
+    link guard, like commit-guard
+    link url, like text
+  case refused-mutating
+    link method, like text
+    link url, like text
+  case refused-budget
+    link reason, like text
+  case refused-audience
+    link required, like audience
+    link viewer, like audience
+  case already-cached
+    link url, like text
+
+# Stateful controller enforcing prefetch quotas, caching, and
+# cancellation.
+form prefetch-controller, mark shared
+  link budget, like prefetch-budget
+  link active-count, like number
+  link used-bytes, like number
+  link cached-payloads
+    like hash
+      like text
+      like text
+  link active-tokens
+    like hash
+      like text
+      like cancellation-token
+
+# Create a `prefetch-budget` with explicit concurrency, byte,
+# and entry limits.
+task make-prefetch-budget
+  take maximum-concurrent, like number
+    fall 2
+  take maximum-bytes, like number
+    fall 262144
+  take maximum-entries, like number
+    fall 32
+  like prefetch-budget
+
+  back
+    make prefetch-budget
+      bind maximum-concurrent, maximum-concurrent
+      bind maximum-bytes, maximum-bytes
+      bind maximum-entries, maximum-entries
+
+# Create a fresh `prefetch-controller` bound to `budget`.
+task make-prefetch-controller
+  take budget, like prefetch-budget
+  like prefetch-controller
+
+  flex payloads
+    like hash
+      like text
+      like text
+    make hash
+  flex tokens
+    like hash
+      like text
+      like cancellation-token
+    make hash
+
+  back
+    make prefetch-controller
+      bind budget, budget
+      bind active-count, 0
+      bind used-bytes, 0
+      bind cached-payloads, payloads
+      bind active-tokens, tokens
+
+# Return `true` only for safe read-only HTTP methods (`GET` and
+# `HEAD`).
+task is-read-only-method
+  take method, like text
+  like boolean
+
+  firm normalized, to-upper-case(trim(method))
+
+  back
+    or
+      is-equal(normalized, 'GET')
+      is-equal(normalized, 'HEAD')
+
+task strip-query-and-fragment, mark private
+  take url, like text
+  like text
+
+  firm cut, index-of(url, '?')
+  flex trimmed, url
+
+  fork test
+    hook test, is-minimum(cut, 0)
+    hold
+      save trimmed, substring(url, 0, cut)
+
+  firm hash-index, index-of(trimmed, '#')
+
+  fork test
+    hook test, is-minimum(hash-index, 0)
+    hold
+      save trimmed, substring(trimmed, 0, hash-index)
+
+  back trimmed
+
+# Return `true` when `url` targets a single-verb `!` mutation
+# action endpoint.
+task is-mutating-action-url
+  take url, like text
+  like boolean
+
+  firm path-only, strip-query-and-fragment(trim(url))
+  back ends-with(path-only, '!')
+
+# Request permission to prefetch `(method, url)` under
+# `controller`'s budget and audience policy. Refuses mutating
+# verbs, `!` action routes, insufficient audience, and budget
+# overruns.
+task request-prefetch
+  take controller, like prefetch-controller
+  take method, like text
+  take url, like text
+  take required-audience, like audience
+  take viewer-audience, like audience
+  take estimated-bytes, like number
+    fall 0
+  like prefetch-decision
+
+  firm normalized-method, to-upper-case(trim(method))
+
+  fork test
+    hook test
+      or
+        not(is-read-only-method(normalized-method))
+        is-mutating-action-url(url)
+    hold
+      back
+        make refused-mutating
+          bind method, normalized-method
+          bind url, url
+  fork test
+    hook test, not(audience-satisfies(viewer-audience, required-audience))
+    hold
+      back
+        make refused-audience
+          bind required, required-audience
+          bind viewer, viewer-audience
+  fork test
+    hook test, controller.cached-payloads.has(url)
+    hold back make already-cached, bind url, url
+  fork test
+    hook test, is-minimum(controller.active-count, controller.budget.maximum-concurrent)
+    hold
+      back make refused-budget, bind reason, 'maximum concurrent prefetches reached'
+  fork test
+    hook test
+      is-minimum controller.cached-payloads.keys().length
+        controller.budget.maximum-entries
+    hold
+      back make refused-budget, bind reason, 'maximum cached prefetch entries reached'
+  fork test
+    hook test
+      and
+        is-above(estimated-bytes, 0)
+        is-above(add(controller.used-bytes, estimated-bytes), controller.budget.maximum-bytes)
+    hold
+      back make refused-budget, bind reason, 'prefetch byte budget exceeded'
+
+  firm token, make-cancellation-token()
+  firm guard, token.issue-commit-guard()
+
+  controller.active-tokens.set(url, token)
+
+  save controller.active-count, add(controller.active-count, 1)
+
+  back
+    make allowed
+      bind guard, guard
+      bind url, url
+
+# Complete an in-flight prefetch, storing `payload` only if
+# `guard` is still current and `byte-count` fits within
+# `controller.budget.maximum-bytes`.
+task complete-prefetch
+  take controller, like prefetch-controller
+  take url, like text
+  take guard, like commit-guard
+  take payload, like text
+  take byte-count, like number
+  like boolean
+
+  fork test
+    hook test, controller.active-tokens.has(url)
+    hold
+      controller.active-tokens.remove(url)
+
+      fork test
+        hook test, is-above(controller.active-count, 0)
+        hold
+          save controller.active-count, subtract(controller.active-count, 1)
+
+  fork test
+    hook test, not(is-commit-current(guard))
+    hold back false
+  fork test
+    hook test
+      is-above(add(controller.used-bytes, byte-count), controller.budget.maximum-bytes)
+    hold back false
+
+  controller.cached-payloads.set(url, payload)
+
+  save controller.used-bytes, add(controller.used-bytes, byte-count)
+  back true
+
+# Cancel one in-flight prefetch by `url` so its late completion
+# cannot commit.
+task cancel-prefetch
+  take controller, like prefetch-controller
+  take url, like text
+  take detail, like text
+    fall text 'prefetch cancelled'
+  like boolean
+
+  fork test
+    hook test, not(controller.active-tokens.has(url))
+    hold back false
+
+  firm token, controller.active-tokens.get(url)
+
+  controller.active-tokens.remove(url)
+
+  firm reason, make caller-cancelled, bind detail, detail
+
+  token.cancel(reason)
+
+  fork test
+    hook test, is-above(controller.active-count, 0)
+    hold
+      save controller.active-count, subtract(controller.active-count, 1)
+
+  back true
+
+# Cancel all active in-flight prefetches (for example when
+# navigation commits).
+task cancel-all-prefetches
+  take controller, like prefetch-controller
+  like number
+
+  flex cancelled, 0
+
+  walk controller.active-tokens.keys()
+    take site, name url
+
+    fork test
+      hook test, cancel-prefetch(controller, url, 'navigation superseded prefetch')
+      hold
+        save cancelled, add(cancelled, 1)
+
+  back cancelled
+
+# Read a previously prefetched payload if present.
+task read-prefetched
+  take controller, like prefetch-controller
+  take url, like text
+  like maybe, like text
+
+  fork test
+    hook test, controller.cached-payloads.has(url)
+    hold
+      back make some, bind value, get-or(controller.cached-payloads, url, '')
+
+  back make none

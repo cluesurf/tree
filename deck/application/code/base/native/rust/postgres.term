@@ -1,0 +1,631 @@
+# Rust database impl: real PostgreSQL client wrapping the
+# battle-tested `tokio-postgres` crate
+# (`tokio_postgres::connect`, parameterized `$1, $2, ...`
+# queries, typed PostgreSQL column decoding with SQL NULL
+# distinction, and isolated `BEGIN` / `COMMIT` / `ROLLBACK`
+# transactions via `tokio::task_local!`). Conforms to the
+# uniform database API in `../../postgres` and matches
+# `native/node/postgres`'s full typed surface (`connect`,
+# `query`, `run`, `field`, `field-maybe`, `field-number`,
+# `field-boolean`, `with-transaction`,
+# `with-transaction-decision`, `release`). For explicit
+# non-global connection pools, import
+# `@term/base/database/postgres` directly.
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+
+load @term/base/exception
+  find failure
+
+# the opaque result row, declared here rather than loaded from
+# ../postgres: names are program-global, and loading the
+# abstract module brings its bare `like list` signatures into
+# the same program as these, where they unify with them and turn
+# every list back into an inference variable
+form row
+  link handle
+
+# Initialize the process PostgreSQL driver state: dedicated
+# background Tokio I/O runtime, configured URL, shared client
+# slot, `'static` `tokio::task_local!` slot for per-transaction
+# checked-out clients, and a last-error slot for fail-closed
+# error propagation.
+bind rust-pg-make-state
+  like dynamic
+
+  case rust
+    role rust
+      {
+        tokio::task_local! {
+          static __TERM_PG_TX_CLIENT: std::sync::Arc<tokio_postgres::Client>;
+        }
+        let rt = std::sync::Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime for postgres failed"));
+        let key: &'static tokio::task::LocalKey<std::sync::Arc<tokio_postgres::Client>> = &__TERM_PG_TX_CLIENT;
+        std::rc::Rc::new((rt, std::cell::RefCell::new(String::new()), std::cell::RefCell::new(None::<std::sync::Arc<tokio_postgres::Client>>), key, std::cell::RefCell::new(String::new()))) as std::rc::Rc<dyn std::any::Any>
+      }
+
+# Drain and return the last PostgreSQL error message recorded on
+# `state` (or empty text when the preceding operation
+# succeeded).
+bind rust-pg-take-error
+  take state, like dynamic
+  like text
+
+  case rust
+    role rust
+      {
+        let __pg_state = ({state}).clone();
+        let st = __pg_state.downcast_ref::<(std::sync::Arc<tokio::runtime::Runtime>, std::cell::RefCell<String>, std::cell::RefCell<Option<std::sync::Arc<tokio_postgres::Client>>>, &'static tokio::task::LocalKey<std::sync::Arc<tokio_postgres::Client>>, std::cell::RefCell<String>)>().expect("invalid postgres state");
+        let mut slot = st.4.borrow_mut();
+        std::mem::take(&mut *slot)
+      }
+
+# Connect a real `tokio_postgres::Client` to `url` (falling back
+# to `DATABASE_URL` when `url` is empty) and spawn its
+# connection driver onto the dedicated runtime.
+bind rust-pg-connect
+  mark async
+  take state, like dynamic
+  take url, like text
+  like void
+
+  case rust
+    role rust
+      {
+        let __pg_state = ({state}).clone();
+        let __pg_url = ({url}).clone();
+        async move {
+          let st = __pg_state.downcast_ref::<(std::sync::Arc<tokio::runtime::Runtime>, std::cell::RefCell<String>, std::cell::RefCell<Option<std::sync::Arc<tokio_postgres::Client>>>, &'static tokio::task::LocalKey<std::sync::Arc<tokio_postgres::Client>>, std::cell::RefCell<String>)>().expect("invalid postgres state");
+          st.4.borrow_mut().clear();
+          let target = if __pg_url.is_empty() { std::env::var("DATABASE_URL").unwrap_or_default() } else { __pg_url };
+          *st.1.borrow_mut() = target.clone();
+          if target.is_empty() {
+            *st.2.borrow_mut() = None;
+            *st.4.borrow_mut() = "postgres connect failed: missing connection URL".to_string();
+          } else {
+            let rt = st.0.clone();
+            let conn_url = target.clone();
+            let connected: Result<std::sync::Arc<tokio_postgres::Client>, String> = if tokio::runtime::Handle::try_current().is_ok() {
+              let (tx, rx) = tokio::sync::oneshot::channel();
+              let driver_rt = rt.clone();
+              rt.spawn(async move {
+                let res = match tokio_postgres::connect(conn_url.as_str(), tokio_postgres::NoTls).await { Ok((client, connection)) => {
+                  driver_rt.spawn(async move {
+                    let _ = connection.await;
+                  });
+                  Ok(std::sync::Arc::new(client))
+                } Err(err) => Err(err.to_string()), };
+                let _ = tx.send(res);
+              });
+              rx.await.unwrap_or_else(|_| Err("postgres connect channel closed".to_string()))
+            } else {
+              rt.block_on(async move { match tokio_postgres::connect(conn_url.as_str(), tokio_postgres::NoTls).await { Ok((client, connection)) => {
+                tokio::spawn(async move {
+                  let _ = connection.await;
+                });
+                Ok(std::sync::Arc::new(client))
+              } Err(err) => Err(err.to_string()), } })
+            };
+            match connected {
+              Ok(client) => *st.2.borrow_mut() = Some(client),
+              Err(err) => {
+                *st.2.borrow_mut() = None;
+                *st.4.borrow_mut() = format!("postgres connect failed: {}", err);
+              }
+            }
+          }
+        }
+      }
+
+# Execute a parameterized PostgreSQL query (`$1`, `$2`, ...)
+# using the active transaction client (if inside
+# `with-transaction`) or the shared client, decoding every
+# column into `HashMap<String, Option<String>>` so SQL `NULL`
+# stays distinct.
+bind rust-pg-query
+  mark async
+  take state, like dynamic
+  take sql, like text
+  take params, like list, like unknown
+  take wrap-row
+    like task
+      take handle, like dynamic
+      like row
+  like list, like row
+
+  case rust
+    role rust
+      {
+        let __pg_state = ({state}).clone();
+        let __pg_sql = ({sql}).clone();
+        let __pg_params = ({params}).clone();
+        let __pg_wrap = ({wrap-row}).clone();
+        async move {
+          let st = __pg_state.downcast_ref::<(std::sync::Arc<tokio::runtime::Runtime>, std::cell::RefCell<String>, std::cell::RefCell<Option<std::sync::Arc<tokio_postgres::Client>>>, &'static tokio::task::LocalKey<std::sync::Arc<tokio_postgres::Client>>, std::cell::RefCell<String>)>().expect("invalid postgres state");
+          st.4.borrow_mut().clear();
+          let client_opt = st.3.try_with(|c| c.clone()).ok().or_else(|| st.2.borrow().clone());
+          let mut out_rows = Vec::new();
+          if let Some(client) = client_opt {
+            let boxed_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = __pg_params.borrow().iter().map(|item: &std::rc::Rc<dyn std::any::Any>| -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> { if let Some(s) = item.downcast_ref::<String>() { Box::new(s.clone()) } else if let Some(n) = item.downcast_ref::<i64>() { Box::new(*n) } else if let Some(f) = item.downcast_ref::<f64>() { Box::new(*f) } else if let Some(b) = item.downcast_ref::<bool>() { Box::new(*b) } else if let Some(raw) = item.downcast_ref::<Vec<u8>>() { Box::new(raw.clone()) } else if let Some(json) = item.downcast_ref::<serde_json::Value>() {
+              match json { serde_json::Value::String(s) => Box::new(s.clone()), serde_json::Value::Bool(b) => Box::new(*b), serde_json::Value::Number(num) => if let Some(i) = num.as_i64() { Box::new(i) } else if let Some(f) = num.as_f64() { Box::new(f) } else { Box::new(Option::<String>::None) }, serde_json::Value::Null => Box::new(Option::<String>::None), other => Box::new(other.to_string()), }
+            } else { Box::new(Option::<String>::None) } }).collect();
+            let sql_owned = __pg_sql;
+            let rt = st.0.clone();
+            let run_fut = async move {
+              let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params.iter().map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
+              let rows = client.query(sql_owned.as_str(), &refs).await.map_err(|e| e.to_string())?;
+              let mut decoded: Vec<std::collections::HashMap<String, Option<String>>> = Vec::with_capacity(rows.len());
+              for row in rows {
+                let mut map = std::collections::HashMap::with_capacity(row.columns().len());
+                for (idx, col) in row.columns().iter().enumerate() {
+                  let val: Option<String> = match *col.type_() {
+                    tokio_postgres::types::Type::BOOL => row.try_get::<_, Option<bool>>(idx).ok().flatten().map(|v| if v { "true".to_string() } else { "false".to_string() }), tokio_postgres::types::Type::INT2 => row.try_get::<_, Option<i16>>(idx).ok().flatten().map(|v| v.to_string()), tokio_postgres::types::Type::INT4 => row.try_get::<_, Option<i32>>(idx).ok().flatten().map(|v| v.to_string()), tokio_postgres::types::Type::INT8 => row.try_get::<_, Option<i64>>(idx).ok().flatten().map(|v| v.to_string()), tokio_postgres::types::Type::FLOAT4 => row.try_get::<_, Option<f32>>(idx).ok().flatten().map(|v| v.to_string()), tokio_postgres::types::Type::FLOAT8 => row.try_get::<_, Option<f64>>(idx).ok().flatten().map(|v| v.to_string()), tokio_postgres::types::Type::BYTEA => row.try_get::<_, Option<Vec<u8>>>(idx).ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned()), _ => row.try_get::<_, Option<String>>(idx).ok().flatten(),
+                  };
+                  map.insert(col.name().to_string(), val);
+                }
+                decoded.push(map);
+              }
+              Ok::<_, String>(decoded)
+            };
+            let fetched = if tokio::runtime::Handle::try_current().is_ok() {
+              let (tx, rx) = tokio::sync::oneshot::channel();
+              rt.spawn(async move {
+                let _ = tx.send(run_fut.await);
+              });
+              rx.await.unwrap_or_else(|_| Err("postgres query channel closed".to_string()))
+            } else { rt.block_on(run_fut) };
+            match fetched {
+              Ok(maps) => {
+                for map in maps {
+                  let boxed: std::rc::Rc<dyn std::any::Any> = std::rc::Rc::new(map);
+                  out_rows.push((__pg_wrap)(boxed));
+                }
+              }
+              Err(err) => *st.4.borrow_mut() = format!("postgres query failed: {}", err),
+            }
+          } else {
+            *st.4.borrow_mut() = "postgres: no connection. Call connect first".to_string();
+          }
+          std::rc::Rc::new(std::cell::RefCell::new(out_rows))
+        }
+      }
+
+# Execute a parameterized PostgreSQL statement (`$1`, `$2`, ...)
+# without returning rows.
+bind rust-pg-run
+  mark async
+  take state, like dynamic
+  take sql, like text
+  take params, like list, like unknown
+  like void
+
+  case rust
+    role rust
+      {
+        let __pg_state = ({state}).clone();
+        let __pg_sql = ({sql}).clone();
+        let __pg_params = ({params}).clone();
+        async move {
+          let st = __pg_state.downcast_ref::<(std::sync::Arc<tokio::runtime::Runtime>, std::cell::RefCell<String>, std::cell::RefCell<Option<std::sync::Arc<tokio_postgres::Client>>>, &'static tokio::task::LocalKey<std::sync::Arc<tokio_postgres::Client>>, std::cell::RefCell<String>)>().expect("invalid postgres state");
+          st.4.borrow_mut().clear();
+          let client_opt = st.3.try_with(|c| c.clone()).ok().or_else(|| st.2.borrow().clone());
+          if let Some(client) = client_opt {
+            let boxed_params: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = __pg_params.borrow().iter().map(|item: &std::rc::Rc<dyn std::any::Any>| -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> { if let Some(s) = item.downcast_ref::<String>() { Box::new(s.clone()) } else if let Some(n) = item.downcast_ref::<i64>() { Box::new(*n) } else if let Some(f) = item.downcast_ref::<f64>() { Box::new(*f) } else if let Some(b) = item.downcast_ref::<bool>() { Box::new(*b) } else if let Some(raw) = item.downcast_ref::<Vec<u8>>() { Box::new(raw.clone()) } else if let Some(json) = item.downcast_ref::<serde_json::Value>() {
+              match json { serde_json::Value::String(s) => Box::new(s.clone()), serde_json::Value::Bool(b) => Box::new(*b), serde_json::Value::Number(num) => if let Some(i) = num.as_i64() { Box::new(i) } else if let Some(f) = num.as_f64() { Box::new(f) } else { Box::new(Option::<String>::None) }, serde_json::Value::Null => Box::new(Option::<String>::None), other => Box::new(other.to_string()), }
+            } else { Box::new(Option::<String>::None) } }).collect();
+            let sql_owned = __pg_sql;
+            let rt = st.0.clone();
+            let exec_fut = async move {
+              let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = boxed_params.iter().map(|p| p.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
+              client.execute(sql_owned.as_str(), &refs).await.map(|_| ()).map_err(|e| e.to_string())
+            };
+            let result = if tokio::runtime::Handle::try_current().is_ok() {
+              let (tx, rx) = tokio::sync::oneshot::channel();
+              rt.spawn(async move {
+                let _ = tx.send(exec_fut.await);
+              });
+              rx.await.unwrap_or_else(|_| Err("postgres execute channel closed".to_string()))
+            } else { rt.block_on(exec_fut) };
+            if let Err(err) = result {
+              *st.4.borrow_mut() = format!("postgres run failed: {}", err);
+            }
+          } else {
+            *st.4.borrow_mut() = "postgres: no connection. Call connect first".to_string();
+          }
+        }
+      }
+
+# Open a dedicated `tokio_postgres::Client` for an isolated
+# transaction scope.
+bind rust-pg-open-tx-client
+  mark async
+  take state, like dynamic
+  like dynamic
+
+  case rust
+    role rust
+      {
+        let __pg_state = ({state}).clone();
+        async move {
+          let st = __pg_state.downcast_ref::<(std::sync::Arc<tokio::runtime::Runtime>, std::cell::RefCell<String>, std::cell::RefCell<Option<std::sync::Arc<tokio_postgres::Client>>>, &'static tokio::task::LocalKey<std::sync::Arc<tokio_postgres::Client>>, std::cell::RefCell<String>)>().expect("invalid postgres state");
+          st.4.borrow_mut().clear();
+          let url = st.1.borrow().clone();
+          let rt = st.0.clone();
+          let opened: Option<std::sync::Arc<tokio_postgres::Client>> = if url.is_empty() {
+            *st.4.borrow_mut() = "postgres transaction failed: no connection. Call connect first".to_string();
+            None
+          } else {
+            let connected: Result<std::sync::Arc<tokio_postgres::Client>, String> = if tokio::runtime::Handle::try_current().is_ok() {
+              let (tx, rx) = tokio::sync::oneshot::channel();
+              let driver_rt = rt.clone();
+              rt.spawn(async move {
+                let res = match tokio_postgres::connect(url.as_str(), tokio_postgres::NoTls).await { Ok((client, connection)) => {
+                  driver_rt.spawn(async move {
+                    let _ = connection.await;
+                  });
+                  Ok(std::sync::Arc::new(client))
+                } Err(err) => Err(err.to_string()), };
+                let _ = tx.send(res);
+              });
+              rx.await.unwrap_or_else(|_| Err("postgres transaction connect channel closed".to_string()))
+            } else {
+              rt.block_on(async move { match tokio_postgres::connect(url.as_str(), tokio_postgres::NoTls).await { Ok((client, connection)) => {
+                tokio::spawn(async move {
+                  let _ = connection.await;
+                });
+                Ok(std::sync::Arc::new(client))
+              } Err(err) => Err(err.to_string()), } })
+            };
+            match connected {
+              Ok(client) => Some(client),
+              Err(err) => {
+                *st.4.borrow_mut() = format!("postgres transaction connect failed: {}", err);
+                None
+              }
+            }
+          };
+          std::rc::Rc::new(opened) as std::rc::Rc<dyn std::any::Any>
+        }
+      }
+
+# Run async `work` with `tx-client` bound into
+# `tokio::task_local!` (so concurrent requests never interleave
+# transactions across `.await` points), restoring the outer
+# client cleanly on exit.
+bind rust-pg-in-tx-scope
+  mark async
+  take state, like dynamic
+  take tx-client, like dynamic
+  take work, like dynamic
+  like dynamic
+
+  case rust
+    role rust
+      {
+        async fn __term_pg_scope<R: 'static>(state: std::rc::Rc<dyn std::any::Any>, tx_box: std::rc::Rc<dyn std::any::Any>, fut: std::pin::Pin<Box<dyn std::future::Future<Output = R>>>) -> std::rc::Rc<dyn std::any::Any> {
+          let st = state.downcast_ref::<(std::sync::Arc<tokio::runtime::Runtime>, std::cell::RefCell<String>, std::cell::RefCell<Option<std::sync::Arc<tokio_postgres::Client>>>, &'static tokio::task::LocalKey<std::sync::Arc<tokio_postgres::Client>>, std::cell::RefCell<String>)>().expect("invalid postgres state");
+          let chosen = tx_box.downcast_ref::<Option<std::sync::Arc<tokio_postgres::Client>>>().and_then(|o| o.clone());
+          let out = if let Some(client) = chosen { st.3.scope(client, fut).await } else { fut.await };
+          std::rc::Rc::new(out) as std::rc::Rc<dyn std::any::Any>
+        }
+        __term_pg_scope(({state}).clone(), ({tx-client}).clone(), ({work})())
+      }
+
+bind rust-row-has
+  take row, like row
+  take name, like text
+  like boolean
+
+  case rust
+    role rust
+      ({row}).handle.downcast_ref::<std::collections::HashMap<String, Option<String>>>().is_some_and(|m| m.get(({name}).as_str()).is_some_and(|v| v.is_some()))
+
+bind rust-row-field
+  take row, like row
+  take name, like text
+  like text
+
+  case rust
+    role rust
+      ({row}).handle.downcast_ref::<std::collections::HashMap<String, Option<String>>>().and_then(|m| m.get(({name}).as_str()).and_then(|v| v.clone())).unwrap_or_default()
+
+bind rust-row-is-number
+  take value, like text
+  like boolean
+
+  case rust
+    role rust
+      {
+        let t = ({value}).trim();
+        !t.is_empty() && t.parse::<f64>().is_ok_and(|n| n.is_finite())
+      }
+
+bind rust-row-parse-number
+  take value, like text
+  like number
+
+  case rust
+    role rust
+      {
+        let t = ({value}).trim();
+        t.parse::<i64>().unwrap_or_else(|_| t.parse::<f64>().map(|f| f as i64).unwrap_or(0_i64))
+      }
+
+bind rust-row-is-boolean
+  take value, like text
+  like boolean
+
+  case rust
+    role rust
+      matches!(({value}).trim().to_ascii_lowercase().as_str(), "true" | "false" | "t" | "f" | "1" | "0")
+
+bind rust-row-parse-boolean
+  take value, like text
+  like boolean
+
+  case rust
+    role rust
+      matches!(({value}).trim().to_ascii_lowercase().as_str(), "true" | "t" | "1")
+
+firm pg-state, rust-pg-make-state()
+
+task check-rust-pg-error, mark private
+  take state, like dynamic
+
+  firm message, rust-pg-take-error(state)
+
+  fork test, is-unequal(message, '')
+    hold halt failure, bind thing, message
+
+task wrap-pg-row, mark private
+  take handle, like dynamic
+  like row
+
+  back make row, bind handle, handle
+
+task connect, mark async
+  take url, like text
+
+  rust-pg-connect pg-state, url
+  check-rust-pg-error(pg-state)
+
+task query, mark async
+  take sql, like text
+  take params, like list, like unknown
+  like list, like row
+
+  firm rows
+    call rust-pg-query
+      bind state, pg-state
+      bind sql, sql
+      bind params, params
+      bind wrap-row, wrap-pg-row
+
+  check-rust-pg-error(pg-state)
+  back rows
+
+task run, mark async
+  take sql, like text
+  take params, like list, like unknown
+
+  call rust-pg-run
+    bind state, pg-state
+    bind sql, sql
+    bind params, params
+  check-rust-pg-error(pg-state)
+
+task field, mark async
+  take row, like row
+  take name, like text
+  like text
+
+  back rust-row-field(row, read name)
+
+# NULL-safe / missing-safe text decoder matching
+# `native/node/postgres`.
+task field-maybe, mark async
+  take row, like row
+  take name, like text
+  like maybe, like text
+
+  fork test
+    hook test, not(rust-row-has(row, read name))
+    hold back make none
+
+  firm value, rust-row-field(row, read name)
+  back make some, bind value, value
+
+# NULL-safe numeric decoder matching `native/node/postgres`.
+task field-number, mark async
+  take row, like row
+  take name, like text
+  like maybe, like number
+
+  fork test
+    hook test, not(rust-row-has(row, read name))
+    hold back make none
+
+  firm value, rust-row-field(row, read name)
+
+  fork test
+    hook test, not(rust-row-is-number(value))
+    hold back make none
+
+  firm decoded, rust-row-parse-number(value)
+  back make some, bind value, decoded
+
+# NULL-safe boolean decoder (`true`/`false`/`t`/`f`/`1`/`0`)
+# matching `native/node/postgres`.
+task field-boolean, mark async
+  take row, like row
+  take name, like text
+  like maybe, like boolean
+
+  fork test
+    hook test, not(rust-row-has(row, read name))
+    hold back make none
+
+  firm value, rust-row-field(row, read name)
+
+  fork test
+    hook test, not(rust-row-is-boolean(value))
+    hold back make none
+
+  firm decoded, rust-row-parse-boolean(value)
+  back make some, bind value, decoded
+
+# Run async `work` inside a dedicated PostgreSQL client
+# transaction (`BEGIN` / `COMMIT` / `ROLLBACK`), scoped via
+# `tokio::task_local!` so concurrent tasks never interleave
+# transactions, matching `native/node/postgres`.
+task with-transaction, mark async
+  suit t
+  take work
+    like task
+      mark async
+      like t
+  like t
+
+  firm tx-client, rust-pg-open-tx-client(pg-state)
+
+  check-rust-pg-error(pg-state)
+
+  back
+    call rust-pg-in-tx-scope
+      bind state, pg-state
+      bind tx-client, tx-client
+      bind work
+        task run-tx, mark async
+          like t
+
+          flex empty, like list, like unknown
+            make list
+
+          call rust-pg-run
+            bind state, pg-state
+            bind sql, 'BEGIN'
+            bind params, empty
+          check-rust-pg-error(pg-state)
+
+          fork
+            mark unsafe
+            firm answer, call work, wait true
+            call rust-pg-run
+              bind state, pg-state
+              bind sql, 'COMMIT'
+              bind params, empty
+            check-rust-pg-error(pg-state)
+            back answer
+
+          halt take
+            take problem
+
+            fork
+              mark unsafe
+              call rust-pg-run
+                bind state, pg-state
+                bind sql, 'ROLLBACK'
+                bind params, empty
+              check-rust-pg-error(pg-state)
+
+            halt take
+              take rollback-error
+
+              halt failure
+                bind thing
+                  'transaction failed ({problem.note}); rollback also failed ({rollback-error.note})'
+
+            halt kink, read problem
+
+# Run async `work` inside a dedicated PostgreSQL client
+# transaction that commits ONLY when `work` returns `okay` and
+# rolls back on both returned `error` and thrown exceptions,
+# preventing silent commit-on-error.
+task with-transaction-decision, mark async
+  suit t
+  suit e
+  take work
+    like task
+      mark async
+      like result t e
+  like result t e
+
+  firm transaction-client, rust-pg-open-tx-client(pg-state)
+
+  check-rust-pg-error(pg-state)
+
+  back
+    call rust-pg-in-tx-scope
+      bind state, pg-state
+      bind tx-client, transaction-client
+      bind work
+        task run-decision-transaction, mark async
+          like result t e
+
+          flex empty, like list, like unknown
+            make list
+
+          call rust-pg-run
+            bind state, pg-state
+            bind sql, 'BEGIN'
+            bind params, empty
+          check-rust-pg-error(pg-state)
+
+          fork
+            mark unsafe
+            firm answer, call work, wait true
+            sift answer
+              case okay
+                link value
+                read value
+                call rust-pg-run
+                  bind state, pg-state
+                  bind sql, 'COMMIT'
+                  bind params, empty
+                check-rust-pg-error(pg-state)
+
+                back answer
+
+              case error
+                link reason
+                read reason
+                call rust-pg-run
+                  bind state, pg-state
+                  bind sql, 'ROLLBACK'
+                  bind params, empty
+                check-rust-pg-error(pg-state)
+
+                back answer
+
+          halt take
+            take problem
+
+            fork
+              mark unsafe
+              call rust-pg-run
+                bind state, pg-state
+                bind sql, 'ROLLBACK'
+                bind params, empty
+              check-rust-pg-error(pg-state)
+
+            halt take
+              take rollback-error
+
+              halt failure
+                bind thing
+                  'transaction failed ({problem.note}); rollback also failed ({rollback-error.note})'
+
+            halt kink, read problem
+
+# a row here is a plain value, so there is nothing to let go
+# (native-dom-0029: `release` frees a row in a cask's page)
+task release, mark async
+  take row, like row
+
+  read row

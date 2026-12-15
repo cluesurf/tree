@@ -1,0 +1,2581 @@
+# Universal Style Backend — Jetpack Compose + Android Toolkit
+# Lowering: Compiles canonical Style IR records, resolved
+# styles, and conditional style definitions into correctly
+# ordered Jetpack Compose Modifier chains, TextStyle
+# specifications, layout containers
+# (Row/Column/Box/FlowRow/LazyVerticalGrid), Android Compose
+# toolkit property tables (native-view.kt), and explicit
+# capability diagnostics (zero silent drops).
+
+load @term/base/list
+  find list
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/float
+  find round
+  find to-decimal
+  find to-number
+
+load @term/base/text
+  find rune-at
+  find rune-count
+  find substring
+
+load @term/base/text/number
+  find to-fixed
+
+load ../ir/value
+  find angle-to-degrees
+  find anchor
+  find default-length-metrics
+  find dimension
+  find duration-to-milliseconds
+  find length-metrics
+  find resolve-dimension
+  find resolve-edges
+  find resolve-length
+
+load ../ir/color
+  find color
+  find format-hex
+  find to-srgb
+
+load ../ir/paint
+  find border-edge
+  find color-stop
+  find conic-color-stop
+  find corner-radius
+  find paint
+
+load ../ir/layout
+  find alignment
+  find distribution
+  find grid-track
+
+load ../ir/motion
+  find transition-style
+
+load ../ir/style
+  find comparison-op
+  find interaction-state
+  find style
+  find style-condition
+  find style-definition
+
+load ../ir/resolve
+  find resolve-style
+  find resolved-style
+  find style-context
+
+load ./contract
+  find backend-output
+  find diagnostic-severity
+  find make-backend-output
+  find make-diagnostic
+  find make-toolkit-property
+  find style-diagnostic
+  find support-level
+  find toolkit-property
+
+# ---- internal helpers ----
+
+task kt-noop, mark private
+  like boolean
+
+  back true
+
+task kt-num, mark private
+  take value, like float
+  like text
+
+  firm raw, to-fixed(value, 4)
+
+  flex end, rune-count(raw)
+  flex has-dot, false
+  flex i, 0
+
+  walk test, down subtract(end, i)
+    hook test, is-below(i, end)
+    hook step
+      fork test, is-equal(rune-at(raw, i), '.')
+        hold
+          save has-dot, true
+      save i, add(i, 1)
+
+  fork test, has-dot
+    hold
+      walk test, down end
+        hook test, and(is-above(end, 1), is-equal(rune-at(raw, subtract(end, 1)), '0'))
+        hook step
+          save end, subtract(end, 1)
+
+      fork test, and(is-above(end, 1), is-equal(rune-at(raw, subtract(end, 1)), '.'))
+        hold
+          save end, subtract(end, 1)
+
+  firm trimmed, substring(raw, 0, end)
+
+  fork test, is-equal(trimmed, '-0')
+    hold back '0'
+
+  back trimmed
+
+task kt-float-lit, mark private
+  take value, like float
+  like text
+
+  back '{kt-num(value)}f'
+
+task kt-dp, mark private
+  take value, like float
+  like text
+
+  back '{kt-num(value)}.dp'
+
+task kt-sp, mark private
+  take value, like float
+  like text
+
+  back '{kt-num(value)}.sp'
+
+task kt-hex-digit, mark private
+  take n, like number
+  like text
+
+  firm alphabet, '0123456789ABCDEF'
+
+  fork test, or(is-below(n, 0), is-above(n, 15))
+    hold back '0'
+
+  back rune-at(alphabet, n)
+
+task kt-byte-hex, mark private
+  take unit-val, like float
+  like text
+
+  flex clamped, unit-val
+
+  fork test, is-below(clamped, 0.0)
+    hold
+      save clamped, 0.0
+
+  fork test, is-above(clamped, 1.0)
+    hold
+      save clamped, 1.0
+
+  firm whole, to-number(round(multiply(clamped, 255.0)))
+  firm hi, divide(whole, 16)
+  firm lo, modulo(whole, 16)
+
+  back '{kt-hex-digit(hi)}{kt-hex-digit(lo)}'
+
+task kt-push-decl, mark private
+  take decls, like list, like toolkit-property
+  take name, like text
+  take value, like text
+  like boolean
+
+  push(decls, make-toolkit-property(name, value))
+  back true
+
+task kt-maybe-text, mark private
+  take value, like text
+  like maybe, like text
+
+  fork test, is-equal(value, '')
+    hold back make none
+
+  back make some, bind value, value
+
+task kt-push-diag, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take level, like support-level
+  take severity, like diagnostic-severity
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm target, make target-kotlin
+  firm fb, kt-maybe-text(fallback-text)
+
+  push(diags, make-diagnostic(target, property, level, severity, message, fb))
+  back true
+
+task kt-diag-emu, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-emulated
+  firm sev, make severity-info
+
+  back kt-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task kt-diag-apx-info, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-approximate
+  firm sev, make severity-info
+
+  back kt-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task kt-diag-apx-warn, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-approximate
+  firm sev, make severity-warning
+
+  back kt-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task kt-diag-uns-warn, mark private
+  take diags, like list, like style-diagnostic
+  take property, like text
+  take message, like text
+  take fallback-text, like text
+  like boolean
+
+  firm lvl, make support-unsupported
+  firm sev, make severity-warning
+
+  back kt-push-diag(diags, property, lvl, sev, message, fallback-text)
+
+task kt-output, mark private
+  take code, like text
+  take container, like maybe, like text
+  take decls, like list, like toolkit-property
+  take rules, like list, like text
+  take diags, like list, like style-diagnostic
+  like backend-output
+
+  firm target, make target-kotlin
+  back make-backend-output(target, code, container, decls, rules, diags)
+
+task kt-metrics-from-resolved, mark private
+  take rs, like resolved-style
+  like length-metrics
+
+  firm base, default-length-metrics()
+  flex dir, base.direction
+
+  sift rs.computed.direction
+    case some
+      link d
+      save dir, d
+    case none
+      kt-noop()
+
+  flex wm, base.writing-mode
+
+  sift rs.computed.writing-mode
+    case some
+      link w
+      save wm, w
+    case none
+      kt-noop()
+
+  back
+    make length-metrics
+      bind root-font-size, base.root-font-size
+      bind font-size, rs.metrics.font-size
+      bind root-line-height, base.root-line-height
+      bind line-height, rs.metrics.line-height
+      bind x-height, base.x-height
+      bind cap-height, base.cap-height
+      bind zero-advance, base.zero-advance
+      bind viewport-width, base.viewport-width
+      bind viewport-height, base.viewport-height
+      bind container-width, base.container-width
+      bind container-height, base.container-height
+      bind parent-basis, base.parent-basis
+      bind direction, dir
+      bind writing-mode, wm
+
+# ---- color formatting (ARGB Long + ColorSpaces.DisplayP3) ----
+
+task kt-srgb-literal, mark private
+  take r, like float
+  take g, like float
+  take b, like float
+  take a, like float
+  like text
+
+  firm ah, kt-byte-hex(a)
+  firm rh, kt-byte-hex(r)
+  firm gh, kt-byte-hex(g)
+  firm bh, kt-byte-hex(b)
+
+  back 'Color(0x{ah}{rh}{gh}{bh}L)'
+
+task kt-color, mark private
+  take clr, like color
+  take prop, like text
+  take diags, like list, like style-diagnostic
+  like text
+
+  sift clr
+    case transparent
+      back 'Color.Transparent'
+
+    case current-color
+      kt-diag-apx-info diags
+        prop
+        'currentColor approximated as Color.Unspecified in Jetpack Compose'
+        'Color.Unspecified'
+
+      back 'Color.Unspecified'
+
+    case mix
+      firm rgb, to-srgb(clr)
+      firm expr, kt-srgb-literal(rgb.red, rgb.green, rgb.blue, rgb.alpha)
+
+      kt-diag-emu diags
+        prop
+        'color-mix pre-evaluated into sRGB Color for Jetpack Compose'
+        expr
+
+      back expr
+
+    case space-color
+      sift space
+        case space-display-p3
+          back 'Color(red = {kt-float-lit(channel-a)}, green = {kt-float-lit(channel-b)}, blue = {kt-float-lit(channel-c)}, alpha = {kt-float-lit(alpha)}, colorSpace = ColorSpaces.DisplayP3)'
+        case space-srgb
+          back kt-srgb-literal(channel-a, channel-b, channel-c, alpha)
+        case space-hsl
+          firm rgb, to-srgb(clr)
+          back kt-srgb-literal(rgb.red, rgb.green, rgb.blue, rgb.alpha)
+        case space-hwb
+          firm rgb, to-srgb(clr)
+          back kt-srgb-literal(rgb.red, rgb.green, rgb.blue, rgb.alpha)
+
+        miss
+          firm rgb, to-srgb(clr)
+          firm expr, kt-srgb-literal(rgb.red, rgb.green, rgb.blue, rgb.alpha)
+
+          kt-diag-apx-info diags
+            prop
+            'Wide-gamut or perceptual color space ({space}) gamut-mapped to sRGB Color for Compose'
+            expr
+
+          back expr
+
+# ---- shapes, alignments, brushes, containers ----
+
+form kt-shape-info
+  link has-radius, like boolean
+  link circle, like boolean
+  link tl, like float
+  link shape-expr, like text
+
+task kt-corner-radius-px, mark private
+  take cr, like corner-radius
+  take metrics, like length-metrics
+  take diags, like list, like style-diagnostic
+  like float
+
+  sift cr
+    case corner-circular
+      back resolve-dimension(radius, metrics)
+
+    case corner-elliptical
+      kt-diag-apx-warn diags
+        'border.radius'
+        'Compose RoundedCornerShape uses circular radii; elliptical corner approximated by horizontal radius'
+        ''
+
+      back resolve-dimension(horizontal, metrics)
+
+task kt-extract-shape, mark private
+  take rs, like resolved-style
+  take metrics, like length-metrics
+  take diags, like list, like style-diagnostic
+  like kt-shape-info
+
+  firm none-shape
+    make kt-shape-info
+      bind has-radius, false
+      bind circle, false
+      bind tl, 0.0
+      bind shape-expr, 'RectangleShape'
+
+  sift rs.computed.border
+    case none
+      back none-shape
+
+    case some
+      link bdr
+
+      sift bdr.radius
+        case none
+          back none-shape
+
+        case some
+          link rad
+
+          sift rad
+            case corners-uniform
+              firm r, kt-corner-radius-px(value, metrics, diags)
+
+              fork test, is-maximum(r, 0.0)
+                hold back none-shape
+              fork test, is-minimum(r, 9999.0)
+                hold
+                  back
+                    make kt-shape-info
+                      bind has-radius, true
+                      bind circle, true
+                      bind tl, r
+                      bind shape-expr, 'CircleShape'
+
+              back
+                make kt-shape-info
+                  bind has-radius, true
+                  bind circle, false
+                  bind tl, r
+                  bind shape-expr, 'RoundedCornerShape({kt-dp(r)})'
+
+            case corners-physical
+              flex r-tl, 0.0
+              flex r-tr, 0.0
+              flex r-br, 0.0
+              flex r-bl, 0.0
+
+              sift top-left
+                case some
+                  link c
+                  save r-tl, kt-corner-radius-px(c, metrics, diags)
+                case none
+                  kt-noop()
+
+              sift top-right
+                case some
+                  link c
+                  save r-tr, kt-corner-radius-px(c, metrics, diags)
+                case none
+                  kt-noop()
+
+              sift bottom-right
+                case some
+                  link c
+                  save r-br, kt-corner-radius-px(c, metrics, diags)
+                case none
+                  kt-noop()
+
+              sift bottom-left
+                case some
+                  link c
+                  save r-bl, kt-corner-radius-px(c, metrics, diags)
+                case none
+                  kt-noop()
+
+              fork test
+                and
+                  is-equal(r-tl, 0.0)
+                  is-equal(r-tr, 0.0)
+                  is-equal(r-br, 0.0)
+                  is-equal(r-bl, 0.0)
+                hold back none-shape
+              fork test
+                and
+                  is-equal(r-tl, r-tr)
+                  is-equal(r-tr, r-br)
+                  is-equal(r-br, r-bl)
+                hold
+                  back
+                    make kt-shape-info
+                      bind has-radius, true
+                      bind circle, false
+                      bind tl, r-tl
+                      bind shape-expr, 'RoundedCornerShape({kt-dp(r-tl)})'
+
+              back
+                make kt-shape-info
+                  bind has-radius, true
+                  bind circle, false
+                  bind tl, r-tl
+                  bind shape-expr
+                    'AbsoluteRoundedCornerShape(topLeft = {kt-dp(r-tl)}, topRight = {kt-dp(r-tr)}, bottomRight = {kt-dp(r-br)}, bottomLeft = {kt-dp(r-bl)})'
+
+            case corners-logical
+              flex r-ss, 0.0
+              flex r-se, 0.0
+              flex r-es, 0.0
+              flex r-ee, 0.0
+
+              sift start-start
+                case some
+                  link c
+                  save r-ss, kt-corner-radius-px(c, metrics, diags)
+                case none
+                  kt-noop()
+
+              sift start-end
+                case some
+                  link c
+                  save r-se, kt-corner-radius-px(c, metrics, diags)
+                case none
+                  kt-noop()
+
+              sift end-start
+                case some
+                  link c
+                  save r-es, kt-corner-radius-px(c, metrics, diags)
+                case none
+                  kt-noop()
+
+              sift end-end
+                case some
+                  link c
+                  save r-ee, kt-corner-radius-px(c, metrics, diags)
+                case none
+                  kt-noop()
+
+              fork test
+                and
+                  is-equal(r-ss, 0.0)
+                  is-equal(r-se, 0.0)
+                  is-equal(r-es, 0.0)
+                  is-equal(r-ee, 0.0)
+                hold back none-shape
+
+              back
+                make kt-shape-info
+                  bind has-radius, true
+                  bind circle, false
+                  bind tl, r-ss
+                  bind shape-expr
+                    'RoundedCornerShape(topStart = {kt-dp(r-ss)}, topEnd = {kt-dp(r-se)}, bottomEnd = {kt-dp(r-ee)}, bottomStart = {kt-dp(r-es)})'
+
+task kt-horizontal-alignment, mark private
+  take al, like alignment
+  like text
+
+  sift al
+    case align-center
+      back 'Alignment.CenterHorizontally'
+    case align-end
+      back 'Alignment.End'
+    case align-flex-end
+      back 'Alignment.End'
+    miss back 'Alignment.Start'
+
+task kt-vertical-alignment, mark private
+  take al, like alignment
+  like text
+
+  sift al
+    case align-center
+      back 'Alignment.CenterVertically'
+    case align-end
+      back 'Alignment.Bottom'
+    case align-flex-end
+      back 'Alignment.Bottom'
+    miss back 'Alignment.Top'
+
+task kt-anchor-alignment, mark private
+  take a, like anchor
+  like text
+
+  sift a
+    case anchor-top-left
+      back 'Alignment.TopStart'
+    case anchor-top-center
+      back 'Alignment.TopCenter'
+    case anchor-top-right
+      back 'Alignment.TopEnd'
+    case anchor-center-left
+      back 'Alignment.CenterStart'
+    case anchor-center
+      back 'Alignment.Center'
+    case anchor-center-right
+      back 'Alignment.CenterEnd'
+    case anchor-bottom-left
+      back 'Alignment.BottomStart'
+    case anchor-bottom-center
+      back 'Alignment.BottomCenter'
+    case anchor-bottom-right
+      back 'Alignment.BottomEnd'
+
+task kt-arrangement, mark private
+  take dist, like maybe, like distribution
+  take gap-px, like float
+  like text
+
+  sift dist
+    case some
+      link d
+
+      sift d
+        case dist-center
+          back 'Arrangement.Center'
+        case dist-end
+          back 'Arrangement.End'
+        case dist-flex-end
+          back 'Arrangement.End'
+        case dist-space-between
+          back 'Arrangement.SpaceBetween'
+        case dist-space-around
+          back 'Arrangement.SpaceAround'
+        case dist-space-evenly
+          back 'Arrangement.SpaceEvenly'
+        miss
+          fork test, is-above(gap-px, 0.0)
+            hold back 'Arrangement.spacedBy({kt-dp(gap-px)})'
+
+          back 'Arrangement.Start'
+
+    case none
+      fork test, is-above(gap-px, 0.0)
+        hold back 'Arrangement.spacedBy({kt-dp(gap-px)})'
+
+      back 'Arrangement.Start'
+
+task kt-gradient-stops, mark private
+  take stops, like list, like color-stop
+  take diags, like list, like style-diagnostic
+  like text
+
+  flex parts, make list
+  firm n, stops.length
+  flex idx, 0
+
+  walk stops
+    take st
+    firm clr, kt-color(st.color, 'background.gradient', diags)
+    flex loc, 0.0
+
+    fork test, is-above(n, 1)
+      hold
+        save loc, divide(to-decimal(idx), to-decimal(subtract(n, 1)))
+
+    sift st.position
+      case some
+        link pos
+
+        sift pos
+          case dimension-percent
+            save loc, value.value
+          miss save loc, loc
+
+      case none
+        save loc, loc
+
+    push(parts, '{kt-float-lit(loc)} to {clr}')
+
+    save idx, add(idx, 1)
+
+  back join(parts, ', ')
+
+task kt-conic-stops, mark private
+  take stops, like list, like conic-color-stop
+  take diags, like list, like style-diagnostic
+  like text
+
+  flex parts, make list
+  firm n, stops.length
+  flex idx, 0
+
+  walk stops
+    take st
+    firm clr, kt-color(st.color, 'background.gradient', diags)
+    flex loc, 0.0
+
+    fork test, is-above(n, 1)
+      hold
+        save loc, divide(to-decimal(idx), to-decimal(subtract(n, 1)))
+
+    sift st.position
+      case some
+        link pos
+
+        sift pos
+          case conic-percent
+            save loc, value.value
+          case conic-angle
+            save loc, divide(angle-to-degrees(value), 360.0)
+
+      case none
+        save loc, loc
+
+    push(parts, '{kt-float-lit(loc)} to {clr}')
+
+    save idx, add(idx, 1)
+
+  back join(parts, ', ')
+
+task kt-container-from-layout, mark private
+  take rs, like resolved-style
+  take diags, like list, like style-diagnostic
+  like maybe, like text
+
+  sift rs.computed.layout
+    case none
+      back make none
+
+    case some
+      link lay
+
+      sift lay
+        case layout-flex
+          flex is-row, true
+
+          sift config.direction
+            case some
+              link dir
+
+              sift dir
+                case flex-row
+                  save is-row, true
+
+                case flex-row-reverse
+                  save is-row, true
+
+                  kt-diag-apx-warn diags
+                    'layout.flex.direction'
+                    'Compose Row does not reverse child order natively; reverse child list'
+                    'Row'
+
+                case flex-column
+                  save is-row, false
+
+                case flex-column-reverse
+                  save is-row, false
+
+                  kt-diag-apx-warn diags
+                    'layout.flex.direction'
+                    'Compose Column does not reverse child order natively; reverse child list'
+                    'Column'
+
+            case none
+              save is-row, true
+
+          flex wraps, false
+
+          sift config.wrap
+            case some
+              link wr
+
+              sift wr
+                case flex-wrap-none
+                  save wraps, false
+                miss save wraps, true
+
+            case none
+              save wraps, false
+
+          fork test, is-row
+            hold
+              firm arr, kt-arrangement(config.justify-content, rs.metrics.gap-column)
+              flex al, 'Alignment.Top'
+
+              sift config.align-items
+                case some
+                  link ai
+                  save al, kt-vertical-alignment(ai)
+                case none
+                  save al, 'Alignment.Top'
+
+              fork test, wraps
+                hold
+                  back
+                    make some
+                      bind value
+                        'FlowRow(horizontalArrangement = {arr}, verticalArrangement = Arrangement.spacedBy({kt-dp(rs.metrics.gap-row)}))'
+
+              back
+                make some
+                  bind value
+                    'Row(horizontalArrangement = {arr}, verticalAlignment = {al})'
+
+          firm arr, kt-arrangement(config.justify-content, rs.metrics.gap-row)
+          flex al, 'Alignment.Start'
+
+          sift config.align-items
+            case some
+              link ai
+              save al, kt-horizontal-alignment(ai)
+            case none
+              save al, 'Alignment.Start'
+
+          fork test, wraps
+            hold
+              back
+                make some
+                  bind value
+                    'FlowColumn(verticalArrangement = {arr}, horizontalArrangement = Arrangement.spacedBy({kt-dp(rs.metrics.gap-column)}))'
+
+          back
+            make some
+              bind value
+                'Column(verticalArrangement = {arr}, horizontalAlignment = {al})'
+
+        case layout-overlay
+          flex al, 'Alignment.TopStart'
+
+          sift config.align
+            case some
+              link a
+
+              sift a
+                case align-center
+                  save al, 'Alignment.Center'
+                case align-end
+                  save al, 'Alignment.BottomEnd'
+                miss save al, 'Alignment.TopStart'
+
+            case none
+              save al, 'Alignment.TopStart'
+
+          back make some, bind value, 'Box(contentAlignment = {al})'
+
+        case layout-grid
+          flex col-count, config.columns.length
+
+          fork test, is-equal(col-count, 0)
+            hold
+              save col-count, 1
+
+          fork test, is-above(config.areas.length, 0)
+            hold
+              kt-diag-uns-warn diags
+                'layout.grid.areas'
+                'Compose LazyVerticalGrid does not support named CSS grid-template-areas'
+                'LazyVerticalGrid'
+
+          fork test, is-above(config.rows.length, 0)
+            hold
+              kt-diag-apx-warn diags
+                'layout.grid'
+                'Compose LazyVerticalGrid approximates explicit CSS grid row tracks'
+                'LazyVerticalGrid'
+
+          back
+            make some
+              bind value
+                'LazyVerticalGrid(columns = GridCells.Fixed({col-count}), horizontalArrangement = Arrangement.spacedBy({kt-dp(rs.metrics.gap-column)}), verticalArrangement = Arrangement.spacedBy({kt-dp(rs.metrics.gap-row)}))'
+
+        case layout-block
+          back make some, bind value, 'Column()'
+
+        case layout-inline
+          kt-diag-apx-info diags
+            'layout.inline'
+            'Inline flow approximated as Compose FlowRow'
+            'FlowRow()'
+
+          back make some, bind value, 'FlowRow()'
+
+        case layout-constraint
+          kt-diag-emu diags
+            'layout.constraint'
+            'Linear constraint layout lowered to Compose ConstraintLayout'
+            'ConstraintLayout'
+
+          back make some, bind value, 'ConstraintLayout()'
+
+        case layout-masonry
+          flex track-count, config.tracks.length
+
+          fork test, is-equal(track-count, 0)
+            hold
+              save track-count, 2
+
+          kt-diag-apx-info diags
+            'layout.masonry'
+            'Masonry layout lowered to LazyVerticalStaggeredGrid'
+            'LazyVerticalStaggeredGrid'
+
+          back
+            make some
+              bind value
+                'LazyVerticalStaggeredGrid(columns = StaggeredGridCells.Fixed({track-count}), horizontalArrangement = Arrangement.spacedBy({kt-dp(rs.metrics.gap-column)}), verticalItemSpacing = {kt-dp(rs.metrics.gap-row)})'
+
+        case layout-table
+          kt-diag-apx-warn diags
+            'layout.table'
+            'CSS table layout approximated using Compose Column of Rows'
+            'Column()'
+
+          back make some, bind value, 'Column()'
+
+        case layout-none
+          back make some, bind value, '/* display: none */'
+
+task kt-build-text-style, mark private
+  take rs, like resolved-style
+  take metrics, like length-metrics
+  take diags, like list, like style-diagnostic
+  like text
+
+  firm s, rs.computed
+  flex args, make list
+
+  sift s.typography
+    case some
+      link tp
+
+      sift tp.size
+        case some
+          link sz
+          push(args, 'fontSize = {kt-sp(rs.metrics.font-size)}')
+        case none
+          kt-noop()
+
+      sift tp.weight
+        case some
+          link wt
+          firm w-int, to-number(round(wt))
+
+          push(args, 'fontWeight = FontWeight({w-int})')
+        case none
+          kt-noop()
+
+      sift tp.slant
+        case some
+          link sl
+
+          sift sl
+            case slant-normal
+              push(args, 'fontStyle = FontStyle.Normal')
+            case slant-italic
+              push(args, 'fontStyle = FontStyle.Italic')
+
+            case slant-oblique
+              push(args, 'fontStyle = FontStyle.Italic')
+              kt-diag-apx-info diags
+                'typography.slant'
+                'Compose FontStyle approximates oblique angle as FontStyle.Italic'
+                'FontStyle.Italic'
+
+        case none
+          kt-noop()
+
+      sift tp.line-height
+        case some
+          link lh
+          push(args, 'lineHeight = {kt-sp(rs.metrics.line-height)}')
+        case none
+          kt-noop()
+
+      sift tp.letter-spacing
+        case some
+          link ls
+          push(args, 'letterSpacing = {kt-sp(resolve-length(ls, metrics))}')
+        case none
+          kt-noop()
+
+      sift tp.word-spacing
+        case some
+          link ws
+          kt-diag-uns-warn diags
+            'typography.word-spacing'
+            'Compose TextStyle does not support word-spacing natively'
+            ''
+
+        case none
+          kt-noop()
+
+      fork test, is-above(tp.family.length, 0)
+        hold
+          flex idx, 0
+
+          walk tp.family
+            take fe
+
+            fork test, is-equal(idx, 0)
+              hold
+                sift fe
+                  case font-named
+                    push(args, 'fontFamily = FontFamily(Font("{family}"))')
+
+                  case font-generic
+                    sift family
+                      case font-serif
+                        push(args, 'fontFamily = FontFamily.Serif')
+                      case font-monospace
+                        push(args, 'fontFamily = FontFamily.Monospace')
+                      case font-cursive
+                        push(args, 'fontFamily = FontFamily.Cursive')
+                      miss push(args, 'fontFamily = FontFamily.SansSerif')
+
+            save idx, add(idx, 1)
+
+      fork test, is-above(tp.features.length, 0)
+        hold
+          flex fts, make list
+          walk tp.features
+            take ft
+            push(fts, '"{ft.tag}" {ft.value}')
+
+          push(args, 'fontFeatureSettings = "{join(fts, ', ')}"')
+
+    case none
+      kt-noop()
+
+  sift s.text
+    case some
+      link tx
+
+      sift tx.color
+        case some
+          link clr
+          push(args, 'color = {kt-color(clr, 'text.color', diags)}')
+        case none
+          kt-noop()
+
+      sift tx.align
+        case some
+          link al
+
+          sift al
+            case text-align-center
+              push(args, 'textAlign = TextAlign.Center')
+            case text-align-right
+              push(args, 'textAlign = TextAlign.Right')
+            case text-align-left
+              push(args, 'textAlign = TextAlign.Left')
+            case text-align-end
+              push(args, 'textAlign = TextAlign.End')
+            case text-align-justify
+              push(args, 'textAlign = TextAlign.Justify')
+            case text-align-start
+              push(args, 'textAlign = TextAlign.Start')
+
+        case none
+          kt-noop()
+
+      sift tx.decoration
+        case some
+          link dec
+          flex decs, make list
+
+          walk dec.lines
+            take ln
+
+            sift ln
+              case decoration-underline
+                push(decs, 'TextDecoration.Underline')
+              case decoration-line-through
+                push(decs, 'TextDecoration.LineThrough')
+              case decoration-overline
+                kt-diag-uns-warn diags
+                  'text.decoration'
+                  'Compose TextDecoration does not support overline natively'
+                  ''
+
+          fork test, is-equal(decs.length, 1)
+            hold
+              push(args, 'textDecoration = {join(decs, '')}')
+            miss
+              fork test, is-above(decs.length, 1)
+                hold
+                  push args
+                    'textDecoration = TextDecoration.combine(listOf({join(decs, ', ')}))'
+
+        case none
+          kt-noop()
+
+      fork test, is-above(tx.shadows.length, 0)
+        hold
+          flex idx, 0
+
+          walk tx.shadows
+            take sh
+
+            fork test, is-equal(idx, 0)
+              hold
+                firm sc, kt-color(sh.color, 'text.shadows', diags)
+                firm ox, resolve-length(sh.offset.x, metrics)
+                firm oy, resolve-length(sh.offset.y, metrics)
+                flex br, 0.0
+
+                sift sh.blur
+                  case some
+                    link b
+                    save br, resolve-length(b, metrics)
+                  case none
+                    kt-noop()
+
+                push args
+                  'shadow = Shadow(color = {sc}, offset = Offset({kt-float-lit(ox)}, {kt-float-lit(oy)}), blurRadius = {kt-float-lit(br)})'
+
+            save idx, add(idx, 1)
+
+      sift tx.stroke
+        case some
+          link strk
+          kt-diag-apx-info diags
+            'text.stroke'
+            'Compose text stroke uses drawStyle = Stroke(width = ...)'
+            ''
+          push args
+            'drawStyle = Stroke(width = {kt-float-lit(resolve-length(strk.width, metrics))})'
+
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  fork test, is-equal(args.length, 0)
+    hold back ''
+
+  back 'TextStyle({join(args, ', ')})'
+
+task kt-animation-spec, mark private
+  take tr, like transition-style
+  take diags, like list, like style-diagnostic
+  like text
+
+  firm dur-ms, to-number(round(duration-to-milliseconds(tr.duration)))
+
+  sift tr.easing
+    case none
+      back 'tween(durationMillis = {dur-ms}, easing = FastOutSlowInEasing)'
+
+    case some
+      link ea
+
+      sift ea
+        case easing-linear
+          back 'tween(durationMillis = {dur-ms}, easing = LinearEasing)'
+        case easing-ease
+          back 'tween(durationMillis = {dur-ms}, easing = FastOutSlowInEasing)'
+        case easing-ease-in
+          back 'tween(durationMillis = {dur-ms}, easing = FastOutLinearInEasing)'
+        case easing-ease-out
+          back 'tween(durationMillis = {dur-ms}, easing = LinearOutSlowInEasing)'
+        case easing-ease-in-out
+          back 'tween(durationMillis = {dur-ms}, easing = FastOutSlowInEasing)'
+        case easing-cubic-bezier
+          back 'tween(durationMillis = {dur-ms}, easing = CubicBezierEasing({kt-float-lit(x1)}, {kt-float-lit(y1)}, {kt-float-lit(x2)}, {kt-float-lit(y2)}))'
+        case easing-spring
+          back 'spring(dampingRatio = {kt-float-lit(damping)}, stiffness = {kt-float-lit(stiffness)})'
+
+        case easing-steps
+          kt-diag-apx-warn diags
+            'transitions.easing'
+            'Compose has no built-in steps() Easing; approximated with LinearEasing'
+            'LinearEasing'
+
+          back 'tween(durationMillis = {dur-ms}, easing = LinearEasing)'
+
+        case easing-linear-points
+          kt-diag-apx-warn diags
+            'transitions.easing'
+            'Compose has no built-in CSS linear() piecewise Easing; approximated with FastOutSlowInEasing'
+            'FastOutSlowInEasing'
+
+          back 'tween(durationMillis = {dur-ms}, easing = FastOutSlowInEasing)'
+
+# ---- main Jetpack Compose lowering in exact Compose Modifier order ----
+
+task lower-resolved-kotlin
+  take rs, like resolved-style
+  like backend-output
+
+  firm s, rs.computed
+  firm metrics, kt-metrics-from-resolved(rs)
+
+  flex mods, make list
+  flex decls, make list
+  flex rules, make list
+  flex diags, make list
+  firm container, kt-container-from-layout(rs, diags)
+  firm box-shape, kt-extract-shape(rs, metrics, diags)
+
+  push(mods, 'Modifier')
+
+  # 1. OUTER MARGIN (first .padding before size/background/border)
+  firm mt, rs.margin.top
+  firm mr, rs.margin.right
+  firm mb, rs.margin.bottom
+  firm ml, rs.margin.left
+
+  fork test
+    or
+      is-unequal(mt, 0.0)
+      is-unequal(mr, 0.0)
+      is-unequal(mb, 0.0)
+      is-unequal(ml, 0.0)
+    hold
+      fork test
+        or
+          is-below(mt, 0.0)
+          is-below(mr, 0.0)
+          is-below(mb, 0.0)
+          is-below(ml, 0.0)
+        hold
+          kt-diag-apx-warn diags
+            'spacing.margin'
+            'Negative margins cannot be passed to Compose Modifier.padding; use .offset instead'
+            ''
+
+      firm m-str
+        'start = {kt-dp(ml)}, top = {kt-dp(mt)}, end = {kt-dp(mr)}, bottom = {kt-dp(mb)}'
+
+      push(mods, '    .padding({m-str})')
+      kt-push-decl(decls, 'margin', m-str)
+
+  # 2. POSITION / OFFSET / Z-INDEX
+  sift s.position
+    case some
+      link pos
+
+      sift pos.kind
+        case some
+          link pk
+
+          sift pk
+            case position-sticky
+              kt-diag-uns-warn diags
+                'position.sticky'
+                'Compose requires LazyColumn stickyHeader for sticky positioning'
+                ''
+            case position-fixed
+              kt-diag-apx-warn diags
+                'position.fixed'
+                'Compose has no viewport-fixed modifier; place inside root Box overlay'
+                ''
+            case position-absolute
+              kt-diag-apx-info diags
+                'position.absolute'
+                'Absolute positioning in Compose requires enclosing Box with .offset'
+                ''
+            miss kt-noop()
+
+        case none
+          kt-noop()
+
+      sift pos.offset
+        case some
+          link off
+          firm ox, resolve-dimension(off.x, metrics)
+          firm oy, resolve-dimension(off.y, metrics)
+
+          push(mods, '    .offset(x = {kt-dp(ox)}, y = {kt-dp(oy)})')
+          kt-push-decl(decls, 'offset', '{kt-dp(ox)}, {kt-dp(oy)}')
+
+        case none
+          kt-noop()
+
+      sift pos.z-index
+        case some
+          link zi
+          push(mods, '    .zIndex({kt-float-lit(to-decimal(zi))})')
+          kt-push-decl(decls, 'zIndex', '{zi}')
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  # 3. SIZE / ASPECT RATIO / ITEM WEIGHT
+  sift s.size
+    case some
+      link sz
+
+      sift sz.width
+        case some
+          link wv
+
+          sift wv
+            case size-fill
+              push(mods, '    .fillMaxWidth()')
+              kt-push-decl(decls, 'width', 'fillMaxWidth')
+            case size-dimension
+              firm wp, resolve-dimension(value, metrics)
+
+              push(mods, '    .width({kt-dp(wp)})')
+              kt-push-decl(decls, 'width', kt-dp(wp))
+            miss kt-noop()
+
+        case none
+          kt-noop()
+
+      sift sz.height
+        case some
+          link hv
+
+          sift hv
+            case size-fill
+              push(mods, '    .fillMaxHeight()')
+              kt-push-decl(decls, 'height', 'fillMaxHeight')
+            case size-dimension
+              firm hp, resolve-dimension(value, metrics)
+
+              push(mods, '    .height({kt-dp(hp)})')
+              kt-push-decl(decls, 'height', kt-dp(hp))
+            miss kt-noop()
+
+        case none
+          kt-noop()
+
+      flex bounds, make list
+
+      sift sz.minimum-width
+        case some
+          link mwv
+
+          sift mwv
+            case size-dimension
+              push(bounds, 'minWidth = {kt-dp(resolve-dimension(value, metrics))}')
+            miss kt-noop()
+
+        case none
+          kt-noop()
+
+      sift sz.maximum-width
+        case some
+          link xwv
+
+          sift xwv
+            case size-dimension
+              push(bounds, 'maxWidth = {kt-dp(resolve-dimension(value, metrics))}')
+            miss kt-noop()
+
+        case none
+          kt-noop()
+
+      sift sz.minimum-height
+        case some
+          link mhv
+
+          sift mhv
+            case size-dimension
+              push(bounds, 'minHeight = {kt-dp(resolve-dimension(value, metrics))}')
+            miss kt-noop()
+
+        case none
+          kt-noop()
+
+      sift sz.maximum-height
+        case some
+          link xhv
+
+          sift xhv
+            case size-dimension
+              push(bounds, 'maxHeight = {kt-dp(resolve-dimension(value, metrics))}')
+            miss kt-noop()
+
+        case none
+          kt-noop()
+
+      fork test, is-above(bounds.length, 0)
+        hold
+          firm b-str, join(bounds, ', ')
+
+          push(mods, '    .sizeIn({b-str})')
+          kt-push-decl(decls, 'sizeIn', b-str)
+
+      sift sz.aspect-ratio
+        case some
+          link ar
+
+          sift ar
+            case aspect-ratio
+              firm ratio-val, divide(value.numerator, value.denominator)
+
+              push(mods, '    .aspectRatio({kt-float-lit(ratio-val)})')
+              kt-push-decl(decls, 'aspectRatio', kt-float-lit(ratio-val))
+            case aspect-auto
+              kt-noop()
+
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  sift s.item
+    case some
+      link it
+
+      sift it.flex
+        case some
+          link fi
+
+          sift fi.grow
+            case some
+              link g
+
+              fork test, is-above(g, 0.0)
+                hold
+                  push(mods, '    .weight({kt-float-lit(g)})')
+                  kt-push-decl(decls, 'weight', kt-float-lit(g))
+
+            case none
+              kt-noop()
+
+        case none
+          kt-noop()
+
+      sift it.overlay
+        case some
+          link oi
+
+          sift oi.anchor
+            case some
+              link anc
+              push(mods, '    .align({kt-anchor-alignment(anc)})')
+            case none
+              kt-noop()
+
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  # 4. SHADOW (before clip/background; always emits approximate/unsupported diagnostic vs CSS box-shadow)
+  sift s.shadows
+    case some
+      link shs
+
+      walk shs
+        take sh
+        firm sc, kt-color(sh.color, 'shadows', diags)
+        flex elev, 2.0
+
+        sift sh.blur
+          case some
+            link b
+            save elev, divide(resolve-length(b, metrics), 2.0)
+          case none
+            kt-noop()
+
+        sift sh.kind
+          case shadow-outer
+            firm sh-expr
+              '.shadow(elevation = {kt-dp(elev)}, shape = {box-shape.shape-expr}, ambientColor = {sc}, spotColor = {sc})'
+
+            push(mods, '    {sh-expr}')
+            kt-push-decl(decls, 'shadow', kt-dp(elev))
+            kt-diag-apx-warn diags
+              'shadows.outer'
+              'Jetpack Compose Modifier.shadow uses Material elevation rather than CSS box-shadow x/y offsets and spread radius'
+              sh-expr
+
+          case shadow-inner
+            kt-diag-uns-warn diags
+              'shadows.inset'
+              'Jetpack Compose has no built-in inset shadow modifier; requires custom drawWithContent blur'
+              ''
+
+    case none
+      kt-noop()
+
+  # 5. CLIP
+  fork test, box-shape.has-radius
+    hold
+      push(mods, '    .clip({box-shape.shape-expr})')
+      kt-push-decl(decls, 'clip', box-shape.shape-expr)
+
+  sift s.overflow
+    case some
+      link ov
+      flex need-clip, false
+
+      sift ov.x
+        case some
+          link ox
+
+          sift ox
+            case overflow-hidden
+              save need-clip, true
+            case overflow-clip
+              save need-clip, true
+            miss kt-noop()
+
+        case none
+          kt-noop()
+
+      sift ov.y
+        case some
+          link oy
+
+          sift oy
+            case overflow-hidden
+              save need-clip, true
+            case overflow-clip
+              save need-clip, true
+            miss kt-noop()
+
+        case none
+          kt-noop()
+
+      fork test, need-clip
+        hold
+          push(mods, '    .clipToBounds()')
+          kt-push-decl(decls, 'clipToBounds', 'true')
+
+    case none
+      kt-noop()
+
+  sift s.composite
+    case some
+      link cmp
+
+      sift cmp.clip
+        case some
+          link clp
+
+          sift clp
+            case clip-circle
+              push(mods, '    .clip(CircleShape)')
+            miss
+              kt-diag-apx-warn diags
+                'composite.clip'
+                'Non-circular CSS clip-path requires a custom Compose GenericShape'
+                ''
+
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  # 6. BACKGROUND (solid Color or Brush gradients)
+  sift s.background
+    case some
+      link bg
+
+      sift bg.color
+        case some
+          link clr
+          firm c-expr, kt-color(clr, 'background.color', diags)
+
+          push(mods, '    .background({c-expr}, {box-shape.shape-expr})')
+          kt-push-decl(decls, 'background', c-expr)
+        case none
+          kt-noop()
+
+      walk bg.layers
+        take layer
+
+        sift layer.paint
+          case paint-solid
+            firm c-expr, kt-color(color, 'background.color', diags)
+
+            push(mods, '    .background({c-expr}, {box-shape.shape-expr})')
+
+          case paint-linear-gradient
+            fork test, repeating
+              hold
+                kt-diag-apx-warn diags
+                  'background.linear-gradient'
+                  'Compose Brush.linearGradient uses TileMode.Repeated rather than CSS repeating-linear-gradient'
+                  ''
+
+            firm b-expr
+              'Brush.linearGradient(colorStops = arrayOf({kt-gradient-stops(stops, diags)}))'
+
+            push(mods, '    .background({b-expr}, {box-shape.shape-expr})')
+            kt-push-decl(decls, 'backgroundBrush', b-expr)
+
+          case paint-radial-gradient
+            firm b-expr
+              'Brush.radialGradient(colorStops = arrayOf({kt-gradient-stops(stops, diags)}))'
+
+            push(mods, '    .background({b-expr}, {box-shape.shape-expr})')
+            kt-push-decl(decls, 'backgroundBrush', b-expr)
+          case paint-conic-gradient
+            firm b-expr
+              'Brush.sweepGradient(colorStops = arrayOf({kt-conic-stops(stops, diags)}))'
+
+            push(mods, '    .background({b-expr}, {box-shape.shape-expr})')
+            kt-push-decl(decls, 'backgroundBrush', b-expr)
+          case paint-image
+            kt-diag-apx-warn diags
+              'background.image'
+              'Compose renders background images via a Box background Image composable rather than Modifier.background'
+              ''
+
+    case none
+      kt-noop()
+
+  # 7. BORDER
+  sift s.border
+    case some
+      link bdr
+
+      sift bdr.edges
+        case some
+          link be
+          firm empty-edge
+            make border-edge
+              bind width, make none
+              bind color, make none
+              bind pattern, make none
+          firm phys
+            resolve-edges(be, empty-edge, metrics.direction, metrics.writing-mode)
+          flex bw, 0.0
+
+          sift phys.top.width
+            case some
+              link w
+              save bw, resolve-dimension(w, metrics)
+            case none
+              kt-noop()
+
+          flex bc-expr, 'Color.Black'
+
+          sift phys.top.color
+            case some
+              link c
+              save bc-expr, kt-color(c, 'border.color', diags)
+            case none
+              kt-noop()
+
+          sift phys.top.pattern
+            case some
+              link pat
+
+              sift pat
+                case stroke-solid
+                  kt-noop()
+                case stroke-none
+                  save bw, 0.0
+                miss
+                  kt-diag-emu diags
+                    'border.pattern'
+                    'Non-solid border pattern ({pat}) requires Compose drawBehind with PathEffect'
+                    ''
+
+            case none
+              kt-noop()
+
+          sift be
+            case edges-uniform
+              kt-noop()
+            miss
+              kt-diag-emu diags
+                'border.edges'
+                'Per-edge Compose borders require custom drawBehind edge strokes'
+                ''
+
+          fork test, is-above(bw, 0.0)
+            hold
+              push mods
+                '    .border(width = {kt-dp(bw)}, color = {bc-expr}, shape = {box-shape.shape-expr})'
+              kt-push-decl(decls, 'border', '{kt-dp(bw)} {bc-expr}')
+
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  sift s.outline
+    case some
+      link ol
+      kt-diag-emu diags
+        'outline'
+        'CSS outline requires Compose drawBehind outer stroke with offset'
+        ''
+
+    case none
+      kt-noop()
+
+  # 8. INNER PADDING (after border for border-box parity)
+  firm pt, rs.padding.top
+  firm pr, rs.padding.right
+  firm pb, rs.padding.bottom
+  firm pl, rs.padding.left
+
+  fork test
+    or
+      is-unequal(pt, 0.0)
+      is-unequal(pr, 0.0)
+      is-unequal(pb, 0.0)
+      is-unequal(pl, 0.0)
+    hold
+      firm p-str
+        'start = {kt-dp(pl)}, top = {kt-dp(pt)}, end = {kt-dp(pr)}, bottom = {kt-dp(pb)}'
+
+      push(mods, '    .padding({p-str})')
+      kt-push-decl(decls, 'padding', p-str)
+
+  # 9. VISUAL EFFECTS & TRANSFORMS (.graphicsLayer + .blur + visibility)
+  flex gl-args, make list
+
+  sift s.composite
+    case some
+      link cmp
+
+      sift cmp.opacity
+        case some
+          link op
+          push(gl-args, 'alpha = {kt-float-lit(op)}')
+          kt-push-decl(decls, 'alpha', kt-float-lit(op))
+        case none
+          kt-noop()
+
+      sift cmp.isolation
+        case some
+          link iso
+
+          sift iso
+            case isolation-isolate
+              push(gl-args, 'compositingStrategy = CompositingStrategy.Offscreen')
+            case isolation-auto
+              kt-noop()
+
+        case none
+          kt-noop()
+
+      sift cmp.blend
+        case some
+          link bl
+          kt-diag-apx-warn diags
+            'composite.blend'
+            'Compose blend mode ({bl}) requires drawWithContent and CompositingStrategy.Offscreen'
+            ''
+
+        case none
+          kt-noop()
+
+      fork test, is-above(cmp.masks.length, 0)
+        hold
+          kt-diag-apx-warn diags
+            'composite.masks'
+            'Compose masking requires offscreen layer with BlendMode.DstIn'
+            ''
+
+      fork test, is-above(cmp.backdrop-filters.length, 0)
+        hold
+          kt-diag-uns-warn diags
+            'composite.backdrop-filters'
+            'Jetpack Compose has no cross-API backdrop-filter blur modifier'
+            ''
+
+    case none
+      kt-noop()
+
+  sift s.transform
+    case some
+      link tr
+
+      walk tr.operations
+        take op
+
+        sift op
+          case transform-scale
+            push(gl-args, 'scaleX = {kt-float-lit(x)}')
+            push(gl-args, 'scaleY = {kt-float-lit(y)}')
+
+          case transform-rotate
+            firm deg, angle-to-degrees(angle)
+
+            sift axis
+              case some
+                link ax
+
+                fork test, is-unequal(ax.x, 0.0)
+                  hold
+                    push(gl-args, 'rotationX = {kt-float-lit(deg)}')
+
+                fork test, is-unequal(ax.y, 0.0)
+                  hold
+                    push(gl-args, 'rotationY = {kt-float-lit(deg)}')
+
+                fork test, is-unequal(ax.z, 0.0)
+                  hold
+                    push(gl-args, 'rotationZ = {kt-float-lit(deg)}')
+
+              case none
+                push(gl-args, 'rotationZ = {kt-float-lit(deg)}')
+
+          case transform-translate
+            firm dx, resolve-dimension(x, metrics)
+            firm dy, resolve-dimension(y, metrics)
+
+            push(gl-args, 'translationX = {kt-float-lit(dx)}')
+            push(gl-args, 'translationY = {kt-float-lit(dy)}')
+          case transform-perspective
+            firm dist, resolve-length(distance, metrics)
+
+            push(gl-args, 'cameraDistance = {kt-float-lit(divide(dist, 72.0))}')
+          case transform-skew
+            kt-diag-uns-warn diags
+              'transform.skew'
+              'Compose graphicsLayer does not support skew directly; requires Canvas matrix transform'
+              ''
+          case transform-matrix-2d
+            kt-diag-uns-warn diags
+              'transform.matrix'
+              'Arbitrary 2D matrix requires Compose Canvas drawTransform'
+              ''
+          case transform-matrix-3d
+            kt-diag-uns-warn diags
+              'transform.matrix3d'
+              'Arbitrary 3D matrix is unsupported on Compose graphicsLayer'
+              ''
+
+    case none
+      kt-noop()
+
+  fork test, is-above(gl-args.length, 0)
+    hold
+      firm gl-str, join(gl-args, ', ')
+
+      push(mods, '    .graphicsLayer({gl-str})')
+      kt-push-decl(decls, 'graphicsLayer', gl-str)
+
+  sift s.filters
+    case some
+      link flts
+
+      walk flts
+        take flt
+
+        sift flt
+          case filter-blur
+            flex br, resolve-length(radius, metrics)
+
+            push(mods, '    .blur({kt-dp(br)})')
+            kt-push-decl(decls, 'blur', kt-dp(br))
+            kt-diag-apx-info diags
+              'filters.blur'
+              'Compose Modifier.blur requires Android 12+ (API 31) or Compose Multiplatform Skia'
+              '.blur({kt-dp(br)})'
+
+          miss
+            kt-diag-apx-warn diags
+              'filters'
+              'Non-blur CSS filter requires Android RenderEffect or Skia ColorMatrixColorFilter'
+              ''
+
+    case none
+      kt-noop()
+
+  sift s.appearance
+    case some
+      link ap
+
+      sift ap.visibility
+        case some
+          link vis
+
+          sift vis
+            case visibility-hidden
+              push(mods, '    .drawWithContent \{\}')
+              push(mods, '    .clearAndSetSemantics \{\}')
+              kt-diag-emu diags
+                'appearance.visibility'
+                'CSS visibility: hidden emulated in Compose with empty drawWithContent and clearAndSetSemantics'
+                '.drawWithContent {}'
+
+            case visibility-collapse
+              kt-diag-apx-info diags
+                'appearance.visibility'
+                'CSS visibility: collapse approximated by omitting composable from tree'
+                ''
+            case visibility-visible
+              kt-noop()
+
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  # 10. INTERACTION / SCROLL / MOTION
+  sift s.overflow
+    case some
+      link ov
+
+      sift ov.y
+        case some
+          link oy
+
+          sift oy
+            case overflow-scroll
+              push(mods, '    .verticalScroll(rememberScrollState())')
+            case overflow-auto
+              push(mods, '    .verticalScroll(rememberScrollState())')
+            miss kt-noop()
+
+        case none
+          kt-noop()
+
+      sift ov.x
+        case some
+          link ox
+
+          sift ox
+            case overflow-scroll
+              push(mods, '    .horizontalScroll(rememberScrollState())')
+            case overflow-auto
+              push(mods, '    .horizontalScroll(rememberScrollState())')
+            miss kt-noop()
+
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  sift s.interaction
+    case some
+      link inter
+
+      sift inter.hit-testing
+        case some
+          link ht
+
+          sift ht
+            case hit-none
+              push(mods, '    .pointerInput(Unit) \{\}')
+              kt-diag-apx-info diags
+                'interaction.hit-testing'
+                'Non-interactive pass-through requires omitting clickable/pointerInput modifiers'
+                ''
+
+            case hit-auto
+              kt-noop()
+
+        case none
+          kt-noop()
+
+      sift inter.cursor
+        case some
+          link cur
+          push(mods, '    .pointerHoverIcon(PointerIcon.Hand)')
+          kt-diag-apx-info diags
+            'interaction.cursor'
+            'Pointer cursor ({cur}) applies on Compose Desktop and Android API 24+ pointers only'
+            '.pointerHoverIcon(PointerIcon.Hand)'
+
+        case none
+          kt-noop()
+
+      sift inter.touch-action
+        case some
+          link ta
+          kt-diag-uns-warn diags
+            'interaction.touch-action'
+            'Compose handles touch gestures via nestedScroll and pointerInput rather than CSS touch-action'
+            ''
+
+        case none
+          kt-noop()
+
+      sift inter.resize
+        case some
+          link rz
+          kt-diag-uns-warn diags
+            'interaction.resize'
+            'Compose does not provide a native drag-resize handle modifier'
+            ''
+
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  sift s.scroll
+    case some
+      link scr
+
+      sift scr.snap
+        case some
+          link sn
+          kt-diag-apx-info diags
+            'scroll.snap'
+            'CSS scroll-snap approximated with Compose rememberSnapFlingBehavior'
+            ''
+
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  sift s.transitions
+    case some
+      link trs
+
+      walk trs
+        take tr
+        firm spec, kt-animation-spec(tr, diags)
+
+        push(rules, '// transition {tr.property}: {spec}')
+        kt-push-decl(decls, 'animationSpec', spec)
+
+    case none
+      kt-noop()
+
+  sift s.animations
+    case some
+      link anims
+
+      fork test, is-above(anims.length, 0)
+        hold
+          kt-diag-apx-warn diags
+            'animations'
+            'Keyframe animations require Compose rememberInfiniteTransition or Animatable keyframes'
+            ''
+
+    case none
+      kt-noop()
+
+  # TextStyle rule emission
+  firm text-style-str, kt-build-text-style(rs, metrics, diags)
+
+  fork test, is-unequal(text-style-str, '')
+    hold
+      push(rules, text-style-str)
+      kt-push-decl(decls, 'textStyle', text-style-str)
+
+  firm code, join(mods, '\n')
+  back kt-output(code, container, decls, rules, diags)
+
+task lower-style-kotlin
+  take s, like style
+  take ctx, like style-context
+  like backend-output
+
+  flex empty-conds, make list
+  firm def
+    make style-definition
+      bind base, s
+      bind conditions, empty-conds
+  firm resolved, resolve-style(def, ctx)
+
+  back lower-resolved-kotlin(resolved)
+
+# ---- conditional Jetpack Compose lowering ----
+
+task kt-comparison-op, mark private
+  take op, like comparison-op
+  like text
+
+  sift op
+    case compare-equal
+      back '=='
+    case compare-not-equal
+      back '!='
+    case compare-less
+      back '<'
+    case compare-less-equal
+      back '<='
+    case compare-greater
+      back '>'
+    case compare-greater-equal
+      back '>='
+
+task kt-state-expr, mark private
+  take st, like interaction-state
+  like text
+
+  sift st
+    case state-hover
+      back 'isHovered'
+    case state-pressed
+      back 'isPressed'
+    case state-focus
+      back 'isFocused'
+    case state-focus-visible
+      back 'isFocused'
+    case state-focus-within
+      back 'isFocused'
+    case state-disabled
+      back '!enabled'
+    case state-enabled
+      back 'enabled'
+    case state-selected
+      back 'isSelected'
+    case state-checked
+      back 'isChecked'
+    miss back 'activeStates.contains("{st}")'
+
+task kt-condition-expr-bounded
+  mark private
+  mark roam
+  take cond, like style-condition
+  take depth, like number
+  like text
+
+  fork test, is-maximum(depth, 0)
+    hold back 'false'
+
+  sift cond
+    case condition-state
+      firm expr, kt-state-expr(state)
+
+      fork test, active
+        hold back expr
+
+      back '!({expr})'
+
+    case condition-environment-scheme
+      sift scheme
+        case scheme-dark
+          back 'isDark'
+        case scheme-light
+          back '!isDark'
+
+    case condition-environment-reduced-motion
+      fork test, active
+        hold back 'reduceMotion'
+
+      back '!reduceMotion'
+    case condition-environment-contrast
+      sift contrast
+        case contrast-more
+          back 'highContrast'
+        miss back '!highContrast'
+    case condition-environment-width
+      back 'viewportWidthDp {kt-comparison-op(comparison)} {kt-float-lit(value)}'
+    case condition-environment-height
+      back 'viewportHeightDp {kt-comparison-op(comparison)} {kt-float-lit(value)}'
+    case condition-environment-platform
+      sift platform
+        case platform-android
+          back 'true /* Android */'
+        miss back 'false /* {platform} */'
+    case condition-environment-pointer
+      back 'pointerKind == "{pointer}"'
+    case condition-variant
+      back 'variants["{name}"] == "{value}"'
+    case condition-container
+      back 'containerWidthDp {kt-comparison-op(comparison)} 0f'
+    case condition-capability
+      fork test, available
+        hold back 'capabilities.contains("{name}")'
+
+      back '!capabilities.contains("{name}")'
+
+    case condition-all
+      flex parts, make list
+      walk conditions
+        take sub
+        push(parts, '({kt-condition-expr-bounded(sub, subtract(depth, 1))})')
+
+      fork test, is-equal(parts.length, 0)
+        hold back 'true'
+
+      back join(parts, ' && ')
+
+    case condition-any
+      flex parts, make list
+      walk conditions
+        take sub
+        push(parts, '({kt-condition-expr-bounded(sub, subtract(depth, 1))})')
+
+      fork test, is-equal(parts.length, 0)
+        hold back 'false'
+
+      back join(parts, ' || ')
+
+    case condition-negate
+      back '!({kt-condition-expr-bounded(condition, subtract(depth, 1))})'
+
+task lower-definition-kotlin
+  take name, like text
+  take def, like style-definition
+  take ctx, like style-context
+  like backend-output
+
+  firm base-out, lower-style-kotlin(def.base, ctx)
+
+  flex diags, make list
+  flex rules, make list
+
+  walk base-out.diagnostics
+    take d
+    push(diags, d)
+
+  walk base-out.rules
+    take r
+    push(rules, r)
+
+  flex lines, make list
+
+  push(lines, '@Composable')
+  push(lines, 'fun {name}Modifier(')
+  push(lines, '    interactionSource: InteractionSource,')
+  push(lines, '    enabled: Boolean = true,')
+  push(lines, '    isDark: Boolean = isSystemInDarkTheme(),')
+  push(lines, '    variants: Map<String, String> = emptyMap(),')
+  push(lines, '): Modifier \{')
+  push(lines, '    val isHovered by interactionSource.collectIsHoveredAsState()')
+  push(lines, '    val isPressed by interactionSource.collectIsPressedAsState()')
+  push(lines, '    val isFocused by interactionSource.collectIsFocusedAsState()')
+  push(lines, '    var mod: Modifier = {base-out.code}')
+
+  walk def.conditions
+    take conditional
+    firm cond-out, lower-style-kotlin(conditional.style, ctx)
+
+    walk cond-out.diagnostics
+      take d
+      push(diags, d)
+
+    walk cond-out.rules
+      take r
+      push(rules, r)
+
+    firm cond-expr, kt-condition-expr-bounded(conditional.when, 16)
+
+    push(lines, '    if ({cond-expr}) \{')
+    push(lines, '        mod = mod.then({cond-out.code})')
+    push(lines, '    \}')
+
+  push(lines, '    return mod')
+  push(lines, '\}')
+
+  firm code, join(lines, '\n')
+  back kt-output(code, base-out.container, base-out.declarations, rules, diags)
+
+# ---- Android Compose toolkit (native-view.kt) key-value lowering ----
+
+task kt-toolkit-align-items, mark private
+  take al, like alignment
+  like text
+
+  sift al
+    case align-start
+      back 'start'
+    case align-flex-start
+      back 'start'
+    case align-center
+      back 'center'
+    case align-end
+      back 'end'
+    case align-flex-end
+      back 'end'
+    case align-stretch
+      back 'stretch'
+    miss back 'start'
+
+task kt-toolkit-justify, mark private
+  take d, like distribution
+  like text
+
+  sift d
+    case dist-start
+      back 'start'
+    case dist-flex-start
+      back 'start'
+    case dist-center
+      back 'center'
+    case dist-end
+      back 'end'
+    case dist-flex-end
+      back 'end'
+    case dist-space-between
+      back 'space-between'
+    miss back 'start'
+
+task lower-style-android-toolkit
+  take s, like style
+  take ctx, like style-context
+  like list, like toolkit-property
+
+  flex empty-conds, make list
+  firm def
+    make style-definition
+      bind base, s
+      bind conditions, empty-conds
+  firm rs, resolve-style(def, ctx)
+  firm comp, rs.computed
+  firm metrics, kt-metrics-from-resolved(rs)
+  flex out, make list
+
+  # LAYOUT_WORDS in compose/runtime/native-view.kt
+  sift comp.layout
+    case some
+      link lay
+
+      sift lay
+        case layout-flex
+          kt-push-decl(out, 'display', 'flex')
+
+          flex is-row, true
+
+          sift config.direction
+            case some
+              link dir
+
+              sift dir
+                case flex-column
+                  save is-row, false
+
+                  kt-push-decl(out, 'flex-direction', 'column')
+                case flex-column-reverse
+                  save is-row, false
+
+                  kt-push-decl(out, 'flex-direction', 'column')
+                miss
+                  save is-row, true
+
+                  kt-push-decl(out, 'flex-direction', 'row')
+
+            case none
+              kt-push-decl(out, 'flex-direction', 'row')
+
+          flex g-val, rs.metrics.gap-column
+
+          fork test, not(is-row)
+            hold
+              save g-val, rs.metrics.gap-row
+
+          fork test, is-above(g-val, 0.0)
+            hold
+              kt-push-decl(out, 'gap', '{kt-num(g-val)}px')
+
+          sift config.align-items
+            case some
+              link ai
+              kt-push-decl(out, 'align-items', kt-toolkit-align-items(ai))
+            case none
+              kt-noop()
+
+          sift config.justify-content
+            case some
+              link jc
+              kt-push-decl(out, 'justify-content', kt-toolkit-justify(jc))
+            case none
+              kt-noop()
+
+        case layout-block
+          kt-push-decl(out, 'display', 'block')
+        miss kt-push-decl(out, 'display', 'flex')
+
+    case none
+      kt-noop()
+
+  sift comp.item
+    case some
+      link it
+
+      sift it.flex
+        case some
+          link fi
+
+          sift fi.grow
+            case some
+              link g
+              kt-push-decl(out, 'flex-grow', kt-num(g))
+            case none
+              kt-noop()
+
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  firm pt, rs.padding.top
+  firm pr, rs.padding.right
+  firm pb, rs.padding.bottom
+  firm pl, rs.padding.left
+
+  fork test
+    or
+      is-unequal(pt, 0.0)
+      is-unequal(pr, 0.0)
+      is-unequal(pb, 0.0)
+      is-unequal(pl, 0.0)
+    hold
+      fork test
+        and
+          is-equal(pt, pr)
+          is-equal(pr, pb)
+          is-equal(pb, pl)
+        hold
+          kt-push-decl(out, 'padding', '{kt-num(pt)}px')
+        miss
+          kt-push-decl out
+            'padding'
+            '{kt-num(pt)}px {kt-num(pr)}px {kt-num(pb)}px {kt-num(pl)}px'
+
+  sift rs.metrics.width
+    case some
+      link w
+      kt-push-decl(out, 'width', '{kt-num(w)}px')
+    case none
+      kt-noop()
+
+  sift rs.metrics.height
+    case some
+      link h
+      kt-push-decl(out, 'height', '{kt-num(h)}px')
+    case none
+      kt-noop()
+
+  sift rs.metrics.minimum-width
+    case some
+      link mw
+      kt-push-decl(out, 'min-width', '{kt-num(mw)}px')
+    case none
+      kt-noop()
+
+  sift rs.metrics.maximum-width
+    case some
+      link xw
+      kt-push-decl(out, 'max-width', '{kt-num(xw)}px')
+    case none
+      kt-noop()
+
+  sift rs.metrics.minimum-height
+    case some
+      link mh
+      kt-push-decl(out, 'min-height', '{kt-num(mh)}px')
+    case none
+      kt-noop()
+
+  sift rs.metrics.maximum-height
+    case some
+      link xh
+      kt-push-decl(out, 'max-height', '{kt-num(xh)}px')
+    case none
+      kt-noop()
+
+  # LOOK_WORDS in compose/runtime/native-view.kt
+  sift comp.background
+    case some
+      link bg
+
+      sift bg.color
+        case some
+          link clr
+          kt-push-decl(out, 'background-color', format-hex(clr))
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  flex tmp-diags, make list
+  firm shape, kt-extract-shape(rs, metrics, tmp-diags)
+
+  fork test, shape.has-radius
+    hold
+      kt-push-decl(out, 'border-radius', '{kt-num(shape.tl)}px')
+
+  sift comp.border
+    case some
+      link bdr
+
+      sift bdr.edges
+        case some
+          link be
+          firm empty-edge
+            make border-edge
+              bind width, make none
+              bind color, make none
+              bind pattern, make none
+          firm phys
+            resolve-edges(be, empty-edge, metrics.direction, metrics.writing-mode)
+
+          sift phys.top.width
+            case some
+              link w
+              firm w-px, resolve-dimension(w, metrics)
+
+              sift phys.top.color
+                case some
+                  link c
+                  kt-push-decl(out, 'border', '{kt-num(w-px)}px solid {format-hex(c)}')
+                case none
+                  kt-push-decl(out, 'border-width', '{kt-num(w-px)}px')
+
+            case none
+              sift phys.top.color
+                case some
+                  link c
+                  kt-push-decl(out, 'border-color', format-hex(c))
+                case none
+                  kt-noop()
+
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  sift comp.composite
+    case some
+      link cmp
+
+      sift cmp.opacity
+        case some
+          link op
+          kt-push-decl(out, 'opacity', kt-num(op))
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  sift comp.text
+    case some
+      link tx
+
+      sift tx.color
+        case some
+          link clr
+          kt-push-decl(out, 'color', format-hex(clr))
+        case none
+          kt-noop()
+
+    case none
+      kt-noop()
+
+  sift comp.typography
+    case some
+      link tp
+
+      sift tp.size
+        case some
+          link sz
+          kt-push-decl(out, 'font-size', '{kt-num(rs.metrics.font-size)}px')
+        case none
+          kt-noop()
+
+      sift tp.weight
+        case some
+          link wt
+          firm w-int, to-number(round(wt))
+
+          kt-push-decl(out, 'font-weight', '{w-int}')
+        case none
+          kt-noop()
+
+      fork test, is-above(tp.family.length, 0)
+        hold
+          flex fams, make list
+
+          walk tp.family
+            take fe
+
+            sift fe
+              case font-named
+                push(fams, family)
+              case font-generic
+                push(fams, '{family}')
+
+          kt-push-decl(out, 'font-family', join(fams, ', '))
+
+    case none
+      kt-noop()
+
+  back out

@@ -1,0 +1,814 @@
+# Odometry and 2D pose-graph / landmark SLAM for
+# @term/robotics/estimation. Provides differential-drive wheel
+# odometry with exact arc integration, visual-inertial odometry
+# fusion with gyroscope bias tracking, and a deterministic 2D
+# landmark + pose-graph SLAM mapper with loop-closure
+# relaxation.
+mark stable
+
+load @term/base/float
+  find absolute
+  find arc-tangent-of
+  find cosine
+  find pi
+  find sine
+  find square-root
+  find to-decimal
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./filters
+  find dense-matrix
+  find make-identity-matrix
+  find make-zero-matrix
+  find matrix-add
+  find matrix-get
+  find matrix-invert
+  find matrix-multiply
+  find matrix-set
+  find matrix-transpose
+  find wrap-radians
+
+# Snapshot of planar odometry pose, velocity, and 3x3
+# covariance.
+form odometry-state
+  link x, like float
+  link y, like float
+  link heading-radians, like float
+  link linear-velocity, like float
+  link angular-velocity, like float
+  link covariance, like dense-matrix
+
+# Differential-drive wheel odometry integrating encoder ticks
+# with exact circular-arc kinematics and Jacobian covariance
+# propagation.
+form wheel-odometry, mark shared
+  link wheel-radius-meters, like float
+  link track-width-meters, like float
+  link ticks-per-revolution, like float
+  link previous-left-ticks, like number
+  link previous-right-ticks, like number
+  link has-previous, like boolean
+  link x, like float
+  link y, like float
+  link heading-radians, like float
+  link linear-velocity, like float
+  link angular-velocity, like float
+  link covariance, like dense-matrix
+  link distance-noise-factor, like float
+  link rotation-noise-factor, like float
+
+  # Reset wheel odometry pose and covariance to an initial pose.
+  task reset
+    take self
+    take initial-x, like float, fall 0.0
+    take initial-y, like float, fall 0.0
+    take initial-heading-radians, like float, fall 0.0
+    like wheel-odometry
+
+    save self.x, initial-x
+    save self.y, initial-y
+    save self.heading-radians, wrap-radians(initial-heading-radians)
+    save self.linear-velocity, 0.0
+    save self.angular-velocity, 0.0
+    save self.has-previous, false
+    save self.covariance, make-zero-matrix(3, 3)
+
+    back self
+
+  # Integrate new cumulative left and right encoder tick
+  # readings.
+  task update
+    take self
+    take left-ticks, like number
+    take right-ticks, like number
+    take time-step-seconds, like float
+    like odometry-state
+
+    fork test
+      hook test, not(self.has-previous)
+      hold
+        save self.previous-left-ticks, left-ticks
+        save self.previous-right-ticks, right-ticks
+        save self.has-previous, true
+
+        back
+          make odometry-state
+            bind x, self.x
+            bind y, self.y
+            bind heading-radians, self.heading-radians
+            bind linear-velocity, 0.0
+            bind angular-velocity, 0.0
+            bind covariance, self.covariance
+
+    firm delta-left-ticks, subtract(left-ticks, self.previous-left-ticks)
+    firm delta-right-ticks, subtract(right-ticks, self.previous-right-ticks)
+
+    save self.previous-left-ticks, left-ticks
+    save self.previous-right-ticks, right-ticks
+    firm meters-per-tick
+      divide multiply(multiply(2.0, pi()), self.wheel-radius-meters)
+        self.ticks-per-revolution
+    firm left-distance, multiply(to-decimal(delta-left-ticks), meters-per-tick)
+    firm right-distance, multiply(to-decimal(delta-right-ticks), meters-per-tick)
+    firm center-distance, multiply(0.5, add(left-distance, right-distance))
+    firm delta-heading
+      divide(subtract(right-distance, left-distance), self.track-width-meters)
+
+    flex next-x, self.x
+    flex next-y, self.y
+    firm next-heading, wrap-radians(add(self.heading-radians, delta-heading))
+
+    fork test
+      hook test, is-above(absolute(delta-heading), 0.000001)
+      hold
+        firm turn-radius, divide(center-distance, delta-heading)
+        save next-x
+          add self.x
+            multiply(turn-radius, subtract(sine(next-heading), sine(self.heading-radians)))
+        save next-y
+          add self.y
+            multiply(turn-radius, subtract(cosine(self.heading-radians), cosine(next-heading)))
+      miss
+        firm midpoint-heading, add(self.heading-radians, multiply(0.5, delta-heading))
+        save next-x, add(self.x, multiply(center-distance, cosine(midpoint-heading)))
+        save next-y, add(self.y, multiply(center-distance, sine(midpoint-heading)))
+
+    firm next-linear-velocity
+      fork test
+        hook test, is-above(time-step-seconds, 0.0)
+        hold
+          divide(center-distance, time-step-seconds)
+        miss
+          0.0
+    firm next-angular-velocity
+      fork test
+        hook test, is-above(time-step-seconds, 0.0)
+        hold
+          divide(delta-heading, time-step-seconds)
+        miss
+          0.0
+
+    # Propagate 3x3 pose covariance via linearized motion
+    # Jacobian.
+    firm jacobian, make-identity-matrix(3)
+
+    matrix-set jacobian
+      0
+      2
+      subtract(0.0, multiply(center-distance, sine(self.heading-radians)))
+    matrix-set(jacobian, 1, 2, multiply(center-distance, cosine(self.heading-radians)))
+
+    firm motion-noise, make-zero-matrix(3, 3)
+    firm distance-variance
+      multiply(self.distance-noise-factor, multiply(center-distance, center-distance))
+    firm heading-variance
+      multiply self.rotation-noise-factor
+        add(multiply(delta-heading, delta-heading), 0.0001)
+
+    matrix-set(motion-noise, 0, 0, add(distance-variance, 0.00001))
+    matrix-set(motion-noise, 1, 1, add(distance-variance, 0.00001))
+    matrix-set(motion-noise, 2, 2, heading-variance)
+
+    firm jacobian-transpose, matrix-transpose(jacobian)
+    firm next-covariance
+      matrix-add
+        matrix-multiply(matrix-multiply(jacobian, self.covariance), jacobian-transpose)
+        motion-noise
+
+    save self.x, next-x
+    save self.y, next-y
+    save self.heading-radians, next-heading
+    save self.linear-velocity, next-linear-velocity
+    save self.angular-velocity, next-angular-velocity
+    save self.covariance, next-covariance
+
+    back
+      make odometry-state
+        bind x, next-x
+        bind y, next-y
+        bind heading-radians, next-heading
+        bind linear-velocity, next-linear-velocity
+        bind angular-velocity, next-angular-velocity
+        bind covariance, next-covariance
+
+# Construct a differential-drive wheel odometry estimator.
+task make-wheel-odometry
+  take wheel-radius-meters, like float
+  take track-width-meters, like float
+  take ticks-per-revolution, like float
+  take distance-noise-factor, like float, fall 0.01
+  take rotation-noise-factor, like float, fall 0.02
+  like wheel-odometry
+
+  back
+    make wheel-odometry
+      bind wheel-radius-meters, wheel-radius-meters
+      bind track-width-meters, track-width-meters
+      bind ticks-per-revolution, ticks-per-revolution
+      bind previous-left-ticks, 0
+      bind previous-right-ticks, 0
+      bind has-previous, false
+      bind x, 0.0
+      bind y, 0.0
+      bind heading-radians, 0.0
+      bind linear-velocity, 0.0
+      bind angular-velocity, 0.0
+      bind covariance, make-zero-matrix(3, 3)
+      bind distance-noise-factor, distance-noise-factor
+      bind rotation-noise-factor, rotation-noise-factor
+
+# State output of visual-inertial odometry fusion.
+form visual-inertial-state
+  link x, like float
+  link y, like float
+  link heading-radians, like float
+  link velocity-x, like float
+  link velocity-y, like float
+  link gyroscope-bias-radians-per-second, like float
+  link position-variance, like float
+  link heading-variance, like float
+
+# Visual-inertial odometry fusing inertial dead-reckoning with
+# visual pose observations and gyroscope bias correction.
+form visual-inertial-odometry, mark shared
+  link x, like float
+  link y, like float
+  link heading-radians, like float
+  link velocity-x, like float
+  link velocity-y, like float
+  link gyroscope-bias-radians-per-second, like float
+  link position-variance, like float
+  link heading-variance, like float
+  link inertial-acceleration-noise, like float
+  link inertial-gyroscope-noise, like float
+
+  # Propagate inertial measurements (body acceleration and yaw
+  # rate).
+  task propagate-inertial
+    take self
+    take body-acceleration-x, like float
+    take body-acceleration-y, like float
+    take yaw-rate-radians-per-second, like float
+    take time-step-seconds, like float
+    like visual-inertial-state
+
+    firm corrected-yaw-rate
+      subtract(yaw-rate-radians-per-second, self.gyroscope-bias-radians-per-second)
+    firm next-heading
+      wrap-radians
+        add(self.heading-radians, multiply(corrected-yaw-rate, time-step-seconds))
+    firm midpoint-heading
+      wrap-radians
+        add(self.heading-radians, multiply(0.5, multiply(corrected-yaw-rate, time-step-seconds)))
+    firm cosine-heading, cosine(midpoint-heading)
+    firm sine-heading, sine(midpoint-heading)
+    firm world-acceleration-x
+      subtract multiply(body-acceleration-x, cosine-heading)
+        multiply(body-acceleration-y, sine-heading)
+    firm world-acceleration-y
+      add multiply(body-acceleration-x, sine-heading)
+        multiply(body-acceleration-y, cosine-heading)
+    firm half-step-squared
+      multiply(0.5, multiply(time-step-seconds, time-step-seconds))
+    firm next-x
+      add add(self.x, multiply(self.velocity-x, time-step-seconds))
+        multiply(world-acceleration-x, half-step-squared)
+    firm next-y
+      add add(self.y, multiply(self.velocity-y, time-step-seconds))
+        multiply(world-acceleration-y, half-step-squared)
+    firm next-velocity-x
+      add(self.velocity-x, multiply(world-acceleration-x, time-step-seconds))
+    firm next-velocity-y
+      add(self.velocity-y, multiply(world-acceleration-y, time-step-seconds))
+    firm next-position-variance
+      add self.position-variance
+        multiply(self.inertial-acceleration-noise, multiply(time-step-seconds, time-step-seconds))
+    firm next-heading-variance
+      add self.heading-variance
+        multiply(self.inertial-gyroscope-noise, time-step-seconds)
+
+    save self.x, next-x
+    save self.y, next-y
+    save self.heading-radians, next-heading
+    save self.velocity-x, next-velocity-x
+    save self.velocity-y, next-velocity-y
+    save self.position-variance, next-position-variance
+    save self.heading-variance, next-heading-variance
+
+    back
+      make visual-inertial-state
+        bind x, next-x
+        bind y, next-y
+        bind heading-radians, next-heading
+        bind velocity-x, next-velocity-x
+        bind velocity-y, next-velocity-y
+        bind gyroscope-bias-radians-per-second, self.gyroscope-bias-radians-per-second
+        bind position-variance, next-position-variance
+        bind heading-variance, next-heading-variance
+
+  # Fuse a visual keyframe pose estimate and update gyroscope
+  # bias.
+  task correct-visual-pose
+    take self
+    take visual-x, like float
+    take visual-y, like float
+    take visual-heading-radians, like float
+    take visual-position-variance, like float
+    take visual-heading-variance, like float
+    take elapsed-seconds, like float, fall 0.1
+    like visual-inertial-state
+
+    firm position-gain
+      divide self.position-variance
+        add(self.position-variance, visual-position-variance)
+    firm heading-gain
+      divide(self.heading-variance, add(self.heading-variance, visual-heading-variance))
+    firm innovation-x, subtract(visual-x, self.x)
+    firm innovation-y, subtract(visual-y, self.y)
+    firm innovation-heading
+      wrap-radians(subtract(visual-heading-radians, self.heading-radians))
+    firm next-x, add(self.x, multiply(position-gain, innovation-x))
+    firm next-y, add(self.y, multiply(position-gain, innovation-y))
+    firm next-heading
+      wrap-radians add(self.heading-radians, multiply(heading-gain, innovation-heading))
+
+    # Gently adapt gyroscope bias against visual heading
+    # residual.
+    firm bias-step
+      fork test
+        hook test, is-above(elapsed-seconds, 0.0)
+        hold
+          multiply -0.1
+            divide(multiply(heading-gain, innovation-heading), elapsed-seconds)
+        miss
+          0.0
+    firm next-bias, add(self.gyroscope-bias-radians-per-second, bias-step)
+    firm next-position-variance
+      multiply(subtract(1.0, position-gain), self.position-variance)
+    firm next-heading-variance
+      multiply(subtract(1.0, heading-gain), self.heading-variance)
+
+    save self.x, next-x
+    save self.y, next-y
+    save self.heading-radians, next-heading
+    save self.gyroscope-bias-radians-per-second, next-bias
+    save self.position-variance, next-position-variance
+    save self.heading-variance, next-heading-variance
+
+    back
+      make visual-inertial-state
+        bind x, next-x
+        bind y, next-y
+        bind heading-radians, next-heading
+        bind velocity-x, self.velocity-x
+        bind velocity-y, self.velocity-y
+        bind gyroscope-bias-radians-per-second, next-bias
+        bind position-variance, next-position-variance
+        bind heading-variance, next-heading-variance
+
+# Construct a visual-inertial odometry estimator.
+task make-visual-inertial-odometry
+  take initial-x, like float, fall 0.0
+  take initial-y, like float, fall 0.0
+  take initial-heading-radians, like float, fall 0.0
+  take inertial-acceleration-noise, like float, fall 0.2
+  take inertial-gyroscope-noise, like float, fall 0.05
+  like visual-inertial-odometry
+
+  back
+    make visual-inertial-odometry
+      bind x, initial-x
+      bind y, initial-y
+      bind heading-radians, wrap-radians(initial-heading-radians)
+      bind velocity-x, 0.0
+      bind velocity-y, 0.0
+      bind gyroscope-bias-radians-per-second, 0.0
+      bind position-variance, 0.05
+      bind heading-variance, 0.02
+      bind inertial-acceleration-noise, inertial-acceleration-noise
+      bind inertial-gyroscope-noise, inertial-gyroscope-noise
+
+# Pose vertex stored in the 2D SLAM pose graph.
+form slam-pose-node
+  link node-index, like number
+  link x, like float
+  link y, like float
+  link heading-radians, like float
+
+# Relative SE(2) constraint edge connecting two pose vertices.
+form slam-pose-edge
+  link from-index, like number
+  link to-index, like number
+  link local-delta-x, like float
+  link local-delta-y, like float
+  link delta-heading-radians, like float
+  link information-weight, like float
+
+# Tracked 2D landmark with symmetric 2x2 position covariance.
+form slam-landmark
+  link identifier, like text
+  link x, like float
+  link y, like float
+  link covariance-xx, like float
+  link covariance-xy, like float
+  link covariance-yy, like float
+  link observation-count, like number
+
+# Summary snapshot of the 2D SLAM mapper state.
+form slam-snapshot
+  link pose-x, like float
+  link pose-y, like float
+  link pose-heading-radians, like float
+  link pose-count, like number
+  link landmark-count, like number
+  link loop-closure-count, like number
+
+# 2D pose-graph and landmark SLAM mapper combining sequential
+# odometry edges, range-bearing landmark EKF updates,
+# loop-closure constraints, and deterministic pose-graph
+# relaxation.
+form slam-mapper, mark shared
+  link current-x, like float
+  link current-y, like float
+  link current-heading-radians, like float
+  link poses, like list, like slam-pose-node
+  link edges, like list, like slam-pose-edge
+  link landmarks
+    like hash
+      like text
+      like slam-landmark
+  link loop-closure-count, like number
+
+  # Append a new pose vertex from a local body-frame odometry
+  # step.
+  task add-odometry-step
+    take self
+    take local-delta-x, like float
+    take local-delta-y, like float
+    take delta-heading-radians, like float
+    take information-weight, like float, fall 1.0
+    like slam-pose-node
+
+    firm from-index, subtract(self.poses.length, 1)
+    firm cosine-heading, cosine(self.current-heading-radians)
+    firm sine-heading, sine(self.current-heading-radians)
+    firm next-x
+      add self.current-x
+        subtract(multiply(local-delta-x, cosine-heading), multiply(local-delta-y, sine-heading))
+    firm next-y
+      add self.current-y
+        add(multiply(local-delta-x, sine-heading), multiply(local-delta-y, cosine-heading))
+    firm next-heading
+      wrap-radians(add(self.current-heading-radians, delta-heading-radians))
+    firm next-index, self.poses.length
+    firm node
+      make slam-pose-node
+        bind node-index, next-index
+        bind x, next-x
+        bind y, next-y
+        bind heading-radians, next-heading
+    firm edge
+      make slam-pose-edge
+        bind from-index, from-index
+        bind to-index, next-index
+        bind local-delta-x, local-delta-x
+        bind local-delta-y, local-delta-y
+        bind delta-heading-radians, delta-heading-radians
+        bind information-weight, information-weight
+
+    self.poses.push(node)
+    self.edges.push(edge)
+
+    save self.current-x, next-x
+    save self.current-y, next-y
+    save self.current-heading-radians, next-heading
+
+    back node
+
+  # Initialize or refine a 2D landmark from a range-bearing
+  # measurement taken at the robot's current pose.
+  task observe-landmark
+    take self
+    take landmark-identifier, like text
+    take measured-range, like float
+    take measured-bearing-radians, like float
+    take range-variance, like float, fall 0.04
+    take bearing-variance, like float, fall 0.01
+    like slam-landmark
+
+    firm global-angle
+      wrap-radians(add(self.current-heading-radians, measured-bearing-radians))
+    firm cosine-angle, cosine(global-angle)
+    firm sine-angle, sine(global-angle)
+    firm observed-x, add(self.current-x, multiply(measured-range, cosine-angle))
+    firm observed-y, add(self.current-y, multiply(measured-range, sine-angle))
+
+    # Measurement covariance projected into global (x, y) via
+    # polar Jacobian.
+    firm range-times-sine, multiply(measured-range, sine-angle)
+    firm range-times-cosine, multiply(measured-range, cosine-angle)
+    firm measurement-xx
+      add multiply(multiply(cosine-angle, cosine-angle), range-variance)
+        multiply(multiply(range-times-sine, range-times-sine), bearing-variance)
+    firm measurement-xy
+      subtract multiply(multiply(cosine-angle, sine-angle), range-variance)
+        multiply(multiply(range-times-cosine, range-times-sine), bearing-variance)
+    firm measurement-yy
+      add multiply(multiply(sine-angle, sine-angle), range-variance)
+        multiply(multiply(range-times-cosine, range-times-cosine), bearing-variance)
+
+    fork test
+      hook test, not(self.landmarks.has(landmark-identifier))
+      hold
+        firm created
+          make slam-landmark
+            bind identifier, landmark-identifier
+            bind x, observed-x
+            bind y, observed-y
+            bind covariance-xx, measurement-xx
+            bind covariance-xy, measurement-xy
+            bind covariance-yy, measurement-yy
+            bind observation-count, 1
+
+        self.landmarks.set(landmark-identifier, created)
+        back created
+
+    firm prior, self.landmarks.get(landmark-identifier)
+    firm prior-covariance, make-zero-matrix(2, 2)
+
+    matrix-set(prior-covariance, 0, 0, prior.covariance-xx)
+    matrix-set(prior-covariance, 0, 1, prior.covariance-xy)
+    matrix-set(prior-covariance, 1, 0, prior.covariance-xy)
+    matrix-set(prior-covariance, 1, 1, prior.covariance-yy)
+
+    firm measurement-covariance, make-zero-matrix(2, 2)
+
+    matrix-set(measurement-covariance, 0, 0, measurement-xx)
+    matrix-set(measurement-covariance, 0, 1, measurement-xy)
+    matrix-set(measurement-covariance, 1, 0, measurement-xy)
+    matrix-set(measurement-covariance, 1, 1, measurement-yy)
+
+    firm innovation-covariance, matrix-add(prior-covariance, measurement-covariance)
+    firm inverse-maybe, matrix-invert(innovation-covariance)
+
+    sift inverse-maybe
+      case none
+        back prior
+
+      case some
+        firm gain, matrix-multiply(prior-covariance, inverse-maybe.value)
+        firm innovation-x, subtract(observed-x, prior.x)
+        firm innovation-y, subtract(observed-y, prior.y)
+        firm updated-x
+          add prior.x
+            add multiply(matrix-get(gain, 0, 0), innovation-x)
+              multiply(matrix-get(gain, 0, 1), innovation-y)
+        firm updated-y
+          add prior.y
+            add multiply(matrix-get(gain, 1, 0), innovation-x)
+              multiply(matrix-get(gain, 1, 1), innovation-y)
+        firm identity, make-identity-matrix(2)
+        firm residual, matrix-zero-subtract(identity, gain)
+        firm updated-covariance, matrix-multiply(residual, prior-covariance)
+        firm refined
+          make slam-landmark
+            bind identifier, landmark-identifier
+            bind x, updated-x
+            bind y, updated-y
+            bind covariance-xx, matrix-get(updated-covariance, 0, 0)
+            bind covariance-xy, matrix-get(updated-covariance, 0, 1)
+            bind covariance-yy, matrix-get(updated-covariance, 1, 1)
+            bind observation-count, add(prior.observation-count, 1)
+
+        self.landmarks.set(landmark-identifier, refined)
+        back refined
+
+  # Register a loop-closure constraint edge between two existing
+  # poses.
+  task add-loop-closure
+    take self
+    take from-index, like number
+    take to-index, like number
+    take local-delta-x, like float
+    take local-delta-y, like float
+    take delta-heading-radians, like float
+    take information-weight, like float, fall 2.0
+    like slam-mapper
+
+    firm edge
+      make slam-pose-edge
+        bind from-index, from-index
+        bind to-index, to-index
+        bind local-delta-x, local-delta-x
+        bind local-delta-y, local-delta-y
+        bind delta-heading-radians, delta-heading-radians
+        bind information-weight, information-weight
+
+    self.edges.push(edge)
+
+    save self.loop-closure-count, add(self.loop-closure-count, 1)
+    back self
+
+  # Compute total weighted squared pose-graph constraint
+  # residual.
+  task compute-graph-error
+    take self
+    like float
+
+    flex total-error, 0.0
+
+    walk self.edges
+      take edge
+      firm source, self.poses.get(edge.from-index)
+      firm target, self.poses.get(edge.to-index)
+      firm cosine-heading, cosine(source.heading-radians)
+      firm sine-heading, sine(source.heading-radians)
+      firm predicted-x
+        add source.x
+          subtract(multiply(edge.local-delta-x, cosine-heading), multiply(edge.local-delta-y, sine-heading))
+      firm predicted-y
+        add source.y
+          add(multiply(edge.local-delta-x, sine-heading), multiply(edge.local-delta-y, cosine-heading))
+      firm predicted-heading
+        wrap-radians(add(source.heading-radians, edge.delta-heading-radians))
+      firm error-x, subtract(target.x, predicted-x)
+      firm error-y, subtract(target.y, predicted-y)
+      firm error-heading
+        wrap-radians(subtract(target.heading-radians, predicted-heading))
+      firm edge-squared
+        add add(multiply(error-x, error-x), multiply(error-y, error-y))
+          multiply(error-heading, error-heading)
+      save total-error
+        add(total-error, multiply(edge.information-weight, edge-squared))
+
+    back total-error
+
+  # Run deterministic damped pose-graph relaxation holding
+  # vertex 0 fixed.
+  task optimize-pose-graph
+    take self
+    take iterations, like number, fall 25
+    take step-size, like float, fall 0.15
+    like slam-snapshot
+
+    flex round, 0
+
+    walk test
+      hook test, is-below(round, iterations)
+      hook hold
+        walk self.edges
+          take edge
+          firm source, self.poses.get(edge.from-index)
+          firm target, self.poses.get(edge.to-index)
+          firm cosine-heading, cosine(source.heading-radians)
+          firm sine-heading, sine(source.heading-radians)
+          firm predicted-x
+            add source.x
+              subtract(multiply(edge.local-delta-x, cosine-heading), multiply(edge.local-delta-y, sine-heading))
+          firm predicted-y
+            add source.y
+              add(multiply(edge.local-delta-x, sine-heading), multiply(edge.local-delta-y, cosine-heading))
+          firm predicted-heading
+            wrap-radians(add(source.heading-radians, edge.delta-heading-radians))
+          firm residual-x, subtract(predicted-x, target.x)
+          firm residual-y, subtract(predicted-y, target.y)
+          firm residual-heading
+            wrap-radians(subtract(predicted-heading, target.heading-radians))
+          firm scale
+            multiply step-size
+              divide(edge.information-weight, add(1.0, edge.information-weight))
+
+          fork test
+            hook test, is-above(edge.to-index, 0)
+            hold
+              firm updated-target
+                make slam-pose-node
+                  bind node-index, target.node-index
+                  bind x, add(target.x, multiply(scale, residual-x))
+                  bind y, add(target.y, multiply(scale, residual-y))
+                  bind heading-radians
+                    wrap-radians
+                      add(target.heading-radians, multiply(scale, residual-heading))
+
+              self.poses.set(edge.to-index, updated-target)
+
+          fork test
+            hook test, is-above(edge.from-index, 0)
+            hold
+              firm updated-source
+                make slam-pose-node
+                  bind node-index, source.node-index
+                  bind x, subtract(source.x, multiply(scale, residual-x))
+                  bind y, subtract(source.y, multiply(scale, residual-y))
+                  bind heading-radians
+                    wrap-radians
+                      subtract(source.heading-radians, multiply(scale, residual-heading))
+
+              self.poses.set(edge.from-index, updated-source)
+
+        save round, add(round, 1)
+
+    firm final-pose, self.poses.get(subtract(self.poses.length, 1))
+
+    save self.current-x, final-pose.x
+    save self.current-y, final-pose.y
+    save self.current-heading-radians, final-pose.heading-radians
+
+    back self.snapshot()
+
+  # Return the list of all mapped landmark identifiers.
+  task list-landmark-identifiers
+    take self
+    like list, like text
+
+    back keys(self.landmarks)
+
+  # Look up a tracked landmark by identifier.
+  task get-landmark
+    take self
+    take landmark-identifier, like text
+    like maybe, head slam-landmark
+
+    fork test
+      hook test, self.landmarks.has(landmark-identifier)
+      hold
+        back make some, bind value, self.landmarks.get(landmark-identifier)
+      miss back make none
+
+  # Return a summary snapshot of the current SLAM map.
+  task snapshot
+    take self
+    like slam-snapshot
+
+    back
+      make slam-snapshot
+        bind pose-x, self.current-x
+        bind pose-y, self.current-y
+        bind pose-heading-radians, self.current-heading-radians
+        bind pose-count, self.poses.length
+        bind landmark-count, keys(self.landmarks).length
+        bind loop-closure-count, self.loop-closure-count
+
+# Private 2x2 matrix subtraction helper keeping slam.term
+# minimal.
+task matrix-zero-subtract, mark private
+  take left, like dense-matrix
+  take right, like dense-matrix
+  like dense-matrix
+
+  firm result, make-zero-matrix(left.rows, left.columns)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, left.values.length)
+    hook hold
+      result.values.set index, subtract(left.values.get(index), right.values.get(index))
+
+      save index, add(index, 1)
+
+  back result
+
+# Construct a new 2D pose-graph and landmark SLAM mapper
+# anchored at an initial origin pose.
+task make-slam-mapper
+  take initial-x, like float, fall 0.0
+  take initial-y, like float, fall 0.0
+  take initial-heading-radians, like float, fall 0.0
+  like slam-mapper
+
+  flex poses, like list, like slam-pose-node
+    make list
+
+  poses.push
+    make slam-pose-node
+      bind node-index, 0
+      bind x, initial-x
+      bind y, initial-y
+      bind heading-radians, wrap-radians(initial-heading-radians)
+
+  flex edges, like list, like slam-pose-edge
+    make list
+  flex landmarks
+    like hash
+      like text
+      like slam-landmark
+    make hash
+
+  back
+    make slam-mapper
+      bind current-x, initial-x
+      bind current-y, initial-y
+      bind current-heading-radians, wrap-radians(initial-heading-radians)
+      bind poses, poses
+      bind edges, edges
+      bind landmarks, landmarks
+      bind loop-closure-count, 0

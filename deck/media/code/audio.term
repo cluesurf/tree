@@ -1,0 +1,1032 @@
+# PCM audio buffers, RIFF/WAVE PCM16 encoder and decoder,
+# pure-Term DSP filters, and audio/video container magic-byte
+# probing.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find byte-at-or
+  find length, name bytes-length
+
+load @term/base/float
+  find absolute
+  find cosine
+  find pi
+  find round
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find get
+  find length, name list-length
+  find list
+
+load @term/base/result
+  find result
+
+load ./error
+  find media-error
+
+# Interleaved floating-point PCM audio buffer with samples in
+# [-1.0, 1.0].
+form audio-buffer
+  link sample-rate, like number
+  link channels, like number
+  link samples, like list, like float
+
+  task frame-count
+    take self
+    like number
+
+    fork test, is-maximum(self.channels, 0)
+      hold back 0
+
+    back divide(list-length(self.samples), self.channels)
+
+  task duration-seconds
+    take self
+    like float
+
+    fork test, is-maximum(self.sample-rate, 0)
+      hold back 0.0
+
+    back divide(to-decimal(self.frame-count()), to-decimal(self.sample-rate))
+
+task make-audio-buffer
+  take sample-rate, like number
+  take channels, like number
+  take samples, like list, like float
+  like result
+    like audio-buffer
+    like media-error
+
+  fork test
+    or
+      is-maximum(sample-rate, 0)
+      is-maximum(channels, 0)
+    hold
+      back
+        make error
+          bind value
+            make invalid-parameter
+              bind message, 'Audio sample-rate and channels must be positive'
+
+  back
+    make okay
+      bind value
+        make audio-buffer
+          bind sample-rate, sample-rate
+          bind channels, channels
+          bind samples, samples
+
+# Generate a deterministic sine-wave PCM audio buffer.
+task generate-sine-wave
+  take sample-rate, like number
+  take channels, like number
+  take frequency-hertz, like float
+  take duration-seconds, like float
+  take amplitude, like float
+    fall 0.5
+  like result
+    like audio-buffer
+    like media-error
+
+  fork test
+    hook test
+      or
+        is-maximum(sample-rate, 0)
+        is-maximum(channels, 0)
+        is-below(duration-seconds, 0.0)
+    hold
+      back
+        make error
+          bind value
+            make invalid-parameter
+              bind message, 'Sine wave parameters must have positive rate and channels'
+
+  firm frames, to-number(round(multiply(to-decimal(sample-rate), duration-seconds)))
+  firm two-pi, multiply(2.0, pi())
+
+  flex samples, make list
+  flex frame, 0
+
+  walk test
+    hook test, is-below(frame, frames)
+    hook hold
+      firm phase
+        divide multiply(multiply(two-pi, frequency-hertz), to-decimal(frame))
+          to-decimal(sample-rate)
+      firm value, multiply(amplitude, sine(phase))
+      flex channel, 0
+
+      walk test
+        hook test, is-below(channel, channels)
+        hook hold
+          samples.push(value)
+
+          save channel, add(channel, 1)
+
+      save frame, add(frame, 1)
+
+  back
+    make okay
+      bind value
+        make audio-buffer
+          bind sample-rate, sample-rate
+          bind channels, channels
+          bind samples, samples
+
+# Append a 16-bit little-endian unsigned integer into a builder.
+task append-u16-le, mark private
+  take builder, like byte-builder
+  take value, like number
+  like boolean
+
+  builder.append-byte(bitwise-and(value, 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+
+  back true
+
+# Append a 32-bit little-endian unsigned integer into a builder.
+task append-u32-le, mark private
+  take builder, like byte-builder
+  take value, like number
+  like boolean
+
+  builder.append-byte(bitwise-and(value, 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 16), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 24), 255))
+
+  back true
+
+# Read a 16-bit little-endian unsigned integer from bytes.
+task read-u16-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm low, byte-at-or(data, offset, 0)
+  firm high, byte-at-or(data, add(offset, 1), 0)
+
+  back bitwise-or(low, shift-left(high, 8))
+
+# Read a 32-bit little-endian unsigned integer from bytes.
+task read-u32-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm b0, byte-at-or(data, offset, 0)
+  firm b1, byte-at-or(data, add(offset, 1), 0)
+  firm b2, byte-at-or(data, add(offset, 2), 0)
+  firm b3, byte-at-or(data, add(offset, 3), 0)
+
+  back
+    bitwise-or bitwise-or(b0, shift-left(b1, 8))
+      bitwise-or(shift-left(b2, 16), shift-left(b3, 24))
+
+# Encode an audio-buffer as a standard RIFF/WAVE 16-bit PCM
+# file.
+task encode-wav
+  take buffer, like audio-buffer
+  like result
+    like bytes
+    like media-error
+
+  fork test
+    or
+      is-maximum(buffer.sample-rate, 0)
+      is-maximum(buffer.channels, 0)
+    hold
+      back
+        make error
+          bind value
+            make invalid-parameter
+              bind message, 'WAV encoder requires positive sample-rate and channels'
+
+  firm sample-count, list-length(buffer.samples)
+  firm data-size, multiply(sample-count, 2)
+  firm block-align, multiply(buffer.channels, 2)
+  firm byte-rate, multiply(buffer.sample-rate, block-align)
+  firm riff-size, add(36, data-size)
+  firm output, make-byte-builder()
+
+  output.append-text('RIFF')
+  append-u32-le(output, riff-size)
+  output.append-text('WAVE')
+  output.append-text('fmt ')
+  append-u32-le(output, 16)
+  append-u16-le(output, 1)
+  append-u16-le(output, buffer.channels)
+  append-u32-le(output, buffer.sample-rate)
+  append-u32-le(output, byte-rate)
+  append-u16-le(output, block-align)
+  append-u16-le(output, 16)
+  output.append-text('data')
+  append-u32-le(output, data-size)
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, sample-count)
+    hook hold
+      flex sample, get(buffer.samples, index)
+
+      fork test, is-below(sample, -1.0)
+        hold
+          save sample, -1.0
+
+      fork test, is-above(sample, 1.0)
+        hold
+          save sample, 1.0
+
+      flex scaled, to-number(round(multiply(sample, 32767.0)))
+
+      fork test, is-below(scaled, -32768)
+        hold
+          save scaled, -32768
+
+      fork test, is-above(scaled, 32767)
+        hold
+          save scaled, 32767
+
+      flex encoded, scaled
+
+      fork test, is-below(encoded, 0)
+        hold
+          save encoded, add(65536, encoded)
+
+      append-u16-le(output, encoded)
+
+      save index, add(index, 1)
+
+  back make okay, bind value, output.finish()
+
+# Decode a standard RIFF/WAVE 16-bit PCM buffer into an
+# audio-buffer.
+task decode-wav
+  take data, like bytes
+  like result
+    like audio-buffer
+    like media-error
+
+  firm total, bytes-length(data)
+
+  fork test, is-below(total, 44)
+    hold
+      back
+        make error
+          bind value
+            make corrupted-header
+              bind message, 'WAV buffer is shorter than 44-byte header'
+
+  # Verify RIFF....WAVE
+  fork test
+    hook test
+      or
+        is-unequal(byte-at-or(data, 0, 0), 82)
+        is-unequal(byte-at-or(data, 1, 0), 73)
+        is-unequal(byte-at-or(data, 2, 0), 70)
+        is-unequal(byte-at-or(data, 3, 0), 70)
+        is-unequal(byte-at-or(data, 8, 0), 87)
+        is-unequal(byte-at-or(data, 9, 0), 65)
+        is-unequal(byte-at-or(data, 10, 0), 86)
+        is-unequal(byte-at-or(data, 11, 0), 69)
+    hold
+      back
+        make error
+          bind value
+            make corrupted-header
+              bind message, 'WAV buffer missing RIFF/WAVE magic header'
+
+  flex audio-format, 0
+  flex channels, 0
+  flex sample-rate, 0
+  flex bits-per-sample, 0
+  flex data-offset, -1
+  flex data-length, 0
+  flex cursor, 12
+  flex finished, false
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, total)
+    hook hold
+      fork test, not(finished)
+        hold
+          fork test, is-above(add(cursor, 8), total)
+            hold
+              save finished, true
+            miss
+              firm c0, byte-at-or(data, cursor, 0)
+              firm c1, byte-at-or(data, add(cursor, 1), 0)
+              firm c2, byte-at-or(data, add(cursor, 2), 0)
+              firm c3, byte-at-or(data, add(cursor, 3), 0)
+              firm chunk-size, read-u32-le(data, add(cursor, 4))
+              firm payload-offset, add(cursor, 8)
+
+              # "fmt " = 102 109 116 32
+              fork test
+                hook test
+                  and
+                    is-equal(c0, 102)
+                    is-equal(c1, 109)
+                    is-equal(c2, 116)
+                    is-equal(c3, 32)
+                    is-minimum(chunk-size, 16)
+                hold
+                  save audio-format, read-u16-le(data, payload-offset)
+                  save channels, read-u16-le(data, add(payload-offset, 2))
+                  save sample-rate, read-u32-le(data, add(payload-offset, 4))
+                  save bits-per-sample, read-u16-le(data, add(payload-offset, 14))
+
+              # "data" = 100 97 116 97
+              fork test
+                hook test
+                  and
+                    is-equal(c0, 100)
+                    is-equal(c1, 97)
+                    is-equal(c2, 116)
+                    is-equal(c3, 97)
+                hold
+                  save data-offset, payload-offset
+                  save data-length, chunk-size
+
+              firm padded-size, add(chunk-size, modulo(chunk-size, 2))
+              save cursor, add(payload-offset, padded-size)
+
+      save step, add(step, 1)
+
+  fork test
+    hook test
+      or
+        is-unequal(audio-format, 1)
+        is-unequal(bits-per-sample, 16)
+        is-maximum(channels, 0)
+        is-maximum(sample-rate, 0)
+        is-below(data-offset, 0)
+    hold
+      back
+        make error
+          bind value
+            make unsupported-format
+              bind message, 'WAV decoder requires uncompressed 16-bit PCM format'
+
+  flex available, subtract(total, data-offset)
+
+  fork test, is-above(available, data-length)
+    hold
+      save available, data-length
+
+  firm sample-count, divide(available, 2)
+
+  flex samples, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, sample-count)
+    hook hold
+      firm unsigned-value, read-u16-le(data, add(data-offset, multiply(index, 2)))
+      flex signed-value, unsigned-value
+
+      fork test, is-minimum(signed-value, 32768)
+        hold
+          save signed-value, subtract(signed-value, 65536)
+
+      samples.push(divide(to-decimal(signed-value), 32767.0))
+
+      save index, add(index, 1)
+
+  back
+    make okay
+      bind value
+        make audio-buffer
+          bind sample-rate, sample-rate
+          bind channels, channels
+          bind samples, samples
+
+# Compute root-mean-square signal level across all samples.
+task rms-level
+  take buffer, like audio-buffer
+  like float
+
+  firm total, list-length(buffer.samples)
+
+  fork test, is-equal(total, 0)
+    hold back 0.0
+
+  flex sum-squares, 0.0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm sample, get(buffer.samples, index)
+      save sum-squares, add(sum-squares, multiply(sample, sample))
+      save index, add(index, 1)
+
+  back square-root(divide(sum-squares, to-decimal(total)))
+
+# Compute peak absolute sample amplitude.
+task peak-level
+  take buffer, like audio-buffer
+  like float
+
+  firm total, list-length(buffer.samples)
+
+  flex peak, 0.0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm magnitude, absolute(get(buffer.samples, index))
+
+      fork test, is-above(magnitude, peak)
+        hold
+          save peak, magnitude
+
+      save index, add(index, 1)
+
+  back peak
+
+# Scale all samples by a constant linear gain factor.
+task gain
+  take buffer, like audio-buffer
+  take factor, like float
+  like audio-buffer
+
+  firm total, list-length(buffer.samples)
+
+  flex output, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      output.push(multiply(get(buffer.samples, index), factor))
+
+      save index, add(index, 1)
+
+  back
+    make audio-buffer
+      bind sample-rate, buffer.sample-rate
+      bind channels, buffer.channels
+      bind samples, output
+
+# Normalize peak amplitude to `target-peak` (default 1.0).
+task normalize
+  take buffer, like audio-buffer
+  take target-peak, like float
+    fall 1.0
+  like audio-buffer
+
+  firm peak, peak-level(buffer)
+
+  fork test, is-maximum(peak, 0.0000000001)
+    hold back buffer
+
+  back gain(buffer, divide(target-peak, peak))
+
+# Mix two audio buffers with matching sample-rate and channel
+# count.
+task mix
+  take first, like audio-buffer
+  take second, like audio-buffer
+  take first-gain, like float
+    fall 1.0
+  take second-gain, like float
+    fall 1.0
+  like result
+    like audio-buffer
+    like media-error
+
+  fork test
+    hook test
+      or
+        is-unequal(first.sample-rate, second.sample-rate)
+        is-unequal(first.channels, second.channels)
+    hold
+      back
+        make error
+          bind value
+            make invalid-parameter
+              bind message
+                'Mixed audio buffers must share sample-rate and channel count'
+
+  firm first-count, list-length(first.samples)
+  firm second-count, list-length(second.samples)
+  flex output-count, first-count
+
+  fork test, is-above(second-count, output-count)
+    hold
+      save output-count, second-count
+
+  flex output, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, output-count)
+    hook hold
+      flex left-value, 0.0
+      flex right-value, 0.0
+
+      fork test, is-below(index, first-count)
+        hold
+          save left-value, multiply(get(first.samples, index), first-gain)
+
+      fork test, is-below(index, second-count)
+        hold
+          save right-value, multiply(get(second.samples, index), second-gain)
+
+      output.push(add(left-value, right-value))
+
+      save index, add(index, 1)
+
+  back
+    make okay
+      bind value
+        make audio-buffer
+          bind sample-rate, first.sample-rate
+          bind channels, first.channels
+          bind samples, output
+
+# Apply a linear fade-in over the first `duration-frames`
+# frames.
+task fade-in
+  take buffer, like audio-buffer
+  take duration-frames, like number
+  like audio-buffer
+
+  firm frames, buffer.frame-count()
+  firm channels, buffer.channels
+
+  flex output, make list
+  flex frame, 0
+
+  walk test
+    hook test, is-below(frame, frames)
+    hook hold
+      flex envelope, 1.0
+
+      fork test
+        and
+          is-above(duration-frames, 0)
+          is-below(frame, duration-frames)
+        hold
+          save envelope, divide(to-decimal(frame), to-decimal(duration-frames))
+
+      flex channel, 0
+
+      walk test
+        hook test, is-below(channel, channels)
+        hook hold
+          firm index, add(multiply(frame, channels), channel)
+
+          output.push(multiply(get(buffer.samples, index), envelope))
+
+          save channel, add(channel, 1)
+
+      save frame, add(frame, 1)
+
+  back
+    make audio-buffer
+      bind sample-rate, buffer.sample-rate
+      bind channels, channels
+      bind samples, output
+
+# Apply a linear fade-out over the last `duration-frames`
+# frames.
+task fade-out
+  take buffer, like audio-buffer
+  take duration-frames, like number
+  like audio-buffer
+
+  firm frames, buffer.frame-count()
+  firm channels, buffer.channels
+  firm fade-start, subtract(frames, duration-frames)
+
+  flex output, make list
+  flex frame, 0
+
+  walk test
+    hook test, is-below(frame, frames)
+    hook hold
+      flex envelope, 1.0
+
+      fork test
+        and
+          is-above(duration-frames, 0)
+          is-minimum(frame, fade-start)
+        hold
+          firm remaining, subtract(subtract(frames, 1), frame)
+
+          fork test, is-maximum(remaining, 0)
+            hold
+              save envelope, 0.0
+            miss
+              save envelope, divide(to-decimal(remaining), to-decimal(duration-frames))
+
+      flex channel, 0
+
+      walk test
+        hook test, is-below(channel, channels)
+        hook hold
+          firm index, add(multiply(frame, channels), channel)
+
+          output.push(multiply(get(buffer.samples, index), envelope))
+
+          save channel, add(channel, 1)
+
+      save frame, add(frame, 1)
+
+  back
+    make audio-buffer
+      bind sample-rate, buffer.sample-rate
+      bind channels, channels
+      bind samples, output
+
+# Linearly resample an audio buffer to `target-sample-rate`.
+task resample-linear
+  take buffer, like audio-buffer
+  take target-sample-rate, like number
+  like result
+    like audio-buffer
+    like media-error
+
+  fork test, is-maximum(target-sample-rate, 0)
+    hold
+      back
+        make error
+          bind value
+            make invalid-parameter, bind message, 'Target sample rate must be positive'
+
+  firm source-frames, buffer.frame-count()
+  firm channels, buffer.channels
+
+  fork test, is-equal(source-frames, 0)
+    hold
+      back
+        make okay
+          bind value
+            make audio-buffer
+              bind sample-rate, target-sample-rate
+              bind channels, channels
+              bind samples, make list
+
+  firm ratio, divide(to-decimal(buffer.sample-rate), to-decimal(target-sample-rate))
+  firm target-frames
+    to-number
+      round
+        multiply to-decimal(source-frames)
+          divide(to-decimal(target-sample-rate), to-decimal(buffer.sample-rate))
+
+  flex output, make list
+  flex frame, 0
+
+  walk test
+    hook test, is-below(frame, target-frames)
+    hook hold
+      firm position, multiply(to-decimal(frame), ratio)
+      firm base-floor, round-down(position)
+      firm index-0, to-number(base-floor)
+      flex index-1, add(index-0, 1)
+
+      fork test, is-minimum(index-1, source-frames)
+        hold
+          save index-1, subtract(source-frames, 1)
+
+      firm fraction, subtract(position, base-floor)
+      flex channel, 0
+
+      walk test
+        hook test, is-below(channel, channels)
+        hook hold
+          firm s0, get(buffer.samples, add(multiply(index-0, channels), channel))
+          firm s1, get(buffer.samples, add(multiply(index-1, channels), channel))
+          firm blended, add(s0, multiply(subtract(s1, s0), fraction))
+
+          output.push(blended)
+
+          save channel, add(channel, 1)
+
+      save frame, add(frame, 1)
+
+  back
+    make okay
+      bind value
+        make audio-buffer
+          bind sample-rate, target-sample-rate
+          bind channels, channels
+          bind samples, output
+
+# Second-order RBJ Audio EQ Cookbook biquad low-pass filter,
+# applied independently to every channel.
+task biquad-lowpass
+  take buffer, like audio-buffer
+  take cutoff-frequency-hertz, like float
+  take quality-factor, like float
+    fall 0.70710678
+  like result
+    like audio-buffer
+    like media-error
+
+  firm nyquist, multiply(to-decimal(buffer.sample-rate), 0.5)
+
+  fork test
+    hook test
+      or
+        is-maximum(cutoff-frequency-hertz, 0.0)
+        is-minimum(cutoff-frequency-hertz, nyquist)
+        is-maximum(quality-factor, 0.0)
+    hold
+      back
+        make error
+          bind value
+            make invalid-parameter
+              bind message
+                'Cutoff frequency must be between 0 and Nyquist with positive Q'
+
+  firm omega
+    divide multiply(multiply(2.0, pi()), cutoff-frequency-hertz)
+      to-decimal(buffer.sample-rate)
+  firm cos-omega, cosine(omega)
+  firm sin-omega, sine(omega)
+  firm alpha, divide(sin-omega, multiply(2.0, quality-factor))
+  firm a0, add(1.0, alpha)
+  firm b0, divide(multiply(subtract(1.0, cos-omega), 0.5), a0)
+  firm b1, divide(subtract(1.0, cos-omega), a0)
+  firm b2, b0
+  firm a1, divide(multiply(-2.0, cos-omega), a0)
+  firm a2, divide(subtract(1.0, alpha), a0)
+  firm frames, buffer.frame-count()
+  firm channels, buffer.channels
+  firm total, list-length(buffer.samples)
+
+  flex output, make list
+  flex fill-index, 0
+
+  walk test
+    hook test, is-below(fill-index, total)
+    hook hold
+      output.push(0.0)
+
+      save fill-index, add(fill-index, 1)
+
+  flex channel, 0
+
+  walk test
+    hook test, is-below(channel, channels)
+    hook hold
+      flex x1, 0.0
+      flex x2, 0.0
+      flex y1, 0.0
+      flex y2, 0.0
+      flex frame, 0
+
+      walk test
+        hook test, is-below(frame, frames)
+        hook hold
+          firm slot, add(multiply(frame, channels), channel)
+          firm x0, get(buffer.samples, slot)
+          firm y0
+            subtract add(add(multiply(b0, x0), multiply(b1, x1)), multiply(b2, x2))
+              add(multiply(a1, y1), multiply(a2, y2))
+
+          output.set(slot, y0)
+
+          save x2, x1
+          save x1, x0
+          save y2, y1
+          save y1, y0
+          save frame, add(frame, 1)
+
+      save channel, add(channel, 1)
+
+  back
+    make okay
+      bind value
+        make audio-buffer
+          bind sample-rate, buffer.sample-rate
+          bind channels, channels
+          bind samples, output
+
+# Audio and video container format kinds for magic-byte probing.
+form media-container
+  case mp4
+  case webm
+  case wav
+  case mp3
+  case flac
+  case ogg
+  case unknown
+
+# Metadata summary returned by media-probe.
+form media-probe
+  link container, like media-container
+  link mime-type, like text
+  link byte-length, like number
+  link has-audio, like boolean
+  link has-video, like boolean
+  link sample-rate, like number
+  link channels, like number
+  link bit-depth, like number
+  link details, like text
+
+# Inspect audio/video container headers via magic bytes for MP4,
+# WebM, WAV, MP3, FLAC, and OGG.
+task probe-media-bytes
+  take data, like bytes
+  like media-probe
+
+  firm total, bytes-length(data)
+
+  fork test, is-below(total, 4)
+    hold
+      back
+        make media-probe
+          bind container, make unknown
+          bind mime-type, 'application/octet-stream'
+          bind byte-length, total
+          bind has-audio, false
+          bind has-video, false
+          bind sample-rate, 0
+          bind channels, 0
+          bind bit-depth, 0
+          bind details, 'Buffer too short for container header'
+
+  firm b0, byte-at-or(data, 0, 0)
+  firm b1, byte-at-or(data, 1, 0)
+  firm b2, byte-at-or(data, 2, 0)
+  firm b3, byte-at-or(data, 3, 0)
+
+  # WAV: RIFF....WAVE
+  fork test
+    hook test
+      and
+        is-minimum(total, 12)
+        is-equal(b0, 82)
+        is-equal(b1, 73)
+        is-equal(b2, 70)
+        is-equal(b3, 70)
+        is-equal(byte-at-or(data, 8, 0), 87)
+        is-equal(byte-at-or(data, 9, 0), 65)
+        is-equal(byte-at-or(data, 10, 0), 86)
+        is-equal(byte-at-or(data, 11, 0), 69)
+    hold
+      flex rate, 0
+      flex chan, 0
+      flex bits, 0
+
+      fork test, is-minimum(total, 36)
+        hold
+          save chan, read-u16-le(data, 22)
+          save rate, read-u32-le(data, 24)
+          save bits, read-u16-le(data, 34)
+
+      back
+        make media-probe
+          bind container, make wav
+          bind mime-type, 'audio/wav'
+          bind byte-length, total
+          bind has-audio, true
+          bind has-video, false
+          bind sample-rate, rate
+          bind channels, chan
+          bind bit-depth, bits
+          bind details, 'RIFF/WAVE container'
+
+  # MP4 / ISO BMFF: offset 4 = "ftyp" (102 116 121 112)
+  fork test
+    hook test
+      and
+        is-minimum(total, 12)
+        is-equal(byte-at-or(data, 4, 0), 102)
+        is-equal(byte-at-or(data, 5, 0), 116)
+        is-equal(byte-at-or(data, 6, 0), 121)
+        is-equal(byte-at-or(data, 7, 0), 112)
+    hold
+      back
+        make media-probe
+          bind container, make mp4
+          bind mime-type, 'video/mp4'
+          bind byte-length, total
+          bind has-audio, true
+          bind has-video, true
+          bind sample-rate, 0
+          bind channels, 0
+          bind bit-depth, 0
+          bind details, 'ISO BMFF / MP4 ftyp container'
+
+  # WebM / Matroska EBML header: 1A 45 DF A3
+  fork test
+    hook test
+      and
+        is-equal(b0, 26)
+        is-equal(b1, 69)
+        is-equal(b2, 223)
+        is-equal(b3, 163)
+    hold
+      back
+        make media-probe
+          bind container, make webm
+          bind mime-type, 'video/webm'
+          bind byte-length, total
+          bind has-audio, true
+          bind has-video, true
+          bind sample-rate, 0
+          bind channels, 0
+          bind bit-depth, 0
+          bind details, 'EBML / WebM container'
+
+  # FLAC: "fLaC" = 102 76 97 67
+  fork test
+    hook test
+      and
+        is-equal(b0, 102)
+        is-equal(b1, 76)
+        is-equal(b2, 97)
+        is-equal(b3, 67)
+    hold
+      back
+        make media-probe
+          bind container, make flac
+          bind mime-type, 'audio/flac'
+          bind byte-length, total
+          bind has-audio, true
+          bind has-video, false
+          bind sample-rate, 0
+          bind channels, 0
+          bind bit-depth, 0
+          bind details, 'FLAC lossless audio stream'
+
+  # OGG: "OggS" = 79 103 103 83
+  fork test
+    hook test
+      and
+        is-equal(b0, 79)
+        is-equal(b1, 103)
+        is-equal(b2, 103)
+        is-equal(b3, 83)
+    hold
+      back
+        make media-probe
+          bind container, make ogg
+          bind mime-type, 'audio/ogg'
+          bind byte-length, total
+          bind has-audio, true
+          bind has-video, false
+          bind sample-rate, 0
+          bind channels, 0
+          bind bit-depth, 0
+          bind details, 'Ogg container stream'
+
+  # MP3: "ID3" (73 68 51) or MPEG sync word (0xFF followed by
+  # 0xE0 mask)
+  fork test
+    hook test
+      or
+        and
+          is-equal(b0, 73)
+          is-equal(b1, 68)
+          is-equal(b2, 51)
+        and
+          is-equal(b0, 255)
+          is-equal(bitwise-and(b1, 224), 224)
+    hold
+      back
+        make media-probe
+          bind container, make mp3
+          bind mime-type, 'audio/mpeg'
+          bind byte-length, total
+          bind has-audio, true
+          bind has-video, false
+          bind sample-rate, 0
+          bind channels, 0
+          bind bit-depth, 0
+          bind details, 'MPEG audio / MP3 stream'
+
+  back
+    make media-probe
+      bind container, make unknown
+      bind mime-type, 'application/octet-stream'
+      bind byte-length, total
+      bind has-audio, false
+      bind has-video, false
+      bind sample-rate, 0
+      bind channels, 0
+      bind bit-depth, 0
+      bind details, 'Unrecognized media container'

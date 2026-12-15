@@ -1,0 +1,569 @@
+# Unified dev server routing, CSS HMR + Shadow-DOM overlay,
+# multi-target
+# `term bundle --target cloudflare|node|rust|static|vercel`
+# dispatch, static-target private/session/request-scoped loader
+# refusal, and browser source-map emission configuration.
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find contains, name list-contains
+
+load @term/base/hash
+  find hash
+  find get-or, name hash-get-or
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+  find starts-with
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find write-path
+
+load @term/base/file/directory
+  find make, name make-folder
+
+load ../support/temp
+  find temp-folder
+
+load @term/base/network/http
+  find fetch, name http-fetch
+  find post, name http-post
+
+load @term/compiler/dev/unified-server
+  find dev-route-entry
+  find dev-route-match
+  find dev-request-target
+  find make-dev-route
+  find classify-dev-request
+  find parse-asset-manifest
+  find resolve-manifest-asset
+  find extract-source-dev-routes
+  find render-dev-html-shell
+  find format-unified-sse-event
+  find unified-css-update-payload
+  find unified-error-payload
+  find unified-clear-error-payload
+
+load @term/cli/work/serve/dev-serving
+  find unified-dev-options
+  find start-unified-dev-server
+
+load @term/cli/work/boot/client-bundle
+  find boot-cache-epoch
+  find client-bundle-options-for
+
+load @term/cli/work/bundle/bundling
+  find build-arguments
+
+load @term/cli/work/bundle/bundle-targets
+  find supported-bundle-targets
+  find is-supported-bundle-target
+  find audit-static-routes-source
+  find dispatch-bundle-plan
+  find bundle-artifact
+  find bundle-plan
+  find static-route-violation
+
+task find-artifact
+  take plan, like bundle-plan
+  take relative-path, like text
+  like text
+
+  walk plan.artifacts
+    take artifact, like bundle-artifact
+
+    fork test, is-equal(artifact.relative-path, relative-path)
+      hold back artifact.content
+
+  back ''
+
+test 'unified dev classifier routes deep SSR, API, hashed /base/ assets, HMR endpoints, and rejects traversal'
+  flex routes, like list, like dev-route-entry
+    make list
+
+  routes.push(make-dev-route('GET', '/', 'ssr', 'home'))
+  routes.push(make-dev-route('GET', '/posts/:slug', 'ssr', 'post-detail'))
+  routes.push(make-dev-route('GET', '/docs/*path', 'ssr', 'docs-wildcard'))
+  routes.push(make-dev-route('GET', '/api/items', 'api', 'list-items'))
+  routes.push(make-dev-route('POST', '/api/items', 'api', 'create-item'))
+  routes.push(make-dev-route('DELETE', '/api/items/:id', 'api', 'delete-item'))
+
+  # Deep SSR parameterized route
+  sift classify-dev-request('GET', '/posts/hello-world?draft=1', routes)
+    case target-ssr-route
+      link match
+      want hold, is-equal(match.entry.pattern, '/posts/:slug')
+      want hold, is-equal(hash-get-or(match.parameters, 'slug', ''), 'hello-world')
+    miss want hold, false
+
+  # Deep SSR wildcard route
+  sift classify-dev-request('GET', '/docs/web/unified-dev', routes)
+    case target-ssr-route
+      link match
+      want hold, is-equal(match.entry.pattern, '/docs/*path')
+      want hold, is-equal(hash-get-or(match.parameters, 'path', ''), 'web/unified-dev')
+    miss want hold, false
+
+  # API routes across HTTP verbs
+  sift classify-dev-request('POST', '/api/items', routes)
+    case target-api-route
+      link match
+      want hold, is-equal(match.entry.method, 'POST')
+      want hold, is-equal(match.entry.pattern, '/api/items')
+    miss want hold, false
+
+  sift classify-dev-request('DELETE', '/api/items/99', routes)
+    case target-api-route
+      link match
+      want hold, is-equal(hash-get-or(match.parameters, 'id', ''), '99')
+    miss want hold, false
+
+  # Content-hashed `/base/` static asset and source map
+  sift classify-dev-request('GET', '/base/boot.a1b2c3d4.js', routes)
+    case target-static-asset
+      link relative-path
+      link content-type
+      link is-hashed
+      want hold, is-equal(relative-path, 'boot.a1b2c3d4.js')
+      want hold, text-contains(content-type, 'text/javascript')
+      want hold, is-hashed
+
+    miss want hold, false
+
+  sift classify-dev-request('GET', '/base/boot.js.map', routes)
+    case target-static-asset
+      link relative-path
+      link content-type
+      link is-hashed
+      want hold, is-equal(relative-path, 'boot.js.map')
+      want hold, text-contains(content-type, 'application/json')
+      want hold, not(is-hashed)
+
+    miss want hold, false
+
+  # Path traversal under `/base/` is rejected cleanly as 404
+  sift classify-dev-request('GET', '/base/../secret.txt', routes)
+    case target-not-found
+      want hold, true
+    miss want hold, false
+
+  # Both `/__hmr` and `/@seed/hmr` + client runtime +
+  # `/base/__id` unify
+  sift classify-dev-request('GET', '/__hmr', routes)
+    case target-hmr-stream
+      link stream-path
+      want hold, is-equal(stream-path, '/__hmr')
+    miss want hold, false
+
+  sift classify-dev-request('GET', '/__hmr/client.mjs', routes)
+    case target-hmr-client
+      link stream-path
+      want hold, is-equal(stream-path, '/__hmr')
+    miss want hold, false
+
+  sift classify-dev-request('GET', '/base/__id', routes)
+    case target-build-id
+      want hold, true
+    miss want hold, false
+
+test 'unified asset manifest resolves logical and hashed /base/ paths and formats CSS HMR SSE frames'
+  firm manifest-json
+    '\{"boot.js": "boot.deadbeef.js", "style/look.css": "style/look-cafebabe.css"\}'
+  firm manifest, parse-asset-manifest(manifest-json)
+
+  want hold, is-equal(resolve-manifest-asset(manifest, 'boot.js'), 'boot.deadbeef.js')
+  want hold
+    is-equal(resolve-manifest-asset(manifest, 'boot.deadbeef.js'), 'boot.deadbeef.js')
+  want hold
+    is-equal resolve-manifest-asset(manifest, 'style/look.css')
+      'style/look-cafebabe.css'
+  want hold, is-equal(resolve-manifest-asset(manifest, '../escape.js'), '')
+
+  flex sheets, like list, like text
+    make list
+
+  sheets.push('/base/style/look.css')
+
+  firm css-frame
+    format-unified-sse-event('css-update', unified-css-update-payload(sheets, 42))
+
+  want hold, text-contains(css-frame, 'event: css-update')
+  want hold, text-contains(css-frame, '"type":"css-update"')
+  want hold, text-contains(css-frame, '/base/style/look.css')
+
+  firm err-frame
+    format-unified-sse-event 'error'
+      unified-error-payload('site/app.term', 12, 4, 'unknown property', '> 12 | have bogus, 1px')
+
+  want hold, text-contains(err-frame, 'event: error')
+  want hold, text-contains(err-frame, '"file":"site/app.term"')
+
+  firm clear-frame
+    format-unified-sse-event('clear-error', unified-clear-error-payload())
+
+  want hold, text-contains(clear-frame, 'event: clear-error')
+
+test 'source route discovery extracts deep SSR and API routes from hook declarations'
+  firm sample-source
+    'hook /\n  task get\n    back "home"\n\nhook /posts/:slug\n  task get\n    back "post"\n\nhook /api/notes\n  task get\n    back "list"\n  task post\n    back "create"\n'
+  firm discovered, extract-source-dev-routes(sample-source)
+
+  want hold, is-equal(discovered.length, 4)
+  want hold, is-equal(list-get(discovered, 0).kind, 'ssr')
+  want hold, is-equal(list-get(discovered, 1).pattern, '/posts/:slug')
+  want hold, is-equal(list-get(discovered, 2).kind, 'api')
+  want hold, is-equal(list-get(discovered, 3).method, 'POST')
+
+test 'live unified dev server serves deep SSR routes, API routes, /base/ assets, and Shadow-DOM HMR client'
+  firm root-dir, temp-folder('unified-dev-live-')
+  firm code-dir, path-join(root-dir, 'code')
+  firm build-dir, path-join(root-dir, 'build')
+  firm style-dir, path-join(build-dir, 'style')
+
+  make-folder(code-dir)
+  make-folder(style-dir)
+
+  firm entry-file, path-join(code-dir, 'boot.term')
+
+  write-path(entry-file, 'task boot\n  back 1\n')
+  write-path(path-join(style-dir, 'app.css'), '.panel \{ padding: 12px; \}\n')
+  write-path(path-join(build-dir, 'boot.a1b2c3d4.js'), 'export const booted = true;\n')
+  write-path path-join(build-dir, 'asset-manifest.json')
+    '\{"boot.js": "boot.a1b2c3d4.js"\}\n'
+  write-path(path-join(build-dir, '__id'), '777\n')
+
+  flex routes, like list, like dev-route-entry
+    make list
+
+  routes.push(make-dev-route('GET', '/posts/:slug', 'ssr', 'post-page'))
+  routes.push(make-dev-route('POST', '/api/echo', 'api', 'echo-api'))
+
+  firm ssr-fn
+    task
+      take req-path, like text
+      take matched, like dev-route-match
+      like text
+
+      firm slug, hash-get-or(matched.parameters, 'slug', '')
+      back '<article data-slug="{slug}">Post {slug}</article>'
+  firm server
+    start-unified-dev-server
+      make unified-dev-options
+        bind root, root-dir
+        bind entry, entry-file
+        bind port, 0
+        bind environment, 'browser'
+        bind boot, false
+        bind build-directory, build-dir
+        bind routes, routes
+        bind ssr-renderer, make some, ssr-fn
+        bind api-responder, make none
+  firm base-url, 'http://127.0.0.1:{server.port}'
+
+  # Deep SSR route renders wrapped HTML with Shadow-DOM HMR
+  # client
+  firm ssr-reply, wait http-fetch('{base-url}/posts/first-post')
+
+  want hold, is-equal(ssr-reply.status, 200)
+  want hold, text-contains(ssr-reply.body, 'data-slug="first-post"')
+  want hold, text-contains(ssr-reply.body, '/__hmr/client.mjs')
+
+  # API endpoint handles POST cleanly
+  firm api-reply, wait http-post('{base-url}/api/echo', '\{"ok":true\}')
+
+  want hold, is-equal(api-reply.status, 200)
+  want hold, text-contains(api-reply.body, '"/api/echo"')
+  want hold, text-contains(api-reply.body, '"POST"')
+
+  # Static `/base/` CSS and content-hashed JS assets serve
+  # cleanly
+  firm css-reply, wait http-fetch('{base-url}/base/style/app.css')
+
+  want hold, is-equal(css-reply.status, 200)
+  want hold, text-contains(css-reply.body, '.panel')
+
+  firm js-reply, wait http-fetch('{base-url}/base/boot.js')
+
+  want hold, is-equal(js-reply.status, 200)
+  want hold, text-contains(js-reply.body, 'booted = true')
+
+  # Shadow-DOM error overlay + live `swapCss` client runtime
+  firm client-reply, wait http-fetch('{base-url}/__hmr/client.mjs')
+
+  want hold, is-equal(client-reply.status, 200)
+  want hold, text-contains(client-reply.body, 'term-error-overlay')
+  want hold, text-contains(client-reply.body, 'swapCss')
+
+  # Build version id
+  firm id-reply, wait http-fetch('{base-url}/base/__id')
+
+  want hold, is-equal(id-reply.status, 200)
+  want hold, text-contains(id-reply.body, '777')
+
+  # Unknown route returns 404
+  firm missing-reply, wait http-fetch('{base-url}/unregistered/path')
+
+  want hold, is-equal(missing-reply.status, 404)
+
+  wait server.close()
+
+test 'term bundle --target dispatches all five targets (cloudflare, node, rust, static, vercel) and rejects unknown targets'
+  firm targets, supported-bundle-targets()
+
+  want hold, is-equal(targets.length, 5)
+  want hold, is-supported-bundle-target('cloudflare')
+  want hold, is-supported-bundle-target('node')
+  want hold, is-supported-bundle-target('rust')
+  want hold, is-supported-bundle-target('static')
+  want hold, is-supported-bundle-target('vercel')
+  want hold, not(is-supported-bundle-target('unknown-host'))
+
+  firm pure-static-source
+    'hook /\n  task get\n    back "home"\n\nhook /about\n  task get\n    back "about"\n'
+  firm manifest-json
+    '\{"boot.js": "boot.a1b2c3d4.js", "style/look.css": "style/look-cafebabe.css"\}'
+  firm import-map-json, '\{"imports": \{\}\}'
+  flex assets, like list, like text
+    make list
+
+  assets.push('boot.a1b2c3d4.js')
+  assets.push('boot.a1b2c3d4.js.map')
+  assets.push('style/look-cafebabe.css')
+
+  flex sheets, like list, like text
+    make list
+
+  sheets.push('style/look.css')
+
+  # Node target: standalone ESM server + source maps + hashed
+  # /base/ assets
+  sift
+    dispatch-bundle-plan 'node'
+      'demo-site'
+      pure-static-source
+      manifest-json
+      import-map-json
+      assets
+      sheets
+      true
+
+    case dispatch-ok
+      link plan
+      want hold, is-equal(plan.output-directory, 'dist/node')
+
+      firm pkg-json, find-artifact(plan, 'package.json')
+      firm server-mjs, find-artifact(plan, 'server.mjs')
+
+      want hold, text-contains(pkg-json, '--enable-source-maps')
+      want hold, text-contains(server-mjs, 'import * as app from "./app.mjs"')
+      want hold, text-contains(server-mjs, 'publicBaseDirectory')
+
+    miss want hold, false
+
+  # Rust target: self-contained crate + include_bytes! embedded
+  # /base/ assets, zero Node dependency
+  sift
+    dispatch-bundle-plan 'rust'
+      'demo-site'
+      pure-static-source
+      manifest-json
+      import-map-json
+      assets
+      sheets
+      true
+
+    case dispatch-ok
+      link plan
+      want hold, is-equal(plan.output-directory, 'dist/rust')
+
+      firm cargo-toml, find-artifact(plan, 'Cargo.toml')
+      firm assets-rs, find-artifact(plan, 'src/assets.rs')
+      firm main-rs, find-artifact(plan, 'src/main.rs')
+
+      want hold, text-contains(cargo-toml, 'name = "demo_site"')
+      want hold
+        text-contains(assets-rs, 'include_bytes!("../assets/boot.a1b2c3d4.js")')
+      want hold, text-contains(assets-rs, 'pub fn lookup_asset')
+      want hold, text-contains(main-rs, 'TcpListener::bind')
+      want hold, not(text-contains(main-rs, 'node'))
+
+    miss want hold, false
+
+  # Static target: pre-rendered HTML per route + hashed asset
+  # URLs + routes.json
+  sift
+    dispatch-bundle-plan 'static'
+      'demo-site'
+      pure-static-source
+      manifest-json
+      import-map-json
+      assets
+      sheets
+      true
+
+    case dispatch-ok
+      link plan
+      want hold, is-equal(plan.output-directory, 'dist/static')
+
+      firm root-html, find-artifact(plan, 'index.html')
+      firm about-html, find-artifact(plan, 'about/index.html')
+      firm routes-json, find-artifact(plan, 'routes.json')
+
+      want hold, text-contains(root-html, '/base/boot.a1b2c3d4.js')
+      want hold, text-contains(root-html, '/base/style/look-cafebabe.css')
+      want hold, text-contains(about-html, 'data-term-route="/about"')
+      want hold, text-contains(routes-json, '"target": "static"')
+
+    miss want hold, false
+
+  # Vercel target: Build Output API v3 config.json + serverless
+  # function
+  sift
+    dispatch-bundle-plan 'vercel'
+      'demo-site'
+      pure-static-source
+      manifest-json
+      import-map-json
+      assets
+      sheets
+      true
+
+    case dispatch-ok
+      link plan
+      want hold, is-equal(plan.output-directory, '.vercel/output')
+
+      firm vc-root, find-artifact(plan, 'config.json')
+      firm vc-fn-cfg, find-artifact(plan, 'functions/index.func/.vc-config.json')
+      firm vc-fn-entry, find-artifact(plan, 'functions/index.func/index.mjs')
+
+      want hold, text-contains(vc-root, '"version": 3')
+      want hold, text-contains(vc-root, '^/base/(.*)$')
+      want hold, text-contains(vc-fn-cfg, '"runtime": "nodejs22.x"')
+      want hold, text-contains(vc-fn-entry, 'export default async function handler')
+
+    miss want hold, false
+
+  # Cloudflare target: Worker entry
+  sift
+    dispatch-bundle-plan 'cloudflare'
+      'demo-site'
+      pure-static-source
+      manifest-json
+      import-map-json
+      assets
+      sheets
+      true
+
+    case dispatch-ok
+      link plan
+      want hold, is-equal(plan.output-directory, 'work')
+      want hold, text-contains(find-artifact(plan, 'index.ts'), 'export default worker')
+    miss want hold, false
+
+  # Unknown target fails closed
+  sift
+    dispatch-bundle-plan 'unknown-host'
+      'demo-site'
+      pure-static-source
+      manifest-json
+      import-map-json
+      assets
+      sheets
+      true
+
+    case dispatch-refused
+      link reason
+      want hold, text-contains(reason, 'unsupported bundle target')
+    miss want hold, false
+
+test 'static bundle target refuses private, session, request-scoped, mutating, and unenumerated dynamic routes fail-closed'
+  firm private-source
+    'hook /account\n  mark private\n  task get\n    firm user, read-session()\n    back user\n'
+  firm private-audit, audit-static-routes-source(private-source)
+
+  want hold, not(private-audit.ok)
+  want hold, is-above(private-audit.violations.length, 0)
+
+  # Transitive helper calling a session loader is also caught
+  # fail-closed
+  firm helper-session-source
+    'task load-account\n  back current-session()\n\nhook /dashboard\n  task get\n    back load-account()\n'
+  firm helper-audit, audit-static-routes-source(helper-session-source)
+
+  want hold, not(helper-audit.ok)
+
+  # Request-scoped cookie/header dependency is refused
+  firm cookie-source
+    'hook /prefs\n  task get\n    firm token, read-cookie("sid")\n    back token\n'
+  firm cookie-audit, audit-static-routes-source(cookie-source)
+
+  want hold, not(cookie-audit.ok)
+
+  # Mutating POST handler is refused on static export
+  firm post-source, 'hook /contact\n  task post\n    back "saved"\n'
+  firm post-audit, audit-static-routes-source(post-source)
+
+  want hold, not(post-audit.ok)
+
+  # Unenumerated dynamic route is refused, while enumerated
+  # dynamic route passes
+  firm unenumerated-source, 'hook /users/:id\n  task get\n    back "user"\n'
+
+  want hold, not(audit-static-routes-source(unenumerated-source).ok)
+
+  firm enumerated-source
+    'task static-paths\n  back ["/posts/one"]\n\nhook /posts/:slug\n  task get\n    back "post"\n'
+
+  want hold, audit-static-routes-source(enumerated-source).ok
+
+  # Dispatch for `--target static` fails closed on private
+  # routes
+  flex empty-assets, like list, like text
+    make list
+  flex empty-sheets, like list, like text
+    make list
+
+  sift
+    dispatch-bundle-plan 'static'
+      'app'
+      private-source
+      '\{\}'
+      '\{"imports":\{\}\}'
+      empty-assets
+      empty-sheets
+      true
+
+    case dispatch-refused
+      link reason
+      link violations
+      want hold, text-contains(reason, 'static export refused')
+      want hold, is-above(violations.length, 0)
+    miss want hold, false
+
+test 'client bundle emits external browser source maps via esbuild --sourcemap'
+  want hold, is-equal(boot-cache-epoch(), '15')
+
+  firm enabled-options
+    client-bundle-options-for('/tmp/entry.ts', '/tmp/boot.js', true, true)
+
+  want hold, is-equal(enabled-options.sourcemap, 'external')
+
+  firm enabled-arguments, build-arguments(enabled-options, '/tmp/boot.js', '')
+
+  want hold, list-contains(enabled-arguments, '--sourcemap')
+
+  firm disabled-options
+    client-bundle-options-for('/tmp/entry.ts', '/tmp/boot.js', true, false)
+
+  want hold, is-equal(disabled-options.sourcemap, '')
+
+  firm disabled-arguments, build-arguments(disabled-options, '/tmp/boot.js', '')
+
+  want hold, not(list-contains(disabled-arguments, '--sourcemap'))

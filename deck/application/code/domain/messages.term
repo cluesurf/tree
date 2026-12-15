@@ -1,0 +1,520 @@
+# ICU MessageFormat catalog and formatter supporting typed
+# interpolation, `plural` (`=0`, `=1`, `zero`, `one`, `other`,
+# `#` replacement), `select` branching, locale fallback chains
+# (`en-US` -> `en` -> default), and explicit detection of
+# missing arguments or missing `other` plural/select branches.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find trim
+  find to-lower-case
+  find split
+  find replace-all
+  find rune-count
+  find rune-code-at
+  find substring
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/exception
+  find defect
+
+# Outcome of formatting one localized ICU message.
+form message-format-result
+  case message-formatted
+    link text, like text
+    link resolved-locale, like text
+  case message-format-error
+    link reason, like text
+    link detail, like text
+
+# Shared localized ICU message catalog indexed by
+# `(locale, message-identifier)`.
+form message-catalog, mark shared
+  link default-locale, like text
+  link entries
+    like hash
+      like text
+      like text
+
+# Composite catalog key for `(locale, message-identifier)`.
+task message-catalog-key, mark private
+  take locale, like text
+  take message-identifier, like text
+  like text
+
+  back '{to-lower-case(trim(locale))}::{message-identifier}'
+
+# Create an empty `message-catalog` with `default-locale`
+# fallback (default `'en'`).
+task make-message-catalog
+  take default-locale, like text
+    fall text 'en'
+  like message-catalog
+
+  flex entries
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make message-catalog
+      bind default-locale, to-lower-case(trim(default-locale))
+      bind entries, entries
+
+# Register one ICU template pattern for
+# `(locale, message-identifier)`.
+task register-message
+  take catalog, like message-catalog
+  take locale, like text
+  take message-identifier, like text
+  take pattern, like text
+  like void
+
+  fork test
+    or
+      is-equal(locale, '')
+      is-equal(message-identifier, '')
+    hold
+      halt defect
+        bind thing, 'message-entry'
+        bind expected, 'non-empty locale and message-identifier'
+
+  catalog.entries.set(message-catalog-key(locale, message-identifier), pattern)
+
+# Compute the cardinal plural category (`one`, `other`, or
+# `zero` for Arabic/Welsh) for integer `count` under `locale`.
+task cardinal-plural-category
+  take locale, like text
+  take count, like number
+  like text
+
+  firm lowered, to-lower-case(trim(locale))
+  firm parts, split(lowered, '-')
+  flex lang, lowered
+
+  fork test, is-above(parts.length, 0)
+    hold
+      save lang, parts.get(0)
+
+  # French treats 0 and 1 as `one`.
+  fork test, is-equal(lang, 'fr')
+    hold
+      fork test, or(is-equal(count, 0), is-equal(count, 1))
+        hold back 'one'
+        miss back 'other'
+
+  # Japanese, Chinese, Korean use `other` for all counts.
+  fork test
+    or
+      is-equal(lang, 'ja')
+      is-equal(lang, 'zh')
+      is-equal(lang, 'ko')
+    hold back 'other'
+
+  # Arabic distinguishes 0 (`zero`) and 1 (`one`).
+  fork test, is-equal(lang, 'ar')
+    hold
+      fork test, is-equal(count, 0)
+        hold back 'zero'
+      fork test, is-equal(count, 1)
+        hold back 'one'
+
+      back 'other'
+
+  # English and most Germanic/Romance locales: 1 -> `one`, else
+  # `other`.
+  fork test, is-equal(count, 1)
+    hold back 'one'
+    miss back 'other'
+
+# Find the matching closing brace index (`}` = 125) for an
+# opening brace at `open-index` (`{` = 123), tracking nested
+# braces. Returns -1 if unbalanced.
+task find-matching-brace, mark private
+  take source, like text
+  take open-index, like number
+  like number
+
+  firm total, rune-count(source)
+
+  flex depth, 0
+  flex pos, open-index
+
+  walk test
+    hook test, is-below(pos, total)
+    hook hold
+      firm ch, rune-code-at(source, pos)
+
+      fork test, is-equal(ch, 123)
+        hold
+          save depth, add(depth, 1)
+
+      fork test, is-equal(ch, 125)
+        hold
+          save depth, subtract(depth, 1)
+
+          fork test, is-equal(depth, 0)
+            hold back pos
+
+      save pos, add(pos, 1)
+
+  back -1
+
+# Split the top-level comma-separated header parts of an ICU
+# block before any nested `{...}` options (`name, plural, ...`
+# -> `['name', 'plural', '...']`).
+task split-icu-header, mark private
+  take inner, like text
+  like list, like text
+
+  flex parts, like list, like text
+    make list
+  firm total, rune-count(inner)
+
+  flex start, 0
+  flex pos, 0
+  flex depth, 0
+
+  walk test
+    hook test
+      and
+        is-below(pos, total)
+        is-below(parts.length, 2)
+    hook hold
+      firm ch, rune-code-at(inner, pos)
+
+      fork test, is-equal(ch, 123)
+        hold
+          save depth, add(depth, 1)
+
+      fork test, is-equal(ch, 125)
+        hold
+          save depth, subtract(depth, 1)
+
+      fork test, and(is-equal(depth, 0), is-equal(ch, 44))
+        hold
+          parts.push(trim(substring(inner, start, pos)))
+
+          save start, add(pos, 1)
+
+      save pos, add(pos, 1)
+
+  parts.push(trim(substring(inner, start, total)))
+  back parts
+
+# Parse ICU `selector {body} selector2 {body2}` options into a
+# map.
+task parse-icu-branches, mark private
+  take body, like text
+  like hash
+    like text
+    like text
+
+  flex branches
+    like hash
+      like text
+      like text
+    make hash
+  firm total, rune-count(body)
+  flex pos, 0
+
+  walk test
+    hook test, is-below(pos, total)
+    hook hold
+      # Skip spaces/newlines/tabs before selector key.
+      walk test
+        hook test
+          and
+            is-below(pos, total)
+            is-maximum(rune-code-at(body, pos), 32)
+        hook hold
+          save pos, add(pos, 1)
+
+      fork test, is-minimum(pos, total)
+        hold back branches
+
+      firm key-start, pos
+
+      walk test
+        hook test
+          and
+            is-below(pos, total)
+            is-above(rune-code-at(body, pos), 32)
+            is-unequal(rune-code-at(body, pos), 123)
+        hook hold
+          save pos, add(pos, 1)
+
+      firm key, trim(substring(body, key-start, pos))
+
+      walk test
+        hook test
+          and
+            is-below(pos, total)
+            is-maximum(rune-code-at(body, pos), 32)
+        hook hold
+          save pos, add(pos, 1)
+
+      fork test
+        or
+          is-minimum(pos, total)
+          is-unequal(rune-code-at(body, pos), 123)
+        hold back branches
+
+      firm close-pos, find-matching-brace(body, pos)
+
+      fork test, is-below(close-pos, 0)
+        hold back branches
+
+      firm branch-text, substring(body, add(pos, 1), close-pos)
+
+      branches.set(key, branch-text)
+
+      save pos, add(close-pos, 1)
+
+  back branches
+
+# Format an ICU pattern string directly with `locale` and
+# `arguments`.
+task format-icu-pattern
+  take pattern, like text
+  take locale, like text
+  take arguments
+    like hash
+      like text
+      like text
+  like message-format-result
+
+  firm total, rune-count(pattern)
+
+  flex pos, 0
+  flex out, ''
+
+  walk test
+    hook test, is-below(pos, total)
+    hook hold
+      firm ch, rune-code-at(pattern, pos)
+
+      fork test, is-equal(ch, 123)
+        hold
+          firm close-pos, find-matching-brace(pattern, pos)
+
+          fork test, is-below(close-pos, 0)
+            hold
+              back
+                make message-format-error
+                  bind reason, 'unbalanced-brace'
+                  bind detail, pattern
+
+          firm inner, trim(substring(pattern, add(pos, 1), close-pos))
+          firm parts, split-icu-header(inner)
+
+          fork test, is-equal(parts.length, 1)
+            hold
+              firm arg-name, parts.get(0)
+
+              fork test, not(arguments.has(arg-name))
+                hold
+                  back
+                    make message-format-error
+                      bind reason, 'missing-argument'
+                      bind detail, arg-name
+
+              save out, '{out}{arguments.get(arg-name)}'
+            miss
+              fork test, is-below(parts.length, 3)
+                hold
+                  back
+                    make message-format-error
+                      bind reason, 'malformed-icu-expression'
+                      bind detail, inner
+
+              firm arg-name, parts.get(0)
+              firm kind, to-lower-case(parts.get(1))
+              firm options-text, parts.get(2)
+
+              fork test, not(arguments.has(arg-name))
+                hold
+                  back
+                    make message-format-error
+                      bind reason, 'missing-argument'
+                      bind detail, arg-name
+
+              firm raw-arg, arguments.get(arg-name)
+              firm branches, parse-icu-branches(options-text)
+
+              fork test, not(branches.has('other'))
+                hold
+                  back
+                    make message-format-error
+                      bind reason, 'missing-other-branch'
+                      bind detail, arg-name
+
+              fork test, is-equal(kind, 'plural')
+                hold
+                  flex count-val, 0
+                  flex count-ok, false
+
+                  fork
+                    mark unsafe
+                    save count-val, parse-integer(trim(raw-arg), 10)
+                    save count-ok, true
+
+                  halt take
+                    take problem
+                    read problem
+
+                  fork test, not(count-ok)
+                    hold
+                      back
+                        make message-format-error
+                          bind reason, 'invalid-plural-number'
+                          bind detail, raw-arg
+
+                  firm exact-key, '={count-val}'
+                  firm category, cardinal-plural-category(locale, count-val)
+                  flex chosen, branches.get('other')
+
+                  fork test, branches.has(exact-key)
+                    hold
+                      save chosen, branches.get(exact-key)
+                    miss
+                      fork test, branches.has(category)
+                        hold
+                          save chosen, branches.get(category)
+
+                  firm with-count, replace-all(chosen, '#', '{count-val}')
+                  firm nested, format-icu-pattern(with-count, locale, arguments)
+
+                  sift nested
+                    case message-format-error
+                      link reason
+                      link detail
+                      back
+                        make message-format-error
+                          bind reason, reason
+                          bind detail, detail
+
+                    case message-formatted
+                      link text
+                      link resolved-locale
+                      read resolved-locale
+
+                      save out, '{out}{text}'
+                miss
+                  fork test, is-equal(kind, 'select')
+                    hold
+                      flex chosen, branches.get('other')
+
+                      fork test, branches.has(raw-arg)
+                        hold
+                          save chosen, branches.get(raw-arg)
+
+                      firm nested, format-icu-pattern(chosen, locale, arguments)
+
+                      sift nested
+                        case message-format-error
+                          link reason
+                          link detail
+                          back
+                            make message-format-error
+                              bind reason, reason
+                              bind detail, detail
+
+                        case message-formatted
+                          link text
+                          link resolved-locale
+                          read resolved-locale
+
+                          save out, '{out}{text}'
+                    miss
+                      back
+                        make message-format-error
+                          bind reason, 'unsupported-icu-kind'
+                          bind detail, kind
+
+          save pos, add(close-pos, 1)
+        miss
+          fork test, is-equal(ch, 125)
+            hold
+              back
+                make message-format-error
+                  bind reason, 'unexpected-closing-brace'
+                  bind detail, pattern
+
+          save out, '{out}{substring(pattern, pos, add(pos, 1))}'
+          save pos, add(pos, 1)
+
+  back
+    make message-formatted
+      bind text, out
+      bind resolved-locale, locale
+
+# Format a registered message from `catalog` for `locale` with
+# fallback from `language-region` (e.g. `en-US`) -> `language`
+# (`en`) -> `catalog.default-locale`.
+task format-message
+  take catalog, like message-catalog
+  take message-identifier, like text
+  take locale, like text
+  take arguments
+    like hash
+      like text
+      like text
+  like message-format-result
+
+  firm clean-locale, to-lower-case(trim(locale))
+  firm exact-key, message-catalog-key(clean-locale, message-identifier)
+
+  flex chosen-pattern, ''
+  flex resolved-locale, ''
+  flex found, false
+
+  fork test, catalog.entries.has(exact-key)
+    hold
+      save chosen-pattern, catalog.entries.get(exact-key)
+      save resolved-locale, clean-locale
+      save found, true
+    miss
+      firm segments, split(clean-locale, '-')
+
+      fork test, is-above(segments.length, 1)
+        hold
+          firm lang-only, segments.get(0)
+          firm lang-key, message-catalog-key(lang-only, message-identifier)
+
+          fork test, catalog.entries.has(lang-key)
+            hold
+              save chosen-pattern, catalog.entries.get(lang-key)
+              save resolved-locale, lang-only
+              save found, true
+
+  fork test, not(found)
+    hold
+      firm default-key, message-catalog-key(catalog.default-locale, message-identifier)
+
+      fork test, catalog.entries.has(default-key)
+        hold
+          save chosen-pattern, catalog.entries.get(default-key)
+          save resolved-locale, catalog.default-locale
+          save found, true
+
+  fork test, not(found)
+    hold
+      back
+        make message-format-error
+          bind reason, 'message-not-found'
+          bind detail, message-identifier
+
+  back format-icu-pattern(chosen-pattern, resolved-locale, arguments)

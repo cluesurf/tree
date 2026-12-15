@@ -1,0 +1,273 @@
+# Monotonic deadline and byte-allowance budgets with strict
+# child narrowing.
+#
+# A child scope always receives the minimum remaining time and
+# the strictest positive byte allowance of its parent and its
+# own requested limit. Retrying inside a parent budget never
+# extends or resets the outer deadline.
+mark stable
+
+load @term/base/clock
+  find now-monotonic
+
+load ./cancellation
+  find cancellation-token
+  find cancel-for-deadline
+
+# Immutable monotonic deadline and byte-transfer budget.
+#
+# - `deadline-monotonic-milliseconds <= 0` means no time limit.
+# - `maximum-bytes <= 0` means no byte limit.
+form scope-budget
+  link started-monotonic-milliseconds, like number
+  link deadline-monotonic-milliseconds, like number
+  link duration-milliseconds, like number
+  link maximum-bytes, like number
+
+# Return the stricter positive byte limit between `left` and
+# `right` (`0` means unbounded).
+task strictest-byte-limit, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  fork test
+    hook test, is-maximum(left, 0)
+    hold back right
+  fork test
+    hook test, is-maximum(right, 0)
+    hold back left
+  fork test
+    hook test, is-below(left, right)
+    hold back left
+
+  back right
+
+# Read the current monotonic clock in whole milliseconds.
+task current-monotonic-milliseconds
+  like number
+
+  back now-monotonic().to-milliseconds()
+
+# Create an unbounded `scope-budget` with no deadline or byte
+# limit.
+task unbounded-budget
+  like scope-budget
+
+  back
+    make scope-budget
+      bind started-monotonic-milliseconds, 0
+      bind deadline-monotonic-milliseconds, 0
+      bind duration-milliseconds, 0
+      bind maximum-bytes, 0
+
+# Create a `scope-budget` starting at explicit monotonic
+# timestamp `started-monotonic-milliseconds` (ideal for
+# deterministic verification).
+task make-budget-at
+  take started-monotonic-milliseconds, like number
+  take duration-milliseconds, like number
+  take maximum-bytes, like number
+    fall 0
+  like scope-budget
+
+  flex safe-duration, duration-milliseconds
+
+  fork test
+    hook test, is-below(safe-duration, 0)
+    hold
+      save safe-duration, 0
+
+  flex safe-bytes, maximum-bytes
+
+  fork test
+    hook test, is-below(safe-bytes, 0)
+    hold
+      save safe-bytes, 0
+
+  flex deadline, 0
+
+  fork test
+    hook test, is-above(safe-duration, 0)
+    hold
+      save deadline, add(started-monotonic-milliseconds, safe-duration)
+
+  back
+    make scope-budget
+      bind started-monotonic-milliseconds, started-monotonic-milliseconds
+      bind deadline-monotonic-milliseconds, deadline
+      bind duration-milliseconds, safe-duration
+      bind maximum-bytes, safe-bytes
+
+# Create a `scope-budget` anchored at the current monotonic
+# clock reading.
+task make-budget
+  take duration-milliseconds, like number
+  take maximum-bytes, like number
+    fall 0
+  like scope-budget
+
+  back
+    make-budget-at current-monotonic-milliseconds()
+      duration-milliseconds
+      maximum-bytes
+
+# Return remaining milliseconds at explicit monotonic reading
+# `now-monotonic-milliseconds`, returning `-1` for an unbounded
+# budget and `0` once expired.
+task remaining-milliseconds-at
+  take budget, like scope-budget
+  take now-monotonic-milliseconds, like number
+  like number
+
+  fork test
+    hook test, is-maximum(budget.deadline-monotonic-milliseconds, 0)
+    hold back -1
+
+  firm left
+    subtract(budget.deadline-monotonic-milliseconds, now-monotonic-milliseconds)
+
+  fork test
+    hook test, is-below(left, 0)
+    hold back 0
+
+  back left
+
+# Return remaining milliseconds against the live monotonic clock
+# (`-1` when unbounded, `0` once expired).
+task remaining-milliseconds
+  take budget, like scope-budget
+  like number
+
+  back remaining-milliseconds-at(budget, current-monotonic-milliseconds())
+
+# Return `true` when `budget` has a finite deadline that has
+# elapsed at `now-monotonic-milliseconds`.
+task is-budget-expired-at
+  take budget, like scope-budget
+  take now-monotonic-milliseconds, like number
+  like boolean
+
+  fork test
+    hook test, is-maximum(budget.deadline-monotonic-milliseconds, 0)
+    hold back false
+
+  back is-minimum(now-monotonic-milliseconds, budget.deadline-monotonic-milliseconds)
+
+# Return `true` when `budget` has elapsed against the live
+# monotonic clock.
+task is-budget-expired
+  take budget, like scope-budget
+  like boolean
+
+  back is-budget-expired-at(budget, current-monotonic-milliseconds())
+
+# Derive a narrower child budget at explicit monotonic timestamp
+# `now-monotonic-milliseconds`. The child deadline can never
+# exceed the parent deadline, and the child byte limit is the
+# strictest positive bound.
+task derive-child-budget-at
+  take parent, like scope-budget
+  take child-duration-milliseconds, like number
+  take child-maximum-bytes, like number
+  take now-monotonic-milliseconds, like number
+  like scope-budget
+
+  firm next-bytes, strictest-byte-limit(parent.maximum-bytes, child-maximum-bytes)
+  firm parent-bounded, is-above(parent.deadline-monotonic-milliseconds, 0)
+  firm child-bounded, is-above(child-duration-milliseconds, 0)
+
+  fork test
+    hook test, and(not(parent-bounded), not(child-bounded))
+    hold
+      back
+        make scope-budget
+          bind started-monotonic-milliseconds, now-monotonic-milliseconds
+          bind deadline-monotonic-milliseconds, 0
+          bind duration-milliseconds, 0
+          bind maximum-bytes, next-bytes
+
+  flex effective-deadline, parent.deadline-monotonic-milliseconds
+
+  fork test
+    hook test, and(parent-bounded, child-bounded)
+    hold
+      firm candidate, add(now-monotonic-milliseconds, child-duration-milliseconds)
+
+      fork test
+        hook test, is-below(candidate, effective-deadline)
+        hold
+          save effective-deadline, candidate
+    hook test, and(not(parent-bounded), child-bounded)
+    hold
+      save effective-deadline
+        add(now-monotonic-milliseconds, child-duration-milliseconds)
+
+  flex effective-duration, subtract(effective-deadline, now-monotonic-milliseconds)
+
+  fork test
+    hook test, is-below(effective-duration, 0)
+    hold
+      save effective-duration, 0
+
+  back
+    make scope-budget
+      bind started-monotonic-milliseconds, now-monotonic-milliseconds
+      bind deadline-monotonic-milliseconds, effective-deadline
+      bind duration-milliseconds, effective-duration
+      bind maximum-bytes, next-bytes
+
+# Derive a narrower child budget anchored at the live monotonic
+# clock.
+task derive-child-budget
+  take parent, like scope-budget
+  take child-duration-milliseconds, like number
+  take child-maximum-bytes, like number
+    fall 0
+  like scope-budget
+
+  back
+    derive-child-budget-at parent
+      child-duration-milliseconds
+      child-maximum-bytes
+      current-monotonic-milliseconds()
+
+# Return `true` when `requested-bytes` fits within
+# `budget.maximum-bytes` (or when the budget imposes no byte
+# limit).
+task allows-bytes
+  take budget, like scope-budget
+  take requested-bytes, like number
+  like boolean
+
+  fork test
+    hook test, is-maximum(budget.maximum-bytes, 0)
+    hold back true
+
+  back is-maximum(requested-bytes, budget.maximum-bytes)
+
+# Enforce `budget` against `token` at
+# `now-monotonic-milliseconds`: cancels `token` with
+# `deadline-exceeded` and returns `false` if expired; otherwise
+# returns `true`.
+task enforce-budget-on-cancellation
+  take budget, like scope-budget
+  take token, like cancellation-token
+  take now-monotonic-milliseconds, like number
+  like boolean
+
+  fork test
+    hook test, is-budget-expired-at(budget, now-monotonic-milliseconds)
+    hold
+      flex elapsed
+        subtract(now-monotonic-milliseconds, budget.started-monotonic-milliseconds)
+
+      fork test
+        hook test, is-below(elapsed, 0)
+        hold
+          save elapsed, 0
+
+      cancel-for-deadline(token, elapsed, budget.duration-milliseconds)
+      back false
+
+  back true

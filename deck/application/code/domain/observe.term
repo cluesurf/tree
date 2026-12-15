@@ -1,0 +1,640 @@
+# OpenTelemetry Span SDK, W3C Trace Context (`traceparent`),
+# OTLP HTTP/JSON trace exporter, and rate-limiter middleware
+# header wiring.
+#
+# - W3C Trace Context (`00-<32hex>-<16hex>-<2hex>`): validates
+#   version, lowercase hex lengths, and non-zero trace/span IDs.
+# - Span SDK: creates root and child spans with attributes,
+#   timestamped events, error recording, explicit `end-span`, and
+#   OTLP `resourceSpans` JSON serialization + HTTP POST export.
+# - Rate-limit wiring: turns `token-bucket-limiter` and
+#   `sliding-window-limiter` decisions into standard HTTP
+#   `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and
+#   `Retry-After` headers.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/text
+  find split
+  find trim
+  find to-lower-case
+  find rune-count
+  find rune-code-at
+  find pad-left
+
+load @term/base/json
+  find format, name format-json
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text, name json-from-text
+  find from-number, name json-from-number
+
+load @term/base/float
+  find to-decimal, name float-from-number
+
+load @term/base/network/http
+  find request
+
+load ../http/session
+  find random-secret-hex
+
+load ./traffic-control
+  find token-bucket-limiter
+  find sliding-window-limiter
+  find traffic-decision
+  find admit-token-bucket
+  find admit-sliding-window
+
+# Parsed W3C Trace Context header (`traceparent`).
+form trace-context
+  link version, like text
+  link trace-identifier, like text
+  link parent-span-identifier, like text
+  link trace-flags, like text
+  link sampled, like boolean
+
+# OpenTelemetry span completion status.
+form span-status
+  case span-unset
+  case span-ok
+  case span-error
+    link message, like text
+
+# Timestamped event attached to a `trace-span`.
+form span-event
+  link name, like text
+  link timestamp-milliseconds, like number
+  link attributes
+    like hash
+      like text
+      like text
+
+# Active or completed OpenTelemetry trace span with receiver
+# methods (`set-attribute`, `add-event`, `record-error`,
+# `end-span`, `duration-milliseconds`).
+form trace-span, mark shared
+  link name, like text
+  link trace-identifier, like text
+  link span-identifier, like text
+  link parent-span-identifier, like maybe, like text
+  link start-time-milliseconds, like number
+  link end-time-milliseconds, like maybe, like number
+  link status, like span-status
+  link attributes
+    like hash
+      like text
+      like text
+  link events, like list, like span-event
+  link ended, like boolean
+
+  # Set a string attribute on this span if not yet ended.
+  task set-attribute
+    take self
+    take key, like text
+    take value, like text
+    like void
+
+    fork test, not(self.ended)
+      hold
+        self.attributes.set(key, value)
+
+  # Append a timestamped event to this span.
+  task add-event
+    take self
+    take event-name, like text
+    take timestamp-milliseconds, like number
+    take event-attributes
+      like hash
+        like text
+        like text
+      fall make hash
+    like void
+
+    fork test, not(self.ended)
+      hold
+        self.events.push
+          make span-event
+            bind name, event-name
+            bind timestamp-milliseconds, timestamp-milliseconds
+            bind attributes, event-attributes
+
+  # Mark this span as `span-error` and record an `exception` event.
+  task record-error
+    take self
+    take message, like text
+    take timestamp-milliseconds, like number
+    like void
+
+    fork test, not(self.ended)
+      hold
+        save self.status, make span-error, bind message, message
+        flex attrs
+          like hash
+            like text
+            like text
+          make hash
+        attrs.set('exception.message', message)
+        self.add-event('exception', timestamp-milliseconds, attrs)
+
+  # End this span at `end-milliseconds` (idempotent).
+  task end-span
+    take self
+    take end-milliseconds, like number
+    like void
+
+    fork test, not(self.ended)
+      hold
+        save self.end-time-milliseconds, make some, bind value, end-milliseconds
+        save self.ended, true
+
+  # Compute elapsed duration in milliseconds, or `0` if not ended.
+  task duration-milliseconds
+    take self
+    like number
+
+    sift self.end-time-milliseconds
+      case none
+        back 0
+      case some
+        link ended-at
+        firm diff, subtract(ended-at, self.start-time-milliseconds)
+        fork test, is-below(diff, 0)
+          hold back 0
+          miss back diff
+
+  # Format a W3C `traceparent` header propagating this span as parent.
+  task to-traceparent
+    take self
+    take sampled, like boolean
+      fall true
+    like text
+
+    flex flags, '00'
+    fork test, sampled
+      hold
+        save flags, '01'
+
+    back '00-{self.trace-identifier}-{self.span-identifier}-{flags}'
+
+# OpenTelemetry tracer creating spans and exporting OTLP/JSON batches.
+form tracer, mark shared
+  link service-name, like text
+  link service-version, like text
+  link spans, like list, like trace-span
+
+  # Start a root or parent-linked span at `start-milliseconds`.
+  task start-span
+    take self
+    take name, like text
+    take start-milliseconds, like number
+    take parent-context, like maybe, like trace-context
+      fall make none
+    like trace-span
+
+    flex trace-id, random-secret-hex(16)
+    flex parent-id, like maybe, like text
+      make none
+
+    sift parent-context
+      case some
+        link ctx
+        save trace-id, ctx.trace-identifier
+        save parent-id, make some, bind value, ctx.parent-span-identifier
+      case none
+        code 0
+
+    flex attrs
+      like hash
+        like text
+        like text
+      make hash
+    flex events, like list, like span-event
+      make list
+    firm span
+      make trace-span
+        bind name, name
+        bind trace-identifier, trace-id
+        bind span-identifier, random-secret-hex(8)
+        bind parent-span-identifier, parent-id
+        bind start-time-milliseconds, start-milliseconds
+        bind end-time-milliseconds, make none
+        bind status, make span-unset
+        bind attributes, attrs
+        bind events, events
+        bind ended, false
+
+    self.spans.push(span)
+    back span
+
+  # Start a child span linked directly to `parent`.
+  task start-child-span
+    take self
+    take parent, like trace-span
+    take name, like text
+    take start-milliseconds, like number
+    like trace-span
+
+    firm ctx
+      make trace-context
+        bind version, '00'
+        bind trace-identifier, parent.trace-identifier
+        bind parent-span-identifier, parent.span-identifier
+        bind trace-flags, '01'
+        bind sampled, true
+
+    back self.start-span(name, start-milliseconds, make some, bind value, ctx)
+
+  # Return all ended spans collected by this tracer.
+  task finished-spans
+    take self
+    like list, like trace-span
+
+    flex out, like list, like trace-span
+      make list
+
+    walk self.spans
+      take span
+      fork test, span.ended
+        hold
+          out.push(span)
+
+    back out
+
+  # Build an OTLP/HTTP JSON (`v1/traces`) payload containing all
+  # finished spans.
+  task build-otlp-traces-json
+    take self
+    like text
+
+    back build-otlp-traces-payload(self.service-name, self.service-version, self.finished-spans())
+
+  # Export finished spans to an OTLP/HTTP JSON collector endpoint
+  # (e.g. `http://localhost:4318/v1/traces`).
+  task export-otlp-traces, mark async
+    take self
+    take endpoint-url, like text
+    take timeout-milliseconds, like number
+      fall 10000
+    like result
+      like number
+      like text
+
+    firm payload, self.build-otlp-traces-json()
+    flex headers
+      like hash
+        like text
+        like text
+      make hash
+    headers.set('content-type', 'application/json')
+
+    flex status-code, 0
+    flex error-note, ''
+
+    fork
+      mark unsafe
+      firm response, request('POST', endpoint-url, payload, headers, timeout-milliseconds, wait true)
+      save status-code, response.status
+
+    halt take
+      take problem
+      save error-note, problem.note
+
+    fork test, is-unequal(error-note, '')
+      hold back make error, bind value, error-note
+
+    fork test, and(is-minimum(status-code, 200), is-below(status-code, 300))
+      hold back make okay, bind value, status-code
+      miss back make error, bind value, 'otlp-export-http-{status-code}'
+
+# Create a `tracer` tagged with `service-name` and `service-version`.
+task make-tracer
+  take service-name, like text
+  take service-version, like text
+    fall text '1.0.0'
+  like tracer
+
+  flex spans, like list, like trace-span
+    make list
+
+  back
+    make tracer
+      bind service-name, service-name
+      bind service-version, service-version
+      bind spans, spans
+
+# Whether every rune in `value` is lowercase hex (`0-9`, `a-f`).
+task is-lower-hex-text, mark private
+  take value, like text
+  like boolean
+
+  firm len, rune-count(value)
+  fork test, is-equal(len, 0)
+    hold back false
+
+  flex idx, 0
+  walk test
+    hook test, is-below(idx, len)
+    hook hold
+      firm code, rune-code-at(value, idx)
+      firm ok
+        or
+          and(is-minimum(code, 48), is-maximum(code, 57))
+          and(is-minimum(code, 97), is-maximum(code, 102))
+      fork test, not(ok)
+        hold back false
+      save idx, add(idx, 1)
+
+  back true
+
+# Whether every rune in `value` is `'0'`.
+task is-all-zeros, mark private
+  take value, like text
+  like boolean
+
+  firm len, rune-count(value)
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, len)
+    hook hold
+      fork test, is-unequal(rune-code-at(value, idx), 48)
+        hold back false
+      save idx, add(idx, 1)
+
+  back true
+
+# Parse and strictly validate a W3C Trace Context `traceparent`
+# header (`00-<32hex>-<16hex>-<2hex>`). Rejects `version == ff`,
+# all-zero trace-id, all-zero parent-id, and non-hex characters.
+task parse-traceparent
+  take header-value, like text
+  like result
+    like trace-context
+    like text
+
+  firm clean, to-lower-case(trim(header-value))
+  firm parts, split(clean, '-')
+
+  fork test, is-unequal(parts.length, 4)
+    hold back make error, bind value, 'invalid-traceparent-format'
+
+  firm version, parts.get(0)
+  firm trace-id, parts.get(1)
+  firm parent-id, parts.get(2)
+  firm flags, parts.get(3)
+
+  fork test, or(is-unequal(rune-count(version), 2), not(is-lower-hex-text(version)), is-equal(version, 'ff'))
+    hold back make error, bind value, 'invalid-traceparent-version'
+  fork test, or(is-unequal(rune-count(trace-id), 32), not(is-lower-hex-text(trace-id)), is-all-zeros(trace-id))
+    hold back make error, bind value, 'invalid-trace-identifier'
+  fork test, or(is-unequal(rune-count(parent-id), 16), not(is-lower-hex-text(parent-id)), is-all-zeros(parent-id))
+    hold back make error, bind value, 'invalid-parent-span-identifier'
+  fork test, or(is-unequal(rune-count(flags), 2), not(is-lower-hex-text(flags)))
+    hold back make error, bind value, 'invalid-trace-flags'
+
+  firm last-nibble, rune-code-at(flags, 1)
+  firm sampled
+    or
+      is-equal(last-nibble, 49)
+      is-equal(last-nibble, 51)
+      is-equal(last-nibble, 53)
+      is-equal(last-nibble, 55)
+      is-equal(last-nibble, 57)
+      is-equal(last-nibble, 98)
+      is-equal(last-nibble, 100)
+      is-equal(last-nibble, 102)
+
+  back
+    make okay
+      bind value
+        make trace-context
+          bind version, version
+          bind trace-identifier, trace-id
+          bind parent-span-identifier, parent-id
+          bind trace-flags, flags
+          bind sampled, sampled
+
+# Format a `trace-context` back into a W3C `traceparent` header.
+task format-traceparent
+  take context, like trace-context
+  like text
+
+  back '{context.version}-{context.trace-identifier}-{context.parent-span-identifier}-{context.trace-flags}'
+
+# Encode a string attribute list in OTLP JSON format
+# (`[{"key": k, "value": {"stringValue": v}}]`).
+task build-otlp-attributes, mark private
+  take attributes
+    like hash
+      like text
+      like text
+  like dynamic
+
+  flex arr, make-array()
+
+  walk keys(attributes)
+    take k
+    flex val-obj, make-object()
+    save val-obj, set-field(val-obj, 'stringValue', json-from-text(attributes.get(k)))
+    flex entry, make-object()
+    save entry, set-field(entry, 'key', json-from-text(k))
+    save entry, set-field(entry, 'value', val-obj)
+    save arr, push-item(arr, entry)
+
+  back arr
+
+# Serialize a batch of `trace-span` records into an OTLP/HTTP
+# JSON `resourceSpans` document.
+task build-otlp-traces-payload
+  take service-name, like text
+  take service-version, like text
+  take spans, like list, like trace-span
+  like text
+
+  flex span-arr, make-array()
+
+  walk spans
+    take span
+    flex sp-obj, make-object()
+    save sp-obj, set-field(sp-obj, 'traceId', json-from-text(span.trace-identifier))
+    save sp-obj, set-field(sp-obj, 'spanId', json-from-text(span.span-identifier))
+
+    sift span.parent-span-identifier
+      case some
+        link pid
+        save sp-obj, set-field(sp-obj, 'parentSpanId', json-from-text(pid))
+      case none
+        code 0
+
+    save sp-obj, set-field(sp-obj, 'name', json-from-text(span.name))
+    save sp-obj, set-field(sp-obj, 'kind', json-from-number(float-from-number(1)))
+    save sp-obj, set-field(sp-obj, 'startTimeUnixNano', json-from-text('{span.start-time-milliseconds}000000'))
+
+    flex end-ms, span.start-time-milliseconds
+    sift span.end-time-milliseconds
+      case some
+        link em
+        save end-ms, em
+      case none
+        code 0
+    save sp-obj, set-field(sp-obj, 'endTimeUnixNano', json-from-text('{end-ms}000000'))
+    save sp-obj, set-field(sp-obj, 'attributes', build-otlp-attributes(span.attributes))
+
+    flex status-obj, make-object()
+    sift span.status
+      case span-unset
+        save status-obj, set-field(status-obj, 'code', json-from-number(float-from-number(0)))
+      case span-ok
+        save status-obj, set-field(status-obj, 'code', json-from-number(float-from-number(1)))
+      case span-error
+        link err-msg
+        save status-obj, set-field(status-obj, 'code', json-from-number(float-from-number(2)))
+        save status-obj, set-field(status-obj, 'message', json-from-text(err-msg))
+    save sp-obj, set-field(sp-obj, 'status', status-obj)
+
+    flex ev-arr, make-array()
+    walk span.events
+      take ev
+      flex ev-obj, make-object()
+      save ev-obj, set-field(ev-obj, 'name', json-from-text(ev.name))
+      save ev-obj, set-field(ev-obj, 'timeUnixNano', json-from-text('{ev.timestamp-milliseconds}000000'))
+      save ev-obj, set-field(ev-obj, 'attributes', build-otlp-attributes(ev.attributes))
+      save ev-arr, push-item(ev-arr, ev-obj)
+    save sp-obj, set-field(sp-obj, 'events', ev-arr)
+    save span-arr, push-item(span-arr, sp-obj)
+
+  flex scope-span, make-object()
+  flex scope-info, make-object()
+  save scope-info, set-field(scope-info, 'name', json-from-text('@tree/application/domain/observe'))
+  save scope-span, set-field(scope-span, 'scope', scope-info)
+  save scope-span, set-field(scope-span, 'spans', span-arr)
+
+  flex scope-spans, make-array()
+  save scope-spans, push-item(scope-spans, scope-span)
+
+  flex res-attrs
+    like hash
+      like text
+      like text
+    make hash
+  res-attrs.set('service.name', service-name)
+  res-attrs.set('service.version', service-version)
+
+  flex resource-obj, make-object()
+  save resource-obj, set-field(resource-obj, 'attributes', build-otlp-attributes(res-attrs))
+
+  flex res-span, make-object()
+  save res-span, set-field(res-span, 'resource', resource-obj)
+  save res-span, set-field(res-span, 'scopeSpans', scope-spans)
+
+  flex res-spans, make-array()
+  save res-spans, push-item(res-spans, res-span)
+
+  flex envelope, make-object()
+  save envelope, set-field(envelope, 'resourceSpans', res-spans)
+
+  back format-json(envelope)
+
+# HTTP rate-limit evaluation outcome ready for middleware header
+# injection (`X-RateLimit-Limit`, `X-RateLimit-Remaining`,
+# `Retry-After`) and `429 Too Many Requests` status mapping.
+form rate-limit-headers-outcome
+  link admitted, like boolean
+  link http-status, like number
+  link headers
+    like hash
+      like text
+      like text
+
+# Convert a `traffic-decision` into standard HTTP rate-limit
+# headers and status (`200` when admitted, `429` when limited).
+task traffic-decision-to-http-headers
+  take decision, like traffic-decision
+  like rate-limit-headers-outcome
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  sift decision
+    case traffic-admitted
+      link remaining-tokens
+      link limit
+      headers.set('x-ratelimit-limit', '{limit}')
+      headers.set('x-ratelimit-remaining', '{remaining-tokens}')
+      back
+        make rate-limit-headers-outcome
+          bind admitted, true
+          bind http-status, 200
+          bind headers, headers
+    case traffic-limited
+      link retry-after-seconds
+      link limit
+      link reason
+      headers.set('x-ratelimit-limit', '{limit}')
+      headers.set('x-ratelimit-remaining', '0')
+      headers.set('retry-after', '{retry-after-seconds}')
+      headers.set('x-ratelimit-reason', reason)
+      back
+        make rate-limit-headers-outcome
+          bind admitted, false
+          bind http-status, 429
+          bind headers, headers
+
+# Evaluate a `token-bucket-limiter` and return HTTP rate-limit
+# middleware headers.
+task evaluate-token-bucket-headers
+  take limiter, like token-bucket-limiter
+  take bucket-name, like text
+  take workspace-identifier, like text
+  take principal-key, like text
+  take cost-tokens, like number
+  take now-seconds, like number
+  like rate-limit-headers-outcome
+
+  firm decision
+    admit-token-bucket limiter
+      bucket-name
+      workspace-identifier
+      principal-key
+      cost-tokens
+      now-seconds
+
+  back traffic-decision-to-http-headers(decision)
+
+# Evaluate a `sliding-window-limiter` and return HTTP rate-limit
+# middleware headers.
+task evaluate-sliding-window-headers
+  take limiter, like sliding-window-limiter
+  take bucket-name, like text
+  take workspace-identifier, like text
+  take principal-key, like text
+  take weight, like number
+  take now-seconds, like number
+  like rate-limit-headers-outcome
+
+  firm decision
+    admit-sliding-window limiter
+      bucket-name
+      workspace-identifier
+      principal-key
+      weight
+      now-seconds
+
+  back traffic-decision-to-http-headers(decision)

@@ -1,0 +1,2131 @@
+# Typed HTTP actions, form/JSON request decoders, field
+# validators, structured JSON responses, CORS/CSRF-wrapped
+# action handlers, and client RPC invocation.
+#
+# Runs uniformly across Node, Cloudflare Workers, Browser, Rust,
+# Swift, and Kotlin so server routes and browser clients share
+# one validation and RPC contract.
+mark stable
+
+load @term/base/list
+  find list
+  find push
+  find length
+  find get
+  find join
+
+load @term/base/hash
+  find hash
+  find set
+  find has
+  find get-or
+
+load @term/base/rune
+  find rune-to-text
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/float
+  find to-number
+  find to-decimal
+
+load @term/base/text
+  find trim
+  find split
+  find index-of
+  find substring
+  find rune-count
+  find rune-at
+  find rune-code-at
+  find ends-with
+  find replace-all
+  find to-lower-case
+  find to-upper-case
+  find contains
+
+load @term/base/json
+  find parse
+  find format
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+  find get-field
+  find json-kind
+  find as-text
+  find as-number
+  find as-boolean
+  find is-object
+  find is-array
+  find is-text
+  find is-boolean
+  find is-null
+  find array-size
+  find array-item
+
+load @term/base/network/http
+  find request, name send-http-request
+
+load ./http
+  find request
+  find response
+  find header-pair
+  find get-header
+  find parse-urlencoded-pairs
+  find pairs-to-hash
+  find pair-values
+  find query-values
+  find query-first
+  find query-last
+  find request-body-text
+
+load ./cors
+  find cors-options
+  find apply-cors
+  find handle-cors-preflight
+
+load ./csrf
+  find require-csrf
+
+load ./middleware
+  find apply-security-headers
+
+# One step in a structured validation path: either a named
+# object field or a zero-based list offset.
+form path-segment
+  case field
+    link name, like text
+  case index
+    link offset, like number
+
+  # Render this single segment as text (field name or decimal
+  # offset).
+  task to-text
+    take self
+    like text
+
+    sift self
+      case field
+        link name
+        back name
+      case index
+        link offset
+        back '{offset}'
+
+# Construct a named property `path-segment`.
+task path-field
+  take name, like text
+  like path-segment
+
+  back make field, bind name, read name
+
+# Construct a zero-based list offset `path-segment`.
+task path-index
+  take offset, like number
+  like path-segment
+
+  back make index, bind offset, offset
+
+# Render an ordered list of `path-segment` entries as
+# dot-and-bracket notation (for example `items[0].title`).
+task format-issue-path
+  take segments, like list, like path-segment
+  like text
+
+  flex out, ''
+  flex position, 0
+  firm count, segments.length
+
+  walk test
+    hook test, is-below(position, count)
+    hook hold
+      firm segment, get(segments, position)
+
+      sift segment
+        case field
+          link name
+
+          fork test
+            hook test, is-equal(position, 0)
+            hold
+              save out, name
+            miss
+              save out, '{out}.{name}'
+
+        case index
+          link offset
+          save out, '{out}[{offset}]'
+
+      save position, add(position, 1)
+
+  back out
+
+# Parse a dot-and-bracket field path (such as `title` or
+# `items[0].title`) into structured `path-segment` entries.
+task parse-issue-path
+  take raw, like text
+  like list, like path-segment
+
+  flex out, like list, like path-segment
+    make list
+  firm total, rune-count(raw)
+
+  flex position, 0
+  flex current-field, ''
+  flex in-bracket, false
+  flex bracket-text, ''
+  flex bracket-number, 0
+  flex has-digits, false
+  flex valid-digits, true
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code-point, rune-code-at(raw, position)
+      firm letter, rune-at(raw, position)
+
+      fork test
+        hook test, in-bracket
+        hold
+          fork test
+            hook test, is-equal(code-point, 93)
+            hold
+              fork test
+                hook test, and(has-digits, valid-digits)
+                hold
+                  out.push(path-index(bracket-number))
+                hook test, is-unequal(bracket-text, '')
+                hold
+                  out.push(path-field(bracket-text))
+
+              save in-bracket, false
+              save bracket-text, ''
+              save bracket-number, 0
+              save has-digits, false
+              save valid-digits, true
+            miss
+              save bracket-text, '{bracket-text}{letter}'
+
+              fork test
+                hook test
+                  and
+                    is-minimum(code-point, 48)
+                    is-maximum(code-point, 57)
+                hold
+                  firm digit, subtract(code-point, 48)
+                  save bracket-number, add(multiply(bracket-number, 10), digit)
+                  save has-digits, true
+                miss
+                  save valid-digits, false
+        miss
+          fork test
+            hook test, is-equal(code-point, 46)
+            hold
+              fork test
+                hook test, is-unequal(current-field, '')
+                hold
+                  out.push(path-field(current-field))
+
+                  save current-field, ''
+            hook test, is-equal(code-point, 91)
+            hold
+              fork test
+                hook test, is-unequal(current-field, '')
+                hold
+                  out.push(path-field(current-field))
+
+                  save current-field, ''
+
+              save in-bracket, true
+              save bracket-text, ''
+              save bracket-number, 0
+              save has-digits, false
+              save valid-digits, true
+            miss
+              save current-field, '{current-field}{letter}'
+
+      save position, add(position, 1)
+
+  fork test
+    hook test, is-unequal(current-field, '')
+    hold
+      out.push(path-field(current-field))
+
+  back out
+
+# One structured field-level validation failure carrying the
+# formatted `field` label, structured `path` segments, stable
+# machine `code`, human-readable `message`, and ordered
+# interpolation `arguments`.
+form field-issue
+  link field, like text
+  link message, like text
+  link path, like list, like path-segment
+    fall make list
+  link code, like text
+    fall text ''
+  link arguments, like list, like text
+    fall make list
+
+  # Render the structured path as dot-and-bracket text, falling
+  # back to `field` when constructed without explicit segments.
+  task path-text
+    take self
+    like text
+
+    fork test
+      hook test, is-above(self.path.length, 0)
+      hold back format-issue-path(self.path)
+
+    back self.field
+
+# Build a structured `field-issue` from typed `path-segment`
+# entries, a stable machine `code`, human `message`, and
+# optional interpolation `arguments`.
+task make-field-issue
+  take path, like list, like path-segment
+  take code, like text
+  take message, like text
+  take arguments, like list, like text
+    fall make list
+  like field-issue
+
+  back
+    make field-issue
+      bind field, format-issue-path(path)
+      bind message, message
+      bind path, path
+      bind code, read code
+      bind arguments, arguments
+
+# RFC 9457 Problem Details envelope (`application/problem+json`)
+# for structured HTTP error, validation, and optimistic
+# concurrency responses.
+form problem
+  link type, like text
+    fall text 'about:blank'
+  link title, like text
+  link status, like u16
+  link detail, like text
+    fall text ''
+  link instance, like text
+    fall text ''
+  link issues, like list, like field-issue
+    fall make list
+
+# Mutable collector of field validation issues across one
+# request payload.
+form field-validator, mark shared
+  link issues, like list, like field-issue
+
+# Configuration for `action-handler`: optional CORS policy, CSRF
+# secret/names, and default defensive security headers.
+form action-options
+  link cors, like maybe, like cors-options
+    fall make none
+  link csrf-secret, like text
+    fall text ''
+  link csrf-cookie, like text
+    fall text '__Host-csrf'
+  link csrf-header, like text
+    fall text 'x-csrf-token'
+  link security-headers, like boolean
+    fall true
+
+# Decoded result of calling a typed server action over HTTP
+# (`invoke-action`).
+form action-result
+  link ok, like boolean
+  link status, like number
+  link data, like dynamic
+  link error, like text
+  link fields, like list, like field-issue
+
+# Safely extract text from a JSON value, returning `fallback` if
+# not text.
+task json-text-or, mark private
+  take value, like dynamic
+  take fallback, like text
+  like text
+
+  fork test
+    hook test, is-text(value)
+    hold
+      fork
+        mark unsafe
+        back as-text(value)
+
+      halt take
+        take problem
+        read problem
+
+        back fallback
+
+  back fallback
+
+# Safely extract a boolean from a JSON value, returning
+# `fallback` if not bool.
+task json-bool-or, mark private
+  take value, like dynamic
+  take fallback, like boolean
+  like boolean
+
+  fork test
+    hook test, is-boolean(value)
+    hold
+      fork
+        mark unsafe
+        back as-boolean(value)
+
+      halt take
+        take problem
+        read problem
+
+        back fallback
+
+  back fallback
+
+# Safely extract an integer number from a JSON value, returning
+# `fallback`.
+task json-number-or, mark private
+  take value, like dynamic
+  take fallback, like number
+  like number
+
+  fork test
+    hook test, is-equal(json-kind(value), 'number')
+    hold
+      fork
+        mark unsafe
+        back to-number(as-number(value))
+
+      halt take
+        take problem
+        read problem
+
+        back fallback
+
+  back fallback
+
+# Encode a list of `field-issue` records as a JSON array
+# carrying `field`, structured `path`, stable `code`, `message`,
+# and `arguments`.
+task issues-to-json, mark private
+  take issues, like list, like field-issue
+  like dynamic
+
+  firm items, make-array()
+
+  walk issues
+    take site, name issue
+    firm entry, make-object()
+    firm resolved-field, issue.path-text()
+    flex resolved-path, issue.path
+
+    fork test
+      hook test
+        and
+          is-equal(resolved-path.length, 0)
+          is-unequal(resolved-field, '')
+      hold
+        save resolved-path, parse-issue-path(resolved-field)
+
+    firm path-json, make-array()
+
+    walk resolved-path
+      take site, name segment
+
+      sift segment
+        case field
+          link segment-name
+          push-item(path-json, from-text(segment-name))
+        case index
+          link offset
+          push-item(path-json, from-number(to-decimal(offset)))
+
+    firm arguments-json, make-array()
+
+    walk issue.arguments
+      take site, name value-text
+      push-item(arguments-json, from-text(value-text))
+
+    call set-field
+      bind value, entry
+      bind key, 'field'
+      bind field, from-text(resolved-field)
+    call set-field
+      bind value, entry
+      bind key, 'path'
+      bind field, path-json
+    call set-field
+      bind value, entry
+      bind key, 'code'
+      bind field, from-text(issue.code)
+    call set-field
+      bind value, entry
+      bind key, 'message'
+      bind field, from-text(issue.message)
+    call set-field
+      bind value, entry
+      bind key, 'arguments'
+      bind field, arguments-json
+    push-item(items, entry)
+
+  back items
+
+# Extract structured `field-issue` entries from a parsed JSON
+# error payload (supporting both RFC 9457 `issues` and legacy
+# `fields` arrays).
+task parse-response-issues, mark private
+  take payload, like dynamic
+  like list, like field-issue
+
+  flex out, like list, like field-issue
+    make list
+
+  fork test
+    hook test, not(is-object(payload))
+    hold back out
+
+  flex raw-fields, get-field(payload, 'issues')
+
+  fork test
+    hook test, not(is-array(raw-fields))
+    hold
+      save raw-fields, get-field(payload, 'fields')
+
+  fork test
+    hook test, not(is-array(raw-fields))
+    hold back out
+
+  firm count, array-size(raw-fields)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm item, array-item(raw-fields, index)
+
+      fork test
+        hook test, is-object(item)
+        hold
+          flex field-name, json-text-or(get-field(item, 'field'), '')
+          firm field-message, json-text-or(get-field(item, 'message'), '')
+          firm issue-code, json-text-or(get-field(item, 'code'), '')
+          flex parsed-path, like list, like path-segment
+            make list
+          firm raw-path, get-field(item, 'path')
+
+          fork test
+            hook test, is-array(raw-path)
+            hold
+              firm path-count, array-size(raw-path)
+              flex path-position, 0
+
+              walk test
+                hook test, is-below(path-position, path-count)
+                hook hold
+                  firm raw-segment, array-item(raw-path, path-position)
+
+                  fork test
+                    hook test, is-text(raw-segment)
+                    hold
+                      parsed-path.push(path-field(json-text-or(raw-segment, '')))
+                    hook test, is-equal(json-kind(raw-segment), 'number')
+                    hold
+                      parsed-path.push(path-index(json-number-or(raw-segment, 0)))
+
+                  save path-position, add(path-position, 1)
+
+          fork test
+            hook test
+              and
+                is-equal(parsed-path.length, 0)
+                is-unequal(field-name, '')
+            hold
+              save parsed-path, parse-issue-path(field-name)
+
+          fork test
+            hook test
+              and
+                is-equal(field-name, '')
+                is-above(parsed-path.length, 0)
+            hold
+              save field-name, format-issue-path(parsed-path)
+
+          flex parsed-arguments, like list, like text
+            make list
+          firm raw-arguments, get-field(item, 'arguments')
+
+          fork test
+            hook test, is-array(raw-arguments)
+            hold
+              firm argument-count, array-size(raw-arguments)
+              flex argument-position, 0
+
+              walk test
+                hook test, is-below(argument-position, argument-count)
+                hook hold
+                  firm raw-argument, array-item(raw-arguments, argument-position)
+
+                  fork test
+                    hook test, is-text(raw-argument)
+                    hold
+                      parsed-arguments.push(json-text-or(raw-argument, ''))
+
+                  save argument-position, add(argument-position, 1)
+
+          fork test
+            hook test
+              or
+                is-unequal(field-name, '')
+                is-unequal(field-message, '')
+                is-unequal(issue-code, '')
+            hold
+              out.push
+                make field-issue
+                  bind field, field-name
+                  bind message, field-message
+                  bind path, parsed-path
+                  bind code, issue-code
+                  bind arguments, parsed-arguments
+
+      save index, add(index, 1)
+
+  back out
+
+# Create a fresh field validator for accumulating input
+# validation issues.
+task make-validator
+  like field-validator
+
+  flex empty, like list, like field-issue
+    make list
+
+  back make field-validator, bind issues, empty
+
+# Record one validation issue on `validator`, parsing
+# dot-and-bracket notation in `field` into structured `path`
+# segments alongside stable `code` and interpolation
+# `arguments`.
+task add-issue
+  take validator, like field-validator
+  take field, like text
+  take message, like text
+  take code, like text
+    fall text 'invalid_value'
+  take arguments, like list, like text
+    fall make list
+  like void
+
+  firm segments, parse-issue-path(field)
+
+  validator.issues.push
+    make field-issue
+      bind field, field
+      bind message, message
+      bind path, segments
+      bind code, read code
+      bind arguments, arguments
+
+# Record one validation issue on `validator` with explicit
+# structured `path-segment` entries, stable machine `code`,
+# human `message`, and optional interpolation `arguments`.
+task add-path-issue
+  take validator, like field-validator
+  take path, like list, like path-segment
+  take code, like text
+  take message, like text
+  take arguments, like list, like text
+    fall make list
+  like void
+
+  validator.issues.push(make-field-issue(path, read(code), message, arguments))
+
+# Serialize an RFC 9457 `problem` envelope into a JSON object
+# carrying `type`, `title`, `status`, and optional `detail`,
+# `instance`, and `issues`.
+task problem-to-json
+  take entry, like problem
+  like dynamic
+
+  firm payload, make-object()
+  flex problem-type, entry.type
+
+  fork test
+    hook test, is-equal(problem-type, '')
+    hold
+      save problem-type, 'about:blank'
+
+  call set-field
+    bind value, payload
+    bind key, 'type'
+    bind field, from-text(problem-type)
+  call set-field
+    bind value, payload
+    bind key, 'title'
+    bind field, from-text(entry.title)
+  call set-field
+    bind value, payload
+    bind key, 'status'
+    bind field, from-number(to-decimal(entry.status))
+
+  fork test
+    hook test, is-unequal(entry.detail, '')
+    hold
+      call set-field
+        bind value, payload
+        bind key, 'detail'
+        bind field, from-text(entry.detail)
+
+  fork test
+    hook test, is-unequal(entry.instance, '')
+    hold
+      call set-field
+        bind value, payload
+        bind key, 'instance'
+        bind field, from-text(entry.instance)
+
+  fork test
+    hook test, is-above(entry.issues.length, 0)
+    hold
+      call set-field
+        bind value, payload
+        bind key, 'issues'
+        bind field, issues-to-json(entry.issues)
+
+  back payload
+
+# Build an RFC 9457 HTTP response with
+# `Content-Type: application/problem+json;
+# charset=utf-8`, `Cache-Control: no-store`, and
+# `X-Content-Type-Options: nosniff`.
+task problem-response
+  take entry, like problem
+  like response
+
+  flex body, format(problem-to-json(entry))
+  flex headers, make hash
+
+  set(headers, 'content-type', 'application/problem+json; charset=utf-8')
+  set(headers, 'cache-control', 'no-store')
+  set(headers, 'x-content-type-options', 'nosniff')
+
+  back
+    make response
+      bind status, entry.status
+      bind body, body
+      bind headers, headers
+
+# Decode a parsed RFC 9457 JSON object into a typed `problem`
+# record.
+task parse-problem
+  take payload, like dynamic
+  take fallback-status, like u16
+    fall 500
+  like problem
+
+  flex resolved-type, 'about:blank'
+  flex resolved-title, ''
+  flex resolved-status, fallback-status
+  flex resolved-detail, ''
+  flex resolved-instance, ''
+  firm resolved-issues, parse-response-issues(payload)
+
+  fork test
+    hook test, is-object(payload)
+    hold
+      firm found-type, json-text-or(get-field(payload, 'type'), '')
+
+      fork test
+        hook test, is-unequal(found-type, '')
+        hold
+          save resolved-type, found-type
+
+      save resolved-title, json-text-or(get-field(payload, 'title'), '')
+      save resolved-detail, json-text-or(get-field(payload, 'detail'), '')
+      save resolved-instance, json-text-or(get-field(payload, 'instance'), '')
+      firm raw-status, json-number-or(get-field(payload, 'status'), 0)
+
+      fork test
+        hook test
+          and
+            is-minimum(raw-status, 100)
+            is-maximum(raw-status, 599)
+        hold
+          save resolved-status, raw-status
+
+  back
+    make problem
+      bind type, resolved-type
+      bind title, resolved-title
+      bind status, resolved-status
+      bind detail, resolved-detail
+      bind instance, resolved-instance
+      bind issues, resolved-issues
+
+# Build a JSON HTTP response with `status`,
+# `Content-Type: application/json`, `Cache-Control: no-store`,
+# and `X-Content-Type-Options: nosniff`.
+task json-with-status
+  take status, like u16
+  take payload, like dynamic
+  like response
+
+  flex body, format(payload)
+  flex headers, make hash
+
+  set(headers, 'content-type', 'application/json; charset=utf-8')
+  set(headers, 'cache-control', 'no-store')
+  set(headers, 'x-content-type-options', 'nosniff')
+
+  back
+    make response
+      bind status, status
+      bind body, body
+      bind headers, headers
+
+# Return a 200 OK JSON response for `payload`.
+task json-ok
+  take payload, like dynamic
+  like response
+
+  back json-with-status(200, payload)
+
+# Return a 201 Created JSON response for `payload`.
+task json-created
+  take payload, like dynamic
+  like response
+
+  back json-with-status(201, payload)
+
+# Return a structured JSON error response
+# (`{ "error": message }` plus optional `"fields": [...]` array
+# when field issues are provided).
+task json-error
+  take status, like u16
+  take message, like text
+  take fields, like list, like field-issue
+    fall make list
+  like response
+
+  firm payload, make-object()
+
+  call set-field
+    bind value, payload
+    bind key, 'error'
+    bind field, from-text(message)
+
+  fork test
+    hook test, is-above(length(fields), 0)
+    hold
+      call set-field
+        bind value, payload
+        bind key, 'fields'
+        bind field, issues-to-json(fields)
+
+  back json-with-status(status, payload)
+
+# Parse an `application/x-www-form-urlencoded` string into
+# ordered decoded `header-pair` entries, preserving repeated
+# checkbox and multi-select values and raw whitespace
+# identically to `@tree/application/http/body`.
+task parse-form-pairs
+  take source, like text
+  like list, like header-pair
+
+  back parse-urlencoded-pairs(source)
+
+# Decode a request's URL-encoded form body into ordered
+# `header-pair` entries.
+task read-form-pairs
+  take incoming, like request
+  like list, like header-pair
+
+  back parse-form-pairs(request-body-text(incoming))
+
+# Return all decoded values for form field `name` in wire order.
+task form-values
+  take pairs, like list, like header-pair
+  take name, like text
+  like list, like text
+
+  back pair-values(pairs, read name)
+
+# Parse an `application/x-www-form-urlencoded` string into a
+# compatibility last-value-wins text map using the shared
+# URL-encoded decoder.
+task parse-form-fields
+  take source, like text
+  like hash
+    like text
+    like text
+
+  back pairs-to-hash(parse-form-pairs(source))
+
+# Decode a request's URL-encoded form body into a
+# `hash<text, text>`.
+task read-form-body
+  take incoming, like request
+  like hash
+    like text
+    like text
+
+  back parse-form-fields(request-body-text(incoming))
+
+# Default maximum JSON container nesting depth enforced before
+# handing payloads to host `JSON.parse` / `serde_json` to block
+# stack-overflow DoS payloads (`[[[[...]]]]`).
+firm default-maximum-json-depth, 64
+
+# Decode one ASCII hex digit (`0-9`, `a-f`, `A-F`) into `0..15`,
+# or `-1` on invalid input.
+task hex-digit-value, mark private
+  take code-point, like number
+  like number
+
+  fork test
+    hook test, and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+    hold back subtract(code-point, 48)
+  fork test
+    hook test, and(is-minimum(code-point, 65), is-maximum(code-point, 70))
+    hold back add(10, subtract(code-point, 65))
+  fork test
+    hook test, and(is-minimum(code-point, 97), is-maximum(code-point, 102))
+    hold back add(10, subtract(code-point, 97))
+
+  back -1
+
+# Parse 4 hex digits starting at `start` in `source`, returning
+# `0..65535` or `-1` if out of bounds / non-hex.
+task parse-four-hex-digits, mark private
+  take source, like text
+  take start, like number
+  take total, like number
+  like number
+
+  fork test
+    hook test, is-above(add(start, 4), total)
+    hold back -1
+
+  firm d0, hex-digit-value(rune-code-at(source, start))
+  firm d1, hex-digit-value(rune-code-at(source, add(start, 1)))
+  firm d2, hex-digit-value(rune-code-at(source, add(start, 2)))
+  firm d3, hex-digit-value(rune-code-at(source, add(start, 3)))
+
+  fork test
+    hook test
+      or
+        is-below(d0, 0)
+        is-below(d1, 0)
+        is-below(d2, 0)
+        is-below(d3, 0)
+    hold back -1
+
+  back
+    add
+      add(multiply(d0, 4096), multiply(d1, 256))
+      add(multiply(d2, 16), d3)
+
+# Return whether `raw-json` exceeds `maximum-depth` nested
+# objects/arrays in a single O(N) linear pass (ignoring braces
+# and brackets inside string literals).
+task exceeds-json-nesting-depth
+  take raw-json, like text
+  take maximum-depth, like number
+    fall default-maximum-json-depth
+  like boolean
+
+  fork test
+    hook test, is-maximum(maximum-depth, 0)
+    hold back false
+
+  firm total, rune-count(raw-json)
+  flex position, 0
+  flex depth, 0
+  flex in-string, false
+  flex escaped, false
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code-point, rune-code-at(raw-json, position)
+
+      fork test
+        hook test, in-string
+        hold
+          fork test
+            hook test, escaped
+            hold
+              save escaped, false
+            hook test, is-equal(code-point, 92)
+            hold
+              save escaped, true
+            hook test, is-equal(code-point, 34)
+            hold
+              save in-string, false
+        miss
+          fork test
+            hook test, is-equal(code-point, 34)
+            hold
+              save in-string, true
+            hook test, or(is-equal(code-point, 123), is-equal(code-point, 91))
+            hold
+              save depth, add(depth, 1)
+
+              fork test
+                hook test, is-above(depth, maximum-depth)
+                hold back true
+            hook test, or(is-equal(code-point, 125), is-equal(code-point, 93))
+            hold
+              fork test
+                hook test, is-above(depth, 0)
+                hold
+                  save depth, subtract(depth, 1)
+
+      save position, add(position, 1)
+
+  back false
+
+# Decode a request's JSON object body, returning `okay(object)`
+# or `error(response)` with a structured 400 JSON error. Enforces
+# `default-maximum-json-depth` before host JSON parsing.
+task read-json-body
+  take incoming, like request
+  like result
+    like dynamic
+    like response
+
+  firm raw, request-body-text(incoming)
+
+  fork test
+    hook test, exceeds-json-nesting-depth(raw, default-maximum-json-depth)
+    hold
+      back make error, bind value, json-error(400, 'json nesting depth limit exceeded')
+
+  flex parsed, make-object()
+  flex failed, false
+  flex error-message, ''
+
+  fork
+    mark unsafe
+    save parsed, parse(raw)
+
+  halt take
+    take problem
+    save failed, true
+    save error-message, problem.note
+
+  fork test
+    hook test, failed
+    hold
+      back make error, bind value, json-error(400, 'invalid json: {error-message}')
+  fork test
+    hook test, not(is-object(parsed))
+    hold
+      back make error, bind value, json-error(400, 'json object required')
+
+  back make okay, bind value, parsed
+
+# Skip ASCII JSON whitespace (` `, `\t`, `\n`, `\r`) starting at
+# `position`.
+task skip-json-whitespace, mark private
+  take source, like text
+  take start-position, like number
+  take total, like number
+  like number
+
+  flex position, start-position
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code-point, rune-code-at(source, position)
+
+      fork test
+        hook test
+          or
+            is-equal(code-point, 32)
+            is-equal(code-point, 9)
+            is-equal(code-point, 10)
+            is-equal(code-point, 13)
+        hold
+          save position, add(position, 1)
+        miss halt
+
+  back position
+
+# Result of reading one JSON string literal starting just after
+# the opening `"`: decoded string value (with `\uXXXX` and
+# surrogate escapes normalized) plus the position after `"`.
+form decoded-json-string, mark hide
+  link value, like text
+  link next-position, like number
+
+# Read and unescape a JSON string literal starting at `start`
+# (the first character after the opening `"`), in O(N) time
+# using chunked `substring` slices and full RFC 8259 escape +
+# `\uXXXX` / UTF-16 surrogate pair decoding.
+task read-decoded-json-string, mark private
+  take source, like text
+  take start, like number
+  take total, like number
+  like decoded-json-string
+
+  flex parts, like list, like text
+    make list
+  flex chunk-start, start
+  flex position, start
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code-point, rune-code-at(source, position)
+
+      fork test
+        hook test, is-equal(code-point, 34)
+        hold
+          fork test
+            hook test, is-above(position, chunk-start)
+            hold
+              parts.push(substring(source, chunk-start, position))
+
+          back
+            make decoded-json-string
+              bind value, join(parts, '')
+              bind next-position, add(position, 1)
+        hook test, is-equal(code-point, 92)
+        hold
+          fork test
+            hook test, is-above(position, chunk-start)
+            hold
+              parts.push(substring(source, chunk-start, position))
+
+          save position, add(position, 1)
+
+          fork test
+            hook test, is-minimum(position, total)
+            hold halt
+
+          firm esc, rune-code-at(source, position)
+
+          fork test
+            hook test, is-equal(esc, 34)
+            hold
+              parts.push('"')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 92)
+            hold
+              parts.push('\\')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 47)
+            hold
+              parts.push('/')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 98)
+            hold
+              parts.push(rune-to-text(8))
+              save position, add(position, 1)
+            hook test, is-equal(esc, 102)
+            hold
+              parts.push(rune-to-text(12))
+              save position, add(position, 1)
+            hook test, is-equal(esc, 110)
+            hold
+              parts.push('\n')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 114)
+            hold
+              parts.push('\r')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 116)
+            hold
+              parts.push('\t')
+              save position, add(position, 1)
+            hook test, is-equal(esc, 117)
+            hold
+              firm hi, parse-four-hex-digits(source, add(position, 1), total)
+
+              fork test
+                hook test, is-minimum(hi, 0)
+                hold
+                  save position, add(position, 5)
+
+                  # Check for UTF-16 surrogate pair (`\uD800..\uDBFF` followed by `\uDC00..\uDFFF`).
+                  flex combined, hi
+
+                  fork test
+                    hook test
+                      and
+                        is-minimum(hi, 55296)
+                        is-maximum(hi, 56319)
+                        is-below(add(position, 5), total)
+                        is-equal(rune-code-at(source, position), 92)
+                        is-equal(rune-code-at(source, add(position, 1)), 117)
+                    hold
+                      firm lo, parse-four-hex-digits(source, add(position, 2), total)
+
+                      fork test
+                        hook test, and(is-minimum(lo, 56320), is-maximum(lo, 57343))
+                        hold
+                          save combined
+                            add
+                              65536
+                              add
+                                multiply(subtract(hi, 55296), 1024)
+                                subtract(lo, 56320)
+                          save position, add(position, 6)
+
+                  parts.push(rune-to-text(combined))
+                miss
+                  parts.push('u')
+                  save position, add(position, 1)
+            miss
+              parts.push(rune-at(source, position))
+              save position, add(position, 1)
+
+          save chunk-start, position
+        miss
+          save position, add(position, 1)
+
+  fork test
+    hook test, is-above(position, chunk-start)
+    hold
+      parts.push(substring(source, chunk-start, position))
+
+  back
+    make decoded-json-string
+      bind value, join(parts, '')
+      bind next-position, position
+
+# Scan raw JSON text in O(N) time for duplicate object keys at
+# any nesting depth before host JSON parsing (which silently
+# overwrites earlier keys). Normalizes RFC 8259 string escapes
+# including `\uXXXX` and surrogate pairs so `{"a":1,"\u0061":2}`
+# is caught. Returns ordered dot-separated paths for every
+# duplicated key found.
+task find-duplicate-json-keys
+  take raw-json, like text
+  like list, like text
+
+  flex duplicates, like list, like text
+    make list
+  flex duplicate-set
+    like hash
+      like text
+      like boolean
+    make hash
+  firm total, rune-count(raw-json)
+
+  flex position, 0
+
+  # Container kind stack: 1 = object, 2 = array
+  flex container-kinds, like list, like number
+    make list
+  flex seen-stacks
+    like list
+      like hash
+        like text
+        like boolean
+    make list
+  flex prefix-stack, like list, like text
+    make list
+  flex expect-key, false
+  flex last-key, ''
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      save position, skip-json-whitespace(raw-json, position, total)
+
+      fork test
+        hook test, is-minimum(position, total)
+        hold halt
+
+      firm code-point, rune-code-at(raw-json, position)
+
+      fork test
+        hook test, is-equal(code-point, 34)
+        hold
+          firm decoded, read-decoded-json-string(raw-json, add(position, 1), total)
+          firm literal, decoded.value
+
+          save position, decoded.next-position
+
+          firm depth, container-kinds.length
+
+          fork test
+            hook test, and(is-above(depth, 0), expect-key)
+            hold
+              firm top-index, subtract(depth, 1)
+              firm top-kind, get(container-kinds, top-index)
+              firm after-string, skip-json-whitespace(raw-json, position, total)
+              firm followed-by-colon
+                and
+                  is-below(after-string, total)
+                  is-equal(rune-code-at(raw-json, after-string), 58)
+
+              fork test
+                hook test, and(is-equal(top-kind, 1), followed-by-colon)
+                hold
+                  firm seen-keys, get(seen-stacks, top-index)
+                  firm current-prefix, get(prefix-stack, top-index)
+                  flex full-path, literal
+
+                  fork test
+                    hook test, is-unequal(current-prefix, '')
+                    hold
+                      save full-path, '{current-prefix}.{literal}'
+
+                  fork test
+                    hook test, has(seen-keys, literal)
+                    hold
+                      fork test
+                        hook test, not(has(duplicate-set, full-path))
+                        hold
+                          set(duplicate-set, full-path, true)
+                          duplicates.push(full-path)
+                    miss
+                      set(seen-keys, literal, true)
+
+                  save last-key, literal
+                  save expect-key, false
+        hook test, is-equal(code-point, 123)
+        hold
+          flex next-prefix, ''
+          firm depth, container-kinds.length
+
+          fork test
+            hook test, is-above(depth, 0)
+            hold
+              firm top-index, subtract(depth, 1)
+              firm current-prefix, get(prefix-stack, top-index)
+              firm top-kind, get(container-kinds, top-index)
+
+              fork test
+                hook test
+                  and
+                    is-equal(top-kind, 1)
+                    is-unequal(last-key, '')
+                hold
+                  fork test
+                    hook test, is-unequal(current-prefix, '')
+                    hold
+                      save next-prefix, '{current-prefix}.{last-key}'
+                    miss
+                      save next-prefix, last-key
+                miss
+                  save next-prefix, current-prefix
+
+          flex fresh-seen
+            like hash
+              like text
+              like boolean
+            make hash
+
+          container-kinds.push(1)
+          seen-stacks.push(fresh-seen)
+          prefix-stack.push(next-prefix)
+
+          save expect-key, true
+          save last-key, ''
+          save position, add(position, 1)
+        hook test, is-equal(code-point, 91)
+        hold
+          flex next-prefix, ''
+          firm depth, container-kinds.length
+
+          fork test
+            hook test, is-above(depth, 0)
+            hold
+              firm top-index, subtract(depth, 1)
+              firm current-prefix, get(prefix-stack, top-index)
+              firm top-kind, get(container-kinds, top-index)
+
+              fork test
+                hook test
+                  and
+                    is-equal(top-kind, 1)
+                    is-unequal(last-key, '')
+                hold
+                  fork test
+                    hook test, is-unequal(current-prefix, '')
+                    hold
+                      save next-prefix, '{current-prefix}.{last-key}'
+                    miss
+                      save next-prefix, last-key
+                miss
+                  save next-prefix, current-prefix
+
+          flex empty-seen
+            like hash
+              like text
+              like boolean
+            make hash
+
+          container-kinds.push(2)
+          seen-stacks.push(empty-seen)
+          prefix-stack.push(next-prefix)
+
+          save expect-key, false
+          save last-key, ''
+          save position, add(position, 1)
+        hook test
+          or
+            is-equal(code-point, 125)
+            is-equal(code-point, 93)
+        hold
+          fork test
+            hook test, is-above(container-kinds.length, 0)
+            hold
+              container-kinds.pop()
+              seen-stacks.pop()
+              prefix-stack.pop()
+
+          save expect-key, false
+          save last-key, ''
+          save position, add(position, 1)
+        hook test, is-equal(code-point, 44)
+        hold
+          firm depth, container-kinds.length
+
+          fork test
+            hook test, is-above(depth, 0)
+            hold
+              firm top-kind, get(container-kinds, subtract(depth, 1))
+              save expect-key, is-equal(top-kind, 1)
+
+          save last-key, ''
+          save position, add(position, 1)
+        hook test, is-equal(code-point, 58)
+        hold
+          save expect-key, false
+          save position, add(position, 1)
+        miss
+          save position, add(position, 1)
+
+  back duplicates
+
+# Strictly decode a request's JSON object body, rejecting
+# excessive nesting depth, duplicate object keys (including
+# Unicode escapes), and invalid syntax with an RFC 9457
+# `application/problem+json` 400 response.
+task read-json-body-strict
+  take incoming, like request
+  like result
+    like dynamic
+    like response
+
+  firm raw, request-body-text(incoming)
+
+  fork test
+    hook test, exceeds-json-nesting-depth(raw, default-maximum-json-depth)
+    hold
+      back
+        make error
+          bind value
+            problem-response
+              make problem
+                bind type, 'about:blank'
+                bind title, 'JSON nesting limit exceeded'
+                bind status, 400
+                bind detail, 'json nesting depth exceeds maximum allowed depth'
+
+  firm duplicate-paths, find-duplicate-json-keys(raw)
+
+  fork test
+    hook test, is-above(duplicate-paths.length, 0)
+    hold
+      flex issues, like list, like field-issue
+        make list
+
+      walk duplicate-paths
+        take site, name duplicate-path
+        issues.push
+          make-field-issue parse-issue-path(duplicate-path)
+            'duplicate_key'
+            'duplicate json key: {duplicate-path}'
+
+      back
+        make error
+          bind value
+            problem-response
+              make problem
+                bind type, 'about:blank'
+                bind title, 'Duplicate JSON key'
+                bind status, 400
+                bind detail, 'duplicate json keys are not permitted'
+                bind issues, issues
+
+  flex parsed, make-object()
+  flex failed, false
+  flex error-message, ''
+
+  fork
+    mark unsafe
+    save parsed, parse(raw)
+
+  halt take
+    take problem-value
+    save failed, true
+    save error-message, problem-value.note
+
+  fork test
+    hook test, failed
+    hold
+      back
+        make error
+          bind value
+            problem-response
+              make problem
+                bind type, 'about:blank'
+                bind title, 'Invalid JSON'
+                bind status, 400
+                bind detail, 'invalid json: {error-message}'
+  fork test
+    hook test, not(is-object(parsed))
+    hold
+      back
+        make error
+          bind value
+            problem-response
+              make problem
+                bind type, 'about:blank'
+                bind title, 'Invalid JSON object'
+                bind status, 400
+                bind detail, 'json object required'
+
+  back make okay, bind value, parsed
+
+# Read a named route path parameter from `parameters`, or
+# `fallback` when absent.
+task read-param
+  take parameters
+    like hash
+      like text
+      like text
+  take name, like text
+  take fallback, like text
+    fall text ''
+  like text
+
+  back
+    call get-or
+      bind self, parameters
+      bind key, read name
+      bind fallback, fallback
+
+# Read all decoded values for query parameter `name` in wire
+# order.
+task read-query-values
+  take incoming, like request
+  take name, like text
+  like list, like text
+
+  back query-values(incoming, read name)
+
+# Read a named query parameter from `incoming` (last value when
+# repeated), or `fallback` when absent.
+task read-query
+  take incoming, like request
+  take name, like text
+  take fallback, like text
+    fall text ''
+  like text
+
+  sift query-last(incoming, read name)
+    case some
+      link value
+      back value
+    case none
+      back fallback
+
+# Whether the client explicitly requested `application/json` via
+# `Accept`.
+task accepts-json
+  take incoming, like request
+  like boolean
+
+  firm header, get-header(incoming, 'accept')
+
+  sift header
+    case some
+      link value
+      back contains(to-lower-case(value), 'application/json')
+    case none
+      back false
+
+# Require a non-empty text field on JSON object `payload`. When
+# `maximum > 0`, enforces that the trimmed length does not
+# exceed `maximum` code points.
+task require-text
+  take payload, like dynamic
+  take field, like text
+  take validator, like field-validator
+  take maximum, like number
+    fall code 0
+  like text
+
+  firm raw, get-field(payload, field)
+
+  fork test
+    hook test, is-null(raw)
+    hold
+      add-issue(validator, field, '{field} is required', 'required')
+      back ''
+
+  fork test
+    hook test, not(is-text(raw))
+    hold
+      firm type-arguments, like list, like text
+        make list, 'text'
+
+      add-issue validator, field, '{field} must be text', 'invalid_type', type-arguments
+      back ''
+
+  firm value, json-text-or(raw, '')
+  firm trimmed, trim(value)
+  firm count, rune-count(trimmed)
+
+  fork test
+    hook test, is-equal(count, 0)
+    hold
+      fork test
+        hook test, is-above(maximum, 0)
+        hold
+          firm range-arguments, like list, like text
+            make list, '1', '{maximum}'
+
+          add-issue validator
+            field
+            '{field} must be 1 to {maximum} characters'
+            'length_out_of_range'
+            range-arguments
+        miss
+          add-issue(validator, field, '{field} is required', 'required')
+
+      back ''
+
+  fork test
+    hook test
+      and
+        is-above(maximum, 0)
+        is-above(count, maximum)
+    hold
+      firm range-arguments, like list, like text
+        make list, '1', '{maximum}'
+
+      add-issue validator
+        field
+        '{field} must be 1 to {maximum} characters'
+        'length_out_of_range'
+        range-arguments
+
+      back ''
+
+  back value
+
+# Read an optional text field on JSON object `payload`,
+# recording a validation issue if present with a non-text JSON
+# value.
+task optional-text
+  take payload, like dynamic
+  take field, like text
+  take validator, like field-validator
+  take fallback, like text
+    fall text ''
+  like text
+
+  firm raw, get-field(payload, field)
+
+  fork test
+    hook test, is-null(raw)
+    hold back fallback
+
+  fork test
+    hook test, not(is-text(raw))
+    hold
+      firm type-arguments, like list, like text
+        make list, 'text'
+
+      add-issue validator, field, '{field} must be text', 'invalid_type', type-arguments
+      back fallback
+
+  back json-text-or(raw, fallback)
+
+# Require a numeric field on JSON object `payload`, recording a
+# validation issue if missing or non-numeric.
+task require-number
+  take payload, like dynamic
+  take field, like text
+  take validator, like field-validator
+  like number
+
+  firm raw, get-field(payload, field)
+
+  fork test
+    hook test, is-null(raw)
+    hold
+      add-issue(validator, field, '{field} is required', 'required')
+      back 0
+
+  fork test
+    hook test, is-unequal(json-kind(raw), 'number')
+    hold
+      firm type-arguments, like list, like text
+        make list, 'number'
+
+      add-issue validator
+        field
+        '{field} must be a number'
+        'invalid_type'
+        type-arguments
+
+      back 0
+
+  back json-number-or(raw, 0)
+
+# Require a boolean field on JSON object `payload`, recording a
+# validation issue if missing or non-boolean.
+task require-bool
+  take payload, like dynamic
+  take field, like text
+  take validator, like field-validator
+  like boolean
+
+  firm raw, get-field(payload, field)
+
+  fork test
+    hook test, is-null(raw)
+    hold
+      add-issue(validator, field, '{field} is required', 'required')
+      back false
+
+  fork test
+    hook test, not(is-boolean(raw))
+    hold
+      firm type-arguments, like list, like text
+        make list, 'boolean'
+
+      add-issue validator
+        field
+        '{field} must be boolean'
+        'invalid_type'
+        type-arguments
+
+      back false
+
+  back json-bool-or(raw, false)
+
+# Return `none` when `validator` has zero issues, or
+# `some(400 response)` carrying
+# `{ "error": firstMessage, "fields": [...] }` automatically.
+task validate-fields
+  take validator, like field-validator
+  like maybe, like response
+
+  fork test
+    hook test, is-equal(length(validator.issues), 0)
+    hold back make none
+
+  firm first, get(validator.issues, 0)
+  flex answered, json-error(400, first.message, validator.issues)
+
+  back make some, bind value, answered
+
+# Return `none` when `validator` has zero issues, or
+# `some(problem-response)` carrying an RFC 9457
+# `application/problem+json` envelope with all structured
+# `field-issue` entries.
+task validate-problem
+  take validator, like field-validator
+  take status, like u16
+    fall 422
+  take title, like text
+    fall text 'Validation failed'
+  take type, like text
+    fall text 'about:blank'
+  take instance, like text
+    fall text ''
+  like maybe, like response
+
+  fork test
+    hook test, is-equal(validator.issues.length, 0)
+    hold back make none
+
+  firm first, get(validator.issues, 0)
+  firm envelope
+    make problem
+      bind type, read type
+      bind title, title
+      bind status, status
+      bind detail, first.message
+      bind instance, instance
+      bind issues, validator.issues
+
+  back make some, bind value, problem-response(envelope)
+
+# Wrap a server action handler with automatic CORS
+# preflight/headers, optional double-submit CSRF verification,
+# defensive security headers, and structured 500 JSON exception
+# mapping.
+task action-handler
+  take options, like action-options
+  take handler
+    like task
+      mark async
+      take incoming, like request
+      take parameters
+        like hash
+          like text
+          like text
+      like response
+      halt exception
+  like task
+    mark async
+    take incoming, like request
+    take parameters
+      like hash
+        like text
+        like text
+    like response
+    halt exception
+
+  back
+    task run-action, mark async
+      take incoming, like request
+      take parameters
+        like hash
+          like text
+          like text
+      like response
+
+      sift options.cors
+        case some
+          link policy
+          firm preflight, handle-cors-preflight(incoming, policy)
+
+          sift preflight
+            case some
+              link early
+
+              fork test
+                hook test, options.security-headers
+                hold back apply-security-headers(early)
+
+              back early
+
+            case none
+              code 0
+
+        case none
+          code 0
+
+      fork test
+        hook test, is-unequal(options.csrf-secret, '')
+        hold
+          flex csrf-ok, false
+
+          fork
+            mark unsafe
+            save csrf-ok
+              require-csrf incoming
+                options.csrf-secret
+                options.csrf-cookie
+                options.csrf-header
+                wait true
+
+          halt take
+            take problem
+            read problem
+
+            save csrf-ok, false
+
+          fork test
+            hook test, not(csrf-ok)
+            hold
+              flex denied, json-error(403, 'invalid csrf token')
+
+              fork test
+                hook test, options.security-headers
+                hold
+                  save denied, apply-security-headers(denied)
+
+              sift options.cors
+                case some
+                  link policy
+                  save denied, apply-cors(incoming, denied, policy)
+                case none
+                  code 0
+
+              back denied
+
+      flex answered, json-error(500, 'internal error')
+
+      fork
+        mark unsafe
+        save answered, handler(incoming, parameters, wait true)
+
+      halt take
+        take problem
+        read problem
+
+        save answered, json-error(500, 'internal error')
+
+      fork test
+        hook test, options.security-headers
+        hold
+          save answered, apply-security-headers(answered)
+
+      sift options.cors
+        case some
+          link policy
+          save answered, apply-cors(incoming, answered, policy)
+        case none
+          code 0
+
+      back answered
+
+# Whether a response `Content-Type` header is JSON
+# (`application/json` or `... +json`).
+task is-json-media-type
+  take content-type, like text
+  like boolean
+
+  firm parts, split(to-lower-case(content-type), ';')
+  firm media, trim(get(parts, 0))
+
+  back
+    or
+      is-equal(media, 'application/json')
+      ends-with(media, '+json')
+
+# Decode an HTTP action response fail-closed: explicit `204`
+# succeeds with empty object, all other 2xx responses MUST carry
+# a JSON `Content-Type` and valid JSON body (otherwise returning
+# `ok: false` with a `protocol_mismatch` error so an HTML 200
+# login page or malformed payload can never confirm a mutation).
+task decode-action-response
+  take status, like number
+  take content-type, like text
+  take raw-body, like text
+  like action-result
+
+  flex empty-fields, like list, like field-issue
+    make list
+  firm trimmed-body, trim(raw-body)
+  firm json-media, is-json-media-type(content-type)
+
+  fork test
+    hook test, is-equal(status, 204)
+    hold
+      fork test
+        hook test, is-equal(trimmed-body, '')
+        hold
+          back
+            make action-result
+              bind ok, true
+              bind status, status
+              bind data, make-object()
+              bind error, ''
+              bind fields, empty-fields
+        miss
+          back
+            make action-result
+              bind ok, false
+              bind status, status
+              bind data, make-object()
+              bind error, 'protocol_mismatch: 204 response must not include a body'
+              bind fields, empty-fields
+
+  firm succeeded
+    and
+      is-minimum(status, 200)
+      is-below(status, 300)
+
+  fork test
+    hook test, succeeded
+    hold
+      fork test
+        hook test, not(json-media)
+        hold
+          back
+            make action-result
+              bind ok, false
+              bind status, status
+              bind data, make-object()
+              bind error, 'protocol_mismatch: expected application/json response'
+              bind fields, empty-fields
+      fork test
+        hook test, is-equal(trimmed-body, '')
+        hold
+          back
+            make action-result
+              bind ok, false
+              bind status, status
+              bind data, make-object()
+              bind error, 'protocol_mismatch: empty json response body'
+              bind fields, empty-fields
+
+      flex parsed, make-object()
+      flex parse-failed, false
+
+      fork
+        mark unsafe
+        save parsed, parse(trimmed-body)
+
+      halt take
+        take problem
+        read problem
+
+        save parse-failed, true
+
+      fork test
+        hook test, parse-failed
+        hold
+          back
+            make action-result
+              bind ok, false
+              bind status, status
+              bind data, make-object()
+              bind error, 'protocol_mismatch: invalid json response'
+              bind fields, empty-fields
+
+      back
+        make action-result
+          bind ok, true
+          bind status, status
+          bind data, parsed
+          bind error, ''
+          bind fields, empty-fields
+
+  flex error-payload, make-object()
+
+  fork test
+    hook test, and(json-media, is-unequal(trimmed-body, ''))
+    hold
+      fork
+        mark unsafe
+        save error-payload, parse(trimmed-body)
+
+      halt take
+        take problem
+        read problem
+
+        save error-payload, make-object()
+
+  flex error-message, 'request failed ({status})'
+
+  fork test
+    hook test, is-object(error-payload)
+    hold
+      flex found-error, json-text-or(get-field(error-payload, 'error'), '')
+
+      fork test
+        hook test, is-equal(found-error, '')
+        hold
+          save found-error, json-text-or(get-field(error-payload, 'detail'), '')
+
+      fork test
+        hook test, is-equal(found-error, '')
+        hold
+          save found-error, json-text-or(get-field(error-payload, 'title'), '')
+
+      fork test
+        hook test, is-unequal(found-error, '')
+        hold
+          save error-message, found-error
+
+  firm issues, parse-response-issues(error-payload)
+
+  back
+    make action-result
+      bind ok, false
+      bind status, status
+      bind data, error-payload
+      bind error, error-message
+      bind fields, issues
+
+# Invoke a typed server action over HTTP from browser or server
+# code, sending JSON plus an optional `X-CSRF-Token` header and
+# decoding structured responses and validation errors cleanly
+# and fail-closed.
+task invoke-action, mark async
+  take method, like text
+  take path, like text
+  take payload, like dynamic
+  take csrf-token, like text
+    fall text ''
+  like action-result
+
+  firm upper, to-upper-case(trim(method))
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  set(headers, 'accept', 'application/json')
+
+  fork test
+    hook test, is-unequal(csrf-token, '')
+    hold
+      set(headers, 'x-csrf-token', csrf-token)
+
+  flex body, ''
+
+  fork test
+    hook test
+      and
+        is-unequal(upper, 'GET')
+        is-unequal(upper, 'HEAD')
+        not(is-null(payload))
+    hold
+      save body, format(payload)
+
+      set(headers, 'content-type', 'application/json; charset=utf-8')
+
+  flex empty-fields, like list, like field-issue
+    make list
+  flex status, 0
+  flex raw-body, ''
+  flex response-content-type, ''
+  flex failed, false
+  flex transport-error, ''
+
+  fork
+    mark unsafe
+    firm reply
+      call send-http-request
+        bind method, upper
+        bind url, path
+        bind body, body
+        bind header, headers
+        wait true
+    save status, reply.status
+    save raw-body, reply.body
+    save response-content-type, get-or(reply.headers, 'content-type', '')
+
+  halt take
+    take problem
+    save failed, true
+    save transport-error, problem.note
+
+  fork test
+    hook test, failed
+    hold
+      back
+        make action-result
+          bind ok, false
+          bind status, 0
+          bind data, make-object()
+          bind error, transport-error
+          bind fields, empty-fields
+
+  back decode-action-response(status, response-content-type, raw-body)

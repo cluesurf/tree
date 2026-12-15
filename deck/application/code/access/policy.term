@@ -1,0 +1,412 @@
+# Default-deny authorization engine with mandatory `row-scope`
+# predicate generation and `field-scope` inbound and outbound
+# projection.
+#
+# Unmatched operations are denied by default. Row-scope
+# predicates are derived from the same policy rules before
+# filtering, pagination, or counts so search totals never
+# disclose inaccessible rows. Readable and writable field lists
+# are tracked separately so read permission never implies write
+# permission.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/database/value
+  find sql-param
+  find sql-row
+
+load ./membership
+  find workspace-role
+  find workspace-role-rank
+  find is-role-owner
+
+# Verified actor principal scoped to a single workspace for a
+# request.
+form actor-context
+  link account-id, like text
+  link workspace-id, like text
+  link role, like workspace-role
+  link scopes, like list, like text
+  link authorization-generation, like number
+  link is-authenticated, like boolean
+
+# Target resource identity checked by a policy rule.
+form resource-descriptor
+  link kind, like text
+  link workspace-id, like text
+  link resource-id, like text
+  link owner-account-id, like text
+
+# Declarative authorization rule granting one
+# `(resource-kind, action)` pair with explicit readable and
+# writable field sets.
+form policy-rule
+  link name, like text
+  link resource-kind, like text
+  link action, like text
+  link minimum-role, like workspace-role
+  link require-same-workspace, like boolean
+  link require-owner, like boolean
+  link required-scope, like maybe, like text
+  link readable-fields, like list, like text
+  link writable-fields, like list, like text
+
+# Outcome of evaluating a policy engine against an actor,
+# action, and resource.
+form policy-decision
+  case policy-allow
+    link matched-rule, like text
+    link readable-fields, like list, like text
+    link writable-fields, like list, like text
+  case policy-deny
+    link reason, like text
+
+# One equality condition injected into a parameterized query by
+# `row-scope`.
+form row-scope-condition
+  link column, like text
+  link value, like text
+
+# Mandatory row-level visibility predicate generated for a
+# query. When `allowed` is `false`, the query MUST NOT execute.
+form row-scope-predicate
+  link allowed, like boolean
+  link matched-rule, like text
+  link conditions, like list, like row-scope-condition
+  link readable-fields, like list, like text
+
+# Result of validating submitted write fields against a rule's
+# `writable-fields`.
+form field-write-check
+  case fields-permitted
+    link allowed-fields, like list, like text
+  case fields-forbidden
+    link rejected-fields, like list, like text
+
+# Default-deny policy engine holding registered `policy-rule`
+# entries.
+form policy-engine, mark shared
+  link rules, like list, like policy-rule
+
+# Build an empty `policy-engine` (denies every operation until
+# rules are added).
+task make-policy-engine
+  like policy-engine
+
+  flex rules, like list, like policy-rule
+    make list
+
+  back make policy-engine, bind rules, rules
+
+# Register one `policy-rule` on `engine` and return `engine`.
+task register-policy-rule
+  take engine, like policy-engine
+  take rule, like policy-rule
+  like policy-engine
+
+  engine.rules.push(rule)
+  back engine
+
+# Construct an authenticated `actor-context`.
+task make-actor-context
+  take account-id, like text
+  take workspace-id, like text
+  take role, like workspace-role
+  take scopes, like list, like text
+  take authorization-generation, like number
+  like actor-context
+
+  back
+    make actor-context
+      bind account-id, account-id
+      bind workspace-id, workspace-id
+      bind role, role
+      bind scopes, scopes
+      bind authorization-generation, authorization-generation
+      bind is-authenticated, true
+
+# Construct a guest (unauthenticated) `actor-context`.
+task make-guest-actor
+  like actor-context
+
+  flex empty-scopes, like list, like text
+    make list
+
+  back
+    make actor-context
+      bind account-id, ''
+      bind workspace-id, ''
+      bind role, make role-viewer
+      bind scopes, empty-scopes
+      bind authorization-generation, 0
+      bind is-authenticated, false
+
+# Check whether an actor satisfies a rule's optional required
+# scope.
+task actor-has-required-scope, mark private
+  take actor, like actor-context
+  take required-scope, like maybe, like text
+  like boolean
+
+  sift required-scope
+    case some
+      link needed
+      back actor.scopes.contains(needed)
+    case none
+      back true
+
+# Evaluate `engine` for `(actor, action, resource)`. Denies by
+# default whenever unauthenticated, cross-workspace,
+# under-privileged, missing scope, non-owner, or unmatched by
+# any rule.
+task evaluate-policy
+  take engine, like policy-engine
+  take actor, like actor-context
+  take action, like text
+  take resource, like resource-descriptor
+  like policy-decision
+
+  fork test, not(actor.is-authenticated)
+    hold back make policy-deny, bind reason, 'unauthenticated'
+
+  firm actor-rank, workspace-role-rank(actor.role)
+
+  flex saw-matching-kind-action, false
+  flex denial-reason, 'default-deny'
+
+  walk engine.rules
+    take rule
+
+    fork test
+      and
+        is-equal(rule.resource-kind, resource.kind)
+        is-equal(rule.action, action)
+      hold
+        save saw-matching-kind-action, true
+        flex workspace-ok, true
+
+        fork test, rule.require-same-workspace
+          hold
+            save workspace-ok
+              and
+                is-unequal(actor.workspace-id, '')
+                is-equal(actor.workspace-id, resource.workspace-id)
+
+        firm role-ok, is-minimum(actor-rank, workspace-role-rank(rule.minimum-role))
+        firm scope-ok, actor-has-required-scope(actor, rule.required-scope)
+        flex owner-ok, true
+
+        fork test, rule.require-owner
+          hold
+            save owner-ok
+              or
+                is-role-owner(actor.role)
+                is-equal(actor.account-id, resource.owner-account-id)
+
+        fork test
+          and
+            workspace-ok
+            role-ok
+            scope-ok
+            owner-ok
+          hold
+            back
+              make policy-allow
+                bind matched-rule, rule.name
+                bind readable-fields, rule.readable-fields.copy()
+                bind writable-fields, rule.writable-fields.copy()
+
+        fork test, not(workspace-ok)
+          hold
+            save denial-reason, 'cross-workspace-denied'
+          miss
+            fork test, not(role-ok)
+              hold
+                save denial-reason, 'insufficient-role'
+              miss
+                fork test, not(scope-ok)
+                  hold
+                    save denial-reason, 'missing-scope'
+                  miss
+                    fork test, not(owner-ok)
+                      hold
+                        save denial-reason, 'owner-required'
+
+  fork test, saw-matching-kind-action
+    hold back make policy-deny, bind reason, denial-reason
+    miss back make policy-deny, bind reason, 'default-deny'
+
+# Derive a mandatory `row-scope-predicate` for
+# `(actor, resource-kind, action)` to inject into SQL queries
+# before user filters, pagination, and counts.
+task build-row-scope
+  take engine, like policy-engine
+  take actor, like actor-context
+  take resource-kind, like text
+  take action, like text
+  take workspace-column, like text
+  take owner-column, like maybe, like text
+  like row-scope-predicate
+
+  flex empty-conditions, like list, like row-scope-condition
+    make list
+  flex empty-fields, like list, like text
+    make list
+
+  fork test
+    or
+      not(actor.is-authenticated)
+      is-equal(actor.workspace-id, '')
+    hold
+      back
+        make row-scope-predicate
+          bind allowed, false
+          bind matched-rule, ''
+          bind conditions, empty-conditions
+          bind readable-fields, empty-fields
+
+  firm actor-rank, workspace-role-rank(actor.role)
+
+  walk engine.rules
+    take rule
+
+    fork test
+      and
+        is-equal(rule.resource-kind, resource-kind)
+        is-equal(rule.action, action)
+      hold
+        firm role-ok, is-minimum(actor-rank, workspace-role-rank(rule.minimum-role))
+        firm scope-ok, actor-has-required-scope(actor, rule.required-scope)
+
+        fork test, and(role-ok, scope-ok)
+          hold
+            flex conditions, like list, like row-scope-condition
+              make list
+
+            fork test, rule.require-same-workspace
+              hold
+                conditions.push
+                  make row-scope-condition
+                    bind column, workspace-column
+                    bind value, actor.workspace-id
+
+            fork test
+              and
+                rule.require-owner
+                not(is-role-owner(actor.role))
+              hold
+                sift owner-column
+                  case some
+                    link col-name
+                    conditions.push
+                      make row-scope-condition
+                        bind column, col-name
+                        bind value, actor.account-id
+
+                  case none
+                    back
+                      make row-scope-predicate
+                        bind allowed, false
+                        bind matched-rule, ''
+                        bind conditions, empty-conditions
+                        bind readable-fields, empty-fields
+
+            back
+              make row-scope-predicate
+                bind allowed, true
+                bind matched-rule, rule.name
+                bind conditions, conditions
+                bind readable-fields, rule.readable-fields.copy()
+
+  back
+    make row-scope-predicate
+      bind allowed, false
+      bind matched-rule, ''
+      bind conditions, empty-conditions
+      bind readable-fields, empty-fields
+
+# Outbound `field-scope` projection for a text map: retains only
+# keys present in `allowed-fields`, stripping private or joined
+# fields.
+task project-readable-fields
+  take fields
+    like hash
+      like text
+      like text
+  take allowed-fields, like list, like text
+  like hash
+    like text
+    like text
+
+  flex projected
+    like hash
+      like text
+      like text
+    make hash
+
+  walk allowed-fields
+    take name
+
+    fork test, fields.has(name)
+      hold
+        projected.set(name, fields.get(name))
+
+  back projected
+
+# Outbound `field-scope` projection for a `sql-row`: retains
+# only columns in `allowed-fields`.
+task project-sql-row-fields
+  take row, like sql-row
+  take allowed-fields, like list, like text
+  like sql-row
+
+  flex projected
+    like hash
+      like text
+      like sql-param
+    make hash
+
+  walk allowed-fields
+    take name
+
+    fork test, row.fields.has(name)
+      hold
+        projected.set(name, row.fields.get(name))
+
+  back make sql-row, bind fields, projected
+
+# Inbound `field-scope` check: verifies every submitted field
+# name is present in `writable-fields`, ensuring read permission
+# never grants write permission.
+task check-writable-fields
+  take submitted-fields, like list, like text
+  take writable-fields, like list, like text
+  like field-write-check
+
+  flex permitted, like list, like text
+    make list
+  flex rejected, like list, like text
+    make list
+
+  walk submitted-fields
+    take field-name
+
+    fork test, writable-fields.contains(field-name)
+      hold
+        permitted.push(field-name)
+      miss
+        rejected.push(field-name)
+
+  fork test, is-above(rejected.length, 0)
+    hold
+      back make fields-forbidden, bind rejected-fields, rejected
+    miss
+      back make fields-permitted, bind allowed-fields, permitted

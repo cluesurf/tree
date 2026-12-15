@@ -1,0 +1,374 @@
+# Transactional outbox writing domain events atomically inside
+# `with-transaction-decision` with per-partition serialized journal heads.
+#
+# - On PostgreSQL, `append-outbox-event-postgres` locks the partition journal
+#   head with `pg_advisory_xact_lock(hashtext($1))` and advances a monotonic
+#   per-partition sequence inside the write transaction so committed replay
+#   cursors never miss out-of-order sequences.
+# - On SQLite, `with-outbox-transaction-sqlite` runs inside `BEGIN IMMEDIATE`
+#   (`with-immediate-transaction-decision`) for serialized single-writer parity.
+#   If a domain decision returns `reject` or throws, both business writes and
+#   outbox journal entries roll back together with zero leaked events.
+mark unstable
+
+load @term/base/list
+  find list
+
+load @term/base/uuid
+  find version4
+
+load @term/base/exception
+  find defect
+
+load @term/base/database/value
+  find sql-param
+  find sql-row
+  find sql-text
+  find sql-number
+  find transaction-decision
+  find transaction-outcome
+
+load @term/base/database/sqlite
+  find sqlite-db
+
+load @term/base/database/postgres
+  find postgres-pool
+
+# Input event payload queued inside a business write transaction.
+form outbox-event-draft
+  link partition-key, like text
+  link aggregate-kind, like text
+  link aggregate-id, like text
+  link aggregate-revision, like number
+  link event-type, like text
+  link payload-version, like number
+  link payload-json, like text
+
+# Persisted outbox event assigned a gap-free per-partition sequence number.
+form outbox-event
+  link event-id, like text
+  link partition-key, like text
+  link partition-sequence, like number
+  link aggregate-kind, like text
+  link aggregate-id, like text
+  link aggregate-revision, like number
+  link event-type, like text
+  link payload-version, like number
+  link payload-json, like text
+  link created-at-seconds, like number
+  link dispatched, like boolean
+
+# Ensure the SQLite outbox journal head and event tables exist.
+task ensure-outbox-tables-sqlite
+  take database, like sqlite-db
+  like void
+
+  flex empty, like list, like sql-param
+    make list
+  database.run 'CREATE TABLE IF NOT EXISTS term_outbox_journal_head (partition_key TEXT PRIMARY KEY, next_sequence INTEGER NOT NULL)'
+    empty
+  database.run 'CREATE TABLE IF NOT EXISTS term_outbox_events (event_id TEXT PRIMARY KEY, partition_key TEXT NOT NULL, partition_sequence INTEGER NOT NULL, aggregate_kind TEXT NOT NULL, aggregate_id TEXT NOT NULL, aggregate_revision INTEGER NOT NULL, event_type TEXT NOT NULL, payload_version INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at_seconds INTEGER NOT NULL, dispatched INTEGER NOT NULL DEFAULT 0, UNIQUE (partition_key, partition_sequence))'
+    empty
+
+# Ensure the PostgreSQL outbox journal head and event tables exist.
+task ensure-outbox-tables-postgres, mark async
+  take pool, like postgres-pool
+  like void
+
+  flex empty, like list, like sql-param
+    make list
+
+  pool.run 'CREATE TABLE IF NOT EXISTS term_outbox_journal_head (partition_key TEXT PRIMARY KEY, next_sequence BIGINT NOT NULL)'
+    empty
+    wait true
+  pool.run 'CREATE TABLE IF NOT EXISTS term_outbox_events (event_id TEXT PRIMARY KEY, partition_key TEXT NOT NULL, partition_sequence BIGINT NOT NULL, aggregate_kind TEXT NOT NULL, aggregate_id TEXT NOT NULL, aggregate_revision BIGINT NOT NULL, event_type TEXT NOT NULL, payload_version INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at_seconds BIGINT NOT NULL, dispatched BOOLEAN NOT NULL DEFAULT FALSE, UNIQUE (partition_key, partition_sequence))'
+    empty
+    wait true
+
+# Decode one SQL row into a typed `outbox-event`.
+task decode-outbox-row
+  mark private
+  take row, like sql-row
+  like outbox-event
+
+  back
+    make outbox-event
+      bind event-id, row.get-text('event_id').unwrap-or('')
+      bind partition-key, row.get-text('partition_key').unwrap-or('')
+      bind partition-sequence, row.get-number('partition_sequence').unwrap-or(0)
+      bind aggregate-kind, row.get-text('aggregate_kind').unwrap-or('')
+      bind aggregate-id, row.get-text('aggregate_id').unwrap-or('')
+      bind aggregate-revision, row.get-number('aggregate_revision').unwrap-or(0)
+      bind event-type, row.get-text('event_type').unwrap-or('')
+      bind payload-version, row.get-number('payload_version').unwrap-or(1)
+      bind payload-json, row.get-text('payload_json').unwrap-or('')
+      bind created-at-seconds, row.get-number('created_at_seconds').unwrap-or(0)
+      bind dispatched, row.get-boolean('dispatched').unwrap-or(false)
+
+# Run `work` inside a SQLite `BEGIN IMMEDIATE` decision-aware transaction so
+# domain writes and outbox events commit or roll back atomically.
+task with-outbox-transaction-sqlite
+  suit t
+  suit e
+  take database, like sqlite-db
+  take work
+    like task
+      like transaction-decision
+        like t
+        like e
+  like transaction-outcome
+    like t
+    like e
+
+  back database.with-immediate-transaction-decision(work)
+
+# Run `work` inside a PostgreSQL decision-aware transaction so domain writes and
+# per-partition outbox events commit or roll back atomically.
+task with-outbox-transaction-postgres, mark async
+  suit t
+  suit e
+  take pool, like postgres-pool
+  take work
+    like task
+      mark async
+      take transaction, like postgres-pool
+      like transaction-decision
+        like t
+        like e
+  like transaction-outcome
+    like t
+    like e
+
+  back pool.with-transaction-decision(work, wait true)
+
+# Append one domain event to the SQLite outbox inside the caller's active
+# `BEGIN IMMEDIATE` transaction, advancing the per-partition journal head
+# monotonically.
+task append-outbox-event-sqlite
+  take database, like sqlite-db
+  take draft, like outbox-event-draft
+  take now-seconds, like number
+  like outbox-event
+
+  fork test, is-equal(draft.partition-key, '')
+    hold
+      halt defect
+        bind thing, 'partition-key'
+        bind expected, 'non-empty outbox partition key'
+
+  flex key-params, like list, like sql-param
+    make list
+  key-params.push(sql-text(draft.partition-key))
+
+  firm head-row
+    database.query-first 'SELECT next_sequence FROM term_outbox_journal_head WHERE partition_key = ? LIMIT 1'
+      key-params
+
+  flex assigned-sequence, 1
+  sift head-row
+    case some
+      link row
+      save assigned-sequence
+        add
+          row.get-number('next_sequence').unwrap-or(0)
+          1
+      flex update-params, like list, like sql-param
+        make list
+      update-params.push(sql-number(assigned-sequence))
+      update-params.push(sql-text(draft.partition-key))
+      database.run 'UPDATE term_outbox_journal_head SET next_sequence = ? WHERE partition_key = ?'
+        update-params
+    case none
+      flex init-params, like list, like sql-param
+        make list
+      init-params.push(sql-text(draft.partition-key))
+      init-params.push(sql-number(1))
+      database.run 'INSERT INTO term_outbox_journal_head (partition_key, next_sequence) VALUES (?, ?)'
+        init-params
+
+  firm event-id, version4()
+  flex insert-params, like list, like sql-param
+    make list
+  insert-params.push(sql-text(event-id))
+  insert-params.push(sql-text(draft.partition-key))
+  insert-params.push(sql-number(assigned-sequence))
+  insert-params.push(sql-text(draft.aggregate-kind))
+  insert-params.push(sql-text(draft.aggregate-id))
+  insert-params.push(sql-number(draft.aggregate-revision))
+  insert-params.push(sql-text(draft.event-type))
+  insert-params.push(sql-number(draft.payload-version))
+  insert-params.push(sql-text(draft.payload-json))
+  insert-params.push(sql-number(now-seconds))
+
+  database.run 'INSERT INTO term_outbox_events (event_id, partition_key, partition_sequence, aggregate_kind, aggregate_id, aggregate_revision, event_type, payload_version, payload_json, created_at_seconds, dispatched) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)'
+    insert-params
+
+  back
+    make outbox-event
+      bind event-id, event-id
+      bind partition-key, draft.partition-key
+      bind partition-sequence, assigned-sequence
+      bind aggregate-kind, draft.aggregate-kind
+      bind aggregate-id, draft.aggregate-id
+      bind aggregate-revision, draft.aggregate-revision
+      bind event-type, draft.event-type
+      bind payload-version, draft.payload-version
+      bind payload-json, draft.payload-json
+      bind created-at-seconds, now-seconds
+      bind dispatched, false
+
+# Append one domain event to the PostgreSQL outbox inside `transaction`,
+# serializing the partition journal head with `pg_advisory_xact_lock(hashtext($1))`
+# so committed sequences are gap-free and strictly ordered per partition.
+task append-outbox-event-postgres
+  mark async
+  take transaction, like postgres-pool
+  take draft, like outbox-event-draft
+  take now-seconds, like number
+  like outbox-event
+
+  fork test, is-equal(draft.partition-key, '')
+    hold
+      halt defect
+        bind thing, 'partition-key'
+        bind expected, 'non-empty outbox partition key'
+
+  flex lock-params, like list, like sql-param
+    make list
+  lock-params.push(sql-text(draft.partition-key))
+
+  transaction.query-all('SELECT pg_advisory_xact_lock(hashtext($1))', lock-params, wait true)
+
+  firm head-row
+    transaction.query-first
+      'INSERT INTO term_outbox_journal_head (partition_key, next_sequence) VALUES ($1, 1) ON CONFLICT (partition_key) DO UPDATE SET next_sequence = term_outbox_journal_head.next_sequence + 1 RETURNING next_sequence'
+      lock-params
+      wait true
+
+  flex assigned-sequence, 1
+  sift head-row
+    case some
+      link row
+      save assigned-sequence, row.get-number('next_sequence').unwrap-or(1)
+    case none
+      save assigned-sequence, 1
+
+  firm event-id, version4()
+  flex insert-params, like list, like sql-param
+    make list
+  insert-params.push(sql-text(event-id))
+  insert-params.push(sql-text(draft.partition-key))
+  insert-params.push(sql-number(assigned-sequence))
+  insert-params.push(sql-text(draft.aggregate-kind))
+  insert-params.push(sql-text(draft.aggregate-id))
+  insert-params.push(sql-number(draft.aggregate-revision))
+  insert-params.push(sql-text(draft.event-type))
+  insert-params.push(sql-number(draft.payload-version))
+  insert-params.push(sql-text(draft.payload-json))
+  insert-params.push(sql-number(now-seconds))
+
+  transaction.run
+    'INSERT INTO term_outbox_events (event_id, partition_key, partition_sequence, aggregate_kind, aggregate_id, aggregate_revision, event_type, payload_version, payload_json, created_at_seconds, dispatched) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE)'
+    insert-params
+    wait true
+
+  back
+    make outbox-event
+      bind event-id, event-id
+      bind partition-key, draft.partition-key
+      bind partition-sequence, assigned-sequence
+      bind aggregate-kind, draft.aggregate-kind
+      bind aggregate-id, draft.aggregate-id
+      bind aggregate-revision, draft.aggregate-revision
+      bind event-type, draft.event-type
+      bind payload-version, draft.payload-version
+      bind payload-json, draft.payload-json
+      bind created-at-seconds, now-seconds
+      bind dispatched, false
+
+# Read committed outbox events for `partition-key` strictly after `after-sequence`
+# in ascending `partition_sequence` order from SQLite.
+task read-partition-events-sqlite
+  take database, like sqlite-db
+  take partition-key, like text
+  take after-sequence, like number
+  take limit, like number
+  like list, like outbox-event
+
+  flex params, like list, like sql-param
+    make list
+  params.push(sql-text(partition-key))
+  params.push(sql-number(after-sequence))
+  params.push(sql-number(limit))
+
+  firm rows
+    database.query-all 'SELECT event_id, partition_key, partition_sequence, aggregate_kind, aggregate_id, aggregate_revision, event_type, payload_version, payload_json, created_at_seconds, dispatched FROM term_outbox_events WHERE partition_key = ? AND partition_sequence > ? ORDER BY partition_sequence ASC LIMIT ?'
+      params
+
+  flex out, like list, like outbox-event
+    make list
+  walk rows
+    take row
+    out.push(decode-outbox-row(row))
+  back out
+
+# Read committed outbox events for `partition-key` strictly after `after-sequence`
+# in ascending `partition_sequence` order from PostgreSQL.
+task read-partition-events-postgres, mark async
+  take pool, like postgres-pool
+  take partition-key, like text
+  take after-sequence, like number
+  take limit, like number
+  like list, like outbox-event
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(partition-key))
+  params.push(sql-number(after-sequence))
+  params.push(sql-number(limit))
+
+  firm rows
+    pool.query-all 'SELECT event_id, partition_key, partition_sequence, aggregate_kind, aggregate_id, aggregate_revision, event_type, payload_version, payload_json, created_at_seconds, dispatched FROM term_outbox_events WHERE partition_key = $1 AND partition_sequence > $2 ORDER BY partition_sequence ASC LIMIT $3'
+      params
+      wait true
+  flex out, like list, like outbox-event
+    make list
+
+  walk rows
+    take row
+    out.push(decode-outbox-row(row))
+
+  back out
+
+# Mark an outbox event as dispatched on SQLite. Returns `true` if updated.
+task mark-outbox-dispatched-sqlite
+  take database, like sqlite-db
+  take event-id, like text
+  like boolean
+
+  flex params, like list, like sql-param
+    make list
+  params.push(sql-text(event-id))
+  firm change
+    database.run 'UPDATE term_outbox_events SET dispatched = 1 WHERE event_id = ? AND dispatched = 0'
+      params
+  back is-equal(change.changes, 1)
+
+# Mark an outbox event as dispatched on PostgreSQL. Returns `true` if updated.
+task mark-outbox-dispatched-postgres, mark async
+  take pool, like postgres-pool
+  take event-id, like text
+  like boolean
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(event-id))
+
+  firm change
+    pool.run 'UPDATE term_outbox_events SET dispatched = TRUE WHERE event_id = $1 AND dispatched = FALSE'
+      params
+      wait true
+
+  back is-equal(change.changes, 1)

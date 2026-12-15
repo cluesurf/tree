@@ -1,0 +1,490 @@
+# HTTP exchange buffered cursor/compaction, monotonic deadline,
+# and T081 streaming UTF-8 split-scalar decoding & backpressure
+# regression suite.
+#
+# Every network check runs against a local loopback TCP server
+# bound to 127.0.0.1:0 with zero external network access.
+
+load @term/base/network/http
+  find open-exchange
+  find read-exchange-part
+  find cancel-exchange
+  find http-exchange
+  find http-stream-options
+  find open-text-stream
+  find read-text-stream-chunk
+  find cancel-text-stream
+
+load @term/base/network/tcp
+  find listen
+  find listener
+  find connection
+
+load @term/base/bytes
+  find from-byte-list
+  find from-text
+  find to-text, name bytes-text
+  find length, name bytes-length
+  find make-utf8-stream-decoder
+
+load @term/base/clock
+  find now-monotonic
+  find sleep
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/task
+  find spawn
+
+load @term/base/text
+  find rune-at
+  find rune-count
+  find split
+
+load @term/base/text/string
+  find repeat
+
+load @term/base/exception
+  find timeout
+  find outage
+  find absence
+  find defect
+
+# Write a 200 OK HTTP/1.1 head over a raw loopback TCP
+# connection.
+task write-raw-head, mark async
+  take peer, like connection
+  take content-length, like number
+  like void
+
+  flex length-line, ''
+
+  fork test
+    hook test, is-above(content-length, 0)
+    hold
+      save length-line, 'content-length: {content-length}\r\n'
+
+  firm written
+    peer.write 'HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\n{length-line}connection: close\r\n\r\n'
+      wait true
+
+  read written
+
+# Serve an exact payload of `size` bytes built from repeating
+# 16-byte blocks (with a distinct trailing sentinel byte when
+# `size` is odd such as 131,073).
+task build-patterned-body
+  take block-count, like number
+  take trailer, like text
+  like text
+
+  firm repeated, repeat('0123456789abcdef', block-count)
+  back '{repeated}{trailer}'
+
+task serve-body-once, mark async
+  take server, like listener
+  take payload, like text
+  take declared-length, like number
+  like void
+
+  fork
+    mark unsafe
+    firm peer, server.accept(wait true)
+    firm asked, peer.read(wait true)
+    read asked
+    write-raw-head(peer, declared-length)
+    firm written, peer.write(payload, wait true)
+    read written
+    sleep(40, wait true)
+    peer.close(wait true)
+
+  halt take
+    take problem
+    read problem
+
+# Drain `payload` over loopback using `read-exchange-part` at
+# `chunk-size` bytes per call and return
+# `<total-bytes>|<read-count>|<max-piece>|<first-byte>|<last-byte>|<after-kind>`.
+task measure-exchange-chunks, mark async
+  take payload, like text
+  take chunk-size, like number
+  like text
+
+  firm server, listen(0, '127.0.0.1', wait true)
+  firm total-declared, bytes-length(from-text(payload))
+  firm worker
+    spawn
+      task serve-task, mark async
+        like boolean
+
+        serve-body-once(server, payload, total-declared)
+        back true
+  firm opened
+    open-exchange 'GET'
+      'http://127.0.0.1:{server.port}/payload'
+      from-byte-list(make list)
+      bind timeout, 15000
+      wait true
+
+  flex total-bytes, 0
+  flex read-count, 0
+  flex maximum-piece, 0
+  flex first-letter, ''
+  flex last-letter, ''
+
+  walk test
+    hook test, true
+    hook hold
+      firm piece, read-exchange-part(opened, chunk-size, 5000, wait true)
+      firm count, bytes-length(piece)
+
+      fork test
+        hook test, is-equal(count, 0)
+        hold halt
+
+      save read-count, add(read-count, 1)
+      save total-bytes, add(total-bytes, count)
+
+      fork test
+        hook test, is-above(count, maximum-piece)
+        hold
+          save maximum-piece, count
+
+      firm piece-text, bytes-text(piece)
+
+      fork test
+        hook test, is-equal(first-letter, '')
+        hold
+          save first-letter, rune-at(piece-text, 0)
+
+      firm piece-runes, rune-count(piece-text)
+
+      fork test
+        hook test, is-above(piece-runes, 0)
+        hold
+          save last-letter, rune-at(piece-text, subtract(piece-runes, 1))
+
+  flex after-kind, 'none'
+
+  fork
+    mark unsafe
+    firm extra, read-exchange-part(opened, chunk-size, 500, wait true)
+    read extra
+
+  halt take
+    take problem
+    save after-kind, problem.form
+
+  worker.wait(wait true)
+  server.close(wait true)
+
+  back '{total-bytes}|{read-count}|{maximum-piece}|{first-letter}|{last-letter}|{after-kind}'
+
+# Promise 200,000 bytes, send 8,192 bytes, then close abruptly
+# so buffered bytes must drain completely in small chunks before
+# `outage` surfaces.
+task run-dropped-reader-buffered, mark async
+  like text
+
+  firm server, listen(0, '127.0.0.1', wait true)
+  firm partial-payload, repeat('0123456789abcdef', 512)
+  firm worker
+    spawn
+      task serve-drop, mark async
+        like boolean
+
+        serve-body-once(server, partial-payload, 200000)
+        back true
+  firm opened
+    open-exchange 'GET'
+      'http://127.0.0.1:{server.port}/drop'
+      from-byte-list(make list)
+      bind timeout, 10000
+      wait true
+
+  flex total-bytes, 0
+  flex fault-kind, 'none'
+
+  walk test
+    hook test, true
+    hook hold
+      flex done-reading, false
+
+      fork
+        mark unsafe
+        firm piece, read-exchange-part(opened, 64, 5000, wait true)
+        firm count, bytes-length(piece)
+        fork test
+          hook test, is-equal(count, 0)
+          hold
+            save done-reading, true
+          miss
+            save total-bytes, add(total-bytes, count)
+
+      halt take
+        take problem
+        save fault-kind, problem.form
+        save done-reading, true
+
+      fork test
+        hook test, done-reading
+        hold halt
+
+  worker.wait(wait true)
+  server.close(wait true)
+
+  back '{total-bytes}|{fault-kind}'
+
+# Stall on the server so a per-piece monotonic deadline fires
+# reliably.
+task run-monotonic-timeout-check, mark async
+  like text
+
+  firm server, listen(0, '127.0.0.1', wait true)
+  firm worker
+    spawn
+      task serve-stalled, mark async
+        like boolean
+
+        fork
+          mark unsafe
+          firm peer, server.accept(wait true)
+          firm asked, peer.read(wait true)
+          read asked
+          write-raw-head(peer, 64)
+          sleep(900, wait true)
+          peer.close(wait true)
+
+        halt take
+          take problem
+          read problem
+
+        back true
+  firm opened
+    open-exchange 'GET'
+      'http://127.0.0.1:{server.port}/stall'
+      from-byte-list(make list)
+      bind timeout, 5000
+      wait true
+  firm started, now-monotonic().to-milliseconds()
+  flex fault-kind, 'none'
+
+  fork
+    mark unsafe
+    firm piece, read-exchange-part(opened, 64, 150, wait true)
+    read piece
+
+  halt take
+    take problem
+    save fault-kind, problem.form
+
+  firm elapsed, subtract(now-monotonic().to-milliseconds(), started)
+
+  cancel-exchange(opened)
+  worker.wait(wait true)
+  server.close(wait true)
+
+  firm within-bounds, and(is-minimum(elapsed, 100), is-below(elapsed, 2000))
+  back '{fault-kind}|{within-bounds}'
+
+# Stream multi-byte UTF-8 text (`café 語 🚀`) with a 2-byte
+# high-water mark so every 2-byte, 3-byte, and 4-byte scalar
+# splits across `read-exchange-part` boundaries, verifying zero
+# corruption and strict incremental UTF-8 reassembly.
+task run-split-scalar-text-stream, mark async
+  take high-water-mark, like number
+  like text
+
+  firm server, listen(0, '127.0.0.1', wait true)
+  firm payload, 'café 語 🚀 end'
+  firm declared, bytes-length(from-text(payload))
+  firm worker
+    spawn
+      task serve-utf8, mark async
+        like boolean
+
+        serve-body-once(server, payload, declared)
+        back true
+  firm options
+    make http-stream-options
+      bind high-water-mark, high-water-mark
+      bind chunk-timeout-milliseconds, 5000
+      bind overall-timeout-milliseconds, 15000
+      bind redirect, 'follow'
+      bind strict-utf8, true
+  firm stream
+    open-text-stream 'GET'
+      'http://127.0.0.1:{server.port}/utf8'
+      ''
+      bind options, options
+      wait true
+
+  flex assembled, ''
+  flex chunks-seen, 0
+
+  walk test
+    hook test, not(stream.is-closed())
+    hook hold
+      sift read-text-stream-chunk(stream, wait true)
+        case some
+          link chunk
+          save assembled, '{assembled}{chunk}'
+          save chunks-seen, add(chunks-seen, 1)
+        case none
+          halt
+
+  worker.wait(wait true)
+  server.close(wait true)
+
+  firm exact-match, is-equal(assembled, payload)
+  firm exact-bytes, is-equal(stream.bytes-read, declared)
+
+  back '{exact-match}|{exact-bytes}|{is-above(chunks-seen, 1)}|{stream.is-closed()}'
+
+# Cancel an open `http-text-stream` after reading only the first
+# tiny piece so slow-reader cancellation releases the exchange
+# cleanly.
+task run-cancel-text-stream-early, mark async
+  like text
+
+  firm server, listen(0, '127.0.0.1', wait true)
+  firm payload, repeat('0123456789abcdef', 2048)
+  firm declared, bytes-length(from-text(payload))
+  firm worker
+    spawn
+      task serve-large, mark async
+        like boolean
+
+        serve-body-once(server, payload, declared)
+        back true
+  firm options
+    make http-stream-options
+      bind high-water-mark, 32
+      bind chunk-timeout-milliseconds, 5000
+      bind overall-timeout-milliseconds, 15000
+      bind redirect, 'follow'
+      bind strict-utf8, false
+  firm stream
+    open-text-stream 'GET'
+      'http://127.0.0.1:{server.port}/large'
+      ''
+      bind options, options
+      wait true
+  flex first-length, 0
+
+  sift read-text-stream-chunk(stream, wait true)
+    case some
+      link chunk
+      save first-length, rune-count(chunk)
+    case none
+      save first-length, 0
+
+  cancel-text-stream(stream)
+
+  firm closed-after, stream.is-closed()
+  firm next-after-cancel, read-text-stream-chunk(stream, wait true)
+  flex none-after-cancel, false
+
+  sift next-after-cancel
+    case some
+      link value
+      read value
+    case none
+      save none-after-cancel, true
+
+  worker.wait(wait true)
+  server.close(wait true)
+
+  firm bounded-first, and(is-above(first-length, 0), is-maximum(first-length, 32))
+  back '{bounded-first}|{closed-after}|{none-after-cancel}'
+
+test 'http-exchange: 64 KiB buffered read-exchange-part cursor at 64-byte chunks'
+  firm body, build-patterned-body(4096, '')
+  firm summary, measure-exchange-chunks(body, 64)
+  firm parts, split(summary, '|')
+
+  want hold, is-equal(get(parts, 0), '65536')
+  want hold, is-equal(get(parts, 2), '64')
+  want hold, is-equal(get(parts, 3), '0')
+  want hold, is-equal(get(parts, 4), 'f')
+  want hold, is-equal(get(parts, 5), 'absence')
+
+test 'http-exchange: 64 KiB buffered read-exchange-part cursor at 1 KiB and 16 KiB chunks'
+  firm body, build-patterned-body(4096, '')
+  firm summary-1k, measure-exchange-chunks(body, 1024)
+  firm parts-1k, split(summary-1k, '|')
+  firm summary-16k, measure-exchange-chunks(body, 16384)
+  firm parts-16k, split(summary-16k, '|')
+
+  want hold, is-equal(get(parts-1k, 0), '65536')
+  want hold, is-equal(get(parts-1k, 2), '1024')
+  want hold, is-equal(get(parts-1k, 3), '0')
+  want hold, is-equal(get(parts-1k, 4), 'f')
+  want hold, is-equal(get(parts-1k, 5), 'absence')
+  want hold, is-equal(get(parts-16k, 0), '65536')
+  want hold, is-equal(get(parts-16k, 2), '16384')
+  want hold, is-equal(get(parts-16k, 3), '0')
+  want hold, is-equal(get(parts-16k, 4), 'f')
+  want hold, is-equal(get(parts-16k, 5), 'absence')
+
+test 'http-exchange: 131,073-byte buffered read-exchange-part exercises geometric compaction above 64 KiB'
+  firm body, build-patterned-body(8192, 'Z')
+  firm summary, measure-exchange-chunks(body, 64)
+  firm parts, split(summary, '|')
+
+  want hold, is-equal(get(parts, 0), '131073')
+  want hold, is-equal(get(parts, 2), '64')
+  want hold, is-equal(get(parts, 3), '0')
+  want hold, is-equal(get(parts, 4), 'Z')
+  want hold, is-equal(get(parts, 5), 'absence')
+
+test 'http-exchange: dropped reader delivers all buffered bytes before raising outage'
+  firm summary, run-dropped-reader-buffered()
+
+  want hold, is-equal(summary, '8192|outage')
+
+test 'http-exchange: monotonic per-piece deadline triggers timeout cleanly'
+  firm summary, run-monotonic-timeout-check()
+
+  want hold, is-equal(summary, 'timeout|true')
+
+test 'T081: streaming UTF-8 reader reassembles split 2/3/4-byte scalars under 1-byte and 2-byte high-water marks'
+  firm summary-two, run-split-scalar-text-stream(2)
+  firm summary-one, run-split-scalar-text-stream(1)
+
+  want hold, is-equal(summary-two, 'true|true|true|true')
+  want hold, is-equal(summary-one, 'true|true|true|true')
+
+test 'T081: early stream cancellation closes cleanly and returns none on subsequent reads'
+  firm summary, run-cancel-text-stream-early()
+
+  want hold, is-equal(summary, 'true|true|true')
+
+test 'T081: incremental UTF-8 decoder rejects truncated trailing 4-byte scalar in strict mode'
+  firm decoder, make-utf8-stream-decoder()
+  flex partial-emoji, like list, like number
+    make list
+
+  partial-emoji.push(240)
+  partial-emoji.push(159)
+
+  sift decoder.push-strict(from-byte-list(partial-emoji))
+    case some
+      link piece
+      want hold, is-equal(piece, '')
+    case none
+      want hold, false
+
+  sift decoder.finish-strict()
+    case some
+      link trailing
+      read trailing
+
+      want hold, false
+    case none
+      want hold, true

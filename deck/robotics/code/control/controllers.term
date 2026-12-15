@@ -1,0 +1,1113 @@
+# Real-time deterministic controllers for
+# @term/robotics/control. Provides PID with anti-windup clamping
+# and filtered derivative, feedforward compensation, impedance
+# and admittance compliant contact controllers,
+# inverted-pendulum LQR balance stabilization, and Pure Pursuit,
+# Stanley, Discrete LQR, and Receding-Horizon MPC trajectory
+# tracking.
+mark stable
+
+load @term/base/float
+  find absolute
+  find arc-tangent
+  find arc-tangent-of
+  find cosine
+  find pi
+  find round-down
+  find sine
+  find square-root
+  find tangent
+  find tau
+  find to-decimal
+
+load @term/base/list
+  find list
+
+# Clamp a floating-point value to [minimum-value,
+# maximum-value].
+task clamp-float
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  fork test
+    hook test, is-below(value, minimum-value)
+    hold back minimum-value
+  fork test
+    hook test, is-above(value, maximum-value)
+    hold back maximum-value
+
+  back value
+
+# Wrap an angle in radians into (-pi, pi] in O(1) time.
+task wrap-angle-radians
+  take angle-radians, like float
+  like float
+
+  firm full-turn, tau()
+  firm half-turn, pi()
+  firm turns, round-down(divide(add(angle-radians, half-turn), full-turn))
+  firm wrapped, subtract(angle-radians, multiply(turns, full-turn))
+
+  fork test
+    hook test, is-maximum(wrapped, subtract(0.0, half-turn))
+    hold back add(wrapped, full-turn)
+
+  back wrapped
+
+# Planar 2D pose in right-handed meters and radians.
+form planar-pose
+  link x, like float
+  link y, like float
+  link heading-radians, like float
+
+# Waypoint along a reference trajectory.
+form trajectory-waypoint
+  link x, like float
+  link y, like float
+  link heading-radians, like float
+  link target-speed, like float
+
+# Output command produced by a planar trajectory tracker.
+form tracking-command
+  link linear-velocity, like float
+  link angular-velocity, like float
+  link steering-angle-radians, like float
+  link cross-track-error, like float
+  link heading-error-radians, like float
+
+# Real-time PID controller with conditional anti-windup clamping
+# and first-order low-pass derivative filtering.
+form pid-controller, mark shared
+  link proportional-gain, like float
+  link integral-gain, like float
+  link derivative-gain, like float
+  link derivative-filter-coefficient, like float
+  link minimum-output, like float
+  link maximum-output, like float
+  link minimum-integral, like float
+  link maximum-integral, like float
+  link integral-state, like float
+  link previous-error, like float
+  link filtered-derivative, like float
+  link has-previous, like boolean
+
+  # Reset internal integrator and derivative filter memory.
+  task reset
+    take self
+    like pid-controller
+
+    save self.integral-state, 0.0
+    save self.previous-error, 0.0
+    save self.filtered-derivative, 0.0
+    save self.has-previous, false
+
+    back self
+
+  # Compute one deterministic PID update step.
+  task update
+    take self
+    take setpoint, like float
+    take measurement, like float
+    take time-step-seconds, like float
+    like float
+
+    fork test
+      hook test, is-maximum(time-step-seconds, 0.0)
+      hold back 0.0
+
+    firm error, subtract(setpoint, measurement)
+    flex raw-derivative, 0.0
+
+    fork test
+      hook test, self.has-previous
+      hold
+        save raw-derivative
+          divide(subtract(error, self.previous-error), time-step-seconds)
+
+    firm alpha
+      clamp-float
+        bind value, self.derivative-filter-coefficient
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+    firm next-derivative
+      add multiply(alpha, raw-derivative)
+        multiply(subtract(1.0, alpha), self.filtered-derivative)
+    firm proportional-term, multiply(self.proportional-gain, error)
+    firm derivative-term, multiply(self.derivative-gain, next-derivative)
+    firm candidate-integral
+      clamp-float
+        bind value, add(self.integral-state, multiply(error, time-step-seconds))
+        bind minimum-value, self.minimum-integral
+        bind maximum-value, self.maximum-integral
+    firm candidate-output
+      add add(proportional-term, multiply(self.integral-gain, candidate-integral))
+        derivative-term
+    firm saturating-high
+      and
+        is-above(candidate-output, self.maximum-output)
+        is-above(error, 0.0)
+    firm saturating-low
+      and
+        is-below(candidate-output, self.minimum-output)
+        is-below(error, 0.0)
+
+    fork test
+      hook test, not(or(saturating-high, saturating-low))
+      hold
+        save self.integral-state, candidate-integral
+
+    save self.previous-error, error
+    save self.filtered-derivative, next-derivative
+    save self.has-previous, true
+    firm raw-output
+      add add(proportional-term, multiply(self.integral-gain, self.integral-state))
+        derivative-term
+
+    back
+      clamp-float
+        bind value, raw-output
+        bind minimum-value, self.minimum-output
+        bind maximum-value, self.maximum-output
+
+# Construct a PID controller with anti-windup and derivative
+# filter.
+task make-pid-controller
+  take proportional-gain, like float
+  take integral-gain, like float
+  take derivative-gain, like float
+  take derivative-filter-coefficient, like float, fall 0.5
+  take minimum-output, like float, fall -100.0
+  take maximum-output, like float, fall 100.0
+  take minimum-integral, like float, fall -50.0
+  take maximum-integral, like float, fall 50.0
+  like pid-controller
+
+  back
+    make pid-controller
+      bind proportional-gain, proportional-gain
+      bind integral-gain, integral-gain
+      bind derivative-gain, derivative-gain
+      bind derivative-filter-coefficient, derivative-filter-coefficient
+      bind minimum-output, minimum-output
+      bind maximum-output, maximum-output
+      bind minimum-integral, minimum-integral
+      bind maximum-integral, maximum-integral
+      bind integral-state, 0.0
+      bind previous-error, 0.0
+      bind filtered-derivative, 0.0
+      bind has-previous, false
+
+# Feedforward controller compensating static friction, velocity,
+# acceleration, and gravitational torque.
+form feedforward-controller
+  link velocity-gain, like float
+  link acceleration-gain, like float
+  link static-friction-compensation, like float
+  link gravity-compensation, like float
+
+  # Compute feedforward effort for desired motion and link
+  # angle.
+  task compute
+    take self
+    take target-velocity, like float
+    take target-acceleration, like float
+    take gravity-angle-radians, like float, fall 0.0
+    like float
+
+    flex direction-sign, 0.0
+
+    fork test
+      hook test, is-above(target-velocity, 0.0)
+      hold
+        save direction-sign, 1.0
+
+    fork test
+      hook test, is-below(target-velocity, 0.0)
+      hold
+        save direction-sign, -1.0
+
+    firm friction-term, multiply(direction-sign, self.static-friction-compensation)
+    firm velocity-term, multiply(self.velocity-gain, target-velocity)
+    firm acceleration-term, multiply(self.acceleration-gain, target-acceleration)
+    firm gravity-term
+      multiply(self.gravity-compensation, cosine(gravity-angle-radians))
+
+    back add(add(friction-term, velocity-term), add(acceleration-term, gravity-term))
+
+# Construct a feedforward controller.
+task make-feedforward-controller
+  take velocity-gain, like float
+  take acceleration-gain, like float
+  take static-friction-compensation, like float, fall 0.0
+  take gravity-compensation, like float, fall 0.0
+  like feedforward-controller
+
+  back
+    make feedforward-controller
+      bind velocity-gain, velocity-gain
+      bind acceleration-gain, acceleration-gain
+      bind static-friction-compensation, static-friction-compensation
+      bind gravity-compensation, gravity-compensation
+
+# Impedance controller computing compliant contact force from
+# position, velocity, and acceleration tracking errors.
+form impedance-controller
+  link stiffness, like float
+  link damping, like float
+  link virtual-inertia, like float
+  link maximum-force, like float
+
+  # Compute bounded compliant force in Newtons.
+  task compute-force
+    take self
+    take target-position, like float
+    take measured-position, like float
+    take target-velocity, like float
+    take measured-velocity, like float
+    take target-acceleration, like float, fall 0.0
+    take measured-acceleration, like float, fall 0.0
+    like float
+
+    firm position-error, subtract(target-position, measured-position)
+    firm velocity-error, subtract(target-velocity, measured-velocity)
+    firm acceleration-error, subtract(target-acceleration, measured-acceleration)
+    firm force
+      add
+        add multiply(self.stiffness, position-error)
+          multiply(self.damping, velocity-error)
+        multiply(self.virtual-inertia, acceleration-error)
+
+    back
+      clamp-float
+        bind value, force
+        bind minimum-value, subtract(0.0, self.maximum-force)
+        bind maximum-value, self.maximum-force
+
+# Construct an impedance controller.
+task make-impedance-controller
+  take stiffness, like float
+  take damping, like float
+  take virtual-inertia, like float, fall 0.0
+  take maximum-force, like float, fall 100.0
+  like impedance-controller
+
+  back
+    make impedance-controller
+      bind stiffness, stiffness
+      bind damping, damping
+      bind virtual-inertia, virtual-inertia
+      bind maximum-force, maximum-force
+
+# State returned by one step of an admittance controller.
+form admittance-state
+  link position-offset, like float
+  link velocity-offset, like float
+  link acceleration-offset, like float
+
+# Admittance controller mapping measured external force to a
+# compliant position and velocity deflection.
+form admittance-controller, mark shared
+  link virtual-mass, like float
+  link virtual-damping, like float
+  link virtual-stiffness, like float
+  link position-offset, like float
+  link velocity-offset, like float
+  link maximum-offset, like float
+
+  # Reset compliant deflection state to zero.
+  task reset
+    take self
+    like admittance-controller
+
+    save self.position-offset, 0.0
+    save self.velocity-offset, 0.0
+
+    back self
+
+  # Integrate virtual mass-spring-damper dynamics under external
+  # force.
+  task step
+    take self
+    take external-force, like float
+    take time-step-seconds, like float
+    like admittance-state
+
+    fork test
+      hook test
+        or
+          is-maximum(time-step-seconds, 0.0)
+          is-maximum(self.virtual-mass, 0.0)
+      hold
+        back
+          make admittance-state
+            bind position-offset, self.position-offset
+            bind velocity-offset, self.velocity-offset
+            bind acceleration-offset, 0.0
+
+    firm net-force
+      subtract
+        subtract(external-force, multiply(self.virtual-damping, self.velocity-offset))
+        multiply(self.virtual-stiffness, self.position-offset)
+    firm acceleration, divide(net-force, self.virtual-mass)
+    firm next-velocity
+      add(self.velocity-offset, multiply(acceleration, time-step-seconds))
+    firm unclamped-position
+      add(self.position-offset, multiply(next-velocity, time-step-seconds))
+    firm next-position
+      clamp-float
+        bind value, unclamped-position
+        bind minimum-value, subtract(0.0, self.maximum-offset)
+        bind maximum-value, self.maximum-offset
+
+    save self.velocity-offset, next-velocity
+    save self.position-offset, next-position
+
+    back
+      make admittance-state
+        bind position-offset, next-position
+        bind velocity-offset, next-velocity
+        bind acceleration-offset, acceleration
+
+# Construct an admittance controller.
+task make-admittance-controller
+  take virtual-mass, like float
+  take virtual-damping, like float
+  take virtual-stiffness, like float
+  take maximum-offset, like float, fall 0.25
+  like admittance-controller
+
+  back
+    make admittance-controller
+      bind virtual-mass, virtual-mass
+      bind virtual-damping, virtual-damping
+      bind virtual-stiffness, virtual-stiffness
+      bind position-offset, 0.0
+      bind velocity-offset, 0.0
+      bind maximum-offset, maximum-offset
+
+# Inverted-pendulum state for whole-body balance stabilization.
+form balance-state
+  link tilt-angle-radians, like float
+  link tilt-angular-velocity, like float
+  link position-meters, like float
+  link linear-velocity, like float
+
+# State-feedback LQR balance controller for inverted-pendulum
+# and bipedal posture stabilization.
+form balance-controller
+  link angle-gain, like float
+  link angular-velocity-gain, like float
+  link position-gain, like float
+  link linear-velocity-gain, like float
+  link maximum-torque, like float
+
+  # Compute stabilizing wheel or ankle torque in Newton-meters.
+  task compute-torque
+    take self
+    take state, like balance-state
+    take target-position, like float, fall 0.0
+    take target-velocity, like float, fall 0.0
+    like float
+
+    firm position-error, subtract(state.position-meters, target-position)
+    firm velocity-error, subtract(state.linear-velocity, target-velocity)
+    firm torque
+      add
+        add multiply(self.angle-gain, state.tilt-angle-radians)
+          multiply(self.angular-velocity-gain, state.tilt-angular-velocity)
+        add multiply(self.position-gain, position-error)
+          multiply(self.linear-velocity-gain, velocity-error)
+
+    back
+      clamp-float
+        bind value, torque
+        bind minimum-value, subtract(0.0, self.maximum-torque)
+        bind maximum-value, self.maximum-torque
+
+# Construct a balance controller from explicit LQR feedback
+# gains.
+task make-balance-controller
+  take angle-gain, like float
+  take angular-velocity-gain, like float
+  take position-gain, like float
+  take linear-velocity-gain, like float
+  take maximum-torque, like float, fall 50.0
+  like balance-controller
+
+  back
+    make balance-controller
+      bind angle-gain, angle-gain
+      bind angular-velocity-gain, angular-velocity-gain
+      bind position-gain, position-gain
+      bind linear-velocity-gain, linear-velocity-gain
+      bind maximum-torque, maximum-torque
+
+# Compute physically scaled stabilizing gains for an inverted
+# pendulum of given mass and center-of-mass height.
+task make-inverted-pendulum-balance-controller
+  take pendulum-mass-kilograms, like float
+  take center-height-meters, like float
+  take gravity-meters-per-second-squared, like float, fall 9.81
+  take maximum-torque, like float, fall 50.0
+  like balance-controller
+
+  firm natural-frequency
+    square-root(divide(gravity-meters-per-second-squared, center-height-meters))
+  firm inertia
+    multiply pendulum-mass-kilograms
+      multiply(center-height-meters, center-height-meters)
+  firm angle-gain
+    multiply 2.2
+      multiply(pendulum-mass-kilograms, multiply(gravity-meters-per-second-squared, center-height-meters))
+  firm angular-velocity-gain, multiply(1.6, multiply(inertia, natural-frequency))
+
+  back
+    make-balance-controller
+      bind angle-gain, angle-gain
+      bind angular-velocity-gain, angular-velocity-gain
+      bind position-gain, multiply(1.5, pendulum-mass-kilograms)
+      bind linear-velocity-gain, multiply(2.0, pendulum-mass-kilograms)
+      bind maximum-torque, maximum-torque
+
+# Find the index of the waypoint nearest to the current pose.
+task find-nearest-waypoint-index, mark private
+  take pose, like planar-pose
+  take waypoints, like list, like trajectory-waypoint
+  like number
+
+  flex best-index, 0
+  flex best-distance-squared, 1000000000000.0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, waypoints.length)
+    hook hold
+      firm waypoint, waypoints.get(index)
+      firm delta-x, subtract(waypoint.x, pose.x)
+      firm delta-y, subtract(waypoint.y, pose.y)
+      firm distance-squared, add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+
+      fork test
+        hook test, is-below(distance-squared, best-distance-squared)
+        hold
+          save best-distance-squared, distance-squared
+          save best-index, index
+
+      save index, add(index, 1)
+
+  back best-index
+
+# Compute signed cross-track error relative to a reference
+# waypoint.
+task compute-cross-track-error, mark private
+  take pose, like planar-pose
+  take waypoint, like trajectory-waypoint
+  like float
+
+  firm delta-x, subtract(pose.x, waypoint.x)
+  firm delta-y, subtract(pose.y, waypoint.y)
+  firm cosine-heading, cosine(waypoint.heading-radians)
+  firm sine-heading, sine(waypoint.heading-radians)
+
+  back subtract(multiply(delta-y, cosine-heading), multiply(delta-x, sine-heading))
+
+# Pure Pursuit trajectory tracking step.
+task pure-pursuit-step
+  take pose, like planar-pose
+  take waypoints, like list, like trajectory-waypoint
+  take lookahead-distance, like float
+  take wheelbase-meters, like float
+  take maximum-steering-radians, like float, fall 0.65
+  like tracking-command
+
+  fork test
+    hook test, is-equal(waypoints.length, 0)
+    hold
+      back
+        make tracking-command
+          bind linear-velocity, 0.0
+          bind angular-velocity, 0.0
+          bind steering-angle-radians, 0.0
+          bind cross-track-error, 0.0
+          bind heading-error-radians, 0.0
+
+  firm nearest-index
+    find-nearest-waypoint-index
+      bind pose, pose
+      bind waypoints, waypoints
+  firm nearest-waypoint, waypoints.get(nearest-index)
+
+  flex target-index, nearest-index
+  flex search-index, 0
+  flex found-target, false
+
+  walk waypoints
+    take candidate
+
+    fork test
+      hook test
+        and
+          is-minimum(search-index, nearest-index)
+          not(found-target)
+      hold
+        firm delta-x, subtract(candidate.x, pose.x)
+        firm delta-y, subtract(candidate.y, pose.y)
+        firm distance
+          square-root(add(multiply(delta-x, delta-x), multiply(delta-y, delta-y)))
+
+        fork test
+          hook test, is-minimum(distance, lookahead-distance)
+          hold
+            save target-index, search-index
+            save found-target, true
+
+    save search-index, add(search-index, 1)
+
+  fork test
+    hook test, not(found-target)
+    hold
+      save target-index, subtract(waypoints.length, 1)
+
+  firm target-waypoint, waypoints.get(target-index)
+  firm world-delta-x, subtract(target-waypoint.x, pose.x)
+  firm world-delta-y, subtract(target-waypoint.y, pose.y)
+  firm cosine-heading, cosine(pose.heading-radians)
+  firm sine-heading, sine(pose.heading-radians)
+  firm local-y
+    add multiply(subtract(0.0, sine-heading), world-delta-x)
+      multiply(cosine-heading, world-delta-y)
+  firm squared-distance
+    add(multiply(world-delta-x, world-delta-x), multiply(world-delta-y, world-delta-y))
+  firm safe-denominator
+    fork test
+      hook test, is-below(squared-distance, 0.0001)
+      hold
+        0.0001
+      miss
+        squared-distance
+  firm curvature, divide(multiply(2.0, local-y), safe-denominator)
+  firm steering-angle
+    clamp-float
+      bind value, arc-tangent(multiply(curvature, wheelbase-meters))
+      bind minimum-value, subtract(0.0, maximum-steering-radians)
+      bind maximum-value, maximum-steering-radians
+  firm speed, target-waypoint.target-speed
+  firm angular-velocity
+    divide(multiply(speed, tangent(steering-angle)), wheelbase-meters)
+  firm cross-track, compute-cross-track-error(pose, nearest-waypoint)
+  firm heading-error
+    wrap-angle-radians(subtract(nearest-waypoint.heading-radians, pose.heading-radians))
+
+  back
+    make tracking-command
+      bind linear-velocity, speed
+      bind angular-velocity, angular-velocity
+      bind steering-angle-radians, steering-angle
+      bind cross-track-error, cross-track
+      bind heading-error-radians, heading-error
+
+# Stanley trajectory tracking step combining heading alignment
+# and nonlinear cross-track error feedback.
+task stanley-step
+  take pose, like planar-pose
+  take waypoints, like list, like trajectory-waypoint
+  take cross-track-gain, like float
+  take softening-speed, like float
+  take wheelbase-meters, like float
+  take maximum-steering-radians, like float, fall 0.65
+  like tracking-command
+
+  fork test
+    hook test, is-equal(waypoints.length, 0)
+    hold
+      back
+        make tracking-command
+          bind linear-velocity, 0.0
+          bind angular-velocity, 0.0
+          bind steering-angle-radians, 0.0
+          bind cross-track-error, 0.0
+          bind heading-error-radians, 0.0
+
+  firm nearest-index
+    find-nearest-waypoint-index
+      bind pose, pose
+      bind waypoints, waypoints
+  firm waypoint, waypoints.get(nearest-index)
+  firm cross-track, compute-cross-track-error(pose, waypoint)
+  firm heading-error
+    wrap-angle-radians(subtract(waypoint.heading-radians, pose.heading-radians))
+  firm speed, waypoint.target-speed
+  firm denominator, add(absolute(speed), softening-speed)
+  firm cross-track-steering
+    arc-tangent-of
+      bind y, multiply(subtract(0.0, cross-track-gain), cross-track)
+      bind x, denominator
+  firm steering-angle
+    clamp-float
+      bind value, add(heading-error, cross-track-steering)
+      bind minimum-value, subtract(0.0, maximum-steering-radians)
+      bind maximum-value, maximum-steering-radians
+  firm angular-velocity
+    divide(multiply(speed, tangent(steering-angle)), wheelbase-meters)
+
+  back
+    make tracking-command
+      bind linear-velocity, speed
+      bind angular-velocity, angular-velocity
+      bind steering-angle-radians, steering-angle
+      bind cross-track-error, cross-track
+      bind heading-error-radians, heading-error
+
+# Discrete LQR trajectory tracking step solving the 2x2 Discrete
+# Algebraic Riccati Equation for linearized lateral and heading
+# error dynamics.
+task discrete-lqr-step
+  take pose, like planar-pose
+  take waypoints, like list, like trajectory-waypoint
+  take lateral-weight, like float
+  take heading-weight, like float
+  take control-weight, like float
+  take wheelbase-meters, like float
+  take time-step-seconds, like float
+  take maximum-steering-radians, like float, fall 0.65
+  like tracking-command
+
+  fork test
+    hook test, is-equal(waypoints.length, 0)
+    hold
+      back
+        make tracking-command
+          bind linear-velocity, 0.0
+          bind angular-velocity, 0.0
+          bind steering-angle-radians, 0.0
+          bind cross-track-error, 0.0
+          bind heading-error-radians, 0.0
+
+  firm nearest-index
+    find-nearest-waypoint-index
+      bind pose, pose
+      bind waypoints, waypoints
+  firm waypoint, waypoints.get(nearest-index)
+  firm cross-track, compute-cross-track-error(pose, waypoint)
+  firm heading-error
+    wrap-angle-radians(subtract(pose.heading-radians, waypoint.heading-radians))
+  firm speed, waypoint.target-speed
+
+  # Linearized discrete error dynamics: e_y(k+1) = e_y(k) +
+  # speed * dt * e_theta(k) e_theta(k+1) = e_theta(k) + (speed *
+  # dt / wheelbase) * steering(k)
+  firm transition-coupling, multiply(speed, time-step-seconds)
+  firm control-coupling, divide(transition-coupling, wheelbase-meters)
+
+  flex cost-00, lateral-weight
+  flex cost-01, 0.0
+  flex cost-11, heading-weight
+  flex iteration, 0
+
+  walk test
+    hook test, is-below(iteration, 30)
+    hook hold
+      # Compute A^T * P * A for upper-triangular A = [[1, a],
+      # [0, 1]]
+      firm apa-00, cost-00
+      firm apa-01, add(multiply(cost-00, transition-coupling), cost-01)
+      firm apa-11
+        add
+          add multiply(multiply(cost-00, transition-coupling), transition-coupling)
+            multiply(multiply(2.0, cost-01), transition-coupling)
+          cost-11
+
+      # Compute A^T * P * B for B = [0, b]^T
+      firm apb-0, multiply(cost-01, control-coupling)
+      firm apb-1
+        multiply(add(multiply(cost-01, transition-coupling), cost-11), control-coupling)
+
+      # Scalar denominator R + B^T * P * B
+      firm denominator
+        add control-weight
+          multiply(multiply(cost-11, control-coupling), control-coupling)
+      firm safe-denominator
+        fork test
+          hook test, is-below(denominator, 0.000001)
+          hold
+            0.000001
+          miss
+            denominator
+      save cost-00
+        add lateral-weight
+          subtract(apa-00, divide(multiply(apb-0, apb-0), safe-denominator))
+      save cost-01, subtract(apa-01, divide(multiply(apb-0, apb-1), safe-denominator))
+      save cost-11
+        add heading-weight
+          subtract(apa-11, divide(multiply(apb-1, apb-1), safe-denominator))
+      save iteration, add(iteration, 1)
+
+  # Optimal state feedback gain K = (R + B^T P B)^(-1) B^T P A
+  firm gain-denominator
+    add(control-weight, multiply(multiply(cost-11, control-coupling), control-coupling))
+  firm safe-gain-denominator
+    fork test
+      hook test, is-below(gain-denominator, 0.000001)
+      hold
+        0.000001
+      miss
+        gain-denominator
+  firm gain-lateral, divide(multiply(control-coupling, cost-01), safe-gain-denominator)
+  firm gain-heading
+    divide
+      multiply(control-coupling, add(multiply(cost-01, transition-coupling), cost-11))
+      safe-gain-denominator
+  firm raw-steering
+    subtract 0.0
+      add(multiply(gain-lateral, cross-track), multiply(gain-heading, heading-error))
+  firm steering-angle
+    clamp-float
+      bind value, raw-steering
+      bind minimum-value, subtract(0.0, maximum-steering-radians)
+      bind maximum-value, maximum-steering-radians
+  firm angular-velocity
+    divide(multiply(speed, tangent(steering-angle)), wheelbase-meters)
+
+  back
+    make tracking-command
+      bind linear-velocity, speed
+      bind angular-velocity, angular-velocity
+      bind steering-angle-radians, steering-angle
+      bind cross-track-error, cross-track
+      bind heading-error-radians, subtract(0.0, heading-error)
+
+# Evaluate deterministic kinematic bicycle rollout cost over a
+# finite prediction horizon for a candidate steering command.
+task evaluate-mpc-rollout-cost, mark private
+  take pose, like planar-pose
+  take waypoints, like list, like trajectory-waypoint
+  take steering-command, like float
+  take previous-steering, like float
+  take horizon-steps, like number
+  take time-step-seconds, like float
+  take wheelbase-meters, like float
+  take lateral-weight, like float
+  take heading-weight, like float
+  take steering-weight, like float
+  take steering-rate-weight, like float
+  like float
+
+  flex simulated-x, pose.x
+  flex simulated-y, pose.y
+  flex simulated-heading, pose.heading-radians
+  flex total-cost, 0.0
+  flex step-index, 0
+  firm initial-rate, subtract(steering-command, previous-steering)
+  save total-cost
+    add total-cost, multiply(steering-rate-weight, multiply(initial-rate, initial-rate))
+
+  walk test
+    hook test, is-below(step-index, horizon-steps)
+    hook hold
+      firm current-pose
+        make planar-pose
+          bind x, simulated-x
+          bind y, simulated-y
+          bind heading-radians, simulated-heading
+      firm nearest-index
+        find-nearest-waypoint-index
+          bind pose, current-pose
+          bind waypoints, waypoints
+      firm target-waypoint, waypoints.get(nearest-index)
+      firm speed, target-waypoint.target-speed
+      firm angular-rate
+        divide(multiply(speed, tangent(steering-command)), wheelbase-meters)
+      save simulated-x
+        add simulated-x
+          multiply(multiply(speed, cosine(simulated-heading)), time-step-seconds)
+      save simulated-y
+        add simulated-y
+          multiply(multiply(speed, sine(simulated-heading)), time-step-seconds)
+      save simulated-heading
+        wrap-angle-radians
+          add(simulated-heading, multiply(angular-rate, time-step-seconds))
+      firm next-pose
+        make planar-pose
+          bind x, simulated-x
+          bind y, simulated-y
+          bind heading-radians, simulated-heading
+      firm cross-track, compute-cross-track-error(next-pose, target-waypoint)
+      firm heading-error
+        wrap-angle-radians(subtract(target-waypoint.heading-radians, simulated-heading))
+      firm step-cost
+        add
+          add multiply(lateral-weight, multiply(cross-track, cross-track))
+            multiply(heading-weight, multiply(heading-error, heading-error))
+          multiply(steering-weight, multiply(steering-command, steering-command))
+      save total-cost, add(total-cost, step-cost)
+      save step-index, add(step-index, 1)
+
+  back total-cost
+
+# Receding-horizon MPC trajectory tracking step using
+# deterministic coarse-to-fine optimization over a nonlinear
+# kinematic rollout.
+task receding-horizon-mpc-step
+  take pose, like planar-pose
+  take waypoints, like list, like trajectory-waypoint
+  take horizon-steps, like number
+  take time-step-seconds, like float
+  take wheelbase-meters, like float
+  take maximum-steering-radians, like float, fall 0.65
+  take lateral-weight, like float, fall 4.0
+  take heading-weight, like float, fall 2.0
+  take steering-weight, like float, fall 0.2
+  take steering-rate-weight, like float, fall 0.4
+  take previous-steering-radians, like float, fall 0.0
+  like tracking-command
+
+  fork test
+    hook test, is-equal(waypoints.length, 0)
+    hold
+      back
+        make tracking-command
+          bind linear-velocity, 0.0
+          bind angular-velocity, 0.0
+          bind steering-angle-radians, 0.0
+          bind cross-track-error, 0.0
+          bind heading-error-radians, 0.0
+
+  flex best-steering, previous-steering-radians
+  flex best-cost, 1000000000000.0
+
+  # Stage 1: coarse deterministic sweep across steering bounds.
+  firm coarse-samples, 17
+  firm coarse-span, multiply(2.0, maximum-steering-radians)
+  firm coarse-step, divide(coarse-span, 16.0)
+  flex sample-index, 0
+
+  walk test
+    hook test, is-below(sample-index, coarse-samples)
+    hook hold
+      firm candidate-steering
+        add subtract(0.0, maximum-steering-radians)
+          multiply(coarse-step, to-decimal(sample-index))
+      firm candidate-cost
+        evaluate-mpc-rollout-cost
+          bind pose, pose
+          bind waypoints, waypoints
+          bind steering-command, candidate-steering
+          bind previous-steering, previous-steering-radians
+          bind horizon-steps, horizon-steps
+          bind time-step-seconds, time-step-seconds
+          bind wheelbase-meters, wheelbase-meters
+          bind lateral-weight, lateral-weight
+          bind heading-weight, heading-weight
+          bind steering-weight, steering-weight
+          bind steering-rate-weight, steering-rate-weight
+
+      fork test
+        hook test, is-below(candidate-cost, best-cost)
+        hold
+          save best-cost, candidate-cost
+          save best-steering, candidate-steering
+
+      save sample-index, add(sample-index, 1)
+
+  # Stage 2: deterministic golden-bracket local refinement.
+  flex refine-radius, coarse-step
+  flex refine-round, 0
+
+  walk test
+    hook test, is-below(refine-round, 6)
+    hook hold
+      firm left-steering
+        clamp-float
+          bind value, subtract(best-steering, refine-radius)
+          bind minimum-value, subtract(0.0, maximum-steering-radians)
+          bind maximum-value, maximum-steering-radians
+      firm right-steering
+        clamp-float
+          bind value, add(best-steering, refine-radius)
+          bind minimum-value, subtract(0.0, maximum-steering-radians)
+          bind maximum-value, maximum-steering-radians
+      firm left-cost
+        evaluate-mpc-rollout-cost
+          bind pose, pose
+          bind waypoints, waypoints
+          bind steering-command, left-steering
+          bind previous-steering, previous-steering-radians
+          bind horizon-steps, horizon-steps
+          bind time-step-seconds, time-step-seconds
+          bind wheelbase-meters, wheelbase-meters
+          bind lateral-weight, lateral-weight
+          bind heading-weight, heading-weight
+          bind steering-weight, steering-weight
+          bind steering-rate-weight, steering-rate-weight
+      firm right-cost
+        evaluate-mpc-rollout-cost
+          bind pose, pose
+          bind waypoints, waypoints
+          bind steering-command, right-steering
+          bind previous-steering, previous-steering-radians
+          bind horizon-steps, horizon-steps
+          bind time-step-seconds, time-step-seconds
+          bind wheelbase-meters, wheelbase-meters
+          bind lateral-weight, lateral-weight
+          bind heading-weight, heading-weight
+          bind steering-weight, steering-weight
+          bind steering-rate-weight, steering-rate-weight
+
+      fork test
+        hook test, is-below(left-cost, best-cost)
+        hold
+          save best-cost, left-cost
+          save best-steering, left-steering
+
+      fork test
+        hook test, is-below(right-cost, best-cost)
+        hold
+          save best-cost, right-cost
+          save best-steering, right-steering
+
+      save refine-radius, multiply(refine-radius, 0.5)
+      save refine-round, add(refine-round, 1)
+
+  firm nearest-index
+    find-nearest-waypoint-index
+      bind pose, pose
+      bind waypoints, waypoints
+  firm waypoint, waypoints.get(nearest-index)
+  firm speed, waypoint.target-speed
+  firm angular-velocity
+    divide(multiply(speed, tangent(best-steering)), wheelbase-meters)
+  firm cross-track, compute-cross-track-error(pose, waypoint)
+  firm heading-error
+    wrap-angle-radians(subtract(waypoint.heading-radians, pose.heading-radians))
+
+  back
+    make tracking-command
+      bind linear-velocity, speed
+      bind angular-velocity, angular-velocity
+      bind steering-angle-radians, best-steering
+      bind cross-track-error, cross-track
+      bind heading-error-radians, heading-error
+
+# Strategy selector for the unified trajectory-tracker.
+form trajectory-tracker-mode
+  case pure-pursuit
+  case stanley
+  case linear-quadratic-regulator
+  case model-predictive
+
+# Unified trajectory tracker supporting Pure Pursuit, Stanley,
+# Discrete LQR, and Receding-Horizon MPC.
+form trajectory-tracker, mark shared
+  link mode, like trajectory-tracker-mode
+  link wheelbase-meters, like float
+  link lookahead-distance, like float
+  link cross-track-gain, like float
+  link softening-speed, like float
+  link lateral-weight, like float
+  link heading-weight, like float
+  link control-weight, like float
+  link steering-rate-weight, like float
+  link horizon-steps, like number
+  link time-step-seconds, like float
+  link maximum-steering-radians, like float
+  link previous-steering-radians, like float
+
+  # Compute the next steering and velocity tracking command.
+  task track
+    take self
+    take pose, like planar-pose
+    take waypoints, like list, like trajectory-waypoint
+    like tracking-command
+
+    sift self.mode
+      case pure-pursuit
+        firm command
+          pure-pursuit-step
+            bind pose, pose
+            bind waypoints, waypoints
+            bind lookahead-distance, self.lookahead-distance
+            bind wheelbase-meters, self.wheelbase-meters
+            bind maximum-steering-radians, self.maximum-steering-radians
+        save self.previous-steering-radians, command.steering-angle-radians
+
+        back command
+
+      case stanley
+        firm command
+          stanley-step
+            bind pose, pose
+            bind waypoints, waypoints
+            bind cross-track-gain, self.cross-track-gain
+            bind softening-speed, self.softening-speed
+            bind wheelbase-meters, self.wheelbase-meters
+            bind maximum-steering-radians, self.maximum-steering-radians
+        save self.previous-steering-radians, command.steering-angle-radians
+
+        back command
+
+      case linear-quadratic-regulator
+        firm command
+          discrete-lqr-step
+            bind pose, pose
+            bind waypoints, waypoints
+            bind lateral-weight, self.lateral-weight
+            bind heading-weight, self.heading-weight
+            bind control-weight, self.control-weight
+            bind wheelbase-meters, self.wheelbase-meters
+            bind time-step-seconds, self.time-step-seconds
+            bind maximum-steering-radians, self.maximum-steering-radians
+        save self.previous-steering-radians, command.steering-angle-radians
+
+        back command
+
+      case model-predictive
+        firm command
+          receding-horizon-mpc-step
+            bind pose, pose
+            bind waypoints, waypoints
+            bind horizon-steps, self.horizon-steps
+            bind time-step-seconds, self.time-step-seconds
+            bind wheelbase-meters, self.wheelbase-meters
+            bind maximum-steering-radians, self.maximum-steering-radians
+            bind lateral-weight, self.lateral-weight
+            bind heading-weight, self.heading-weight
+            bind steering-weight, self.control-weight
+            bind steering-rate-weight, self.steering-rate-weight
+            bind previous-steering-radians, self.previous-steering-radians
+        save self.previous-steering-radians, command.steering-angle-radians
+
+        back command
+
+# Construct a configured trajectory tracker.
+task make-trajectory-tracker
+  take mode, like trajectory-tracker-mode
+  take wheelbase-meters, like float, fall 1.0
+  take lookahead-distance, like float, fall 1.5
+  take cross-track-gain, like float, fall 1.2
+  take softening-speed, like float, fall 0.5
+  take lateral-weight, like float, fall 4.0
+  take heading-weight, like float, fall 2.0
+  take control-weight, like float, fall 0.25
+  take steering-rate-weight, like float, fall 0.4
+  take horizon-steps, like number, fall 8
+  take time-step-seconds, like float, fall 0.1
+  take maximum-steering-radians, like float, fall 0.65
+  like trajectory-tracker
+
+  back
+    make trajectory-tracker
+      bind mode, mode
+      bind wheelbase-meters, wheelbase-meters
+      bind lookahead-distance, lookahead-distance
+      bind cross-track-gain, cross-track-gain
+      bind softening-speed, softening-speed
+      bind lateral-weight, lateral-weight
+      bind heading-weight, heading-weight
+      bind control-weight, control-weight
+      bind steering-rate-weight, steering-rate-weight
+      bind horizon-steps, horizon-steps
+      bind time-step-seconds, time-step-seconds
+      bind maximum-steering-radians, maximum-steering-radians
+      bind previous-steering-radians, 0.0

@@ -1,0 +1,651 @@
+# Application composition base: declarative `application-plan`,
+# static service lifetime verification, validated startup
+# settings, startup hooks, health and readiness wiring, and
+# reverse-order LIFO shutdown.
+#
+# Enforces explicit ownership lifetimes before accepting
+# traffic:
+#
+# - `singleton` services own process-wide shared handles (such as pools) once
+# - `request-scoped` services live within one `request-scope`
+# - `transaction-scoped` services live within one active database transaction
+#
+# A longer-lived service can never depend on a shorter-lived
+# service (for example, a singleton retaining a request-scoped
+# or transaction-scoped service fails plan validation
+# immediately).
+mark stable
+
+load @term/base/hash
+  find hash
+  find has
+  find get
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load ../http/http
+  find body-limits
+  find default-body-limits
+  find route
+  find route-server
+  find server
+
+load ./cancellation
+  find cancellation-token
+  find cancel-for-drain
+  find make-cancellation-token
+
+load ./cleanup
+  find cleanup-registry
+  find cleanup-report
+  find make-cleanup-registry
+
+load ./health
+  find dependency-check
+  find health-controller
+  find liveness-route
+  find make-health-controller
+
+load ./settings
+  find loaded-settings
+  find load-settings-from-map
+  find make-settings-schema
+  find settings-schema
+
+# Ownership lifetime of a registered application service.
+form service-lifetime
+  case singleton
+  case request-scoped
+  case transaction-scoped
+
+# Registered service definition carrying its ownership lifetime,
+# declared dependencies, async constructor, and optional async
+# close hook.
+form service-registration
+  link service-name, like text
+  link lifetime, like service-lifetime
+  link depends-on, like list, like text
+  link required, like boolean
+  link create
+    like task
+      mark async
+      take settings, like loaded-settings
+      like unknown
+      halt exception
+  link close
+    like maybe
+      like task
+        mark async
+        take instance, like unknown
+        like void
+        halt exception
+
+# One startup lifecycle hook run after singletons initialize and
+# before the application is considered ready.
+form startup-hook
+  link hook-name, like text
+  link run
+    like task
+      mark async
+      take application, like running-application
+      like void
+      halt exception
+
+# Validation diagnostic produced by `validate-application-plan`.
+form plan-issue
+  link issue-code, like text
+  link target, like text
+  link message, like text
+
+# Immutable declarative blueprint of an application: settings
+# schema, routes, immutable body limits, typed services, startup
+# hooks, and health/readiness probes.
+form application-plan
+  link application-name, like text
+  link settings-schema, like settings-schema
+  link routes, like list, like route
+  link body-limits, like body-limits
+  link services, like list, like service-registration
+  link startup-hooks, like list, like startup-hook
+  link health-checks, like list, like dependency-check
+  link liveness-path, like text
+  link readiness-path, like text
+
+# Live running application owning initialized singletons,
+# immutable router, health/readiness controller, cooperative
+# cancellation, and LIFO cleanup.
+form running-application, mark shared
+  link application-name, like text
+  link settings, like loaded-settings
+  link server, like server
+  link health, like health-controller
+  link cleanup, like cleanup-registry
+  link cancellation, like cancellation-token
+  link singletons
+    like hash
+      like text
+      like unknown
+  link service-lifetimes
+    like hash
+      like text
+      like service-lifetime
+  link started, like boolean
+  link stopped, like boolean
+
+# Numeric lifetime rank (`singleton` = 0, `request-scoped` = 1,
+# `transaction-scoped` = 2). A service may only depend on
+# services whose rank is less than or equal to its own.
+task service-lifetime-rank
+  take lifetime, like service-lifetime
+  like number
+
+  sift lifetime
+    case singleton
+      back 0
+    case request-scoped
+      back 1
+    case transaction-scoped
+      back 2
+
+# Create an empty `application-plan` with default body limits
+# and standard `/health` and `/ready` probe paths.
+task make-application-plan
+  take application-name, like text
+  like application-plan
+
+  flex empty-routes, like list, like route
+    make list
+  flex empty-services, like list, like service-registration
+    make list
+  flex empty-hooks, like list, like startup-hook
+    make list
+  flex empty-checks, like list, like dependency-check
+    make list
+
+  back
+    make application-plan
+      bind application-name, application-name
+      bind settings-schema, make-settings-schema(application-name)
+      bind routes, empty-routes
+      bind body-limits, default-body-limits()
+      bind services, empty-services
+      bind startup-hooks, empty-hooks
+      bind health-checks, empty-checks
+      bind liveness-path, '/health'
+      bind readiness-path, '/ready'
+
+# Return a new `application-plan` with `schema` as its startup
+# settings schema.
+task plan-with-settings
+  take plan, like application-plan
+  take schema, like settings-schema
+  like application-plan
+
+  back
+    make application-plan
+      bind application-name, plan.application-name
+      bind settings-schema, schema
+      bind routes, plan.routes
+      bind body-limits, plan.body-limits
+      bind services, plan.services
+      bind startup-hooks, plan.startup-hooks
+      bind health-checks, plan.health-checks
+      bind liveness-path, plan.liveness-path
+      bind readiness-path, plan.readiness-path
+
+# Return a new `application-plan` with immutable server-wide
+# `limits`.
+task plan-with-body-limits
+  take plan, like application-plan
+  take limits, like body-limits
+  like application-plan
+
+  back
+    make application-plan
+      bind application-name, plan.application-name
+      bind settings-schema, plan.settings-schema
+      bind routes, plan.routes
+      bind body-limits, limits
+      bind services, plan.services
+      bind startup-hooks, plan.startup-hooks
+      bind health-checks, plan.health-checks
+      bind liveness-path, plan.liveness-path
+      bind readiness-path, plan.readiness-path
+
+# Return a new `application-plan` with `entry` appended to its
+# routes.
+task plan-with-route
+  take plan, like application-plan
+  take entry, like route
+  like application-plan
+
+  flex next-routes, like list, like route
+    make list
+
+  walk plan.routes
+    take site, name existing
+    next-routes.push(existing)
+
+  next-routes.push(entry)
+
+  back
+    make application-plan
+      bind application-name, plan.application-name
+      bind settings-schema, plan.settings-schema
+      bind routes, next-routes
+      bind body-limits, plan.body-limits
+      bind services, plan.services
+      bind startup-hooks, plan.startup-hooks
+      bind health-checks, plan.health-checks
+      bind liveness-path, plan.liveness-path
+      bind readiness-path, plan.readiness-path
+
+# Return a new `application-plan` with `registration` appended
+# to its services.
+task plan-with-service
+  take plan, like application-plan
+  take registration, like service-registration
+  like application-plan
+
+  flex next-services, like list, like service-registration
+    make list
+
+  walk plan.services
+    take site, name existing
+    next-services.push(existing)
+
+  next-services.push(registration)
+
+  back
+    make application-plan
+      bind application-name, plan.application-name
+      bind settings-schema, plan.settings-schema
+      bind routes, plan.routes
+      bind body-limits, plan.body-limits
+      bind services, next-services
+      bind startup-hooks, plan.startup-hooks
+      bind health-checks, plan.health-checks
+      bind liveness-path, plan.liveness-path
+      bind readiness-path, plan.readiness-path
+
+# Return a new `application-plan` with `hook` appended to its
+# startup hooks.
+task plan-with-startup-hook
+  take plan, like application-plan
+  take hook, like startup-hook
+  like application-plan
+
+  flex next-hooks, like list, like startup-hook
+    make list
+
+  walk plan.startup-hooks
+    take site, name existing
+    next-hooks.push(existing)
+
+  next-hooks.push(hook)
+
+  back
+    make application-plan
+      bind application-name, plan.application-name
+      bind settings-schema, plan.settings-schema
+      bind routes, plan.routes
+      bind body-limits, plan.body-limits
+      bind services, plan.services
+      bind startup-hooks, next-hooks
+      bind health-checks, plan.health-checks
+      bind liveness-path, plan.liveness-path
+      bind readiness-path, plan.readiness-path
+
+# Return a new `application-plan` with `check` appended to its
+# readiness checks.
+task plan-with-health-check
+  take plan, like application-plan
+  take check, like dependency-check
+  like application-plan
+
+  flex next-checks, like list, like dependency-check
+    make list
+
+  walk plan.health-checks
+    take site, name existing
+    next-checks.push(existing)
+
+  next-checks.push(check)
+
+  back
+    make application-plan
+      bind application-name, plan.application-name
+      bind settings-schema, plan.settings-schema
+      bind routes, plan.routes
+      bind body-limits, plan.body-limits
+      bind services, plan.services
+      bind startup-hooks, plan.startup-hooks
+      bind health-checks, next-checks
+      bind liveness-path, plan.liveness-path
+      bind readiness-path, plan.readiness-path
+
+# Validate `plan` statically before startup: checks unique
+# service names, declared dependencies, strict lifetime
+# ownership containment (a singleton cannot retain a
+# request-scoped or transaction-scoped service), and unique
+# `(method, path)` route bindings.
+task validate-application-plan
+  take plan, like application-plan
+  like list, like plan-issue
+
+  flex issues, like list, like plan-issue
+    make list
+  flex lifetimes
+    like hash
+      like text
+      like service-lifetime
+    make hash
+
+  walk plan.services
+    take site, name service
+
+    fork test
+      hook test, has(lifetimes, service.service-name)
+      hold
+        issues.push
+          make plan-issue
+            bind issue-code, 'duplicate_service'
+            bind target, service.service-name
+            bind message, 'duplicate service registration: {service.service-name}'
+      miss
+        lifetimes.set(service.service-name, service.lifetime)
+
+  walk plan.services
+    take site, name service
+    firm owner-rank, service-lifetime-rank(service.lifetime)
+
+    walk service.depends-on
+      take site, name dependency-name
+
+      sift get(lifetimes, dependency-name)
+        case none
+          issues.push
+            make plan-issue
+              bind issue-code, 'missing_dependency'
+              bind target, service.service-name
+              bind message
+                'service {service.service-name} depends on unknown service {dependency-name}'
+
+        case some
+          link dependency-lifetime
+          firm dependency-rank, service-lifetime-rank(dependency-lifetime)
+
+          fork test
+            hook test, is-above(dependency-rank, owner-rank)
+            hold
+              issues.push
+                make plan-issue
+                  bind issue-code, 'lifetime_violation'
+                  bind target, service.service-name
+                  bind message
+                    'service {service.service-name} cannot retain shorter-lived service {dependency-name}'
+
+  flex route-keys, like list, like text
+    make list
+
+  walk plan.routes
+    take site, name entry
+    firm route-key, '{entry.method} {entry.path}'
+    fork test
+      hook test, route-keys.contains(route-key)
+      hold
+        issues.push
+          make plan-issue
+            bind issue-code, 'duplicate_route'
+            bind target, route-key
+            bind message, 'duplicate route registration: {route-key}'
+      miss
+        route-keys.push(route-key)
+
+  back issues
+
+# Bind a singleton's close callback in its own frame so loop
+# variables never alias across registered services.
+task register-singleton-close, mark private
+  take cleanup, like cleanup-registry
+  take service-name, like text
+  take closer
+    like task
+      mark async
+      take instance, like unknown
+      like void
+      halt exception
+  take instance, like unknown
+  like void
+
+  cleanup.register service-name
+    task close-singleton-instance, mark async
+      like void
+
+      halt exception
+
+      closer instance
+        wait true
+        halt kink
+
+# Validate `plan` and `source` settings, initialize singleton
+# services once (registering reverse-order cleanup hooks and
+# rolling back on startup failure), wire liveness and readiness
+# checks, build the immutable router, and run startup hooks.
+task start-application, mark async
+  take plan, like application-plan
+  take source
+    like hash
+      like text
+      like text
+  like result
+    like running-application
+    like list, like text
+
+  firm plan-issues, validate-application-plan(plan)
+
+  fork test
+    hook test, is-above(plan-issues.length, 0)
+    hold
+      flex messages, like list, like text
+        make list
+
+      walk plan-issues
+        take site, name issue
+        messages.push('{issue.issue-code}: {issue.message}')
+
+      back make error, bind value, messages
+
+  firm settings-result, load-settings-from-map(plan.settings-schema, source)
+
+  flex empty-setting-values
+    like hash
+      like text
+      like text
+    make hash
+  flex empty-secret-names, like list, like text
+    make list
+  flex validated-settings
+    make loaded-settings
+      bind schema-name, plan.application-name
+      bind values, empty-setting-values
+      bind secret-names, empty-secret-names
+
+  sift settings-result
+    case error
+      link setting-issues
+      flex messages, like list, like text
+        make list
+
+      walk setting-issues
+        take site, name issue
+        messages.push('{issue.issue-code}: {issue.message}')
+
+      back make error, bind value, messages
+
+    case okay
+      link loaded
+      save validated-settings, loaded
+
+  firm health, make-health-controller()
+
+  walk plan.health-checks
+    take site, name check
+    health.add-dependency(check)
+
+  firm cleanup, make-cleanup-registry()
+  firm cancellation, make-cancellation-token()
+
+  flex singletons
+    like hash
+      like text
+      like unknown
+    make hash
+  flex service-lifetimes
+    like hash
+      like text
+      like service-lifetime
+    make hash
+
+  walk plan.services
+    take site, name service
+    service-lifetimes.set(service.service-name, service.lifetime)
+
+    sift service.lifetime
+      case singleton
+        flex init-failed, false
+        flex init-error, ''
+
+        fork
+          mark unsafe
+          firm instance, service.create(validated-settings, wait true)
+          singletons.set(service.service-name, instance)
+          sift service.close
+            case some
+              link closer
+              register-singleton-close(cleanup, service.service-name, closer, instance)
+            case none
+              read instance
+
+        halt take
+          take problem
+          save init-failed, true
+          save init-error, problem.note
+
+        fork test
+          hook test, init-failed
+          hold
+            cleanup.close('startup_failed', wait true)
+
+            flex messages, like list, like text
+              make list
+
+            messages.push 'service_startup_failed: {service.service-name}: {init-error}'
+            back make error, bind value, messages
+
+      case request-scoped
+        read service
+      case transaction-scoped
+        read service
+
+  flex compiled-routes, like list, like route
+    make list
+  flex has-liveness-route, false
+
+  walk plan.routes
+    take site, name entry
+    compiled-routes.push(entry)
+
+    fork test
+      hook test
+        and
+          is-equal(entry.method, 'GET')
+          is-equal(entry.path, plan.liveness-path)
+      hold
+        save has-liveness-route, true
+
+  fork test
+    hook test
+      and
+        not(has-liveness-route)
+        is-unequal(plan.liveness-path, '')
+    hold
+      compiled-routes.push(liveness-route(health, plan.liveness-path))
+
+  firm built-server, route-server(compiled-routes, plan.body-limits)
+  firm running
+    make running-application
+      bind application-name, plan.application-name
+      bind settings, validated-settings
+      bind server, built-server
+      bind health, health
+      bind cleanup, cleanup
+      bind cancellation, cancellation
+      bind singletons, singletons
+      bind service-lifetimes, service-lifetimes
+      bind started, false
+      bind stopped, false
+
+  walk plan.startup-hooks
+    take site, name hook
+    flex hook-failed, false
+    flex hook-error, ''
+
+    fork
+      mark unsafe
+      hook.run running, wait true
+
+    halt take
+      take problem
+      save hook-failed, true
+      save hook-error, problem.note
+
+    fork test
+      hook test, hook-failed
+      hold
+        stop-application(running, 'startup_hook_failed')
+
+        flex messages, like list, like text
+          make list
+
+        messages.push('startup_hook_failed: {hook.hook-name}: {hook-error}')
+        back make error, bind value, messages
+
+  save running.started, true
+  back make okay, bind value, running
+
+# Look up an initialized process-wide singleton service handle
+# by `service-name`.
+task resolve-singleton
+  take application, like running-application
+  take service-name, like text
+  like maybe, like unknown
+
+  back get(application.singletons, service-name)
+
+# Gracefully stop `application`: flips readiness into
+# `draining`, requests cooperative cancellation on application
+# scopes, runs all registered cleanups in reverse LIFO order,
+# and marks the application stopped.
+task stop-application, mark async
+  take application, like running-application
+  take reason, like text
+    fall text 'shutdown'
+  like cleanup-report
+
+  application.health.begin-drain()
+  cancel-for-drain(application.cancellation, reason)
+
+  firm report, application.cleanup.close(reason, wait true)
+
+  application.cancellation.mark-resources-released()
+
+  save application.stopped, true
+  back report

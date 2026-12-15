@@ -1,0 +1,278 @@
+# Outbound audience classification and default-deny field
+# projection.
+#
+# Prevents private or joined internal fields from leaking
+# accidentally into SSR state, API JSON payloads, or exported
+# maps by requiring every outbound field to declare the minimum
+# `audience` permitted to observe it.
+mark stable
+
+load @term/base/hash
+  find hash
+  find has
+  find get-or
+
+load @term/base/json
+  find make-object
+  find get-field
+  find set-field
+  find is-object
+  find is-null
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find to-lower-case
+  find trim
+
+# Ordered outbound visibility level for an actor or response
+# representation.
+form audience
+  case public
+  case authenticated
+  case workspace-member
+  case owner
+  case operator
+
+# One explicitly permitted outbound field and the minimum
+# audience required to receive it.
+form field-visibility
+  link field-name, like text
+  link minimum-audience, like audience
+
+# Immutable default-deny outbound projection schema: only listed
+# fields whose `minimum-audience` is satisfied by the viewer are
+# copied into wire output.
+form audience-projection
+  link projection-name, like text
+  link fields, like list, like field-visibility
+
+# Numeric rank of an `audience` level (`public` = 0 through
+# `operator` = 4).
+task audience-rank
+  take level, like audience
+  like number
+
+  sift level
+    case public
+      back 0
+    case authenticated
+      back 1
+    case workspace-member
+      back 2
+    case owner
+      back 3
+    case operator
+      back 4
+
+# Wire-format snake_case label of an `audience` level.
+task audience-name
+  take level, like audience
+  like text
+
+  sift level
+    case public
+      back 'public'
+    case authenticated
+      back 'authenticated'
+    case workspace-member
+      back 'workspace_member'
+    case owner
+      back 'owner'
+    case operator
+      back 'operator'
+
+# Return `true` when `viewer` meets or exceeds `minimum`.
+task audience-satisfies
+  take viewer, like audience
+  take minimum, like audience
+  like boolean
+
+  back is-minimum(audience-rank(viewer), audience-rank(minimum))
+
+# Parse a canonical `audience` label (`public`, `authenticated`,
+# `workspace_member` / `workspace-member`, `owner`, `operator`).
+task parse-audience
+  take raw, like text
+  like maybe, like audience
+
+  firm lowered, to-lower-case(trim(raw))
+
+  fork test
+    hook test, is-equal(lowered, 'public')
+    hold back make some, bind value, make public
+    hook test, is-equal(lowered, 'authenticated')
+    hold back make some, bind value, make authenticated
+    hook test
+      or
+        is-equal(lowered, 'workspace_member')
+        is-equal(lowered, 'workspace-member')
+    hold back make some, bind value, make workspace-member
+    hook test, is-equal(lowered, 'owner')
+    hold back make some, bind value, make owner
+    hook test, is-equal(lowered, 'operator')
+    hold back make some, bind value, make operator
+
+  back make none
+
+# Create an empty default-deny `audience-projection`.
+task make-audience-projection
+  take projection-name, like text
+  like audience-projection
+
+  flex empty, like list, like field-visibility
+    make list
+
+  back
+    make audience-projection
+      bind projection-name, projection-name
+      bind fields, empty
+
+# Return a new `audience-projection` granting `field-name` to
+# viewers at or above `minimum-audience` (replacing any prior
+# rule for `field-name`).
+task allow-field-for
+  take projection, like audience-projection
+  take field-name, like text
+  take minimum-audience, like audience
+  like audience-projection
+
+  flex updated, like list, like field-visibility
+    make list
+  flex replaced, false
+
+  walk projection.fields
+    take site, name entry
+
+    fork test
+      hook test, is-equal(entry.field-name, field-name)
+      hold
+        save replaced, true
+
+        updated.push
+          make field-visibility
+            bind field-name, field-name
+            bind minimum-audience, minimum-audience
+      miss
+        updated.push(entry)
+
+  fork test
+    hook test, not(replaced)
+    hold
+      updated.push
+        make field-visibility
+          bind field-name, field-name
+          bind minimum-audience, minimum-audience
+
+  back
+    make audience-projection
+      bind projection-name, projection.projection-name
+      bind fields, updated
+
+# Return whether `field-name` is explicitly permitted for
+# `viewer` (default-deny).
+task field-visible-to
+  take projection, like audience-projection
+  take field-name, like text
+  take viewer, like audience
+  like boolean
+
+  walk projection.fields
+    take site, name entry
+
+    fork test
+      hook test, is-equal(entry.field-name, field-name)
+      hold
+        back audience-satisfies(viewer, entry.minimum-audience)
+
+  back false
+
+# Return the ordered list of field names permitted for `viewer`.
+task projected-field-names
+  take projection, like audience-projection
+  take viewer, like audience
+  like list, like text
+
+  flex allowed, like list, like text
+    make list
+
+  walk projection.fields
+    take site, name entry
+
+    fork test
+      hook test, audience-satisfies(viewer, entry.minimum-audience)
+      hold
+        allowed.push(entry.field-name)
+
+  back allowed
+
+# Project a string-valued record map for `viewer`, copying only
+# explicitly permitted fields so private or joined fields are
+# absent from outbound maps.
+task project-text-map
+  take projection, like audience-projection
+  take record
+    like hash
+      like text
+      like text
+  take viewer, like audience
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+
+  walk projection.fields
+    take site, name entry
+
+    fork test
+      hook test
+        and
+          audience-satisfies(viewer, entry.minimum-audience)
+          has(record, entry.field-name)
+      hold
+        out.set(entry.field-name, get-or(record, entry.field-name, ''))
+
+  back out
+
+# Project a JSON object payload for `viewer`, building a fresh
+# JSON object containing only fields permitted by `projection`
+# for `viewer`.
+task project-json-object
+  take projection, like audience-projection
+  take payload, like dynamic
+  take viewer, like audience
+  like dynamic
+
+  flex out, make-object()
+
+  fork test
+    hook test, not(is-object(payload))
+    hold back out
+
+  walk projection.fields
+    take site, name entry
+
+    fork test
+      hook test, audience-satisfies(viewer, entry.minimum-audience)
+      hold
+        firm raw-field, get-field(payload, entry.field-name)
+
+        fork test
+          hook test, not(is-null(raw-field))
+          hold
+            save out
+              call set-field
+                bind value, out
+                bind key, entry.field-name
+                bind field, raw-field
+
+  back out

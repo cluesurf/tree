@@ -1,0 +1,239 @@
+# Ordered optimistic-edit stack with deterministic rollback and
+# replay.
+#
+# Projects screen state strictly from an authoritative
+# `confirmed-base` plus an ordered sequence of outstanding
+# `optimistic-layer` patches expressed via `@term/base/change`.
+# Rejecting one intent drops only that layer without rolling
+# back unrelated pending edits. Confirming an intent folds the
+# authoritative revision into `confirmed-base` (ignoring stale
+# older revisions) and replays remaining unacknowledged layers
+# on top.
+mark stable
+
+load @term/base/change
+  find change
+
+load @term/base/hash
+  find hash
+  find get-or
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+# One proposed client mutation layered on top of the confirmed
+# baseline.
+form optimistic-layer
+  link intent-identifier, like text
+  link patches
+    like hash
+      like text
+      like change, like text
+  link base-revision, like number
+
+# Ordered stack of confirmed baseline + outstanding optimistic
+# intent layers.
+form optimistic-stack, mark shared
+  link confirmed-base
+    like hash
+      like text
+      like text
+  link confirmed-revision, like number
+  link pending-layers, like list, like optimistic-layer
+
+task copy-state-map, mark private
+  take source
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+
+  walk source.keys()
+    take site, name key-name
+    out.set(key-name, get-or(source, key-name, ''))
+
+  back out
+
+# Create a fresh `optimistic-stack` initialized at
+# `confirmed-base` and `confirmed-revision`.
+task make-optimistic-stack
+  take confirmed-base
+    like hash
+      like text
+      like text
+  take confirmed-revision, like number
+  like optimistic-stack
+
+  flex empty-layers, like list, like optimistic-layer
+    make list
+
+  back
+    make optimistic-stack
+      bind confirmed-base, copy-state-map(confirmed-base)
+      bind confirmed-revision, confirmed-revision
+      bind pending-layers, empty-layers
+
+# Stage an ordered optimistic intent layer on top of `stack`.
+# Replaces any existing layer carrying the same
+# `intent-identifier` in place so duplicate submissions never
+# stack twice.
+task stage-optimistic-edit
+  take stack, like optimistic-stack
+  take intent-identifier, like text
+  take patches
+    like hash
+      like text
+      like change, like text
+  like optimistic-layer
+
+  firm layer
+    make optimistic-layer
+      bind intent-identifier, intent-identifier
+      bind patches, patches
+      bind base-revision, stack.confirmed-revision
+
+  flex updated, like list, like optimistic-layer
+    make list
+  flex replaced, false
+
+  walk stack.pending-layers
+    take site, name existing
+
+    fork test
+      hook test, is-equal(existing.intent-identifier, intent-identifier)
+      hold
+        save replaced, true
+
+        updated.push(layer)
+      miss
+        updated.push(existing)
+
+  fork test
+    hook test, not(replaced)
+    hold
+      updated.push(layer)
+
+  save stack.pending-layers, updated
+  back layer
+
+# Deterministically derive the current screen state by starting
+# from `confirmed-base` and replaying every outstanding layer in
+# `pending-layers` in exact order.
+task project-optimistic-state
+  take stack, like optimistic-stack
+  like hash
+    like text
+    like text
+
+  firm projected, copy-state-map(stack.confirmed-base)
+
+  walk stack.pending-layers
+    take site, name layer
+
+    walk layer.patches.keys()
+      take site, name field-name
+      firm field-change, layer.patches.get(field-name)
+      flex current-maybe, like maybe, like text
+        make none
+
+      fork test
+        hook test, projected.has(field-name)
+        hold
+          save current-maybe, make some, bind value, get-or(projected, field-name, '')
+
+      firm applied, field-change.apply-to-maybe(current-maybe)
+
+      sift applied
+        case some
+          link value
+          projected.set(field-name, value)
+        case none
+          projected.remove(field-name)
+
+  back projected
+
+# Roll back ONLY `intent-identifier` (for example after a server
+# rejection or failure), keeping every other outstanding intent
+# layer intact for replay.
+task rollback-optimistic-edit
+  take stack, like optimistic-stack
+  take intent-identifier, like text
+  like boolean
+
+  flex kept, like list, like optimistic-layer
+    make list
+  flex removed, false
+
+  walk stack.pending-layers
+    take site, name layer
+
+    fork test
+      hook test, is-equal(layer.intent-identifier, intent-identifier)
+      hold
+        save removed, true
+      miss
+        kept.push(layer)
+
+  save stack.pending-layers, kept
+  back removed
+
+# Confirm an acknowledged server write: ignores stale responses
+# whose `authoritative-revision` is below
+# `stack.confirmed-revision`, folds `authoritative-base` into
+# `confirmed-base`, drops `intent-identifier`, and leaves all
+# remaining unacknowledged layers to replay on top.
+task confirm-optimistic-edit
+  take stack, like optimistic-stack
+  take intent-identifier, like text
+  take authoritative-base
+    like hash
+      like text
+      like text
+  take authoritative-revision, like number
+  like boolean
+
+  fork test
+    hook test, is-below(authoritative-revision, stack.confirmed-revision)
+    hold back false
+
+  save stack.confirmed-base, copy-state-map(authoritative-base)
+  save stack.confirmed-revision, authoritative-revision
+  flex remaining, like list, like optimistic-layer
+    make list
+
+  walk stack.pending-layers
+    take site, name layer
+
+    fork test
+      hook test, is-unequal(layer.intent-identifier, intent-identifier)
+      hold
+        remaining.push(layer)
+
+  save stack.pending-layers, remaining
+  back true
+
+# Return the ordered list of currently pending optimistic intent
+# identifiers.
+task pending-intent-identifiers
+  take stack, like optimistic-stack
+  like list, like text
+
+  flex identifiers, like list, like text
+    make list
+
+  walk stack.pending-layers
+    take site, name layer
+    identifiers.push(layer.intent-identifier)
+
+  back identifiers

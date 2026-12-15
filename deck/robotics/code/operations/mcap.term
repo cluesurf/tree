@@ -1,0 +1,521 @@
+# Operations, MCAP / rosbag2 recording and isolated replay, and
+# expiry-bounded learning policy evaluation for @term/robotics.
+mark stable
+
+load @term/base/float
+  find absolute
+  find to-decimal
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+# MCAP magic header octets: 0x89 'M' 'C' 'A' 'P' '0' '\r' '\n'
+# represented as exact byte integers [137, 77, 67, 65, 80, 48, 13, 10].
+task mcap-magic-bytes
+  like list, like number
+
+  flex magic, make list
+  magic.push(137)
+  magic.push(77)
+  magic.push(67)
+  magic.push(65)
+  magic.push(80)
+  magic.push(48)
+  magic.push(13)
+  magic.push(10)
+  back magic
+
+# Schema definition recorded inside an MCAP archive.
+form mcap-schema
+  link schema-identifier, like number
+  link name, like text
+  link encoding, like text
+  link definition, like text
+
+# Channel metadata linking a topic name to a schema inside an MCAP archive.
+form mcap-channel
+  link channel-identifier, like number
+  link schema-identifier, like number
+  link topic, like text
+  link message-encoding, like text
+
+# Timestamped message record inside an MCAP chunk.
+form mcap-message
+  link channel-identifier, like number
+  link sequence, like number
+  link log-time-nanoseconds, like number
+  link publish-time-nanoseconds, like number
+  link payload, like text
+
+# Bounded MCAP message chunk with time span and compression metadata.
+form mcap-chunk
+  link chunk-identifier, like number
+  link start-time-nanoseconds, like number
+  link end-time-nanoseconds, like number
+  link compression, like text
+  link messages, like list, like mcap-message
+
+# Complete in-memory MCAP / rosbag2 archive with header and footer magic.
+form mcap-archive
+  link profile, like text
+  link library, like text
+  link header-magic, like list, like number
+  link footer-magic, like list, like number
+  link schemas, like list, like mcap-schema
+  link channels, like list, like mcap-channel
+  link chunks, like list, like mcap-chunk
+  link total-messages, like number
+
+# Stateful MCAP archive writer supporting chunk flushing and finalization.
+form mcap-writer, mark shared
+  link profile, like text
+  link library, like text
+  link compression, like text
+  link maximum-chunk-messages, like number
+  link schemas, like list, like mcap-schema
+  link channels, like list, like mcap-channel
+  link chunks, like list, like mcap-chunk
+  link pending-messages, like list, like mcap-message
+  link next-chunk-identifier, like number
+  link total-messages, like number
+  link finalized, like boolean
+
+# Isolated replay message emitted under a namespace prefix so replay
+# traffic can never collide with live physical topics.
+form replay-message
+  link isolated-topic, like text
+  link original-topic, like text
+  link sequence, like number
+  link log-time-nanoseconds, like number
+  link publish-time-nanoseconds, like number
+  link payload, like text
+
+# Isolated deterministic MCAP replay session with playback rate and cursor.
+form replay-session, mark shared
+  link namespace-prefix, like text
+  link playback-rate, like float
+  link messages, like list, like replay-message
+  link cursor, like number
+
+# Versioned learning or policy model descriptor with digest verification.
+form policy-model-descriptor
+  link model-identifier, like text
+  link revision, like text
+  link sha-256-digest, like text
+  link input-schema, like text
+  link output-schema, like text
+
+# Policy action proposal carrying an explicit hard expiry timestamp.
+form policy-proposal
+  link proposal-identifier, like text
+  link model-identifier, like text
+  link model-revision, like text
+  link action-name, like text
+  link target-resource, like text
+  link target-value, like float
+  link confidence, like float
+  link proposed-at-nanoseconds, like number
+  link expires-at-nanoseconds, like number
+
+# Dataset evaluation metrics for comparing a policy against ground truth.
+form policy-evaluation-metrics
+  link model-identifier, like text
+  link model-revision, like text
+  link sample-count, like number
+  link mean-absolute-error, like float
+  link maximum-absolute-error, like float
+  link within-tolerance-fraction, like float
+
+# Operational diagnostic snapshot summary.
+form diagnostic-snapshot
+  link captured-at-nanoseconds, like number
+  link active-channels, like number
+  link recorded-messages, like number
+  link status-message, like text
+
+# Create a fresh MCAP writer with configurable chunk size and compression name.
+task make-mcap-writer
+  take profile, like text
+  take compression, like text
+  take maximum-chunk-messages, like number
+  like mcap-writer
+
+  flex schemas, make list
+  flex channels, make list
+  flex chunks, make list
+  flex pending, make list
+
+  back
+    make mcap-writer
+      bind profile, profile
+      bind library, 'term-robotics-mcap-1'
+      bind compression, compression
+      bind maximum-chunk-messages, maximum-chunk-messages
+      bind schemas, schemas
+      bind channels, channels
+      bind chunks, chunks
+      bind pending-messages, pending
+      bind next-chunk-identifier, 1
+      bind total-messages, 0
+      bind finalized, false
+
+# Register a schema on an open MCAP writer.
+task append-mcap-schema
+  take writer, like mcap-writer
+  take schema, like mcap-schema
+  like result
+    like number
+    like text
+
+  fork test, writer.finalized
+    hold back make error, bind value, 'cannot append schema to finalized mcap writer'
+
+  writer.schemas.push(schema)
+  back make okay, bind value, writer.schemas.length
+
+# Register a topic channel on an open MCAP writer.
+task append-mcap-channel
+  take writer, like mcap-writer
+  take channel, like mcap-channel
+  like result
+    like number
+    like text
+
+  fork test, writer.finalized
+    hold back make error, bind value, 'cannot append channel to finalized mcap writer'
+
+  writer.channels.push(channel)
+  back make okay, bind value, writer.channels.length
+
+# Flush all pending messages into an immutable timestamp-bounded MCAP chunk.
+task flush-mcap-chunk
+  take writer, like mcap-writer
+  like number
+
+  fork test, is-equal(writer.pending-messages.length, 0)
+    hold back 0
+
+  firm first-message, get(writer.pending-messages, 0)
+  flex minimum-time, first-message.log-time-nanoseconds
+  flex maximum-time, first-message.log-time-nanoseconds
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, writer.pending-messages.length)
+    hook hold
+      firm message, get(writer.pending-messages, index)
+
+      fork test, is-below(message.log-time-nanoseconds, minimum-time)
+        hold save minimum-time, message.log-time-nanoseconds
+
+      fork test, is-above(message.log-time-nanoseconds, maximum-time)
+        hold save maximum-time, message.log-time-nanoseconds
+
+      save index, add(index, 1)
+
+  firm chunk-count, writer.pending-messages.length
+  firm chunk
+    make mcap-chunk
+      bind chunk-identifier, writer.next-chunk-identifier
+      bind start-time-nanoseconds, minimum-time
+      bind end-time-nanoseconds, maximum-time
+      bind compression, writer.compression
+      bind messages, writer.pending-messages
+
+  writer.chunks.push(chunk)
+  save writer.next-chunk-identifier, add(writer.next-chunk-identifier, 1)
+
+  flex empty-pending, make list
+
+  save writer.pending-messages, empty-pending
+  back chunk-count
+
+# Append one timestamped message to an MCAP writer, auto-flushing when a chunk fills.
+task write-mcap-message
+  take writer, like mcap-writer
+  take message, like mcap-message
+  like result
+    like number
+    like text
+
+  fork test, writer.finalized
+    hold back make error, bind value, 'cannot write message to finalized mcap writer'
+
+  writer.pending-messages.push(message)
+  save writer.total-messages, add(writer.total-messages, 1)
+
+  fork test, is-minimum(writer.pending-messages.length, writer.maximum-chunk-messages)
+    hold flush-mcap-chunk(writer)
+
+  back make okay, bind value, writer.total-messages
+
+# Finalize an MCAP writer into an archive framed by exact header and footer magic bytes.
+task finish-mcap-archive
+  take writer, like mcap-writer
+  like mcap-archive
+
+  flush-mcap-chunk(writer)
+  save writer.finalized, true
+
+  back
+    make mcap-archive
+      bind profile, writer.profile
+      bind library, writer.library
+      bind header-magic, mcap-magic-bytes()
+      bind footer-magic, mcap-magic-bytes()
+      bind schemas, writer.schemas
+      bind channels, writer.channels
+      bind chunks, writer.chunks
+      bind total-messages, writer.total-messages
+
+# Verify that an MCAP archive carries exact 8-byte MCAP0 header and footer magic.
+task verify-mcap-magic
+  take archive, like mcap-archive
+  like boolean
+
+  firm expected, mcap-magic-bytes()
+
+  fork test
+    hook test
+      or
+        is-unequal(archive.header-magic.length, expected.length)
+        is-unequal(archive.footer-magic.length, expected.length)
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, expected.length)
+    hook hold
+      firm expected-byte, get(expected, index)
+
+      fork test
+        hook test
+          or
+            is-unequal(get(archive.header-magic, index), expected-byte)
+            is-unequal(get(archive.footer-magic, index), expected-byte)
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+# Create an isolated replay session from an MCAP archive, prefixing every topic
+# with `namespace-prefix` so replay never injects into live hardware namespaces.
+task create-replay-session
+  take archive, like mcap-archive
+  take namespace-prefix, like text
+  take playback-rate, like float
+  like result
+    like replay-session
+    like text
+
+  fork test, not(verify-mcap-magic(archive))
+    hold back make error, bind value, 'invalid mcap header or footer magic bytes'
+
+  fork test
+    hook test
+      or
+        is-equal(namespace-prefix, '')
+        is-equal(namespace-prefix, '/')
+    hold back make error, bind value, 'replay requires a non-root isolated namespace prefix'
+
+  fork test, is-maximum(playback-rate, 0.0)
+    hold back make error, bind value, 'playback-rate must be strictly positive'
+
+  flex topic-by-channel, make hash
+  flex channel-index, 0
+
+  walk test
+    hook test, is-below(channel-index, archive.channels.length)
+    hook hold
+      firm channel, get(archive.channels, channel-index)
+
+      topic-by-channel.set(channel.channel-identifier, channel.topic)
+      save channel-index, add(channel-index, 1)
+
+  flex flattened, make list
+  flex chunk-index, 0
+
+  walk test
+    hook test, is-below(chunk-index, archive.chunks.length)
+    hook hold
+      firm chunk, get(archive.chunks, chunk-index)
+      flex message-index, 0
+
+      walk test
+        hook test, is-below(message-index, chunk.messages.length)
+        hook hold
+          firm record, get(chunk.messages, message-index)
+          firm original-topic, topic-by-channel.get-or(record.channel-identifier, '/unknown')
+
+          flattened.push
+            make replay-message
+              bind isolated-topic, '{namespace-prefix}{original-topic}'
+              bind original-topic, original-topic
+              bind sequence, record.sequence
+              bind log-time-nanoseconds, record.log-time-nanoseconds
+              bind publish-time-nanoseconds, record.publish-time-nanoseconds
+              bind payload, record.payload
+
+          save message-index, add(message-index, 1)
+
+      save chunk-index, add(chunk-index, 1)
+
+  back
+    make okay
+      bind value
+        make replay-session
+          bind namespace-prefix, namespace-prefix
+          bind playback-rate, playback-rate
+          bind messages, flattened
+          bind cursor, 0
+
+# Pull the next isolated replay message or none once replay completes.
+task next-replay-message
+  take session, like replay-session
+  like maybe, like replay-message
+
+  fork test, is-minimum(session.cursor, session.messages.length)
+    hold back make none
+
+  firm message, get(session.messages, session.cursor)
+
+  save session.cursor, add(session.cursor, 1)
+  back make some, bind value, message
+
+# Rewind a replay session cursor back to its initial message.
+task rewind-replay-session
+  take session, like replay-session
+  like void
+
+  save session.cursor, 0
+
+# Generate an expiry-bounded policy proposal from a linear gain over an observation value.
+task propose-policy-action
+  take model, like policy-model-descriptor
+  take proposal-identifier, like text
+  take action-name, like text
+  take target-resource, like text
+  take observation-value, like float
+  take gain, like float
+  take confidence, like float
+  take proposed-at-nanoseconds, like number
+  take time-to-live-nanoseconds, like number
+  like policy-proposal
+
+  back
+    make policy-proposal
+      bind proposal-identifier, proposal-identifier
+      bind model-identifier, model.model-identifier
+      bind model-revision, model.revision
+      bind action-name, action-name
+      bind target-resource, target-resource
+      bind target-value, multiply(observation-value, gain)
+      bind confidence, confidence
+      bind proposed-at-nanoseconds, proposed-at-nanoseconds
+      bind expires-at-nanoseconds, add(proposed-at-nanoseconds, time-to-live-nanoseconds)
+
+# Validate a policy proposal against hard expiry, minimum confidence, and physical bounds.
+task validate-policy-proposal
+  take proposal, like policy-proposal
+  take now-nanoseconds, like number
+  take minimum-confidence, like float
+  take minimum-target-value, like float
+  take maximum-target-value, like float
+  like result
+    like policy-proposal
+    like text
+
+  fork test, is-above(now-nanoseconds, proposal.expires-at-nanoseconds)
+    hold back make error, bind value, 'policy proposal expired before execution'
+
+  fork test, is-below(proposal.confidence, minimum-confidence)
+    hold back make error, bind value, 'policy proposal confidence below safety threshold'
+
+  fork test
+    hook test
+      or
+        is-below(proposal.target-value, minimum-target-value)
+        is-above(proposal.target-value, maximum-target-value)
+    hold back make error, bind value, 'policy proposal target exceeds physical envelope bounds'
+
+  back make okay, bind value, proposal
+
+# Evaluate predicted policy outputs against ground-truth reference outputs.
+task evaluate-policy-predictions
+  take model, like policy-model-descriptor
+  take predictions, like list, like float
+  take references, like list, like float
+  take tolerance, like float
+  like policy-evaluation-metrics
+
+  flex count, predictions.length
+
+  fork test, is-below(references.length, count)
+    hold save count, references.length
+
+  fork test, is-equal(count, 0)
+    hold
+      back
+        make policy-evaluation-metrics
+          bind model-identifier, model.model-identifier
+          bind model-revision, model.revision
+          bind sample-count, 0
+          bind mean-absolute-error, 0.0
+          bind maximum-absolute-error, 0.0
+          bind within-tolerance-fraction, 0.0
+
+  flex total-error, 0.0
+  flex peak-error, 0.0
+  flex within-count, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm error, absolute(subtract(get(predictions, index), get(references, index)))
+
+      save total-error, add(total-error, error)
+
+      fork test, is-above(error, peak-error)
+        hold save peak-error, error
+
+      fork test, is-maximum(error, tolerance)
+        hold save within-count, add(within-count, 1)
+
+      save index, add(index, 1)
+
+  firm count-float, to-decimal(count)
+
+  back
+    make policy-evaluation-metrics
+      bind model-identifier, model.model-identifier
+      bind model-revision, model.revision
+      bind sample-count, count
+      bind mean-absolute-error, divide(total-error, count-float)
+      bind maximum-absolute-error, peak-error
+      bind within-tolerance-fraction, divide(to-decimal(within-count), count-float)
+
+# Capture a lightweight diagnostic snapshot of an MCAP writer state.
+task capture-diagnostic-snapshot
+  take writer, like mcap-writer
+  take captured-at-nanoseconds, like number
+  like diagnostic-snapshot
+
+  back
+    make diagnostic-snapshot
+      bind captured-at-nanoseconds, captured-at-nanoseconds
+      bind active-channels, writer.channels.length
+      bind recorded-messages, writer.total-messages
+      bind status-message, 'nominal'

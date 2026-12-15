@@ -1,0 +1,456 @@
+# Pre-4.0.0 web contract freeze regression suite:
+#
+# - Concurrency-safe immutable per-route and per-server `body-limits`
+# - Structured `field-issue` (`path-segment`, stable `code`, `arguments`)
+# - RFC 9457 `problem` JSON envelope (`application/problem+json`)
+# - HTTP `412` (`precondition-failed`) and `428` (`precondition-required`)
+# - Single-verb `!` action routes (`/workspaces/:space/notes/:id/edit!`)
+# - Scrubbed PostgreSQL documentation and fail-closed driver alignment
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+  find get-or
+
+load @term/base/text
+  find contains
+
+load @term/base/file/blocking
+  find read, name read-file
+
+load @term/base/json
+  find parse
+  find format, name format-json
+  find get-field
+  find is-object
+  find is-array
+  find as-text
+  find array-size
+  find array-item
+
+load @tree/application/http/http
+  find request
+  find response
+  find route
+  find server
+  find body-limits
+  find default-body-limits
+  find strictest-body-limits
+  find route-with-body-limits
+  find server-with-body-limits
+  find route-server
+  find resolve-body-limits
+  find handle-request-strict
+  find get-header
+
+load @tree/application/http/action
+  find path-segment
+  find path-field
+  find path-index
+  find format-issue-path
+  find parse-issue-path
+  find field-issue
+  find make-field-issue
+  find problem
+  find problem-to-json
+  find problem-response
+  find parse-problem
+  find make-validator
+  find add-issue
+  find add-path-issue
+  find require-text
+  find optional-text
+  find require-number
+  find require-bool
+  find validate-problem
+  find decode-action-response
+
+load @tree/application/http/tell
+  find status-of
+  find like-of
+  find expose
+  find halt-precondition-failed
+  find halt-precondition-required
+
+task echo-action-route
+  take incoming, like request
+  take parameters
+    like hash
+      like text
+      like text
+  like response
+
+  firm space, get-or(parameters, 'space', '')
+  firm identifier, get-or(parameters, 'id', '')
+
+  back
+    make response
+      bind status, 200
+      bind body, '{incoming.method}:{space}:{identifier}'
+
+test 'http: immutable per-route and per-server body-limits stay isolated across concurrent servers'
+  flex small-limits
+    make body-limits
+      bind maximum-wire-bytes, 512
+      bind maximum-decoded-bytes, 1024
+      bind maximum-part-count, 4
+      bind maximum-part-bytes, 256
+      bind maximum-header-bytes, 128
+  flex upload-limits
+    make body-limits
+      bind maximum-wire-bytes, 65536
+      bind maximum-decoded-bytes, 131072
+      bind maximum-part-count, 32
+      bind maximum-part-bytes, 32768
+      bind maximum-header-bytes, 4096
+  flex server-a-default
+    make body-limits
+      bind maximum-wire-bytes, 4096
+      bind maximum-decoded-bytes, 8192
+      bind maximum-part-count, 16
+      bind maximum-part-bytes, 2048
+      bind maximum-header-bytes, 1024
+  flex server-b-default
+    make body-limits
+      bind maximum-wire-bytes, 2097152
+      bind maximum-decoded-bytes, 4194304
+      bind maximum-part-count, 64
+      bind maximum-part-bytes, 1048576
+      bind maximum-header-bytes, 8192
+  flex comment-route
+    route-with-body-limits
+      make route
+        bind method, 'POST'
+        bind path, '/comments'
+        bind handle, echo-action-route
+      small-limits
+  flex upload-route
+    route-with-body-limits
+      make route
+        bind method, 'POST'
+        bind path, '/uploads'
+        bind handle, echo-action-route
+      upload-limits
+  flex default-route
+    make route
+      bind method, 'POST'
+      bind path, '/notes'
+      bind handle, echo-action-route
+  flex routes-a, like list, like route
+    make list
+
+  routes-a.push(comment-route)
+  routes-a.push(upload-route)
+  routes-a.push(default-route)
+
+  flex routes-b, like list, like route
+    make list
+
+  routes-b.push(default-route)
+
+  flex server-a, route-server(routes-a, server-a-default)
+  flex server-b, route-server(routes-b, server-b-default)
+  flex server-c, server-with-body-limits(server-b, small-limits)
+
+  # Interleaved lookups across independent servers never leak
+  # state.
+  want hold
+    is-equal(resolve-body-limits(server-a, 'POST', '/comments').maximum-wire-bytes, 512)
+  want hold
+    is-equal resolve-body-limits(server-a, 'POST', '/uploads').maximum-wire-bytes, 65536
+  want hold
+    is-equal(resolve-body-limits(server-a, 'POST', '/notes').maximum-wire-bytes, 4096)
+  want hold
+    is-equal resolve-body-limits(server-b, 'POST', '/notes').maximum-wire-bytes, 2097152
+  want hold
+    is-equal(resolve-body-limits(server-c, 'POST', '/notes').maximum-wire-bytes, 512)
+  want hold
+    is-equal resolve-body-limits(server-b, 'POST', '/notes').maximum-wire-bytes, 2097152
+  want hold
+    is-equal(resolve-body-limits(server-a, 'POST', '/missing').maximum-wire-bytes, 4096)
+
+  # Strictest composition picks the tighter positive bound per
+  # field.
+  flex combined, strictest-body-limits(upload-limits, server-a-default)
+
+  want hold, is-equal(combined.maximum-wire-bytes, 4096)
+  want hold, is-equal(combined.maximum-decoded-bytes, 8192)
+  want hold, is-equal(combined.maximum-part-count, 16)
+  want hold, is-equal(combined.maximum-part-bytes, 2048)
+  want hold, is-equal(combined.maximum-header-bytes, 1024)
+
+  # Global mutable body-limit state is retired from http and
+  # every transport.
+  flex http-source, read-file('deck/application/code/http/http.term')
+  flex node-serve-source, read-file('deck/application/code/http/native/node/serve.term')
+  flex cf-serve-source
+    read-file('deck/application/code/http/native/cloudflare/serve.term')
+  flex rust-serve-source, read-file('deck/application/code/http/native/rust/serve.term')
+
+  want hold, not(contains(http-source, 'active-body-limits'))
+  want hold, not(contains(http-source, 'configure-body-limits'))
+  want hold, not(contains(node-serve-source, 'current-body-limits'))
+  want hold, not(contains(cf-serve-source, 'current-body-limits'))
+  want hold, not(contains(rust-serve-source, 'current-body-limits'))
+
+test 'action: structured field-issue path segments, stable codes, arguments, and RFC 9457 problem envelope'
+  flex segments, like list, like path-segment
+    make list
+
+  segments.push(path-field('items'))
+  segments.push(path-index(0))
+  segments.push(path-field('title'))
+
+  want hold, is-equal(get(segments, 0).to-text(), 'items')
+  want hold, is-equal(get(segments, 1).to-text(), '0')
+  want hold, is-equal(get(segments, 2).to-text(), 'title')
+  want hold, is-equal(format-issue-path(segments), 'items[0].title')
+
+  flex reparsed, parse-issue-path('items[0].title')
+
+  want hold, is-equal(reparsed.length, 3)
+  want hold, is-equal(format-issue-path(reparsed), 'items[0].title')
+
+  flex range-arguments, like list, like text
+    make list, '1', '80'
+  flex built-issue
+    make-field-issue segments
+      'length_out_of_range'
+      'title must be 1 to 80 characters'
+      range-arguments
+
+  want hold, is-equal(built-issue.field, 'items[0].title')
+  want hold, is-equal(built-issue.path-text(), 'items[0].title')
+  want hold, is-equal(built-issue.code, 'length_out_of_range')
+  want hold, is-equal(built-issue.arguments.length, 2)
+  want hold, is-equal(get(built-issue.arguments, 1), '80')
+
+  # Built-in validators emit structured paths, machine codes,
+  # and arguments.
+  flex validator, make-validator()
+  flex bad-json, parse('\{"title":"","count":"bad","urgent":12,"note":99\}')
+
+  require-text(bad-json, 'title', validator, 40)
+  optional-text(bad-json, 'note', validator, '')
+  require-number(bad-json, 'count', validator)
+  require-bool(bad-json, 'urgent', validator)
+
+  flex duplicate-arguments, like list, like text
+    make list, 'Draft'
+
+  add-path-issue validator
+    segments
+    'duplicate_title'
+    'duplicate item title'
+    duplicate-arguments
+
+  want hold, is-equal(validator.issues.length, 5)
+  want hold, is-equal(get(validator.issues, 0).code, 'length_out_of_range')
+  want hold, is-equal(get(validator.issues, 0).arguments.length, 2)
+  want hold, is-equal(get(validator.issues, 1).code, 'invalid_type')
+  want hold, is-equal(get(validator.issues, 2).code, 'invalid_type')
+  want hold, is-equal(get(validator.issues, 3).code, 'invalid_type')
+  want hold, is-equal(get(validator.issues, 4).field, 'items[0].title')
+  want hold, is-equal(get(validator.issues, 4).code, 'duplicate_title')
+
+  # RFC 9457 Problem Details envelope serialization and
+  # round-trip parsing.
+  flex problem-reply-box
+    validate-problem validator
+      422
+      'Note validation failed'
+      'https://term.surf/problems/validation-failed'
+      '/workspaces/cluesurf/notes/42/edit!'
+  flex got-problem-response, false
+  flex problem-status, 0
+  flex problem-content-type, ''
+  flex problem-body, ''
+
+  sift problem-reply-box
+    case some
+      link reply
+      save got-problem-response, true
+      save problem-status, reply.status
+      save problem-content-type, get-or(reply.headers, 'content-type', '')
+      save problem-body, reply.body
+
+    case none
+      save got-problem-response, false
+
+  want hold, got-problem-response
+  want hold, is-equal(problem-status, 422)
+  want hold, is-equal(problem-content-type, 'application/problem+json; charset=utf-8')
+
+  flex parsed-doc, parse(problem-body)
+
+  want hold, is-object(parsed-doc)
+  want hold
+    is-equal as-text(get-field(parsed-doc, 'type'))
+      'https://term.surf/problems/validation-failed'
+  want hold, is-equal(as-text(get-field(parsed-doc, 'title')), 'Note validation failed')
+  want hold
+    is-equal as-text(get-field(parsed-doc, 'instance'))
+      '/workspaces/cluesurf/notes/42/edit!'
+  want hold, is-array(get-field(parsed-doc, 'issues'))
+  want hold, is-equal(array-size(get-field(parsed-doc, 'issues')), 5)
+
+  flex round-tripped, parse-problem(parsed-doc, 500)
+
+  want hold
+    is-equal(round-tripped.type, 'https://term.surf/problems/validation-failed')
+  want hold, is-equal(round-tripped.title, 'Note validation failed')
+  want hold, is-equal(round-tripped.status, 422)
+  want hold, is-equal(round-tripped.instance, '/workspaces/cluesurf/notes/42/edit!')
+  want hold, is-equal(round-tripped.issues.length, 5)
+  want hold, is-equal(get(round-tripped.issues, 4).field, 'items[0].title')
+  want hold, is-equal(get(round-tripped.issues, 4).path.length, 3)
+  want hold, is-equal(get(round-tripped.issues, 4).code, 'duplicate_title')
+  want hold, is-equal(get(get(round-tripped.issues, 4).arguments, 0), 'Draft')
+
+  # `decode-action-response` understands RFC 9457
+  # `application/problem+json`.
+  flex decoded, decode-action-response(422, problem-content-type, problem-body)
+
+  want hold, not(decoded.ok)
+  want hold, is-equal(decoded.status, 422)
+  want hold, is-equal(decoded.error, 'title must be 1 to 40 characters')
+  want hold, is-equal(decoded.fields.length, 5)
+  want hold, is-equal(get(decoded.fields, 4).code, 'duplicate_title')
+  want hold, is-equal(get(decoded.fields, 4).path.length, 3)
+
+  # Direct `problem-response` for HTTP 412 optimistic
+  # concurrency conflict.
+  flex stale-problem
+    make problem
+      bind type, 'https://term.surf/problems/precondition-failed'
+      bind title, 'Revision mismatch'
+      bind status, 412
+      bind detail, 'Note revision 4 does not match current revision 5'
+      bind instance, '/workspaces/cluesurf/notes/42/edit!'
+  flex stale-json, format-json(problem-to-json(stale-problem))
+  flex stale-reply, problem-response(stale-problem)
+
+  want hold, is-equal(stale-reply.status, 412)
+  want hold, is-equal(stale-reply.body, stale-json)
+  want hold
+    is-equal get-or(stale-reply.headers, 'content-type', '')
+      'application/problem+json; charset=utf-8'
+
+test 'tell: maps HTTP 412 precondition-failed and HTTP 428 precondition-required cleanly'
+  want hold, is-equal(status-of('precondition-failed'), 412)
+  want hold, is-equal(status-of('precondition-required'), 428)
+  want hold, is-equal(status-of('conflict'), 409)
+  want hold, is-equal(status-of('refusal'), 422)
+  want hold, is-equal(status-of('timeout'), 504)
+  want hold, is-equal(status-of('unknown-case'), 500)
+  want hold
+    is-equal(like-of('@app/notes', 'precondition-failed'), 'precondition-failed')
+  want hold
+    is-equal(like-of('@app/notes', 'precondition-required'), 'precondition-required')
+
+  flex exposed-412-status, 0
+  flex exposed-412-body, ''
+
+  fork
+    mark unsafe
+    halt-precondition-failed('note', '4', '5')
+
+  halt take
+    take caught
+    flex reply, expose(caught)
+    save exposed-412-status, reply.status
+    save exposed-412-body, reply.body
+
+  want hold, is-equal(exposed-412-status, 412)
+  want hold, contains(exposed-412-body, 'precondition-failed')
+
+  flex exposed-428-status, 0
+  flex exposed-428-body, ''
+
+  fork
+    mark unsafe
+    halt-precondition-required('note', 'If-Match')
+
+  halt take
+    take caught
+    flex reply, expose(caught)
+    save exposed-428-status, reply.status
+    save exposed-428-body, reply.body
+
+  want hold, is-equal(exposed-428-status, 428)
+  want hold, contains(exposed-428-body, 'precondition-required')
+
+test 'http: single-verb bang action route matches params, per-route limits, and 405 Allow'
+  flex action-limits
+    make body-limits
+      bind maximum-wire-bytes, 8192
+      bind maximum-decoded-bytes, 16384
+      bind maximum-part-count, 8
+      bind maximum-part-bytes, 4096
+      bind maximum-header-bytes, 1024
+  flex routes, like list, like route
+    make list
+
+  routes.push
+    route-with-body-limits
+      make route
+        bind method, 'POST'
+        bind path, '/workspaces/:space/notes/:id/edit!'
+        bind handle, echo-action-route
+      action-limits
+
+  flex app-server, route-server(routes)
+
+  want hold
+    is-equal resolve-body-limits(app-server, 'POST', '/workspaces/cluesurf/notes/42/edit!').maximum-wire-bytes
+      8192
+  want hold
+    is-equal resolve-body-limits(app-server, 'POST', '/workspaces/cluesurf/notes/42').maximum-wire-bytes
+      default-body-limits().maximum-wire-bytes
+
+  flex post-reply
+    handle-request-strict app-server
+      make request
+        bind method, 'POST'
+        bind path, '/workspaces/cluesurf/notes/42/edit!'
+        bind body, '\{"title":"Ship"\}'
+
+  want hold, is-equal(post-reply.status, 200)
+  want hold, is-equal(post-reply.body, 'POST:cluesurf:42')
+
+  flex wrong-method-reply
+    handle-request-strict app-server
+      make request
+        bind method, 'GET'
+        bind path, '/workspaces/cluesurf/notes/42/edit!'
+        bind body, ''
+
+  want hold, is-equal(wrong-method-reply.status, 405)
+  want hold, is-equal(get-or(wrong-method-reply.headers, 'Allow', ''), 'POST')
+
+test 'docs and postgres: zero stale SQLite-fallback claims and result-aware transaction alignment'
+  flex applications-doc, read-file('note/applications.md')
+  flex public-postgres, read-file('deck/application/code/base/postgres.term')
+  flex abstract-postgres, read-file('deck/application/code/base/native/postgres.term')
+  flex node-postgres, read-file('deck/application/code/base/native/node/postgres.term')
+  flex rust-postgres, read-file('deck/application/code/base/native/rust/postgres.term')
+  flex swift-postgres
+    read-file('deck/application/code/base/native/swift/postgres.term')
+  flex kotlin-postgres
+    read-file('deck/application/code/base/native/kotlin/postgres.term')
+
+  want hold, not(contains(applications-doc, 'opens embedded SQLite'))
+  want hold, not(contains(applications-doc, 'SQLite shims log errors without raising'))
+  want hold, contains(applications-doc, 'tokio-postgres')
+  want hold, contains(applications-doc, 'with-transaction-decision')
+  want hold, not(contains(public-postgres, 'keep their data in'))
+  want hold, not(contains(abstract-postgres, 'SQLite-backed'))
+  want hold, contains(node-postgres, 'task with-transaction-decision')
+  want hold, contains(rust-postgres, 'task with-transaction-decision')
+  want hold, contains(swift-postgres, 'task with-transaction-decision')
+  want hold, contains(kotlin-postgres, 'task with-transaction-decision')
+  want hold, contains(swift-postgres, 'PostgreSQL driver is not available on Swift')
+  want hold, contains(kotlin-postgres, 'PostgreSQL driver is not available on Kotlin')

@@ -1,0 +1,300 @@
+# Static assets for the node host: the file a `/base/<path>`
+# request names, read from the build output under `<cwd>/build/`
+# (the `term make` output), `/base/X` mapping to `build/X`.
+# node:fs and node:path are docked straight, the text and
+# process calls are declarative bindings, one host expression
+# each, and the decisions are Term, so no runtime shim is
+# linked. Path traversal is stripped.
+#
+# A BINARY asset (images, fonts, media) cannot ride a text body
+# unchanged, so its bytes are read and carried as base64, and
+# the transport decodes the same extensions back into bytes
+# before sending. Text assets (css, js, json, svg, xml, txt)
+# pass as utf8, so the `.tree` response body stays a plain text
+# field.
+dock load
+  load 'node:fs', name node-fs
+  load 'node:path', name node-path
+
+form asset-file
+  link found, like boolean
+  link body, like text
+  link byte-length, like number
+    fall 0
+
+# Decode and normalize the relative subpath past `/base/`,
+# rejecting malformed percent-encoding, null bytes, drive
+# prefixes, and `..` traversal segments.
+bind decode-asset-subpath
+  take value, like text
+  like text
+
+  case node
+    role typescript
+      (() => {
+        const stripped = String({value} ?? '').split('#')[0]!.split('?')[0]!
+        const withoutPrefix = stripped.replace(/^\/+base\/+/, '')
+        if (!withoutPrefix) {
+          return ''
+        }
+        let decoded = ''
+        try {
+          decoded = decodeURIComponent(withoutPrefix)
+        } catch {
+          return ''
+        }
+        if (decoded.includes('\0') || /^[a-zA-Z]:/.test(decoded)) {
+          return ''
+        }
+        const normalized = decoded.replace(/\\/g, '/')
+        const segments = normalized.split('/').filter((segment) => segment.length > 0 && segment !== '.')
+        if (segments.length === 0) {
+          return ''
+        }
+        for (const segment of segments) {
+          if (segment === '..' || segment.includes('\0')) {
+            return ''
+          }
+        }
+        return segments.join('/')
+      })()
+
+# Resolve `relative-path` inside canonical
+# `realpathSync(build-directory)` and verify the canonical
+# target stays strictly inside `build-directory` (blocking
+# symlink escapes and path traversal) and is a regular file.
+bind resolve-contained-asset
+  take fs-module, like dynamic
+  take path-module, like dynamic
+  take build-directory, like text
+  take relative-path, like text
+  like text
+
+  case node
+    role typescript
+      (() => {
+        const fsApi = {fs-module}
+        const pathApi = {path-module}
+        const relative = String({relative-path} ?? '')
+        if (!relative) {
+          return ''
+        }
+        try {
+          const canonicalRoot = fsApi.realpathSync({build-directory})
+          const rootPrefix = canonicalRoot.endsWith(pathApi.sep)
+            ? canonicalRoot
+            : canonicalRoot + pathApi.sep
+          const candidate = pathApi.resolve(canonicalRoot, relative)
+          if (!candidate.startsWith(rootPrefix)) {
+            return ''
+          }
+          const canonicalCandidate = fsApi.realpathSync(candidate)
+          if (!canonicalCandidate.startsWith(rootPrefix)) {
+            return ''
+          }
+          const stat = fsApi.statSync(canonicalCandidate)
+          if (!stat.isFile()) {
+            return ''
+          }
+          return canonicalCandidate
+        } catch {
+          return ''
+        }
+      })()
+
+bind working-folder
+  like text
+
+  case node
+    role typescript
+      process.cwd()
+
+bind last-dot
+  take value, like text
+  like number
+
+  case node
+    role typescript
+      ({value}).lastIndexOf('.')
+
+bind lower-tail
+  take value, like text
+  take at, like number
+  like text
+
+  case node
+    role typescript
+      ({value}).slice({at}).toLowerCase()
+
+# the extensions whose bytes are not utf8 text, read and carried
+# as base64. The transport decodes by the same set
+bind is-binary-extension
+  take extension, like text
+  like boolean
+
+  case node
+    role typescript
+      [
+        'png',
+        'jpg',
+        'jpeg',
+        'gif',
+        'webp',
+        'ico',
+        'avif',
+        'bmp',
+        'woff',
+        'woff2',
+        'ttf',
+        'otf',
+        'eot',
+        'mp3',
+        'wav',
+        'ogg',
+        'mp4',
+        'webm',
+        'mov',
+        'pdf',
+        'wasm',
+      ].includes({extension})
+
+bind file-byte-length
+  take stat, like dynamic
+  like number
+
+  case node
+    role typescript
+      Number(({stat}).size ?? 0)
+
+bind base64-of
+  take bytes, like dynamic
+  like text
+
+  case node
+    role typescript
+      ({bytes}).toString('base64')
+
+bind byte-length-of-buffer
+  take bytes, like dynamic
+  like number
+
+  case node
+    role typescript
+      Number(({bytes}).byteLength ?? ({bytes}).length ?? 0)
+
+task missing-asset
+  like asset-file
+
+  back
+    make asset-file
+      bind found, false
+      bind body, ''
+      bind byte-length, 0
+
+# the extension past the last dot, lower case, or empty
+task extension-of
+  take value, like text
+  like text
+
+  firm dot, last-dot(value)
+
+  fork test
+    hook test, is-minimum(dot, 0)
+    hold back lower-tail(value, add(dot, 1))
+
+  back ''
+
+task read-asset-from
+  take build-directory, like text
+  take url-path, like text
+  like asset-file
+
+  firm safe, decode-asset-subpath(url-path)
+
+  fork test
+    hook test, is-equal(safe, '')
+    hold back missing-asset()
+
+  firm file, resolve-contained-asset(node-fs, node-path, build-directory, safe)
+
+  fork test
+    hook test, is-equal(file, '')
+    hold back missing-asset()
+
+  firm extension, extension-of(file)
+  flex answer, missing-asset()
+
+  fork
+    mark unsafe
+    firm raw-bytes, node-fs.read-file-sync(file)
+    firm size, byte-length-of-buffer(raw-bytes)
+    fork test
+      hook test, is-binary-extension(extension)
+      hold
+        save answer
+          make asset-file
+            bind found, true
+            bind body, base64-of(raw-bytes)
+            bind byte-length, size
+      miss
+        save answer
+          make asset-file
+            bind found, true
+            bind body, node-fs.read-file-sync(file, 'utf8')
+            bind byte-length, size
+
+  halt take
+    take problem
+    read problem
+
+    save answer, missing-asset()
+
+  back answer
+
+task stat-asset-from
+  take build-directory, like text
+  take url-path, like text
+  like asset-file
+
+  firm safe, decode-asset-subpath(url-path)
+
+  fork test
+    hook test, is-equal(safe, '')
+    hold back missing-asset()
+
+  firm file, resolve-contained-asset(node-fs, node-path, build-directory, safe)
+
+  fork test
+    hook test, is-equal(file, '')
+    hold back missing-asset()
+
+  flex answer, missing-asset()
+
+  fork
+    mark unsafe
+    firm stat, node-fs.stat-sync(file)
+    save answer
+      make asset-file
+        bind found, true
+        bind body, ''
+        bind byte-length, file-byte-length(stat)
+
+  halt take
+    take problem
+    read problem
+
+    save answer, missing-asset()
+
+  back answer
+
+task read-asset
+  take url-path, like text
+  like asset-file
+
+  back read-asset-from(node-path.join(working-folder(), 'build'), url-path)
+
+task stat-asset
+  take url-path, like text
+  like asset-file
+
+  back stat-asset-from(node-path.join(working-folder(), 'build'), url-path)

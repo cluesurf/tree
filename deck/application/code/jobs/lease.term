@@ -1,0 +1,383 @@
+# Monotonic fencing-token lease store for background workers and
+# distributed resource coordination.
+#
+# Every successful acquisition advances the resource's
+# `fencing-generation` strictly by 1. Any heartbeat, renewal,
+# release, or completion carrying an expired or superseded
+# generation is rejected so a paused or partitioned worker can
+# never overwrite work already reclaimed by a newer owner.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/exception
+  find defect
+
+# Active or historical lease record for one `resource-key`.
+form lease-record
+  link resource-key, like text
+  link holder-identifier, like text
+  link fencing-generation, like number
+  link acquired-at-seconds, like number
+  link expires-at-seconds, like number
+  link released, like boolean
+
+# Outcome of attempting to acquire or reclaim a fenced lease.
+form lease-acquire-result
+  case lease-acquired
+    link lease, like lease-record
+  case lease-busy
+    link current-holder, like text
+    link current-generation, like number
+    link expires-at-seconds, like number
+
+# Outcome of renewing, releasing, or validating an existing
+# fenced lease.
+form lease-check-result
+  case lease-current
+    link lease, like lease-record
+  case lease-stale
+    link expected-generation, like number
+    link given-generation, like number
+    link reason, like text
+
+# Shared in-memory fenced lease store indexed by `resource-key`.
+form lease-store, mark shared
+  link leases
+    like hash
+      like text
+      like lease-record
+  link high-water-generations
+    like hash
+      like text
+      like number
+
+  # Acquire or reclaim a fenced lease on `resource-key`.
+  task acquire
+    take self
+    take resource-key, like text
+    take holder-identifier, like text
+    take duration-seconds, like number
+    take now-seconds, like number
+    like lease-acquire-result
+
+    back acquire-lease(self, resource-key, holder-identifier, duration-seconds, now-seconds)
+
+  # Validate that `(holder-identifier, fencing-generation)` is current.
+  task validate
+    take self
+    take resource-key, like text
+    take holder-identifier, like text
+    take fencing-generation, like number
+    take now-seconds, like number
+    like lease-check-result
+
+    back
+      validate-fencing-token self
+        resource-key
+        holder-identifier
+        fencing-generation
+        now-seconds
+
+  # Extend an active lease while fencing generation is current.
+  task renew
+    take self
+    take resource-key, like text
+    take holder-identifier, like text
+    take fencing-generation, like number
+    take extension-seconds, like number
+    take now-seconds, like number
+    like lease-check-result
+
+    back
+      renew-lease self
+        resource-key
+        holder-identifier
+        fencing-generation
+        extension-seconds
+        now-seconds
+
+  # Release an active lease while fencing generation is current.
+  task release
+    take self
+    take resource-key, like text
+    take holder-identifier, like text
+    take fencing-generation, like number
+    take now-seconds, like number
+    like lease-check-result
+
+    back
+      release-lease self
+        resource-key
+        holder-identifier
+        fencing-generation
+        now-seconds
+
+  # Inspect the latest lease record for `resource-key`.
+  task get
+    take self
+    take resource-key, like text
+    like maybe, like lease-record
+
+    back read-lease(self, resource-key)
+
+# Create an empty `lease-store`.
+task make-lease-store
+  like lease-store
+
+  flex leases
+    like hash
+      like text
+      like lease-record
+    make hash
+  flex high-water-generations
+    like hash
+      like text
+      like number
+    make hash
+
+  back
+    make lease-store
+      bind leases, leases
+      bind high-water-generations, high-water-generations
+
+# Validate non-empty key, holder, and positive lease duration.
+task validate-lease-inputs, mark private
+  take resource-key, like text
+  take holder-identifier, like text
+  take duration-seconds, like number
+  like void
+
+  fork test, is-equal(resource-key, '')
+    hold
+      halt defect
+        bind thing, 'resource-key'
+        bind expected, 'non-empty lease resource key'
+  fork test, is-equal(holder-identifier, '')
+    hold
+      halt defect
+        bind thing, 'holder-identifier'
+        bind expected, 'non-empty lease holder identifier'
+  fork test, is-maximum(duration-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'duration-seconds'
+        bind expected, 'positive lease duration in seconds'
+
+# Acquire or reclaim a lease on `resource-key` for
+# `holder-identifier`. Succeeds when no active unexpired lease
+# exists, advancing `fencing-generation` monotonically so any
+# prior holder is permanently fenced out.
+task acquire-lease
+  take store, like lease-store
+  take resource-key, like text
+  take holder-identifier, like text
+  take duration-seconds, like number
+  take now-seconds, like number
+  like lease-acquire-result
+
+  validate-lease-inputs(resource-key, holder-identifier, duration-seconds)
+
+  fork test, store.leases.has(resource-key)
+    hold
+      firm existing, store.leases.get(resource-key)
+
+      fork test
+        and(not(existing.released), is-above(existing.expires-at-seconds, now-seconds))
+        hold
+          back
+            make lease-busy
+              bind current-holder, existing.holder-identifier
+              bind current-generation, existing.fencing-generation
+              bind expires-at-seconds, existing.expires-at-seconds
+
+  flex next-generation, 1
+
+  fork test, store.high-water-generations.has(resource-key)
+    hold
+      save next-generation, add(store.high-water-generations.get(resource-key), 1)
+
+  store.high-water-generations.set(resource-key, next-generation)
+
+  firm record
+    make lease-record
+      bind resource-key, resource-key
+      bind holder-identifier, holder-identifier
+      bind fencing-generation, next-generation
+      bind acquired-at-seconds, now-seconds
+      bind expires-at-seconds, add(now-seconds, duration-seconds)
+      bind released, false
+
+  store.leases.set(resource-key, record)
+  back make lease-acquired, bind lease, record
+
+# Verify that `(holder-identifier, fencing-generation)` still
+# owns an active, unexpired lease on `resource-key`.
+task validate-fencing-token
+  take store, like lease-store
+  take resource-key, like text
+  take holder-identifier, like text
+  take fencing-generation, like number
+  take now-seconds, like number
+  like lease-check-result
+
+  fork test, not(store.leases.has(resource-key))
+    hold
+      back
+        make lease-stale
+          bind expected-generation, 0
+          bind given-generation, fencing-generation
+          bind reason, 'lease-not-found'
+
+  firm existing, store.leases.get(resource-key)
+
+  fork test, is-unequal(existing.fencing-generation, fencing-generation)
+    hold
+      back
+        make lease-stale
+          bind expected-generation, existing.fencing-generation
+          bind given-generation, fencing-generation
+          bind reason, 'stale-fencing-generation'
+  fork test, is-unequal(existing.holder-identifier, holder-identifier)
+    hold
+      back
+        make lease-stale
+          bind expected-generation, existing.fencing-generation
+          bind given-generation, fencing-generation
+          bind reason, 'holder-mismatch'
+  fork test, existing.released
+    hold
+      back
+        make lease-stale
+          bind expected-generation, existing.fencing-generation
+          bind given-generation, fencing-generation
+          bind reason, 'lease-released'
+  fork test, is-minimum(now-seconds, existing.expires-at-seconds)
+    hold
+      back
+        make lease-stale
+          bind expected-generation, existing.fencing-generation
+          bind given-generation, fencing-generation
+          bind reason, 'lease-expired'
+
+  back make lease-current, bind lease, existing
+
+# Renew an active lease while
+# `(holder-identifier, fencing-generation)` is still current.
+# Rejects expired or superseded workers without mutating the
+# store.
+task renew-lease
+  take store, like lease-store
+  take resource-key, like text
+  take holder-identifier, like text
+  take fencing-generation, like number
+  take extension-seconds, like number
+  take now-seconds, like number
+  like lease-check-result
+
+  fork test, is-maximum(extension-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'extension-seconds'
+        bind expected, 'positive lease extension in seconds'
+
+  firm checked
+    validate-fencing-token store
+      resource-key
+      holder-identifier
+      fencing-generation
+      now-seconds
+
+  sift checked
+    case lease-stale
+      link expected-generation
+      link given-generation
+      link reason
+      back
+        make lease-stale
+          bind expected-generation, expected-generation
+          bind given-generation, given-generation
+          bind reason, reason
+
+    case lease-current
+      link lease
+      firm renewed
+        make lease-record
+          bind resource-key, lease.resource-key
+          bind holder-identifier, lease.holder-identifier
+          bind fencing-generation, lease.fencing-generation
+          bind acquired-at-seconds, lease.acquired-at-seconds
+          bind expires-at-seconds, add(now-seconds, extension-seconds)
+          bind released, false
+
+      store.leases.set(resource-key, renewed)
+      back make lease-current, bind lease, renewed
+
+# Release an active lease only if
+# `(holder-identifier, fencing-generation)` is still current. A
+# stale worker cannot release a newer worker's lease.
+task release-lease
+  take store, like lease-store
+  take resource-key, like text
+  take holder-identifier, like text
+  take fencing-generation, like number
+  take now-seconds, like number
+  like lease-check-result
+
+  firm checked
+    validate-fencing-token store
+      resource-key
+      holder-identifier
+      fencing-generation
+      now-seconds
+
+  sift checked
+    case lease-stale
+      link expected-generation
+      link given-generation
+      link reason
+      back
+        make lease-stale
+          bind expected-generation, expected-generation
+          bind given-generation, given-generation
+          bind reason, reason
+
+    case lease-current
+      link lease
+      firm released-record
+        make lease-record
+          bind resource-key, lease.resource-key
+          bind holder-identifier, lease.holder-identifier
+          bind fencing-generation, lease.fencing-generation
+          bind acquired-at-seconds, lease.acquired-at-seconds
+          bind expires-at-seconds, lease.expires-at-seconds
+          bind released, true
+
+      store.leases.set(resource-key, released-record)
+      back make lease-current, bind lease, released-record
+
+# Inspect the latest lease record for `resource-key`, if any.
+task read-lease
+  take store, like lease-store
+  take resource-key, like text
+  like maybe, like lease-record
+
+  fork test, store.leases.has(resource-key)
+    hold
+      back make some, bind value, store.leases.get(resource-key)
+    miss back make none
+
+# Return the highest fencing generation ever issued for
+# `resource-key` (0 if never leased).
+task current-fencing-generation
+  take store, like lease-store
+  take resource-key, like text
+  like number
+
+  fork test, store.high-water-generations.has(resource-key)
+    hold back store.high-water-generations.get(resource-key)
+    miss back 0

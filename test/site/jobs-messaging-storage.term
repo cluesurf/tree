@@ -1,0 +1,1177 @@
+# End-to-end tests for durable jobs, monotonic fenced leases,
+# consumer inbox deduplication, DST-aware schedules, bounded
+# retry & DLQ replay, step-memoized workflows with LIFO
+# compensation, transactional mail, quiet-hours notifications,
+# HMAC webhooks, unified object storage, 6-state upload state
+# machine, attachments, and versioned variants.
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find contains
+
+load @tree/application/access/membership
+  find workspace-role
+
+load @tree/application/access/policy
+  find make-policy-engine
+  find register-policy-rule
+  find make-actor-context
+  find policy-rule
+
+load @tree/application/jobs/lease
+  find make-lease-store
+  find acquire-lease
+  find renew-lease
+  find release-lease
+  find validate-fencing-token
+  find current-fencing-generation
+
+load @tree/application/jobs/retry
+  find make-retry-policy
+  find default-retry-policy
+  find compute-backoff-milliseconds
+  find evaluate-retry
+
+load @tree/application/jobs/failed-jobs
+  find prepare-failed-job-replay
+  find list-failed-jobs-by-workspace
+  find resolve-failed-job
+  find count-failed-jobs
+
+load @tree/application/jobs/job-queue
+  find job-enqueue-request
+  find make-job-queue
+  find enqueue-job
+  find enqueue-replay-plan
+  find claim-next-job
+  find heartbeat-job
+  find complete-job
+  find fail-job
+  find cancel-job
+  find reclaim-expired-jobs
+  find read-job
+
+load @tree/application/jobs/inbox
+  find make-consumer-inbox
+  find accept-inbox-message
+  find mark-inbox-processed
+  find has-inbox-message
+
+load @tree/application/jobs/schedule
+  find dst-transition-rule
+  find civil-schedule-rule
+  find civil-date-to-epoch-days
+  find resolve-day-occurrences
+  find apply-missed-policy
+  find make-schedule-ledger
+  find claim-scheduled-occurrence
+  find finish-scheduled-run
+
+load @tree/application/jobs/workflow
+  find make-workflow-engine
+  find start-workflow
+  find run-memoized-step
+  find register-workflow-compensation
+  find wait-for-workflow-event
+  find deliver-workflow-event
+  find complete-workflow
+  find fail-and-compensate-workflow
+
+load @tree/application/messaging/mail
+  find mail-template
+  find mail-placeholder
+  find make-memory-mail-adapter
+  find make-mail-gateway
+  find register-mail-template
+  find suppress-mail-address
+  find render-mail-template
+  find send-mail
+  find list-mail-deliveries
+
+load @tree/application/messaging/notification
+  find quiet-hours-window
+  find notification-preferences
+  find notification-plan
+  find make-notification-router
+  find set-notification-preferences
+  find is-in-quiet-hours
+  find dispatch-notification
+
+load @tree/application/messaging/webhooks
+  find webhook-subscription
+  find sign-webhook-payload
+  find verify-inbound-webhook-signature
+  find receive-inbound-webhook
+  find make-outbound-webhook-hub
+  find register-webhook-subscription
+  find deliver-outbound-webhook
+
+load @tree/application/storage/storage
+  find storage-bucket-policy
+  find make-object-store
+  find normalize-object-key
+  find put-object
+  find get-object
+  find sign-object-url
+  find verify-signed-object-url
+
+load @tree/application/storage/upload
+  find make-upload-manager
+  find begin-upload
+  find mark-upload-uploading
+  find complete-upload-transfer
+  find begin-upload-scan
+  find finalize-upload-scan
+  find collect-expired-uploads
+  find read-ready-upload
+  find upload-state-name
+
+load @tree/application/storage/attachment
+  find make-attachment-store
+  find bind-attachment
+  find read-authorized-attachment
+  find detach-attachment
+  find list-orphan-object-keys
+
+load @tree/application/storage/variants
+  find variant-recipe
+  find make-variant-registry
+  find compute-variant-key
+  find register-variant
+  find lookup-variant
+  find invalidate-source-variants
+
+test 'fenced lease and job queue reject stale workers after lease expiration and reclaim'
+  firm queue, make-job-queue(4096)
+  firm req
+    make job-enqueue-request
+      bind workspace-identifier, 'ws-alpha'
+      bind job-kind, 'invoice.generate'
+      bind payload-version, 1
+      bind payload-json, '{"invoice":"inv-1"}'
+      bind business-intent-key, 'inv-1:gen'
+      bind run-at-seconds, 1000
+      bind priority, 5
+      bind is-idempotent, true
+      bind retry-policy, make-retry-policy(3, 1000, 10000, 20, false)
+  firm enqueued, enqueue-job(queue, req, 1000)
+
+  # Worker A claims generation 1 for 30s (expires at 1030).
+  flex worker-a-gen, 0
+
+  sift claim-next-job(queue, 'worker-a', 30, 1000)
+    case some
+      link claim
+      save worker-a-gen, claim.fencing-generation
+    case none
+      save worker-a-gen, 0
+
+  want hold, is-equal(worker-a-gen, 1)
+
+  # Worker A heartbeat succeeds while still current at t=1010
+  # (extends to 1040).
+  flex hb-ok, false
+
+  sift heartbeat-job(queue, enqueued.job-identifier, 'worker-a', 1, 30, 1010)
+    case job-acknowledged
+      save hb-ok, true
+    case job-fenced-out
+      save hb-ok, false
+
+  want hold, hb-ok
+
+  # Worker A pauses past t=1040; lease expires and job is
+  # reclaimed at t=1050.
+  firm reclaimed, reclaim-expired-jobs(queue, 1050)
+
+  want hold, is-equal(reclaimed, 1)
+
+  # Worker B claims generation 2 at t=1051.
+  flex worker-b-gen, 0
+
+  sift claim-next-job(queue, 'worker-b', 30, 1051)
+    case some
+      link claim
+      save worker-b-gen, claim.fencing-generation
+    case none
+      save worker-b-gen, 0
+
+  want hold, is-equal(worker-b-gen, 2)
+
+  # Stale Worker A tries to heartbeat and complete with
+  # generation 1: BOTH MUST FAIL.
+  flex stale-hb-reason, ''
+
+  sift heartbeat-job(queue, enqueued.job-identifier, 'worker-a', 1, 30, 1055)
+    case job-acknowledged
+      save stale-hb-reason, 'unexpected-ok'
+
+    case job-fenced-out
+      link expected-generation
+      link given-generation
+      link reason
+      want hold, is-equal(expected-generation, 2)
+      want hold, is-equal(given-generation, 1)
+
+      save stale-hb-reason, reason
+
+  want hold, is-equal(stale-hb-reason, 'stale-fencing-generation')
+
+  flex stale-complete-fenced, false
+
+  sift complete-job(queue, enqueued.job-identifier, 'worker-a', 1, 'stale-output', 1056)
+    case job-acknowledged
+      save stale-complete-fenced, false
+    case job-fenced-out
+      save stale-complete-fenced, true
+
+  want hold, stale-complete-fenced
+
+  # Current Worker B completes cleanly with generation 2.
+  flex b-done-summary, ''
+
+  sift complete-job(queue, enqueued.job-identifier, 'worker-b', 2, 'pdf-ready', 1060)
+    case job-acknowledged
+      link job
+      save b-done-summary, job.result-summary
+    case job-fenced-out
+      save b-done-summary, 'fenced'
+
+  want hold, is-equal(b-done-summary, 'pdf-ready')
+
+  # Cancelling an already-succeeded job records the race instead
+  # of overwriting status.
+  flex cancel-raced, false
+
+  sift cancel-job(queue, enqueued.job-identifier, 1061)
+    case job-cancel-applied
+      save cancel-raced, false
+    case job-cancel-raced
+      link reason
+      save cancel-raced, is-equal(reason, 'already-succeeded')
+
+  want hold, cancel-raced
+
+test 'bounded retry schedules deterministic backoff and routes permanent failure to DLQ replay'
+  firm policy, make-retry-policy(3, 1000, 5000, 25, false)
+
+  # Deterministic jitter returns identical delay for same
+  # operation key and attempt.
+  firm d1, compute-backoff-milliseconds(policy, 'job-42', 1)
+  firm d2, compute-backoff-milliseconds(policy, 'job-42', 1)
+
+  want hold, is-equal(d1, d2)
+  want hold, is-minimum(d1, 1000)
+  want hold, is-maximum(d1, 5000)
+
+  # Non-idempotent operation stops immediately without retry.
+  firm transient-err, make failure-transient
+  flex non-idem-stopped, false
+
+  sift evaluate-retry(policy, 'job-42', transient-err, 1, false, -1)
+    case retry-stop-permanent
+      save non-idem-stopped, true
+    case retry-scheduled
+      save non-idem-stopped, false
+    case retry-stop-exhausted
+      save non-idem-stopped, false
+
+  want hold, non-idem-stopped
+
+  # Enqueue job, fail permanently, verify DLQ capture and
+  # deliberate rerun replay.
+  firm queue, make-job-queue(4096)
+  firm req
+    make job-enqueue-request
+      bind workspace-identifier, 'ws-ops'
+      bind job-kind, 'export.deliver'
+      bind payload-version, 2
+      bind payload-json, '{"export":"exp-9"}'
+      bind business-intent-key, 'exp-9:deliver'
+      bind run-at-seconds, 2000
+      bind priority, 1
+      bind is-idempotent, true
+      bind retry-policy, policy
+  firm job, enqueue-job(queue, req, 2000)
+  flex claimed-gen, 0
+
+  sift claim-next-job(queue, 'worker-1', 60, 2000)
+    case some
+      link claim
+      save claimed-gen, claim.fencing-generation
+    case none
+      save claimed-gen, 0
+
+  want hold, is-equal(claimed-gen, 1)
+
+  firm permanent-err, make failure-permanent
+
+  fail-job queue
+    job.job-identifier
+    'worker-1'
+    1
+    permanent-err
+    'schema-mismatch'
+    'invalid column'
+    2010
+
+  want hold, is-equal(count-failed-jobs(queue.dead-letters), 1)
+
+  firm ws-failures, list-failed-jobs-by-workspace(queue.dead-letters, 'ws-ops')
+
+  want hold, is-equal(ws-failures.length, 1)
+
+  firm dlq-id, ws-failures.get(0).failure-identifier
+
+  # Replay without reason is refused.
+  firm rerun-mode, make replay-deliberate-rerun
+  flex empty-reason-refused, false
+
+  sift
+    prepare-failed-job-replay(queue.dead-letters, dlq-id, rerun-mode, 'op-1', '', 2020)
+    case replay-refused
+      link reason
+      save empty-reason-refused, is-equal(reason, 'reason-required')
+    case replay-ready
+      save empty-reason-refused, false
+
+  want hold, empty-reason-refused
+
+  # Deliberate rerun generates a distinct rerun intent key and
+  # re-enqueues cleanly.
+  flex rerun-intent, ''
+
+  sift
+    prepare-failed-job-replay queue.dead-letters
+      dlq-id
+      rerun-mode
+      'op-1'
+      'schema fixed'
+      2025
+
+    case replay-ready
+      link plan
+      save rerun-intent, plan.effective-intent-key
+      firm replayed-job, enqueue-replay-plan(queue, plan, 2025)
+
+      want hold, is-equal(replayed-job.job-kind, 'export.deliver')
+    case replay-refused
+      save rerun-intent, 'refused'
+
+  want hold, is-equal(rerun-intent, 'exp-9:deliver:rerun:1')
+  want hold, resolve-failed-job(queue.dead-letters, dlq-id)
+
+test 'consumer inbox deduplicates redeliveries and catches tampered payload conflicts'
+  firm inbox, make-consumer-inbox()
+  flex side-effects, 0
+
+  # First delivery processes once.
+  sift
+    accept-inbox-message(inbox, 'billing-consumer', 'evt-100', '{"amount":500}', 3000)
+    case inbox-first
+      save side-effects, add(side-effects, 1)
+
+      mark-inbox-processed(inbox, 'billing-consumer', 'evt-100', 'credited')
+    case inbox-duplicate
+      code 0
+    case inbox-payload-conflict
+      code 0
+
+  want hold, is-equal(side-effects, 1)
+
+  # Exact redelivery after worker crash is deduplicated with
+  # zero repeat side effect.
+  flex saw-dupe, false
+
+  sift
+    accept-inbox-message(inbox, 'billing-consumer', 'evt-100', '{"amount":500}', 3010)
+    case inbox-first
+      save side-effects, add(side-effects, 1)
+    case inbox-duplicate
+      save saw-dupe, true
+    case inbox-payload-conflict
+      code 0
+
+  want hold, saw-dupe
+  want hold, is-equal(side-effects, 1)
+  want hold, has-inbox-message(inbox, 'billing-consumer', 'evt-100')
+
+  # Same message ID with altered payload is flagged as payload
+  # conflict.
+  flex saw-conflict, false
+
+  sift
+    accept-inbox-message(inbox, 'billing-consumer', 'evt-100', '{"amount":9999}', 3020)
+    case inbox-payload-conflict
+      save saw-conflict, true
+    case inbox-first
+      code 0
+    case inbox-duplicate
+      code 0
+
+  want hold, saw-conflict
+
+test 'DST-aware scheduler handles spring-forward gaps and fall-back folds deterministically'
+  # US Pacific spring-forward on 2026-03-08 at 02:00 PST (10:00
+  # UTC): -480 -> -420.
+  firm spring-day, civil-date-to-epoch-days(2026, 3, 8)
+  firm spring-transition-utc, add(multiply(spring-day, 86400), multiply(10, 3600))
+  flex spring-transitions, like list, like dst-transition-rule
+    make list
+
+  spring-transitions.push
+    make dst-transition-rule
+      bind timezone-name, 'America/Los_Angeles'
+      bind before-offset-minutes, -480
+      bind after-offset-minutes, -420
+      bind transition-utc-seconds, spring-transition-utc
+
+  # Wall time 02:30 sits inside the skipped spring-forward hour
+  # [02:00, 03:00).
+  firm shift-rule
+    make civil-schedule-rule
+      bind schedule-identifier, 'daily-digest'
+      bind schedule-version, 1
+      bind timezone-name, 'America/Los_Angeles'
+      bind wall-hour, 2
+      bind wall-minute, 30
+      bind base-offset-minutes, -480
+      bind gap-policy, make gap-shift-forward
+      bind fold-policy, make fold-first
+      bind missed-policy, make missed-run-latest-once
+      bind overlap-policy, make overlap-skip
+      bind transitions, spring-transitions
+  firm shifted, resolve-day-occurrences(shift-rule, 2026, 3, 8)
+
+  want hold, is-equal(shifted.length, 1)
+  want hold, is-equal(shifted.get(0).effective-utc-seconds, spring-transition-utc)
+  want hold, is-equal(shifted.get(0).applied-offset-minutes, -420)
+
+  firm skip-rule
+    make civil-schedule-rule
+      bind schedule-identifier, 'daily-digest'
+      bind schedule-version, 1
+      bind timezone-name, 'America/Los_Angeles'
+      bind wall-hour, 2
+      bind wall-minute, 30
+      bind base-offset-minutes, -480
+      bind gap-policy, make gap-skip
+      bind fold-policy, make fold-first
+      bind missed-policy, make missed-skip
+      bind overlap-policy, make overlap-skip
+      bind transitions, spring-transitions
+  firm skipped, resolve-day-occurrences(skip-rule, 2026, 3, 8)
+
+  want hold, is-equal(skipped.length, 0)
+
+  # US Pacific fall-back on 2026-11-01 at 02:00 PDT (09:00 UTC):
+  # -420 -> -480.
+  firm fall-day, civil-date-to-epoch-days(2026, 11, 1)
+  firm fall-transition-utc, add(multiply(fall-day, 86400), multiply(9, 3600))
+  flex fall-transitions, like list, like dst-transition-rule
+    make list
+
+  fall-transitions.push
+    make dst-transition-rule
+      bind timezone-name, 'America/Los_Angeles'
+      bind before-offset-minutes, -420
+      bind after-offset-minutes, -480
+      bind transition-utc-seconds, fall-transition-utc
+
+  # Wall time 01:30 occurs twice on fall-back Sunday (at 08:30
+  # UTC and 09:30 UTC).
+  firm fold-both-rule
+    make civil-schedule-rule
+      bind schedule-identifier, 'night-sync'
+      bind schedule-version, 2
+      bind timezone-name, 'America/Los_Angeles'
+      bind wall-hour, 1
+      bind wall-minute, 30
+      bind base-offset-minutes, -420
+      bind gap-policy, make gap-shift-forward
+      bind fold-policy, make fold-both
+      bind missed-policy, make missed-catch-up-all
+      bind overlap-policy, make overlap-skip
+      bind transitions, fall-transitions
+  firm both-runs, resolve-day-occurrences(fold-both-rule, 2026, 11, 1)
+
+  want hold, is-equal(both-runs.length, 2)
+  want hold
+    is-equal
+      subtract(both-runs.get(1).effective-utc-seconds, both-runs.get(0).effective-utc-seconds)
+      3600
+  want hold
+    is-unequal(both-runs.get(0).occurrence-key, both-runs.get(1).occurrence-key)
+
+  # Overlap-skip blocks second occurrence while first run is
+  # still active.
+  firm ledger, make-schedule-ledger()
+
+  want hold, claim-scheduled-occurrence(ledger, fold-both-rule, both-runs.get(0), 5000)
+  want hold
+    not(claim-scheduled-occurrence(ledger, fold-both-rule, both-runs.get(1), 5005))
+
+  finish-scheduled-run(ledger, 'night-sync')
+
+  want hold, claim-scheduled-occurrence(ledger, fold-both-rule, both-runs.get(1), 5010)
+
+  # Duplicate claim of same occurrence key is rejected.
+  want hold
+    not(claim-scheduled-occurrence(ledger, fold-both-rule, both-runs.get(1), 5015))
+
+test 'durable workflow memoizes completed steps across replay and executes LIFO compensations on failure'
+  firm engine, make-workflow-engine()
+  firm wf
+    start-workflow(engine, 'ws-1', 'order-fulfillment', 1, '{"order":"ord-7"}', 4000)
+  flex reserve-calls, 0
+  flex step1-out, ''
+  firm step1-res
+    run-memoized-step wf, 'reserve-inventory'
+      task do-reserve
+        like text
+
+        save reserve-calls, add(reserve-calls, 1)
+        back '{"reservation":"res-1"}'
+      4001
+
+  sift step1-res
+    case step-executed
+      link output-json
+      save step1-out, output-json
+    case step-replayed
+      save step1-out, 'unexpected-replay'
+    case step-blocked
+      save step1-out, 'blocked'
+
+  want hold, is-equal(reserve-calls, 1)
+  want hold, is-equal(step1-out, '{"reservation":"res-1"}')
+
+  register-workflow-compensation wf
+    'reserve-inventory'
+    'release-inventory'
+    '{"reservation":"res-1"}'
+
+  # Replaying the workflow after restart returns memoized output
+  # WITHOUT calling do-reserve again.
+  flex replayed-flag, false
+  firm replay-res
+    run-memoized-step wf, 'reserve-inventory'
+      task do-reserve-again
+        like text
+
+        save reserve-calls, add(reserve-calls, 1)
+        back '{"reservation":"res-2"}'
+      4002
+
+  sift replay-res
+    case step-replayed
+      link output-json
+      save replayed-flag, is-equal(output-json, '{"reservation":"res-1"}')
+    case step-executed
+      save replayed-flag, false
+    case step-blocked
+      save replayed-flag, false
+
+  want hold, replayed-flag
+  want hold, is-equal(reserve-calls, 1)
+
+  # Step 2 charges card and registers refund compensation.
+  run-memoized-step wf, 'charge-payment'
+    task do-charge
+      like text
+
+      back '{"charge":"chg-9"}'
+    4003
+  register-workflow-compensation wf
+    'charge-payment'
+    'refund-payment'
+    '{"charge":"chg-9"}'
+
+  # Pause waiting for shipment event; duplicate event delivery
+  # is ignored.
+  wait-for-workflow-event(wf, 'await-shipment', 4004)
+
+  want hold
+    deliver-workflow-event wf
+      'evt-ship-1'
+      'shipment.failed'
+      '{"reason":"out-of-stock"}'
+      4005
+  want hold
+    not
+      deliver-workflow-event(wf, 'evt-ship-1', 'shipment.failed', '{"reason":"out-of-stock"}', 4006)
+
+  # Failure runs compensations in strict reverse LIFO order:
+  # refund-payment THEN release-inventory.
+  flex comp-order, like list, like text
+    make list
+  firm report
+    fail-and-compensate-workflow wf, 'shipment-failed'
+      task apply-comp
+        take action-name, like text
+        take payload-json, like text
+        like void
+
+        read payload-json
+        comp-order.push(action-name)
+      4010
+
+  want hold, is-equal(report.executed-actions.length, 2)
+  want hold, is-equal(comp-order.get(0), 'refund-payment')
+  want hold, is-equal(comp-order.get(1), 'release-inventory')
+
+  # Calling compensation a second time is idempotent and runs
+  # zero duplicate actions.
+  firm second-report
+    fail-and-compensate-workflow wf, 'shipment-failed'
+      task apply-comp-2
+        take action-name, like text
+        take payload-json, like text
+        like void
+
+        read payload-json
+        comp-order.push(action-name)
+      4011
+
+  want hold, is-equal(second-report.executed-actions.length, 0)
+  want hold, is-equal(comp-order.length, 2)
+
+test 'transactional mail escapes HTML separately from text and notifications enforce quiet hours and consent'
+  firm gateway, make-mail-gateway(make-memory-mail-adapter('postmark'), 'en')
+  flex req-vars, like list, like text
+    make list
+
+  req-vars.push('name')
+
+  firm name-slot, mail-placeholder('name')
+
+  register-mail-template gateway
+    make mail-template
+      bind template-name, 'welcome'
+      bind template-version, 1
+      bind locale, 'en'
+      bind required-variables, req-vars
+      bind subject-template, 'Hello {name-slot}'
+      bind text-template, 'Welcome, {name-slot}!'
+      bind html-template, '<p>Welcome, {name-slot}!</p>'
+
+  flex vars
+    like hash
+      like text
+      like text
+    make hash
+
+  vars.set('name', '<script>alert(1)</script>')
+
+  flex html-safe, false
+  flex text-raw, false
+
+  sift render-mail-template(gateway, 'welcome', 'en', vars)
+    case mail-rendered
+      link mail
+      save html-safe
+        and
+          contains(mail.html-body, '&lt;script&gt;')
+          not(contains(mail.html-body, '<script>'))
+      save text-raw, contains(mail.text-body, '<script>alert(1)</script>')
+      firm first-send
+        send-mail gateway, 'rcpt-1', 'noreply@clue.surf', 'user@example.com', mail, 5000
+      firm dupe-send
+        send-mail gateway, 'rcpt-1', 'noreply@clue.surf', 'user@example.com', mail, 5005
+
+      want hold, is-equal(first-send.message-identifier, dupe-send.message-identifier)
+      want hold, is-equal(list-mail-deliveries(gateway).length, 1)
+
+      suppress-mail-address(gateway, 'bounced@example.com', 'hard-bounce')
+
+      firm sup-send
+        send-mail gateway
+          'rcpt-2'
+          'noreply@clue.surf'
+          'bounced@example.com'
+          mail
+          5010
+      flex was-suppressed, false
+
+      sift sup-send.status
+        case mail-suppressed
+          save was-suppressed, true
+        case mail-delivered
+          save was-suppressed, false
+        case mail-failed
+          save was-suppressed, false
+
+      want hold, was-suppressed
+
+    case mail-render-failed
+      code 0
+
+  want hold, html-safe
+  want hold, text-raw
+
+  # Quiet hours wrapping midnight (22:00 = 1320 .. 07:00 = 420).
+  firm router, make-notification-router()
+  flex muted, like list, like text
+    make list
+
+  muted.push('marketing')
+  set-notification-preferences router
+    make notification-preferences
+      bind account-identifier, 'acct-1'
+      bind allow-in-app, true
+      bind allow-email, true
+      bind allow-push, false
+      bind allow-sms, false
+      bind muted-categories, muted
+      bind quiet-hours
+        make quiet-hours-window
+          bind enabled, true
+          bind start-minute, 1320
+          bind end-minute, 420
+
+  firm night-window
+    make quiet-hours-window
+      bind enabled, true
+      bind start-minute, 1320
+      bind end-minute, 420
+
+  want hold, is-in-quiet-hours(night-window, 1380)
+  want hold, is-in-quiet-hours(night-window, 120)
+  want hold, not(is-in-quiet-hours(night-window, 600))
+
+  flex channels, like list, like notification-channel
+    make list
+
+  channels.push(make channel-email)
+  channels.push(make channel-push)
+
+  # Normal notification during quiet hours defers email and
+  # suppresses unconsented push.
+  firm quiet-outcomes
+    dispatch-notification router
+      make notification-plan
+        bind receipt-key, 'notif-1'
+        bind recipient-account-identifier, 'acct-1'
+        bind category, 'comment'
+        bind title, 'New reply'
+        bind body, 'Alex replied'
+        bind urgency, make urgency-normal
+        bind requested-channels, channels
+        bind recipient-local-minute, 1380
+        bind expires-at-seconds, 9000
+      5000
+
+  want hold, is-equal(quiet-outcomes.length, 2)
+
+  flex email-deferred, false
+
+  sift quiet-outcomes.get(0)
+    case delivery-deferred-quiet-hours
+      save email-deferred, true
+    case delivery-sent
+      code 0
+    case delivery-suppressed-preference
+      code 0
+    case delivery-duplicate
+      code 0
+    case delivery-expired
+      code 0
+
+  want hold, email-deferred
+
+  flex push-suppressed, false
+
+  sift quiet-outcomes.get(1)
+    case delivery-suppressed-preference
+      save push-suppressed, true
+    case delivery-sent
+      code 0
+    case delivery-deferred-quiet-hours
+      code 0
+    case delivery-duplicate
+      code 0
+    case delivery-expired
+      code 0
+
+  want hold, push-suppressed
+
+test 'webhooks verify HMAC-SHA256 signatures, reject replay timestamps, deduplicate inbox, and retry outbound'
+  mark async
+
+  firm secret, 'whsec_test_secret_123'
+  firm payload, '{"id":"evt_stripe_1","type":"invoice.paid"}'
+  firm sig-header, sign-webhook-payload(payload, secret, 10000, wait true)
+  flex secrets, like list, like text
+    make list
+
+  secrets.push('whsec_new_rotated')
+  secrets.push(secret)
+
+  firm inbox, make-consumer-inbox()
+
+  # Valid signature within 300s replay window accepted on first
+  # delivery.
+  flex first-accepted, false
+
+  sift
+    receive-inbound-webhook inbox
+      'stripe'
+      'evt_stripe_1'
+      payload
+      sig-header
+      secrets
+      10050
+      300
+      wait true
+
+    case inbound-webhook-accepted
+      save first-accepted, true
+    case inbound-webhook-duplicate
+      code 0
+    case inbound-webhook-rejected
+      code 0
+
+  want hold, first-accepted
+
+  # Duplicate provider event is deduplicated cleanly.
+  flex second-dupe, false
+
+  sift
+    receive-inbound-webhook inbox
+      'stripe'
+      'evt_stripe_1'
+      payload
+      sig-header
+      secrets
+      10055
+      300
+      wait true
+
+    case inbound-webhook-duplicate
+      save second-dupe, true
+    case inbound-webhook-accepted
+      code 0
+    case inbound-webhook-rejected
+      code 0
+
+  want hold, second-dupe
+
+  # Replay outside tolerance window (t=10500 vs signed t=10000,
+  # window 300s) MUST be rejected.
+  flex expired-reason, ''
+
+  sift
+    verify-inbound-webhook-signature payload, sig-header, secrets, 10500, 300, wait true
+    case webhook-signature-invalid
+      link reason
+      save expired-reason, reason
+    case webhook-signature-valid
+      save expired-reason, 'unexpected-valid'
+
+  want hold, is-equal(expired-reason, 'timestamp-outside-replay-window')
+
+  # Tampered payload fails constant-time HMAC check.
+  flex tamper-reason, ''
+
+  sift
+    verify-inbound-webhook-signature '{"id":"evt_stripe_1","type":"invoice.voided"}'
+      sig-header
+      secrets
+      10050
+      300
+      wait true
+
+    case webhook-signature-invalid
+      link reason
+      save tamper-reason, reason
+    case webhook-signature-valid
+      save tamper-reason, 'unexpected-valid'
+
+  want hold, is-equal(tamper-reason, 'signature-mismatch')
+
+  # Outbound webhook delivery schedules retry on 503 and
+  # preserves stable event ID.
+  firm hub, make-outbound-webhook-hub()
+  flex events, like list, like text
+    make list
+
+  events.push('note.updated')
+  register-webhook-subscription hub
+    make webhook-subscription
+      bind subscription-identifier, 'sub-1'
+      bind workspace-identifier, 'ws-1'
+      bind target-url, 'https://hooks.example.com/events'
+      bind subscribed-events, events
+      bind active-secret, 'out_sec_1'
+      bind previous-secret, make none
+      bind paused, false
+      bind retry-policy, default-retry-policy()
+
+  flex captured-event-id, ''
+  flex retry-scheduled, false
+  firm deliver-res
+    deliver-outbound-webhook hub, 'sub-1', 'evt-stable-99', 'note.updated', 1
+      '{"note":"n-1"}'
+      1
+      10100
+      task mock-503
+        take target-url, like text
+        take envelope, like signed-webhook-envelope
+        like number
+
+        read target-url
+
+        save captured-event-id, envelope.event-identifier
+        back 503
+      wait true
+
+  sift deliver-res
+    case outbound-retry-scheduled
+      save retry-scheduled, true
+    case outbound-delivered
+      code 0
+    case outbound-failed-permanently
+      code 0
+    case outbound-skipped
+      code 0
+
+  want hold, retry-scheduled
+  want hold, is-equal(captured-event-id, 'evt-stable-99')
+
+test '6-state upload lifecycle, conditional storage, attachment ownership, and versioned variants'
+  mark async
+
+  flex allowed-types, like list, like text
+    make list
+
+  allowed-types.push('image/png')
+  allowed-types.push('application/pdf')
+
+  firm store
+    make-object-store
+      make storage-bucket-policy
+        bind bucket-name, 'media'
+        bind driver, make driver-cloudflare-r2
+        bind allowed-content-types, allowed-types
+        bind maximum-bytes, 1000000
+        bind base-url, 'https://files.clue.surf'
+
+  # Path traversal keys are rejected.
+  flex traversal-rejected, false
+
+  sift normalize-object-key('workspaces/../secrets/key.pem')
+    case key-invalid
+      save traversal-rejected, true
+    case key-valid
+      save traversal-rejected, false
+
+  want hold, traversal-rejected
+
+  # Strict 6-state upload lifecycle: initiated -> uploading ->
+  # uploaded -> scanning -> ready.
+  firm uploads, make-upload-manager(5000000, 600)
+  flex upload-id, ''
+
+  sift
+    begin-upload(uploads, store, 'ws-red', 'alex', 'photo.png', 'image/png', 2048, 6000)
+    case upload-updated
+      link record
+      save upload-id, record.upload-identifier
+
+      want hold, is-equal(upload-state-name(record.state), 'initiated')
+    case upload-transition-refused
+      code 0
+
+  want hold, is-unequal(upload-id, '')
+
+  # Attempting to skip directly from initiated -> scanning MUST
+  # be refused.
+  flex skip-refused, false
+
+  sift begin-upload-scan(uploads, upload-id, 6001)
+    case upload-transition-refused
+      link reason
+      save skip-refused, is-equal(reason, 'invalid-state-transition')
+    case upload-updated
+      save skip-refused, false
+
+  want hold, skip-refused
+
+  # Walk valid states through scanning.
+  mark-upload-uploading(uploads, upload-id, 6002)
+  complete-upload-transfer(uploads, store, upload-id, 'PNG-BINARY-PAYLOAD', 1024, 6003)
+
+  # Unfinalized upload is NOT accessible and CANNOT be attached.
+  flex ready-before-scan, false
+
+  sift read-ready-upload(uploads, upload-id)
+    case some
+      save ready-before-scan, true
+    case none
+      save ready-before-scan, false
+
+  want hold, not(ready-before-scan)
+
+  firm attachments, make-attachment-store()
+  flex attach-early-refused, false
+
+  sift
+    bind-attachment attachments
+      uploads
+      'ws-red'
+      'note'
+      'note-1'
+      'alex'
+      upload-id
+      6004
+
+    case attachment-refused
+      link reason
+      save attach-early-refused, is-equal(reason, 'upload-not-ready')
+    case attachment-bound
+      save attach-early-refused, false
+
+  want hold, attach-early-refused
+
+  # Scan and mark ready.
+  begin-upload-scan(uploads, upload-id, 6005)
+
+  flex ready-object-key, ''
+  flex ready-digest, ''
+
+  sift finalize-upload-scan(uploads, store, upload-id, true, '', 6006)
+    case upload-updated
+      link record
+      save ready-object-key, record.object-key
+      save ready-digest, record.content-digest
+
+      want hold, is-equal(upload-state-name(record.state), 'ready')
+    case upload-transition-refused
+      code 0
+
+  # Cross-workspace attachment hijacking is refused.
+  flex cross-ws-refused, false
+
+  sift
+    bind-attachment attachments
+      uploads
+      'ws-blue'
+      'note'
+      'note-9'
+      'sam'
+      upload-id
+      6007
+
+    case attachment-refused
+      link reason
+      save cross-ws-refused, is-equal(reason, 'cross-workspace-upload-forbidden')
+    case attachment-bound
+      save cross-ws-refused, false
+
+  want hold, cross-ws-refused
+
+  # Same-workspace attachment succeeds and obeys policy on read.
+  flex att-id, ''
+
+  sift
+    bind-attachment attachments
+      uploads
+      'ws-red'
+      'note'
+      'note-1'
+      'alex'
+      upload-id
+      6008
+
+    case attachment-bound
+      link attachment
+      save att-id, attachment.attachment-identifier
+    case attachment-refused
+      code 0
+
+  want hold, is-unequal(att-id, '')
+
+  # Signed URL verifies within expiry and fails after expiry.
+  sift sign-object-url(store, ready-object-key, 'sign-secret', 60, 6010, wait true)
+    case some
+      link signed
+      want hold
+        verify-signed-object-url store
+          ready-object-key
+          signed.expires-at-seconds
+          signed.signature
+          'sign-secret'
+          6050
+          wait true
+      want hold
+        not
+          verify-signed-object-url(store, ready-object-key, signed.expires-at-seconds, signed.signature, 'sign-secret', 6075, wait true)
+
+    case none
+      want hold, false
+
+  # Versioned variants: changing recipe transform version
+  # produces a distinct key and misses old cache.
+  firm variants, make-variant-registry()
+  firm thumb-v1
+    make variant-recipe
+      bind kind, make variant-thumbnail
+      bind width-pixels, 320
+      bind height-pixels, 240
+      bind output-format, 'webp'
+      bind transform-version, 1
+      bind processor-version, 'sharp-0.33'
+  firm thumb-v2
+    make variant-recipe
+      bind kind, make variant-thumbnail
+      bind width-pixels, 320
+      bind height-pixels, 240
+      bind output-format, 'webp'
+      bind transform-version, 2
+      bind processor-version, 'sharp-0.33'
+  firm rec-v1
+    register-variant variants
+      'ws-red'
+      ready-object-key
+      ready-digest
+      1
+      thumb-v1
+      'image/webp'
+      420
+      6020
+  flex hit-v1, false
+
+  sift lookup-variant(variants, 'ws-red', ready-object-key, ready-digest, 1, thumb-v1)
+    case some
+      link found
+      save hit-v1, is-equal(found.variant-key, rec-v1.variant-key)
+    case none
+      save hit-v1, false
+
+  want hold, hit-v1
+
+  flex miss-v2, false
+
+  sift lookup-variant(variants, 'ws-red', ready-object-key, ready-digest, 1, thumb-v2)
+    case some
+      save miss-v2, false
+    case none
+      save miss-v2, true
+
+  want hold, miss-v2
+
+  # Detaching the only attachment turns the stored object into a
+  # collectible orphan.
+  want hold, detach-attachment(attachments, att-id)
+
+  firm orphans, list-orphan-object-keys(attachments, store)
+
+  want hold, orphans.contains(ready-object-key)

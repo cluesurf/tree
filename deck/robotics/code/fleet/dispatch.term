@@ -1,0 +1,448 @@
+# Multi-robot fleet dispatch, mutually-exclusive spatial zone
+# reservations with clearance-evidence interlocks, trip energy
+# estimation, and priority charging scheduler for @term/robotics.
+mark stable
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+# Operational status of a robot in the fleet registry.
+form robot-status
+  case idle
+  case assigned
+  case charging
+  case faulted
+
+# Registered robot entry inside a fleet dispatcher.
+form robot-record
+  link robot-identifier, like text
+  link capabilities, like list, like text
+  link battery-fraction, like float
+  link battery-capacity-watt-hours, like float
+  link current-zone, like text
+  link status, like robot-status
+
+# Mutually-exclusive spatial zone reservation over a half-open time window.
+form zone-reservation
+  link reservation-identifier, like text
+  link zone-identifier, like text
+  link robot-identifier, like text
+  link start-nanoseconds, like number
+  link end-nanoseconds, like number
+  link fence, like number
+  link active, like boolean
+  link clearance-evidence, like maybe, like text
+
+# Dispatch assignment returned when a robot is matched and its zone is reserved.
+form dispatch-assignment
+  link task-identifier, like text
+  link robot-identifier, like text
+  link zone-identifier, like text
+  link reservation-identifier, like text
+  link estimated-energy-watt-hours, like float
+
+# Trip energy budget estimate for a mobile robot mission.
+form energy-estimate
+  link travel-energy-watt-hours, like float
+  link climb-energy-watt-hours, like float
+  link reserve-margin-watt-hours, like float
+  link total-required-watt-hours, like float
+
+# Single scheduled charging slot for a low-battery robot.
+form charging-slot
+  link charger-identifier, like text
+  link robot-identifier, like text
+  link current-battery-fraction, like float
+  link target-battery-fraction, like float
+  link energy-needed-watt-hours, like float
+  link estimated-duration-seconds, like float
+
+# Central fleet state managing robots, active zone reservations, and fences.
+form fleet-dispatcher, mark shared
+  link robots
+    like hash
+      like text
+      like robot-record
+  link reservations, like list, like zone-reservation
+  link next-fence, like number
+
+# Create an empty fleet dispatcher with monotonic fence starting at 1.
+task make-fleet-dispatcher
+  like fleet-dispatcher
+
+  flex robots, make hash
+  flex reservations, make list
+
+  back
+    make fleet-dispatcher
+      bind robots, robots
+      bind reservations, reservations
+      bind next-fence, 1
+
+# Register or update a robot in the fleet dispatcher.
+task register-robot
+  take dispatcher, like fleet-dispatcher
+  take robot, like robot-record
+  like void
+
+  dispatcher.robots.set(robot.robot-identifier, robot)
+
+# Check whether a robot advertises a required capability name.
+task robot-has-capability
+  take robot, like robot-record
+  take required-capability, like text
+  like boolean
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, robot.capabilities.length)
+    hook hold
+      fork test, is-equal(get(robot.capabilities, index), required-capability)
+        hold back true
+
+      save index, add(index, 1)
+
+  back false
+
+# Check whether two time intervals [start-a, end-a) and [start-b, end-b) overlap.
+task intervals-overlap
+  take start-a, like number
+  take end-a, like number
+  take start-b, like number
+  take end-b, like number
+  like boolean
+
+  back
+    and
+      is-below(start-a, end-b)
+      is-below(start-b, end-a)
+
+# Reserve a spatial zone exclusively for `robot-identifier` over [start, end).
+# Fails with an interlock conflict if another robot holds an active overlapping reservation.
+task reserve-zone
+  take dispatcher, like fleet-dispatcher
+  take reservation-identifier, like text
+  take zone-identifier, like text
+  take robot-identifier, like text
+  take start-nanoseconds, like number
+  take end-nanoseconds, like number
+  like result
+    like zone-reservation
+    like text
+
+  fork test, not(is-below(start-nanoseconds, end-nanoseconds))
+    hold back make error, bind value, 'reservation end timestamp must exceed start timestamp'
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, dispatcher.reservations.length)
+    hook hold
+      firm existing, get(dispatcher.reservations, index)
+
+      fork test
+        hook test
+          and
+            existing.active
+            is-equal(existing.zone-identifier, zone-identifier)
+            is-unequal(existing.robot-identifier, robot-identifier)
+            intervals-overlap(existing.start-nanoseconds, existing.end-nanoseconds, start-nanoseconds, end-nanoseconds)
+        hold back make error, bind value, 'zone reservation conflict interlock: zone held by another robot'
+
+      save index, add(index, 1)
+
+  firm fence, dispatcher.next-fence
+  firm no-evidence, like maybe, like text
+    make none
+
+  save dispatcher.next-fence, add(dispatcher.next-fence, 1)
+
+  firm created
+    make zone-reservation
+      bind reservation-identifier, reservation-identifier
+      bind zone-identifier, zone-identifier
+      bind robot-identifier, robot-identifier
+      bind start-nanoseconds, start-nanoseconds
+      bind end-nanoseconds, end-nanoseconds
+      bind fence, fence
+      bind active, true
+      bind clearance-evidence, no-evidence
+
+  dispatcher.reservations.push(created)
+  back make okay, bind value, created
+
+# Clear an active zone reservation only when non-empty physical clearance evidence is supplied.
+task clear-reservation
+  take dispatcher, like fleet-dispatcher
+  take reservation-identifier, like text
+  take clearance-evidence, like text
+  like result
+    like zone-reservation
+    like text
+
+  fork test, is-equal(clearance-evidence, '')
+    hold back make error, bind value, 'clearance-evidence is required before releasing a zone reservation'
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, dispatcher.reservations.length)
+    hook hold
+      firm existing, get(dispatcher.reservations, index)
+
+      fork test, is-equal(existing.reservation-identifier, reservation-identifier)
+        hold
+          firm cleared
+            make zone-reservation
+              bind reservation-identifier, existing.reservation-identifier
+              bind zone-identifier, existing.zone-identifier
+              bind robot-identifier, existing.robot-identifier
+              bind start-nanoseconds, existing.start-nanoseconds
+              bind end-nanoseconds, existing.end-nanoseconds
+              bind fence, existing.fence
+              bind active, false
+              bind clearance-evidence, make some, bind value, clearance-evidence
+
+          dispatcher.reservations.set(index, cleared)
+          back make okay, bind value, cleared
+
+      save index, add(index, 1)
+
+  back make error, bind value, 'reservation identifier not found'
+
+# Estimate trip energy in watt-hours from distance, payload mass, elevation gain,
+# nominal power draw, speed, and safety reserve fraction.
+task estimate-trip-energy-watt-hours
+  take distance-meters, like float
+  take payload-kilograms, like float
+  take elevation-gain-meters, like float
+  take base-power-watts, like float
+  take speed-meters-per-second, like float
+  take reserve-fraction, like float
+  like energy-estimate
+
+  flex safe-speed, speed-meters-per-second
+
+  fork test, is-maximum(safe-speed, 0.05)
+    hold save safe-speed, 0.05
+
+  firm duration-hours, divide(divide(distance-meters, safe-speed), 3600.0)
+  firm payload-power-watts, multiply(payload-kilograms, 2.5)
+  firm travel-watt-hours, multiply(add(base-power-watts, payload-power-watts), duration-hours)
+
+  # Potential energy m * g * h converted from joules to watt-hours (1 Wh = 3600 J) with 75% drive efficiency.
+  flex positive-climb, elevation-gain-meters
+
+  fork test, is-below(positive-climb, 0.0)
+    hold save positive-climb, 0.0
+
+  firm climb-joules, multiply(multiply(add(25.0, payload-kilograms), 9.80665), positive-climb)
+  firm climb-watt-hours, divide(climb-joules, multiply(3600.0, 0.75))
+  firm subtotal, add(travel-watt-hours, climb-watt-hours)
+  firm reserve, multiply(subtotal, reserve-fraction)
+
+  back
+    make energy-estimate
+      bind travel-energy-watt-hours, travel-watt-hours
+      bind climb-energy-watt-hours, climb-watt-hours
+      bind reserve-margin-watt-hours, reserve
+      bind total-required-watt-hours, add(subtotal, reserve)
+
+# Dispatch a task to the highest-battery idle robot matching `required-capability`
+# with sufficient remaining energy, atomically reserving the target zone.
+task dispatch-fleet-task
+  take dispatcher, like fleet-dispatcher
+  take task-identifier, like text
+  take required-capability, like text
+  take target-zone, like text
+  take start-nanoseconds, like number
+  take end-nanoseconds, like number
+  take required-energy-watt-hours, like float
+  take minimum-reserve-fraction, like float
+  like result
+    like dispatch-assignment
+    like text
+
+  firm robot-ids, keys(dispatcher.robots)
+  flex chosen-identifier, ''
+  flex best-battery, -1.0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, robot-ids.length)
+    hook hold
+      firm robot-id, get(robot-ids, index)
+
+      fork test, dispatcher.robots.has(robot-id)
+        hold
+          firm robot, dispatcher.robots.get(robot-id)
+          flex is-idle, false
+
+          sift robot.status
+            case idle
+              save is-idle, true
+            miss
+              save is-idle, false
+
+          firm available-watt-hours
+            multiply(robot.battery-capacity-watt-hours, subtract(robot.battery-fraction, minimum-reserve-fraction))
+
+          fork test
+            hook test
+              and
+                is-idle
+                robot-has-capability(robot, required-capability)
+                is-minimum(available-watt-hours, required-energy-watt-hours)
+                is-above(robot.battery-fraction, best-battery)
+            hold
+              save best-battery, robot.battery-fraction
+              save chosen-identifier, robot.robot-identifier
+
+      save index, add(index, 1)
+
+  fork test, is-equal(chosen-identifier, '')
+    hold back make error, bind value, 'no eligible idle robot with required capability and battery margin'
+
+  firm reservation-id, 'res-{task-identifier}'
+  firm reservation-result
+    reserve-zone
+      bind dispatcher, dispatcher
+      bind reservation-identifier, reservation-id
+      bind zone-identifier, target-zone
+      bind robot-identifier, chosen-identifier
+      bind start-nanoseconds, start-nanoseconds
+      bind end-nanoseconds, end-nanoseconds
+
+  sift reservation-result
+    case error
+      back make error, bind value, reservation-result.value
+    case okay
+      fork test, dispatcher.robots.has(chosen-identifier)
+        hold
+          firm robot, dispatcher.robots.get(chosen-identifier)
+
+          dispatcher.robots.set
+            chosen-identifier
+            make robot-record
+              bind robot-identifier, robot.robot-identifier
+              bind capabilities, robot.capabilities
+              bind battery-fraction, robot.battery-fraction
+              bind battery-capacity-watt-hours, robot.battery-capacity-watt-hours
+              bind current-zone, target-zone
+              bind status, make robot-status.assigned
+
+      back
+        make okay
+          bind value
+            make dispatch-assignment
+              bind task-identifier, task-identifier
+              bind robot-identifier, chosen-identifier
+              bind zone-identifier, target-zone
+              bind reservation-identifier, reservation-id
+              bind estimated-energy-watt-hours, required-energy-watt-hours
+
+# Schedule charging slots for idle robots below `charge-trigger-fraction`,
+# assigning the lowest-battery robots first across `charger-identifiers`.
+task plan-charging-schedule
+  take dispatcher, like fleet-dispatcher
+  take charger-identifiers, like list, like text
+  take charge-trigger-fraction, like float
+  take target-battery-fraction, like float
+  take charger-power-watts, like float
+  like list, like charging-slot
+
+  firm robot-ids, keys(dispatcher.robots)
+  flex candidates, make list
+  flex scan-index, 0
+
+  walk test
+    hook test, is-below(scan-index, robot-ids.length)
+    hook hold
+      firm scan-id, get(robot-ids, scan-index)
+
+      fork test, dispatcher.robots.has(scan-id)
+        hold
+          firm robot, dispatcher.robots.get(scan-id)
+          flex eligible, false
+
+          sift robot.status
+            case idle
+              save eligible, true
+            miss
+              save eligible, false
+
+          fork test
+            hook test
+              and
+                eligible
+                is-below(robot.battery-fraction, charge-trigger-fraction)
+            hold candidates.push(robot)
+
+      save scan-index, add(scan-index, 1)
+
+  # Greedy selection of lowest-battery candidate for each available charger dock.
+  flex used, make list
+  flex fill-index, 0
+
+  walk test
+    hook test, is-below(fill-index, candidates.length)
+    hook hold
+      used.push(false)
+      save fill-index, add(fill-index, 1)
+
+  flex schedule, make list
+  flex charger-index, 0
+
+  walk test
+    hook test, is-below(charger-index, charger-identifiers.length)
+    hook hold
+      flex lowest-index, -1
+      flex lowest-fraction, 2.0
+      flex candidate-index, 0
+
+      walk test
+        hook test, is-below(candidate-index, candidates.length)
+        hook hold
+          fork test, not(get(used, candidate-index))
+            hold
+              firm robot, get(candidates, candidate-index)
+
+              fork test, is-below(robot.battery-fraction, lowest-fraction)
+                hold
+                  save lowest-fraction, robot.battery-fraction
+                  save lowest-index, candidate-index
+
+          save candidate-index, add(candidate-index, 1)
+
+      fork test, is-minimum(lowest-index, 0)
+        hold
+          used.set(lowest-index, true)
+          firm chosen, get(candidates, lowest-index)
+          firm delta-fraction, subtract(target-battery-fraction, chosen.battery-fraction)
+          firm energy-needed, multiply(chosen.battery-capacity-watt-hours, delta-fraction)
+          firm duration-seconds, multiply(divide(energy-needed, charger-power-watts), 3600.0)
+
+          schedule.push
+            make charging-slot
+              bind charger-identifier, get(charger-identifiers, charger-index)
+              bind robot-identifier, chosen.robot-identifier
+              bind current-battery-fraction, chosen.battery-fraction
+              bind target-battery-fraction, target-battery-fraction
+              bind energy-needed-watt-hours, energy-needed
+              bind estimated-duration-seconds, duration-seconds
+
+      save charger-index, add(charger-index, 1)
+
+  back schedule

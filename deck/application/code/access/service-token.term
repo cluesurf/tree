@@ -1,0 +1,324 @@
+# Prefixed, least-privilege scoped service tokens (API keys)
+# hashed at rest.
+#
+# Tokens follow `{prefix}_{token-id}_{secret-hex}`. Only the
+# SHA-256 hash of the full secret is persisted. Verification
+# checks prefix/id format, constant-time digest equality,
+# revocation, expiration, explicit audience, and required
+# least-privilege scope, updating `last-used-at-seconds` on
+# success.
+mark unstable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find split
+
+load @term/base/exception
+  find defect
+
+load ../http/session
+  find hash-session-token
+  find constant-time-match
+  find random-secret-hex
+
+# Stored service credential metadata and SHA-256 secret hash.
+form service-token-record
+  link token-id, like text
+  link prefix, like text
+  link token-hash, like text
+  link workspace-id, like text
+  link name, like text
+  link audience, like text
+  link scopes, like list, like text
+  link created-at-seconds, like number
+  link expires-at-seconds, like number
+  link last-used-at-seconds, like maybe, like number
+  link revoked, like boolean
+
+# Newly issued service token paired with its one-time plaintext
+# bearer secret.
+form issued-service-token
+  link record, like service-token-record
+  link secret-token, like text
+
+# Outcome of authenticating a service token against audience and
+# scope.
+form service-token-verification
+  case service-token-valid
+    link record, like service-token-record
+  case service-token-rejected
+    link reason, like text
+
+# Typed input form for issuing a least-privilege service token.
+form service-token-issue-input
+  link prefix, like text
+  link workspace-identifier, like text
+  link name, like text
+  link audience, like text
+  link scopes, like list, like text
+  link lifetime-seconds, like number
+  link now-seconds, like number
+
+# In-memory store for service tokens indexed by `token-id`.
+form service-token-store, mark shared
+  link by-id
+    like hash
+      like text
+      like service-token-record
+
+  # Issue a new prefixed, least-privilege service token.
+  task issue
+    take self
+    take input, like service-token-issue-input
+    like issued-service-token
+
+    back
+      issue-service-token self
+        input.prefix
+        input.workspace-identifier
+        input.name
+        input.audience
+        input.scopes
+        input.lifetime-seconds
+        input.now-seconds
+
+  # Verify a bearer service token against audience and scope.
+  task verify
+    take self
+    take secret-token, like text
+    take required-audience, like text
+    take required-scope, like text
+    take now-seconds, like number
+    like service-token-verification
+
+    back verify-service-token(self, secret-token, required-audience, required-scope, now-seconds)
+
+  # Revoke a service token by identifier.
+  task revoke
+    take self
+    take token-identifier, like text
+    like boolean
+
+    back revoke-service-token(self, token-identifier)
+
+  # Rotate an active service token.
+  task rotate
+    take self
+    take token-identifier, like text
+    take lifetime-seconds, like number
+    take now-seconds, like number
+    like maybe, like issued-service-token
+
+    back rotate-service-token(self, token-identifier, lifetime-seconds, now-seconds)
+
+# Construct an empty `service-token-store`.
+task make-service-token-store
+  like service-token-store
+
+  flex by-id
+    like hash
+      like text
+      like service-token-record
+    make hash
+
+  back make service-token-store, bind by-id, by-id
+
+# Issue a new prefixed, least-privilege service token hashed at
+# rest.
+task issue-service-token
+  take store, like service-token-store
+  take prefix, like text
+  take workspace-id, like text
+  take name, like text
+  take audience, like text
+  take scopes, like list, like text
+  take lifetime-seconds, like number
+  take now-seconds, like number
+  like issued-service-token
+
+  fork test, is-equal(prefix, '')
+    hold
+      halt defect
+        bind thing, 'prefix'
+        bind expected, 'non-empty service token prefix'
+  fork test, is-equal(workspace-id, '')
+    hold
+      halt defect
+        bind thing, 'workspace-id'
+        bind expected, 'non-empty workspace identifier'
+  fork test, is-equal(audience, '')
+    hold
+      halt defect
+        bind thing, 'audience'
+        bind expected, 'non-empty target audience'
+  fork test, is-equal(scopes.length, 0)
+    hold
+      halt defect
+        bind thing, 'scopes'
+        bind expected, 'at least one explicit least-privilege scope'
+  fork test, is-maximum(lifetime-seconds, 0)
+    hold
+      halt defect
+        bind thing, 'lifetime-seconds'
+        bind expected, 'positive lifetime in seconds'
+
+  firm token-id, random-secret-hex(8)
+  firm secret-hex, random-secret-hex(32)
+  firm secret-token, '{prefix}_{token-id}_{secret-hex}'
+  firm token-hash, hash-session-token(secret-token)
+  firm record
+    make service-token-record
+      bind token-id, token-id
+      bind prefix, prefix
+      bind token-hash, token-hash
+      bind workspace-id, workspace-id
+      bind name, name
+      bind audience, audience
+      bind scopes, scopes.copy()
+      bind created-at-seconds, now-seconds
+      bind expires-at-seconds, add(now-seconds, lifetime-seconds)
+      bind last-used-at-seconds, make none
+      bind revoked, false
+
+  store.by-id.set(token-id, record)
+
+  back
+    make issued-service-token
+      bind record, record
+      bind secret-token, secret-token
+
+# Verify a prefixed service token against its stored hash,
+# revocation status, expiration, required audience, and required
+# scope. Updates `last-used-at-seconds` on success.
+task verify-service-token
+  take store, like service-token-store
+  take secret-token, like text
+  take required-audience, like text
+  take required-scope, like text
+  take now-seconds, like number
+  like service-token-verification
+
+  firm parts, split(secret-token, '_')
+
+  fork test, is-unequal(parts.length, 3)
+    hold
+      back make service-token-rejected, bind reason, 'malformed'
+
+  firm given-prefix, get(parts, 0)
+  firm token-id, get(parts, 1)
+
+  fork test, not(store.by-id.has(token-id))
+    hold
+      back make service-token-rejected, bind reason, 'not-found'
+
+  firm record, store.by-id.get(token-id)
+
+  fork test, is-unequal(record.prefix, given-prefix)
+    hold
+      back make service-token-rejected, bind reason, 'invalid-secret'
+  fork test
+    not(constant-time-match(record.token-hash, hash-session-token(secret-token)))
+    hold
+      back make service-token-rejected, bind reason, 'invalid-secret'
+  fork test, record.revoked
+    hold
+      back make service-token-rejected, bind reason, 'revoked'
+  fork test, is-minimum(now-seconds, record.expires-at-seconds)
+    hold
+      back make service-token-rejected, bind reason, 'expired'
+  fork test, is-unequal(record.audience, required-audience)
+    hold
+      back make service-token-rejected, bind reason, 'audience-mismatch'
+  fork test, not(record.scopes.contains(required-scope))
+    hold
+      back make service-token-rejected, bind reason, 'missing-scope'
+
+  firm touched
+    make service-token-record
+      bind token-id, record.token-id
+      bind prefix, record.prefix
+      bind token-hash, record.token-hash
+      bind workspace-id, record.workspace-id
+      bind name, record.name
+      bind audience, record.audience
+      bind scopes, record.scopes
+      bind created-at-seconds, record.created-at-seconds
+      bind expires-at-seconds, record.expires-at-seconds
+      bind last-used-at-seconds, make some, bind value, now-seconds
+      bind revoked, false
+
+  store.by-id.set(token-id, touched)
+  back make service-token-valid, bind record, touched
+
+# Revoke a service token by `token-id`.
+task revoke-service-token
+  take store, like service-token-store
+  take token-id, like text
+  like boolean
+
+  fork test, not(store.by-id.has(token-id))
+    hold back false
+
+  firm existing, store.by-id.get(token-id)
+
+  fork test, existing.revoked
+    hold back false
+
+  firm updated
+    make service-token-record
+      bind token-id, existing.token-id
+      bind prefix, existing.prefix
+      bind token-hash, existing.token-hash
+      bind workspace-id, existing.workspace-id
+      bind name, existing.name
+      bind audience, existing.audience
+      bind scopes, existing.scopes
+      bind created-at-seconds, existing.created-at-seconds
+      bind expires-at-seconds, existing.expires-at-seconds
+      bind last-used-at-seconds, existing.last-used-at-seconds
+      bind revoked, true
+
+  store.by-id.set(token-id, updated)
+  back true
+
+# Rotate an active service token: revokes the old credential and
+# issues a fresh credential with the same workspace, name,
+# audience, and scopes.
+task rotate-service-token
+  take store, like service-token-store
+  take token-id, like text
+  take lifetime-seconds, like number
+  take now-seconds, like number
+  like maybe, like issued-service-token
+
+  fork test, not(store.by-id.has(token-id))
+    hold back make none
+
+  firm existing, store.by-id.get(token-id)
+
+  fork test, existing.revoked
+    hold back make none
+
+  revoke-service-token(store, token-id)
+
+  firm replacement
+    call issue-service-token
+      bind store, store
+      bind prefix, existing.prefix
+      bind workspace-id, existing.workspace-id
+      bind name, existing.name
+      bind audience, existing.audience
+      bind scopes, existing.scopes
+      bind lifetime-seconds, lifetime-seconds
+      bind now-seconds, now-seconds
+
+  back make some, bind value, replacement

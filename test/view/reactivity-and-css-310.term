@@ -1,0 +1,366 @@
+# Targeted regression tests for 3.10-B2:
+# - Exception-safe batch(), untrack(), and computed recovery
+# - Signal equality check and effect cycle guard
+# - Runtime XSS attribute and URI sanitization
+# - Style IR condition-any (OR) and De Morgan condition-negate
+# - Roving focus clamping and receiver-method API
+load @tree/application/view/reactive
+  find make-signal
+  find make-computed
+  find make-effect
+  find batch
+  find untrack
+  find open-scope
+  find close-scope
+  find dispose-scope
+
+load @tree/application/view/render
+  find is-blocked-attribute-name
+  find sanitize-attribute-value
+
+load @tree/interface/style/ir/style
+  find style
+  find style-condition
+  find conditional-style
+  find style-definition
+  find make-style
+  find color-scheme-kind
+  find comparison-op
+  find interaction-state
+
+load @tree/interface/style/ir/visual
+  find composite-style
+
+load @tree/interface/style/ir/resolve
+  find default-style-context
+
+load @tree/interface/style/backend/css
+  find lower-definition-css
+
+load @tree/interface/logic/roving
+  find make-roving
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+task make-opacity-style
+  take value, like float
+  like style
+
+  firm s, make-style()
+  firm empty-masks
+    make list
+  firm empty-filters
+    make list
+  firm cmp
+    make composite-style
+      bind opacity, make some, bind value, value
+      bind blend, make none
+      bind isolation, make none
+      bind clip, make none
+      bind masks, empty-masks
+      bind backdrop-filters, empty-filters
+
+  back
+    make style
+      bind layout, s.layout
+      bind item, s.item
+      bind size, s.size
+      bind spacing, s.spacing
+      bind position, s.position
+      bind overflow, s.overflow
+      bind appearance, s.appearance
+      bind background, s.background
+      bind border, s.border
+      bind outline, s.outline
+      bind shadows, s.shadows
+      bind fill, s.fill
+      bind stroke, s.stroke
+      bind typography, s.typography
+      bind text, s.text
+      bind content, s.content
+      bind transform, s.transform
+      bind composite, make some, bind value, cmp
+      bind filters, s.filters
+      bind interaction, s.interaction
+      bind scroll, s.scroll
+      bind transitions, s.transitions
+      bind animations, s.animations
+      bind direction, s.direction
+      bind writing-mode, s.writing-mode
+      bind containment, s.containment
+      bind container, s.container
+      bind token-bindings, s.token-bindings
+
+test 'exception-safe batch restores flushing and signal equality skips duplicate writes'
+  firm count, make-signal(0)
+  flex runs, 0
+  flex seen, 0
+
+  firm scope, open-scope()
+
+  make-effect
+    task watch-count
+      save runs, add(runs, 1)
+      save seen, count.read()
+
+  close-scope()
+
+  want hold, is-equal(runs, 1)
+
+  # Writing the exact same value must not re-trigger the effect.
+  count.write(0)
+  want hold, is-equal(runs, 1)
+
+  # A throwing batch must restore batching state so later writes still flush.
+  flex threw, false
+
+  fork
+    mark unsafe
+    batch
+      task failing-batch
+        halt exception
+        count.write(1)
+        halt 'batch boom'
+  halt take
+    take problem
+    read problem
+    save threw, true
+
+  want hold, threw
+
+  # Subsequent writes must flush immediately instead of remaining wedged.
+  count.write(2)
+  want hold, is-equal(seen, 2)
+  want hold, is-equal(runs, 2)
+  dispose-scope(scope)
+
+test 'exception-safe untrack restores tracking for later effects'
+  firm source, make-signal(10)
+  flex threw, false
+
+  fork
+    mark unsafe
+    firm ignored
+      untrack
+        task failing-untrack
+          like number
+          halt exception
+          firm snapshot, source.read()
+          read snapshot
+          halt 'untrack boom'
+    read ignored
+  halt take
+    take problem
+    read problem
+    save threw, true
+
+  want hold, threw
+
+  flex observed, 0
+  flex runs, 0
+  firm scope, open-scope()
+
+  make-effect
+    task after-untrack
+      save runs, add(runs, 1)
+      save observed, source.read()
+
+  close-scope()
+
+  want hold, is-equal(observed, 10)
+  want hold, is-equal(runs, 1)
+
+  source.write(42)
+  want hold, is-equal(observed, 42)
+  want hold, is-equal(runs, 2)
+  dispose-scope(scope)
+
+test 'throwing computed does not wedge reactivity and recovers on next write'
+  firm input, make-signal(0)
+  firm derived
+    make-computed
+      task compute-value
+        like number
+        halt exception
+        firm v, input.read()
+        fork test
+          hook test, is-equal(v, 1)
+          hold halt 'bad input'
+        back multiply(v, 2)
+
+  want hold, is-equal(derived.read(), 0)
+
+  input.write(1)
+
+  flex threw, false
+
+  fork
+    mark unsafe
+    firm bad, derived.read()
+    read bad
+  halt take
+    take problem
+    read problem
+    save threw, true
+
+  want hold, threw
+
+  # After the failing read, a valid write must still recompute cleanly.
+  input.write(5)
+  want hold, is-equal(derived.read(), 10)
+  derived.close()
+
+test 'reactive effect cycle guard halts ping-pong loops cleanly'
+  firm left, make-signal(0)
+  firm right, make-signal(0)
+  firm scope, open-scope()
+
+  make-effect
+    task ping
+      firm a, left.read()
+      fork test
+        hook test, is-above(a, 0)
+        hold right.write(add(a, 1))
+
+  make-effect
+    task pong
+      firm b, right.read()
+      fork test
+        hook test, is-above(b, 0)
+        hold left.write(add(b, 1))
+
+  close-scope()
+
+  flex caught, ''
+
+  fork
+    mark unsafe
+    left.write(1)
+  halt take
+    take problem
+    sift problem
+      case failure
+        link thing
+        save caught, thing
+      miss
+        save caught, problem.note
+
+  want hold, text-contains(caught, 'reactive effect cycle detected')
+  dispose-scope(scope)
+
+  # Reactivity remains unwedged after a cycle halts.
+  firm clean, make-signal(1)
+  flex seen, 0
+  firm after, open-scope()
+
+  make-effect
+    task healthy
+      save seen, clean.read()
+
+  close-scope()
+
+  clean.write(9)
+  want hold, is-equal(seen, 9)
+  dispose-scope(after)
+
+test 'runtime XSS guards block event handlers, srcdoc, and dangerous URI schemes'
+  want hold, is-blocked-attribute-name('onclick')
+  want hold, is-blocked-attribute-name('ONMOUSEOVER')
+  want hold, is-blocked-attribute-name('srcdoc')
+  want hold, is-blocked-attribute-name('SRCDOC')
+  want hold, not(is-blocked-attribute-name('href'))
+  want hold, not(is-blocked-attribute-name('data-onclick'))
+
+  want hold, is-equal(sanitize-attribute-value('href', 'javascript:alert(1)'), 'about:blank')
+  want hold, is-equal(sanitize-attribute-value('href', '  JaVa\tScRiPt:alert(1)'), 'about:blank')
+  want hold, is-equal(sanitize-attribute-value('src', 'vbscript:msgbox(1)'), 'about:blank')
+  want hold, is-equal(sanitize-attribute-value('href', 'data:text/html,<script>x</script>'), 'about:blank')
+  want hold, is-equal(sanitize-attribute-value('src', 'data:image/svg+xml,<svg/>'), 'about:blank')
+  want hold, is-equal(sanitize-attribute-value('href', 'https://term.surf/docs'), 'https://term.surf/docs')
+  want hold, is-equal(sanitize-attribute-value('title', 'javascript: is just prose'), 'javascript: is just prose')
+
+test 'Style IR condition-any emits OR media query and condition-negate applies De Morgan'
+  firm ctx, default-style-context()
+  firm dark-cond
+    make condition-environment-scheme
+      bind scheme, make scheme-dark
+  firm narrow-cond
+    make condition-environment-width
+      bind comparison, make compare-less-equal
+      bind value, 480.0
+  firm both-list
+    make list
+      dark-cond
+      narrow-cond
+
+  # condition-any(dark, max-width: 480px) must emit comma-separated OR, never AND.
+  firm or-cond
+    make condition-any
+      bind conditions, both-list
+  firm or-def
+    make style-definition
+      bind base, make-style()
+      bind conditions
+        make list
+          make conditional-style
+            bind when, or-cond
+            bind style, make-opacity-style(0.5)
+  firm or-css, lower-definition-css('.card', or-def, ctx)
+
+  want hold, text-contains(or-css.code, '@media (prefers-color-scheme: dark), (max-width: 480px)')
+  want hold, not(text-contains(or-css.code, '(prefers-color-scheme: dark) and (max-width: 480px)'))
+
+  # condition-negate(condition-all([dark, max-width: 480px])) -> De Morgan OR of negations.
+  firm neg-all-cond
+    make condition-negate
+      bind condition
+        make condition-all
+          bind conditions, both-list
+  firm neg-def
+    make style-definition
+      bind base, make-style()
+      bind conditions
+        make list
+          make conditional-style
+            bind when, neg-all-cond
+            bind style, make-opacity-style(0.8)
+  firm neg-css, lower-definition-css('.panel', neg-def, ctx)
+
+  want hold, text-contains(neg-css.code, 'not (prefers-color-scheme: dark)')
+  want hold, text-contains(neg-css.code, 'not (max-width: 480px)')
+  want hold, text-contains(neg-css.code, ', ')
+
+test 'logic/roving clamps empty, negative, and shrinking counts safely'
+  firm nav, make-roving()
+
+  nav.set-count(5)
+
+  nav.move-last()
+  want hold, is-equal(nav.active-index(), 4)
+  want hold, nav.is-active(4)
+
+  # Shrinking count clamps active index to count - 1.
+  nav.set-count(2)
+  want hold, is-equal(nav.active-index(), 1)
+  want hold, nav.is-active(1)
+
+  # Emptying count clamps to 0 and move-next/move-previous never produce -1.
+  nav.set-count(0)
+  want hold, is-equal(nav.active-index(), 0)
+  nav.move-next()
+  want hold, is-equal(nav.active-index(), 0)
+  nav.move-previous()
+  want hold, is-equal(nav.active-index(), 0)
+
+  # Negative count is clamped to 0.
+  nav.set-count(-5)
+  want hold, is-equal(nav.active-index(), 0)
+  nav.move-next()
+  want hold, is-equal(nav.active-index(), 0)
