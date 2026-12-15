@@ -1,0 +1,327 @@
+# Wave-2 cutting-edge LLM verification suite for
+# `@tree/intelligence`:
+#
+# 1. Binary GGUF v3 serialization, header/metadata parsing, 32-byte
+#    alignment, and live executable Transformer roundtrip parity
+# 2. IEEE-754 float32/float16/bfloat16 codecs and GGML Q8_0 (34B) /
+#    Q4_0 (18B nibble-packed) binary block unpackers
+# 3. Int8 quantized KV-cache + full Q8_0 quantized Transformer
+#    forward parity with full precision
+# 4. Exact RMSNorm Jacobian finite-difference gradient check and
+#    end-to-end multi-layer Transformer training convergence
+# 5. Multi-backend native accelerator primitives (`fast-dot`,
+#    `fast-matvec`, hardware profile, llama.cpp & candle bridges)
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find length, name bytes-length
+
+load @term/base/float
+  find absolute
+
+load @term/base/list
+  find get
+  find list
+
+load ../../deck/intelligence/code/base/fault
+  find argmax-float
+  find dot-product
+
+load ../../deck/intelligence/code/language-model/native/accelerator
+  find bits-to-float32
+  find candle-bridge
+  find check-candle-runtime
+  find check-llama-runtime
+  find detect-profile
+  find fast-dot
+  find fast-matvec
+  find float32-to-bits
+  find llama-cpp-bridge
+
+load ../../deck/intelligence/code/language-model/gguf
+  find decode-bfloat16
+  find decode-float16
+  find load-model
+  find parse-archive
+  find unpack-q4-block
+  find unpack-q8-block
+  find write-model
+
+load ../../deck/intelligence/code/language-model/quantized
+  find forward-token, name forward-quantized-token
+  find make-quantized-cache
+  find pack-vector
+  find prefill-tokens, name prefill-quantized-tokens
+  find quantize-model
+  find unpack-vector
+
+load ../../deck/intelligence/code/language-model/trainer
+  find rms-norm-backward
+  find train-options
+  find train-sequence
+
+load ../../deck/intelligence/code/language-model/transformer
+  find build-model
+  find make-deterministic-linear
+  find make-kv-cache
+  find model-configuration
+  find prefill-tokens
+  find project-linear
+  find scaled-rms-norm
+
+task tiny-wave2-config
+  like model-configuration
+
+  back
+    make model-configuration
+      bind vocabulary-size, 16
+      bind hidden-dimension, 8
+      bind layer-count, 2
+      bind query-head-count, 4
+      bind key-value-head-count, 2
+      bind head-dimension, 2
+      bind feedforward-dimension, 16
+      bind maximum-context-length, 64
+      bind rope-theta, 10000.0
+      bind rope-scale, 1.0
+      bind rms-epsilon, 0.00001
+      bind sliding-window-size, 0
+      bind use-qk-norm, true
+      bind attention-softcap, 0.0
+      bind logit-softcap, 0.0
+
+test 'Binary GGUF v3 write/load roundtrip preserves executable Transformer logits'
+  firm cfg, tiny-wave2-config()
+  firm original, build-model(cfg, 19)
+  firm binary, write-model(original, 'tree-frontier-tiny')
+
+  want hold, is-above(bytes-length(binary), 1024)
+
+  firm parsed, parse-archive(binary)
+
+  want hold, parsed.is-okay()
+  want hold, is-equal(parsed.unwrap().version, 3)
+  want hold, is-equal(parsed.unwrap().alignment, 32)
+  want hold, is-equal(parsed.unwrap().tensor-names.length, 25)
+
+  firm loaded-res, load-model(binary)
+
+  want hold, loaded-res.is-okay()
+
+  firm loaded, loaded-res.unwrap()
+  flex prompt, like list, like number
+    make list
+
+  prompt.push(2)
+  prompt.push(5)
+  prompt.push(11)
+
+  firm logits-orig, prefill-tokens(original, prompt, make-kv-cache(2))
+  firm logits-loaded, prefill-tokens(loaded, prompt, make-kv-cache(2))
+  flex i, 0
+
+  walk test
+    hook test, is-below(i, 16)
+    hook hold
+      want hold
+        is-below(absolute(subtract(get(logits-orig, i), get(logits-loaded, i))), 0.0001)
+
+      save i, add(i, 1)
+
+test 'IEEE-754 float16/bfloat16 and binary GGML Q8_0/Q4_0 block unpackers'
+  # IEEE-754 float16: 0x3C00 = 1.0, 0xC000 = -2.0
+  want hold, is-below(absolute(subtract(decode-float16(15360), 1.0)), 0.000001)
+  want hold, is-below(absolute(subtract(decode-float16(49152), -2.0)), 0.000001)
+
+  # bfloat16: 0x3F80 = 1.0, 0x4040 = 3.0
+  want hold, is-below(absolute(subtract(decode-bfloat16(16256), 1.0)), 0.000001)
+  want hold, is-below(absolute(subtract(decode-bfloat16(16448), 3.0)), 0.000001)
+
+  # Build one 34-byte Q8_0 block (scale = 0.5 [0x3800], weights
+  # = [2, -2, ...]).
+  firm qb, make-byte-builder()
+
+  qb.append-byte(0)
+  qb.append-byte(56)
+  qb.append-byte(2)
+  qb.append-byte(254)
+
+  flex pad, 2
+
+  walk test
+    hook test, is-below(pad, 32)
+    hook hold
+      qb.append-byte(0)
+
+      save pad, add(pad, 1)
+
+  firm unpacked-q8, unpack-q8-block(qb.finish(), 0)
+
+  want hold, is-equal(unpacked-q8.length, 32)
+  want hold, is-below(absolute(subtract(get(unpacked-q8, 0), 1.0)), 0.000001)
+  want hold, is-below(absolute(subtract(get(unpacked-q8, 1), -1.0)), 0.000001)
+
+  # Build one 18-byte Q4_0 block (scale = 0.5 [0x3800], nibble
+  # byte 0xA6 -> low=6-8=-2, high=10-8=+2).
+  firm q4b, make-byte-builder()
+
+  q4b.append-byte(0)
+  q4b.append-byte(56)
+  q4b.append-byte(166)
+
+  flex p4, 1
+
+  walk test
+    hook test, is-below(p4, 16)
+    hook hold
+      q4b.append-byte(136)
+
+      save p4, add(p4, 1)
+
+  firm unpacked-q4, unpack-q4-block(q4b.finish(), 0)
+
+  want hold, is-equal(unpacked-q4.length, 32)
+  want hold, is-below(absolute(subtract(get(unpacked-q4, 0), -1.0)), 0.000001)
+  want hold, is-below(absolute(subtract(get(unpacked-q4, 16), 1.0)), 0.000001)
+
+test 'Int8 KV-cache and full Q8_0 quantized Transformer match full-precision top-1'
+  firm cfg, tiny-wave2-config()
+  firm model, build-model(cfg, 23)
+  firm q-model, quantize-model(model, 16)
+  flex prompt, like list, like number
+    make list
+
+  prompt.push(1)
+  prompt.push(3)
+  prompt.push(7)
+
+  firm fp-logits, prefill-tokens(model, prompt, make-kv-cache(2))
+  firm q-logits, prefill-quantized-tokens(q-model, prompt, make-quantized-cache(2))
+
+  want hold, is-equal(argmax-float(fp-logits), argmax-float(q-logits))
+  want hold, is-below(absolute(subtract(get(fp-logits, 0), get(q-logits, 0))), 0.03)
+
+test 'Exact RMSNorm backward Jacobian and end-to-end Transformer training convergence'
+  flex x, like list, like float
+    make list
+
+  x.push(0.8)
+  x.push(-0.4)
+  x.push(1.2)
+  x.push(-0.6)
+
+  flex scale, like list, like float
+    make list
+
+  scale.push(1.1)
+  scale.push(0.9)
+  scale.push(1.3)
+  scale.push(0.7)
+
+  flex dout, like list, like float
+    make list
+
+  dout.push(0.5)
+  dout.push(-0.2)
+  dout.push(0.3)
+  dout.push(0.4)
+
+  firm analytical, rms-norm-backward(x, scale, dout, 0.00001)
+
+  # Central finite-difference check on component 0:
+  firm h, 0.00001
+  flex x-plus, like list, like float
+    make list
+
+  x-plus.push(add(0.8, h))
+  x-plus.push(-0.4)
+  x-plus.push(1.2)
+  x-plus.push(-0.6)
+
+  flex x-minus, like list, like float
+    make list
+
+  x-minus.push(subtract(0.8, h))
+  x-minus.push(-0.4)
+  x-minus.push(1.2)
+  x-minus.push(-0.6)
+
+  firm f-plus, dot-product(scaled-rms-norm(x-plus, scale, 0.00001), dout)
+  firm f-minus, dot-product(scaled-rms-norm(x-minus, scale, 0.00001), dout)
+  firm numeric-grad, divide(subtract(f-plus, f-minus), multiply(2.0, h))
+
+  want hold
+    is-below absolute(subtract(get(analytical.input-gradient, 0), numeric-grad)), 0.0001
+
+  # Train a 2-layer Transformer end-to-end on a 5-token sequence
+  # and verify strong loss drop.
+  firm cfg, tiny-wave2-config()
+  firm initial-model, build-model(cfg, 31)
+  flex seq, like list, like number
+    make list
+
+  seq.push(1)
+  seq.push(4)
+  seq.push(9)
+  seq.push(2)
+  seq.push(7)
+
+  firm opts
+    make train-options
+      bind epochs, 25
+      bind peak-learning-rate, 0.12
+      bind minimum-learning-rate, 0.02
+      bind warmup-steps, 4
+      bind maximum-grad-norm, 2.0
+  firm report, train-sequence(initial-model, seq, opts)
+
+  want hold, is-below(report.final-loss, multiply(0.25, report.initial-loss))
+
+test 'Cross-backend native accelerator primitives and bridge descriptors'
+  want hold, is-equal(float32-to-bits(3.5), 1080033280)
+  want hold, is-below(absolute(subtract(bits-to-float32(1080033280), 3.5)), 0.000001)
+
+  firm w, make-deterministic-linear(4, 8, 9, 0.3)
+  flex vec, like list, like float
+    make list
+
+  vec.push(0.2)
+  vec.push(-0.5)
+  vec.push(0.8)
+  vec.push(0.1)
+  vec.push(-0.4)
+  vec.push(0.6)
+  vec.push(-0.3)
+  vec.push(0.9)
+
+  firm ref-mv, project-linear(w, vec)
+  firm native-mv, fast-matvec(w.values, 4, 8, vec)
+
+  want hold
+    is-below(absolute(subtract(get(ref-mv, 0), get(native-mv, 0))), 0.000000000001)
+  want hold
+    is-below absolute(subtract(fast-dot(vec, vec), dot-product(vec, vec)))
+      0.000000000001
+  want hold, detect-profile().supports-simd
+
+  firm llama-desc
+    make llama-cpp-bridge
+      bind library-path, '/usr/local/lib/libllama.dylib'
+      bind model-path, '/models/frontier.gguf'
+      bind gpu-layers, 99
+      bind context-length, 8192
+      bind flash-attention, true
+      bind threads, 8
+
+  want hold, check-llama-runtime(llama-desc).is-okay()
+
+  firm candle-desc
+    make candle-bridge
+      bind model-directory, '/models/candle-qwen3'
+      bind device-kind, 'metal'
+      bind dtype-name, 'bf16'
+      bind use-flash-attention, true
+
+  want hold, check-candle-runtime(candle-desc).is-okay()

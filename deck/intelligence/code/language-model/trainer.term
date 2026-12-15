@@ -1,0 +1,651 @@
+# End-to-end multi-layer Transformer backpropagation and SFT
+# training loop for `@tree/intelligence`:
+#
+# - Exact analytical RMSNorm Jacobian backward pass (`rms-norm-backward`)
+# - Exact analytical SwiGLU backward pass (`silu'` + gate/up/down)
+# - Analytical LM-head, SwiGLU FFN, residual stream, attention
+#   projection, and token-embedding gradient descent updates
+# - Next-token cross-entropy training loop (`train-sequence`) with
+#   cosine warmup learning-rate decay and gradient norm clipping
+mark stable
+
+load @term/base/float
+  find natural-logarithm
+  find square-root
+  find to-decimal
+
+load @term/base/list
+  find get
+  find list
+
+load ../base/fault
+  find clamp-float
+  find dot-product
+  find l2-norm
+  find safe-divide
+  find sigmoid
+  find softmax
+  find zero-vector
+
+load ./training
+  find clip-gradients
+  find cosine-warmup-rate
+  find cross-entropy-gradient
+  find schedule-options
+
+load ./transformer
+  find decoder-layer-weights
+  find linear-weights
+  find model-configuration
+  find project-linear
+  find scaled-rms-norm
+  find swiglu-weights
+  find transformer-model
+
+# Hyperparameters for end-to-end Transformer training.
+form train-options
+  link epochs, like number
+    fall 20
+  link peak-learning-rate, like float
+    fall 0.08
+  link minimum-learning-rate, like float
+    fall 0.01
+  link warmup-steps, like number
+    fall 3
+  link maximum-grad-norm, like float
+    fall 2.0
+
+# Gradients returned by `rms-norm-backward`.
+form norm-gradients
+  link input-gradient, like list, like float
+  link scale-gradient, like list, like float
+
+# Result of one analytical linear backward pass (`W`, `x`,
+# `d_out`).
+form linear-backward-result
+  link updated-weights, like linear-weights
+  link input-gradient, like list, like float
+
+# Intermediate activations captured for one decoder block during
+# forward propagation.
+form block-trace
+  link residual-input, like list, like float
+  link attn-normed, like list, like float
+  link attn-q, like list, like float
+  link attn-v, like list, like float
+  link post-attn, like list, like float
+  link ffn-normed, like list, like float
+  link ffn-gate-pre, like list, like float
+  link ffn-up, like list, like float
+  link ffn-hidden, like list, like float
+
+# Training progress report returned by `train-sequence`.
+form training-report
+  link model, like transformer-model
+  link initial-loss, like float
+  link final-loss, like float
+  link steps-completed, like number
+
+# Exact analytical backward pass through scaled RMSNorm:
+# `y_i = scale_i * x_i / rms(x)`.
+task rms-norm-backward
+  take input, like list, like float
+  take scale, like list, like float
+  take output-gradient, like list, like float
+  take epsilon, like float
+    fall 0.00001
+  like norm-gradients
+
+  firm dim, input.length
+  firm dim-float, to-decimal(dim)
+  firm mean-sq, divide(dot-product(input, input), dim-float)
+  firm rms, square-root(add(mean-sq, epsilon))
+  firm inv-rms, divide(1.0, rms)
+  firm inv-rms-cubed, divide(inv-rms, add(mean-sq, epsilon))
+
+  flex d-scale, like list, like float
+    make list
+  flex scaled-grad, like list, like float
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, dim)
+    hook hold
+      firm g, get(output-gradient, idx)
+      firm x, get(input, idx)
+
+      d-scale.push(multiply(g, multiply(x, inv-rms)))
+      scaled-grad.push(multiply(g, get(scale, idx)))
+
+      save idx, add(idx, 1)
+
+  firm proj, divide(dot-product(scaled-grad, input), dim-float)
+
+  flex d-input, like list, like float
+    make list
+  flex in-idx, 0
+
+  walk test
+    hook test, is-below(in-idx, dim)
+    hook hold
+      firm term1, multiply(get(scaled-grad, in-idx), inv-rms)
+      firm term2, multiply(multiply(get(input, in-idx), proj), inv-rms-cubed)
+
+      d-input.push(subtract(term1, term2))
+
+      save in-idx, add(in-idx, 1)
+
+  back
+    make norm-gradients
+      bind input-gradient, d-input
+      bind scale-gradient, d-scale
+
+# Compute `d_input = W^T * d_out` and apply clipped SGD update
+# `W -= lr * outer(d_out, input)`.
+task backward-linear, mark private
+  take weights, like linear-weights
+  take input, like list, like float
+  take output-gradient, like list, like float
+  take learning-rate, like float
+  like linear-backward-result
+
+  firm rows, weights.output-dimension
+  firm cols, weights.input-dimension
+
+  flex d-input, zero-vector(cols)
+  flex next-vals, like list, like float
+    make list
+  flex r, 0
+
+  walk test
+    hook test, is-below(r, rows)
+    hook hold
+      firm g, get(output-gradient, r)
+      firm base, multiply(r, cols)
+      flex c, 0
+
+      walk test
+        hook test, is-below(c, cols)
+        hook hold
+          firm w, get(weights.values, add(base, c))
+
+          d-input.set(c, add(get(d-input, c), multiply(w, g)))
+
+          firm grad-w, multiply(g, get(input, c))
+
+          next-vals.push(subtract(w, multiply(learning-rate, grad-w)))
+
+          save c, add(c, 1)
+
+      save r, add(r, 1)
+
+  back
+    make linear-backward-result
+      bind updated-weights
+        make linear-weights
+          bind output-dimension, rows
+          bind input-dimension, cols
+          bind values, next-vals
+      bind input-gradient, d-input
+
+# Update a 1D scale vector `scale -= lr * grad`.
+task step-vector, mark private
+  take values, like list, like float
+  take gradient, like list, like float
+  take learning-rate, like float
+  like list, like float
+
+  firm total, values.length
+
+  flex out, like list, like float
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      out.push(subtract(get(values, idx), multiply(learning-rate, get(gradient, idx))))
+
+      save idx, add(idx, 1)
+
+  back out
+
+# Elementwise vector addition.
+task add-vecs, mark private
+  take left, like list, like float
+  take right, like list, like float
+  like list, like float
+
+  firm total, left.length
+
+  flex out, like list, like float
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      out.push(add(get(left, idx), get(right, idx)))
+
+      save idx, add(idx, 1)
+
+  back out
+
+# Slice `[start, start + length)` from a float vector.
+task slice-row, mark private
+  take values, like list, like float
+  take start, like number
+  take length, like number
+  like list, like float
+
+  flex out, like list, like float
+    make list
+  flex i, 0
+
+  walk test
+    hook test, is-below(i, length)
+    hook hold
+      out.push(get(values, add(start, i)))
+
+      save i, add(i, 1)
+
+  back out
+
+# Derivative of SiLU `x * sigmoid(x)`:
+# `sigmoid(x) * (1 + x * (1 - sigmoid(x)))`.
+task silu-derivative, mark private
+  take value, like float
+  like float
+
+  firm s, sigmoid(value)
+  back multiply(s, add(1.0, multiply(value, subtract(1.0, s))))
+
+# Perform one analytical forward + backward next-token SFT
+# update step on `model` predicting `target-token` from
+# `input-token`. Updates output head, final RMSNorm, every
+# layer's SwiGLU + FFN/attention RMSNorm + output projection,
+# and input embedding.
+task train-token-step
+  take model, like transformer-model
+  take input-token, like number
+  take target-token, like number
+  take learning-rate, like float
+  like training-report
+
+  firm cfg, model.configuration
+  firm hidden-dim, cfg.hidden-dimension
+  firm layer-count, model.layers.length
+  firm eps, cfg.rms-epsilon
+
+  # 1. Forward pass recording per-layer traces.
+  flex hidden
+    slice-row model.token-embeddings.values
+      multiply(input-token, hidden-dim)
+      hidden-dim
+  flex traces, like list, like block-trace
+    make list
+  flex l-idx, 0
+
+  walk test
+    hook test, is-below(l-idx, layer-count)
+    hook hold
+      firm layer, get(model.layers, l-idx)
+      firm attn-normed, scaled-rms-norm(hidden, layer.attention-norm-scale, eps)
+      firm q-vec, project-linear(layer.query-projection, attn-normed)
+      firm v-vec, project-linear(layer.value-projection, attn-normed)
+
+      # Single-token self-attention context equals tiled V
+      # projected by O.
+      flex attn-in, like list, like float
+        make list
+      firm kv-dim, v-vec.length
+      flex d, 0
+
+      walk test
+        hook test, is-below(d, hidden-dim)
+        hook hold
+          attn-in.push(get(v-vec, modulo(d, kv-dim)))
+
+          save d, add(d, 1)
+
+      firm attn-out, project-linear(layer.output-projection, attn-in)
+      firm post-attn, add-vecs(hidden, attn-out)
+      firm ffn-normed, scaled-rms-norm(post-attn, layer.feedforward-norm-scale, eps)
+      firm gate-pre, project-linear(layer.feedforward.gate-projection, ffn-normed)
+      firm up-val, project-linear(layer.feedforward.up-projection, ffn-normed)
+      firm ffn-width, gate-pre.length
+      flex ffn-hidden, like list, like float
+        make list
+      flex f-idx, 0
+
+      walk test
+        hook test, is-below(f-idx, ffn-width)
+        hook hold
+          firm g, get(gate-pre, f-idx)
+
+          ffn-hidden.push(multiply(multiply(g, sigmoid(g)), get(up-val, f-idx)))
+
+          save f-idx, add(f-idx, 1)
+
+      firm ffn-out, project-linear(layer.feedforward.down-projection, ffn-hidden)
+
+      traces.push
+        make block-trace
+          bind residual-input, hidden
+          bind attn-normed, attn-normed
+          bind attn-q, q-vec
+          bind attn-v, attn-in
+          bind post-attn, post-attn
+          bind ffn-normed, ffn-normed
+          bind ffn-gate-pre, gate-pre
+          bind ffn-up, up-val
+          bind ffn-hidden, ffn-hidden
+
+      save hidden, add-vecs(post-attn, ffn-out)
+      save l-idx, add(l-idx, 1)
+
+  firm final-normed, scaled-rms-norm(hidden, model.final-norm-scale, eps)
+  firm logits, project-linear(model.output-head, final-normed)
+  firm probs, softmax(logits)
+  firm target-prob, clamp-float(get(probs, target-token), 0.000000000001, 1.0)
+  firm loss-before, subtract(0.0, natural-logarithm(target-prob))
+
+  # 2. Backward pass from cross-entropy logit gradient.
+  firm d-logits, clip-gradients(cross-entropy-gradient(logits, target-token), 2.0)
+  firm head-back
+    backward-linear(model.output-head, final-normed, d-logits, learning-rate)
+  firm final-norm-back
+    rms-norm-backward(hidden, model.final-norm-scale, head-back.input-gradient, eps)
+  firm next-final-scale
+    step-vector(model.final-norm-scale, final-norm-back.scale-gradient, learning-rate)
+
+  flex d-hidden, clip-gradients(final-norm-back.input-gradient, 2.0)
+  flex updated-layers, like list, like decoder-layer-weights
+    make list
+  flex fill-l, 0
+
+  walk test
+    hook test, is-below(fill-l, layer-count)
+    hook hold
+      updated-layers.push(get(model.layers, fill-l))
+
+      save fill-l, add(fill-l, 1)
+
+  flex rev-step, 0
+
+  walk test
+    hook test, is-below(rev-step, layer-count)
+    hook hold
+      firm idx, subtract(subtract(layer-count, 1), rev-step)
+      firm layer, get(model.layers, idx)
+      firm trace, get(traces, idx)
+
+      # SwiGLU backward: down -> silu(gate) * up -> gate & up.
+      firm down-back
+        backward-linear layer.feedforward.down-projection
+          trace.ffn-hidden
+          d-hidden
+          learning-rate
+      firm ffn-w, trace.ffn-gate-pre.length
+      flex d-gate-pre, like list, like float
+        make list
+      flex d-up, like list, like float
+        make list
+      flex fi, 0
+
+      walk test
+        hook test, is-below(fi, ffn-w)
+        hook hold
+          firm g-in, get(trace.ffn-gate-pre, fi)
+          firm dh, get(down-back.input-gradient, fi)
+          firm u-val, get(trace.ffn-up, fi)
+
+          d-gate-pre.push(multiply(multiply(dh, u-val), silu-derivative(g-in)))
+          d-up.push(multiply(dh, multiply(g-in, sigmoid(g-in))))
+
+          save fi, add(fi, 1)
+
+      firm gate-back
+        backward-linear layer.feedforward.gate-projection
+          trace.ffn-normed
+          d-gate-pre
+          learning-rate
+      firm up-back
+        backward-linear layer.feedforward.up-projection
+          trace.ffn-normed
+          d-up
+          learning-rate
+      firm d-ffn-normed, add-vecs(gate-back.input-gradient, up-back.input-gradient)
+      firm ffn-norm-back
+        rms-norm-backward trace.post-attn
+          layer.feedforward-norm-scale
+          d-ffn-normed
+          eps
+      firm next-ffn-scale
+        step-vector layer.feedforward-norm-scale
+          ffn-norm-back.scale-gradient
+          learning-rate
+
+      # Residual merge into post-attn -> attention O projection
+      # backward.
+      firm d-post-attn
+        clip-gradients(add-vecs(d-hidden, ffn-norm-back.input-gradient), 2.0)
+      firm o-back
+        backward-linear layer.output-projection
+          trace.attn-v
+          d-post-attn
+          learning-rate
+
+      # Accumulate tiled V gradient into kv-dim and backprop
+      # through W_v.
+      firm kv-dim, layer.value-projection.output-dimension
+      flex d-v, zero-vector(kv-dim)
+      flex vd, 0
+
+      walk test
+        hook test, is-below(vd, hidden-dim)
+        hook hold
+          firm slot, modulo(vd, kv-dim)
+
+          d-v.set(slot, add(get(d-v, slot), get(o-back.input-gradient, vd)))
+
+          save vd, add(vd, 1)
+
+      firm v-back
+        backward-linear(layer.value-projection, trace.attn-normed, d-v, learning-rate)
+      firm attn-norm-back
+        rms-norm-backward trace.residual-input
+          layer.attention-norm-scale
+          v-back.input-gradient
+          eps
+      firm next-attn-scale
+        step-vector layer.attention-norm-scale
+          attn-norm-back.scale-gradient
+          learning-rate
+      save d-hidden
+        clip-gradients(add-vecs(d-post-attn, attn-norm-back.input-gradient), 2.0)
+
+      updated-layers.set idx
+        make decoder-layer-weights
+          bind attention-norm-scale, next-attn-scale
+          bind query-projection, layer.query-projection
+          bind key-projection, layer.key-projection
+          bind value-projection, v-back.updated-weights
+          bind output-projection, o-back.updated-weights
+          bind query-norm-scale, layer.query-norm-scale
+          bind key-norm-scale, layer.key-norm-scale
+          bind feedforward-norm-scale, next-ffn-scale
+          bind feedforward
+            make swiglu-weights
+              bind gate-projection, gate-back.updated-weights
+              bind up-projection, up-back.updated-weights
+              bind down-projection, down-back.updated-weights
+
+      save rev-step, add(rev-step, 1)
+
+  # Update input token embedding row.
+  flex next-emb, like list, like float
+    make list
+  firm emb-total, model.token-embeddings.values.length
+  firm row-start, multiply(input-token, hidden-dim)
+  firm row-end, add(row-start, hidden-dim)
+  flex e-idx, 0
+
+  walk test
+    hook test, is-below(e-idx, emb-total)
+    hook hold
+      firm old-e, get(model.token-embeddings.values, e-idx)
+
+      fork test
+        hook test
+          and
+            is-minimum(e-idx, row-start)
+            is-below(e-idx, row-end)
+        hold
+          firm col, subtract(e-idx, row-start)
+
+          next-emb.push(subtract(old-e, multiply(learning-rate, get(d-hidden, col))))
+        miss
+          next-emb.push(old-e)
+
+      save e-idx, add(e-idx, 1)
+
+  firm next-model
+    make transformer-model
+      bind configuration, cfg
+      bind token-embeddings
+        make linear-weights
+          bind output-dimension, model.token-embeddings.output-dimension
+          bind input-dimension, model.token-embeddings.input-dimension
+          bind values, next-emb
+      bind layers, updated-layers
+      bind final-norm-scale, next-final-scale
+      bind output-head, head-back.updated-weights
+
+  # Re-evaluate loss after update.
+  flex check-h, slice-row(next-emb, row-start, hidden-dim)
+  flex cl, 0
+
+  walk test
+    hook test, is-below(cl, layer-count)
+    hook hold
+      firm layer, get(updated-layers, cl)
+      firm an, scaled-rms-norm(check-h, layer.attention-norm-scale, eps)
+      firm vv, project-linear(layer.value-projection, an)
+      flex ai, like list, like float
+        make list
+      flex ad, 0
+
+      walk test
+        hook test, is-below(ad, hidden-dim)
+        hook hold
+          ai.push(get(vv, modulo(ad, vv.length)))
+
+          save ad, add(ad, 1)
+
+      firm pa, add-vecs(check-h, project-linear(layer.output-projection, ai))
+      firm fn, scaled-rms-norm(pa, layer.feedforward-norm-scale, eps)
+      firm gp, project-linear(layer.feedforward.gate-projection, fn)
+      firm up, project-linear(layer.feedforward.up-projection, fn)
+      flex fh, like list, like float
+        make list
+      flex fi2, 0
+
+      walk test
+        hook test, is-below(fi2, gp.length)
+        hook hold
+          firm g2, get(gp, fi2)
+
+          fh.push(multiply(multiply(g2, sigmoid(g2)), get(up, fi2)))
+
+          save fi2, add(fi2, 1)
+
+      save check-h, add-vecs(pa, project-linear(layer.feedforward.down-projection, fh))
+      save cl, add(cl, 1)
+
+  firm post-logits
+    project-linear next-model.output-head
+      scaled-rms-norm(check-h, next-final-scale, eps)
+  firm post-probs, softmax(post-logits)
+  firm post-p, clamp-float(get(post-probs, target-token), 0.000000000001, 1.0)
+  firm loss-after, subtract(0.0, natural-logarithm(post-p))
+
+  back
+    make training-report
+      bind model, next-model
+      bind initial-loss, loss-before
+      bind final-loss, loss-after
+      bind steps-completed, 1
+
+# Train `model` over a token sequence
+# `(t_0 -> t_1, t_1 -> t_2, ...)` for `options.epochs` epochs
+# with cosine-warmup learning-rate decay.
+task train-sequence
+  take model, like transformer-model
+  take tokens, like list, like number
+  take options, like train-options
+  like training-report
+
+  firm pair-count, subtract(tokens.length, 1)
+
+  fork test, is-below(pair-count, 1)
+    hold
+      back
+        make training-report
+          bind model, model
+          bind initial-loss, 0.0
+          bind final-loss, 0.0
+          bind steps-completed, 0
+
+  firm epochs, options.epochs
+  firm total-steps, multiply(epochs, pair-count)
+  firm sched
+    make schedule-options
+      bind peak-learning-rate, options.peak-learning-rate
+      bind minimum-learning-rate, options.minimum-learning-rate
+      bind warmup-steps, options.warmup-steps
+      bind total-steps, total-steps
+
+  flex current-model, model
+  flex first-epoch-loss, 0.0
+  flex last-epoch-loss, 0.0
+  flex global-step, 0
+  flex epoch, 0
+
+  walk test
+    hook test, is-below(epoch, epochs)
+    hook hold
+      flex epoch-loss, 0.0
+      flex p-idx, 0
+
+      walk test
+        hook test, is-below(p-idx, pair-count)
+        hook hold
+          firm lr, cosine-warmup-rate(global-step, sched)
+          firm step-res
+            train-token-step
+              bind model, current-model
+              bind input-token, get(tokens, p-idx)
+              bind target-token, get(tokens, add(p-idx, 1))
+              bind learning-rate, lr
+          save current-model, step-res.model
+          save epoch-loss, add(epoch-loss, step-res.initial-loss)
+          save global-step, add(global-step, 1)
+          save p-idx, add(p-idx, 1)
+
+      firm avg-loss, divide(epoch-loss, to-decimal(pair-count))
+
+      fork test, is-equal(epoch, 0)
+        hold
+          save first-epoch-loss, avg-loss
+
+      save last-epoch-loss, avg-loss
+      save epoch, add(epoch, 1)
+
+  back
+    make training-report
+      bind model, current-model
+      bind initial-loss, first-epoch-loss
+      bind final-loss, last-epoch-loss
+      bind steps-completed, global-step

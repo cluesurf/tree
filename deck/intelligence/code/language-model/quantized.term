@@ -1,0 +1,521 @@
+# Quantized Int8 KV-cache and end-to-end `Q8_0` quantized
+# Transformer execution for `@tree/intelligence`:
+#
+# - Per-position symmetric Int8 KV-cache quantization (4x smaller
+#   than f32, 2x smaller than f16)
+# - Single-pass Flash-style online softmax attention operating
+#   directly over quantized Int8 K/V cache entries
+# - Full `Q8_0` quantized decoder-only Transformer (`quantize-model`,
+#   `forward-quantized`, `prefill-quantized`) using zero-dequant
+#   `matvec-q8` linear projections
+mark stable
+
+load @term/base/float
+  find absolute
+  find exponent
+  find round
+  find square-root
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find get
+  find list
+
+load ../base/fault
+  find clamp-float
+  find maximum-float
+  find safe-divide
+  find sigmoid
+  find zero-vector
+
+load ./format
+  find matvec-q8
+  find quantize-linear-q8
+  find quantized-linear-q8
+
+load ./transformer
+  find apply-rope-head
+  find attention-window
+  find decoder-layer-weights
+  find linear-weights
+  find make-rope-frequencies
+  find model-configuration
+  find rope-frequencies
+  find scaled-rms-norm
+  find softcap
+  find transformer-model
+
+# Symmetric per-vector `int8` quantized vector (`[-127, 127]`).
+form quantized-vector
+  link scale, like float
+  link values, like list, like number
+
+# Quantized per-layer KV cache storing every cached K and V
+# position as symmetric `int8` vectors.
+form quantized-layer-cache, mark shared
+  link keys, like list, like quantized-vector
+  link values, like list, like quantized-vector
+
+# Multi-layer Int8 quantized KV cache across all decoder blocks.
+form quantized-kv-cache, mark shared
+  link layers, like list, like quantized-layer-cache
+  link sequence-length, like number
+
+# Quantized `Q8_0` SwiGLU block weights.
+form quantized-swiglu
+  link gate-projection, like quantized-linear-q8
+  link up-projection, like quantized-linear-q8
+  link down-projection, like quantized-linear-q8
+
+# Quantized `Q8_0` decoder block weights.
+form quantized-decoder-layer
+  link attention-norm-scale, like list, like float
+  link query-projection, like quantized-linear-q8
+  link key-projection, like quantized-linear-q8
+  link value-projection, like quantized-linear-q8
+  link output-projection, like quantized-linear-q8
+  link query-norm-scale, like list, like float
+  link key-norm-scale, like list, like float
+  link feedforward-norm-scale, like list, like float
+  link feedforward, like quantized-swiglu
+
+# End-to-end `Q8_0` quantized decoder-only LLM.
+form quantized-model
+  link configuration, like model-configuration
+  link token-embeddings, like linear-weights
+  link layers, like list, like quantized-decoder-layer
+  link final-norm-scale, like list, like float
+  link output-head, like quantized-linear-q8
+
+# Quantize a float vector into symmetric `int8` (`[-127, 127]`).
+task pack-vector
+  take input, like list, like float
+  like quantized-vector
+
+  firm total, input.length
+
+  flex max-abs, 0.0
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      save max-abs, maximum-float(max-abs, absolute(get(input, idx)))
+      save idx, add(idx, 1)
+
+  firm scale
+    fork test, is-maximum(max-abs, 0.000000000001)
+      hold
+        1.0
+      miss
+        divide(max-abs, 127.0)
+
+  flex values, like list, like number
+    make list
+  flex q-idx, 0
+
+  walk test
+    hook test, is-below(q-idx, total)
+    hook hold
+      firm q, clamp-float(round(divide(get(input, q-idx), scale)), -127.0, 127.0)
+
+      values.push(to-number(q))
+
+      save q-idx, add(q-idx, 1)
+
+  back
+    make quantized-vector
+      bind scale, scale
+      bind values, values
+
+# Dequantize a `quantized-vector` back to floats.
+task unpack-vector
+  take input, like quantized-vector
+  like list, like float
+
+  firm total, input.values.length
+
+  flex out, like list, like float
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      out.push(multiply(to-decimal(get(input.values, idx)), input.scale))
+
+      save idx, add(idx, 1)
+
+  back out
+
+# Create an empty `quantized-kv-cache` for `layer-count` layers.
+task make-quantized-cache
+  take layer-count, like number
+  like quantized-kv-cache
+
+  flex layers, like list, like quantized-layer-cache
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, layer-count)
+    hook hold
+      flex ks, like list, like quantized-vector
+        make list
+      flex vs, like list, like quantized-vector
+        make list
+
+      layers.push
+        make quantized-layer-cache
+          bind keys, ks
+          bind values, vs
+
+      save idx, add(idx, 1)
+
+  back
+    make quantized-kv-cache
+      bind layers, layers
+      bind sequence-length, 0
+
+# Single-pass Flash-style online softmax attention operating
+# directly over an Int8 `quantized-layer-cache` without
+# materializing full-precision K/V history buffers.
+task online-attention-int8
+  take query-head, like list, like float
+  take cache, like quantized-layer-cache
+  take window, like attention-window
+  like list, like float
+
+  firm head-dim, window.head-dimension
+  firm kv-off, window.kv-head-offset
+  firm start-pos, window.start-position
+  firm span, subtract(window.end-position, start-pos)
+  firm inv-sqrt-d, divide(1.0, square-root(to-decimal(head-dim)))
+
+  flex running-max, -1000000000.0
+  flex running-sum, 0.0
+  flex output, zero-vector(head-dim)
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, span)
+    hook hold
+      firm pos, add(start-pos, step)
+      firm qk-vec, get(cache.keys, pos)
+      firm qv-vec, get(cache.values, pos)
+      flex raw-dot, 0.0
+      flex dim, 0
+
+      walk test
+        hook test, is-below(dim, head-dim)
+        hook hold
+          firm k-int, to-decimal(get(qk-vec.values, add(kv-off, dim)))
+          save raw-dot, add(raw-dot, multiply(get(query-head, dim), k-int))
+          save dim, add(dim, 1)
+
+      firm score, multiply(multiply(raw-dot, qk-vec.scale), inv-sqrt-d)
+      firm scaled-score, softcap(score, window.attention-softcap)
+      firm next-max, maximum-float(running-max, scaled-score)
+      firm rescale-old, exponent(subtract(running-max, next-max))
+      firm weight-new, exponent(subtract(scaled-score, next-max))
+      firm weighted-v-scale, multiply(weight-new, qv-vec.scale)
+      save running-sum, add(multiply(running-sum, rescale-old), weight-new)
+      flex out-dim, 0
+
+      walk test
+        hook test, is-below(out-dim, head-dim)
+        hook hold
+          firm v-int, to-decimal(get(qv-vec.values, add(kv-off, out-dim)))
+          firm prior, multiply(get(output, out-dim), rescale-old)
+
+          output.set(out-dim, add(prior, multiply(weighted-v-scale, v-int)))
+
+          save out-dim, add(out-dim, 1)
+
+      save running-max, next-max
+      save step, add(step, 1)
+
+  flex norm-dim, 0
+
+  walk test
+    hook test, is-below(norm-dim, head-dim)
+    hook hold
+      output.set(norm-dim, safe-divide(get(output, norm-dim), running-sum, 0.0))
+
+      save norm-dim, add(norm-dim, 1)
+
+  back output
+
+# Slice `[start, start + length)` from a float vector.
+task slice-floats, mark private
+  take source, like list, like float
+  take start, like number
+  take length, like number
+  like list, like float
+
+  flex out, like list, like float
+    make list
+  flex offset, 0
+
+  walk test
+    hook test, is-below(offset, length)
+    hook hold
+      out.push(get(source, add(start, offset)))
+
+      save offset, add(offset, 1)
+
+  back out
+
+# Add two float vectors elementwise.
+task sum-vectors, mark private
+  take left, like list, like float
+  take right, like list, like float
+  like list, like float
+
+  firm total, left.length
+
+  flex out, like list, like float
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      out.push(add(get(left, idx), get(right, idx)))
+
+      save idx, add(idx, 1)
+
+  back out
+
+# Quantize every linear projection in `model` into `Q8_0`
+# blocks.
+task quantize-model
+  take model, like transformer-model
+  take block-size, like number
+    fall 32
+  like quantized-model
+
+  flex q-layers, like list, like quantized-decoder-layer
+    make list
+  firm layer-count, model.layers.length
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, layer-count)
+    hook hold
+      firm layer, get(model.layers, idx)
+
+      q-layers.push
+        make quantized-decoder-layer
+          bind attention-norm-scale, layer.attention-norm-scale
+          bind query-projection, quantize-linear-q8(layer.query-projection, block-size)
+          bind key-projection, quantize-linear-q8(layer.key-projection, block-size)
+          bind value-projection, quantize-linear-q8(layer.value-projection, block-size)
+          bind output-projection
+            quantize-linear-q8(layer.output-projection, block-size)
+          bind query-norm-scale, layer.query-norm-scale
+          bind key-norm-scale, layer.key-norm-scale
+          bind feedforward-norm-scale, layer.feedforward-norm-scale
+          bind feedforward
+            make quantized-swiglu
+              bind gate-projection
+                quantize-linear-q8(layer.feedforward.gate-projection, block-size)
+              bind up-projection
+                quantize-linear-q8(layer.feedforward.up-projection, block-size)
+              bind down-projection
+                quantize-linear-q8(layer.feedforward.down-projection, block-size)
+
+      save idx, add(idx, 1)
+
+  back
+    make quantized-model
+      bind configuration, model.configuration
+      bind token-embeddings, model.token-embeddings
+      bind layers, q-layers
+      bind final-norm-scale, model.final-norm-scale
+      bind output-head, quantize-linear-q8(model.output-head, block-size)
+
+# Forward pass of a quantized `Q8_0` SwiGLU block.
+task forward-q8-swiglu, mark private
+  take weights, like quantized-swiglu
+  take input, like list, like float
+  like list, like float
+
+  firm gated, matvec-q8(weights.gate-projection, input)
+  firm up-val, matvec-q8(weights.up-projection, input)
+  firm width, gated.length
+
+  flex hidden, like list, like float
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, width)
+    hook hold
+      firm g, get(gated, idx)
+
+      hidden.push(multiply(multiply(g, sigmoid(g)), get(up-val, idx)))
+
+      save idx, add(idx, 1)
+
+  back matvec-q8(weights.down-projection, hidden)
+
+# Execute one token through a full `Q8_0` `quantized-model` with
+# Int8 quantized KV-cache attention.
+task forward-token
+  take model, like quantized-model
+  take token-id, like number
+  take cache, like quantized-kv-cache
+  like list, like float
+
+  firm cfg, model.configuration
+  firm position, cache.sequence-length
+  firm rope
+    make-rope-frequencies
+      bind head-dimension, cfg.head-dimension
+      bind rope-theta, cfg.rope-theta
+      bind rope-scale, cfg.rope-scale
+  firm dim, cfg.hidden-dimension
+  flex hidden, slice-floats(model.token-embeddings.values, multiply(token-id, dim), dim)
+  firm layer-count, model.layers.length
+  firm head-dim, cfg.head-dimension
+  firm q-heads, cfg.query-head-count
+  firm kv-heads, cfg.key-value-head-count
+  firm group-size, divide(q-heads, kv-heads)
+  flex layer-idx, 0
+
+  walk test
+    hook test, is-below(layer-idx, layer-count)
+    hook hold
+      firm layer, get(model.layers, layer-idx)
+      firm l-cache, get(cache.layers, layer-idx)
+      firm normed, scaled-rms-norm(hidden, layer.attention-norm-scale, cfg.rms-epsilon)
+      firm q-flat, matvec-q8(layer.query-projection, normed)
+      firm k-flat, matvec-q8(layer.key-projection, normed)
+      firm v-flat, matvec-q8(layer.value-projection, normed)
+      flex rot-k-flat, like list, like float
+        make list
+      flex kv-h, 0
+
+      walk test
+        hook test, is-below(kv-h, kv-heads)
+        hook hold
+          firm raw-k, slice-floats(k-flat, multiply(kv-h, head-dim), head-dim)
+          firm normed-k
+            fork test, cfg.use-qk-norm
+              hold
+                scaled-rms-norm(raw-k, layer.key-norm-scale, cfg.rms-epsilon)
+              miss
+                raw-k
+          firm rot-k, apply-rope-head(normed-k, position, rope)
+          flex d, 0
+
+          walk test
+            hook test, is-below(d, head-dim)
+            hook hold
+              rot-k-flat.push(get(rot-k, d))
+
+              save d, add(d, 1)
+
+          save kv-h, add(kv-h, 1)
+
+      # Pack K and V into Int8 quantized KV-cache entries.
+      l-cache.keys.push(pack-vector(rot-k-flat))
+      l-cache.values.push(pack-vector(v-flat))
+
+      firm total-cached, l-cache.keys.length
+      firm window-start
+        fork test
+          hook test
+            and
+              is-above(cfg.sliding-window-size, 0)
+              is-above(total-cached, cfg.sliding-window-size)
+          hold
+            subtract(total-cached, cfg.sliding-window-size)
+          miss
+            0
+      flex attn-concat, like list, like float
+        make list
+      flex q-h, 0
+
+      walk test
+        hook test, is-below(q-h, q-heads)
+        hook hold
+          firm raw-q, slice-floats(q-flat, multiply(q-h, head-dim), head-dim)
+          firm normed-q
+            fork test, cfg.use-qk-norm
+              hold
+                scaled-rms-norm(raw-q, layer.query-norm-scale, cfg.rms-epsilon)
+              miss
+                raw-q
+          firm rot-q, apply-rope-head(normed-q, position, rope)
+          firm mapped-kv, divide(q-h, group-size)
+          firm win
+            make attention-window
+              bind kv-head-offset, multiply(mapped-kv, head-dim)
+              bind head-dimension, head-dim
+              bind start-position, window-start
+              bind end-position, total-cached
+              bind attention-softcap, cfg.attention-softcap
+          firm head-out, online-attention-int8(rot-q, l-cache, win)
+          flex d, 0
+
+          walk test
+            hook test, is-below(d, head-dim)
+            hook hold
+              attn-concat.push(get(head-out, d))
+
+              save d, add(d, 1)
+
+          save q-h, add(q-h, 1)
+
+      firm attn-proj, matvec-q8(layer.output-projection, attn-concat)
+      firm post-attn, sum-vectors(hidden, attn-proj)
+      firm ffn-normed
+        scaled-rms-norm(post-attn, layer.feedforward-norm-scale, cfg.rms-epsilon)
+      firm ffn-out, forward-q8-swiglu(layer.feedforward, ffn-normed)
+      save hidden, sum-vectors(post-attn, ffn-out)
+      save layer-idx, add(layer-idx, 1)
+
+  save cache.sequence-length, add(position, 1)
+  firm final-hidden, scaled-rms-norm(hidden, model.final-norm-scale, cfg.rms-epsilon)
+  firm raw-logits, matvec-q8(model.output-head, final-hidden)
+
+  fork test, is-maximum(cfg.logit-softcap, 0.0)
+    hold back raw-logits
+
+  flex capped, like list, like float
+    make list
+  flex idx, 0
+  firm vocab, raw-logits.length
+
+  walk test
+    hook test, is-below(idx, vocab)
+    hook hold
+      capped.push(softcap(get(raw-logits, idx), cfg.logit-softcap))
+
+      save idx, add(idx, 1)
+
+  back capped
+
+# Prefill a prompt token sequence through a `Q8_0` quantized
+# model.
+task prefill-tokens
+  take model, like quantized-model
+  take prompt-tokens, like list, like number
+  take cache, like quantized-kv-cache
+  like list, like float
+
+  flex logits, like list, like float
+    make list
+  firm count, prompt-tokens.length
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      save logits, forward-token(model, get(prompt-tokens, idx), cache)
+      save idx, add(idx, 1)
+
+  back logits

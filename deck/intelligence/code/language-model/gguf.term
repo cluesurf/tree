@@ -1,0 +1,1083 @@
+# Binary GGUF v3 file format reader, writer, tensor unpacker
+# (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`), and live Transformer
+# serialization for `@tree/intelligence`.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text
+
+load @term/base/float
+  find power
+  find to-decimal
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load ../base/fault
+  find fault-code
+  find intelligence-fault
+  find issue, name make-fault
+
+load ./native/accelerator
+  find bits-to-float32
+  find float32-to-bits
+
+load ./transformer
+  find decoder-layer-weights
+  find linear-weights
+  find model-configuration
+  find swiglu-weights
+  find transformer-model
+
+# GGML binary tensor element type codes (GGUF specification).
+form ggml-type
+  case f32
+  case f16
+  case q4-0
+  case q8-0
+  case bf16
+  case unknown
+
+# Metadata value stored in a GGUF key-value header entry.
+form metadata-value
+  case unsigned-integer
+    link value, like number
+  case signed-integer
+    link value, like number
+  case floating
+    link value, like float
+  case flag
+    link value, like boolean
+  case string-value
+    link value, like text
+
+# Parsed tensor directory entry inside a binary GGUF archive.
+form gguf-tensor-record
+  link name, like text
+  link dimensions, like list, like number
+  link tensor-type, like ggml-type
+  link relative-offset, like number
+
+# Parsed binary GGUF v2/v3 archive with metadata, tensor
+# directory, alignment, and payload view.
+form gguf-archive
+  link version, like number
+  link alignment, like number
+  link data-offset, like number
+  link metadata
+    like hash
+      like text
+      like metadata-value
+  link tensors
+    like hash
+      like text
+      like gguf-tensor-record
+  link tensor-names, like list, like text
+  link raw-bytes, like bytes
+
+# Append a 32-bit unsigned little-endian integer.
+task write-u32-le, mark private
+  take builder, like byte-builder
+  take value, like number
+  like number
+
+  builder.append-byte(bitwise-and(value, 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 16), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 24), 255))
+
+  back 4
+
+# Append a 64-bit unsigned little-endian integer (safe 53-bit
+# range).
+task write-u64-le, mark private
+  take builder, like byte-builder
+  take value, like number
+  like number
+
+  firm low, modulo(value, 4294967296)
+  firm high, divide(subtract(value, low), 4294967296)
+
+  write-u32-le(builder, low)
+  write-u32-le(builder, high)
+
+  back 8
+
+# Append a GGUF length-prefixed UTF-8 string
+# (`u64 len + bytes`).
+task write-gguf-string, mark private
+  take builder, like byte-builder
+  take value, like text
+  like number
+
+  firm encoded, from-text(value)
+  firm len, bytes-length(encoded)
+
+  write-u64-le(builder, len)
+  builder.append(encoded)
+
+  back add(8, len)
+
+# Append an IEEE-754 float32 in little-endian byte order.
+task write-f32-le, mark private
+  take builder, like byte-builder
+  take value, like float
+  like number
+
+  write-u32-le(builder, float32-to-bits(value))
+  back 4
+
+# Append a GGUF uint32 metadata entry (`type = 4`).
+task write-meta-u32, mark private
+  take builder, like byte-builder
+  take key, like text
+  take value, like number
+  like number
+
+  write-gguf-string(builder, key)
+  write-u32-le(builder, 4)
+  write-u32-le(builder, value)
+
+  back 1
+
+# Append a GGUF float32 metadata entry (`type = 6`).
+task write-meta-f32, mark private
+  take builder, like byte-builder
+  take key, like text
+  take value, like float
+  like number
+
+  write-gguf-string(builder, key)
+  write-u32-le(builder, 6)
+  write-f32-le(builder, value)
+
+  back 1
+
+# Append a GGUF bool metadata entry (`type = 7`).
+task write-meta-bool, mark private
+  take builder, like byte-builder
+  take key, like text
+  take value, like boolean
+  like number
+
+  write-gguf-string(builder, key)
+  write-u32-le(builder, 7)
+
+  fork test, value
+    hold
+      builder.append-byte(1)
+    miss
+      builder.append-byte(0)
+
+  back 1
+
+# Append a GGUF string metadata entry (`type = 8`).
+task write-meta-string, mark private
+  take builder, like byte-builder
+  take key, like text
+  take value, like text
+  like number
+
+  write-gguf-string(builder, key)
+  write-u32-le(builder, 8)
+  write-gguf-string(builder, value)
+
+  back 1
+
+# Read a 16-bit unsigned little-endian integer at `offset`.
+task read-u16-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm b0, byte-at-or(data, offset, 0)
+  firm b1, byte-at-or(data, add(offset, 1), 0)
+
+  back add(b0, multiply(b1, 256))
+
+# Read a 32-bit unsigned little-endian integer at `offset`.
+task read-u32-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm b0, byte-at-or(data, offset, 0)
+  firm b1, byte-at-or(data, add(offset, 1), 0)
+  firm b2, byte-at-or(data, add(offset, 2), 0)
+  firm b3, byte-at-or(data, add(offset, 3), 0)
+
+  back add(add(b0, multiply(b1, 256)), add(multiply(b2, 65536), multiply(b3, 16777216)))
+
+# Read a 64-bit unsigned little-endian integer at `offset`.
+task read-u64-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm low, read-u32-le(data, offset)
+  firm high, read-u32-le(data, add(offset, 4))
+
+  back add(low, multiply(high, 4294967296))
+
+# Decode an IEEE-754 binary16 (float16) 16-bit pattern to float.
+task decode-float16
+  take bits, like number
+  like float
+
+  firm sign-bit, bitwise-and(unsigned-shift-right(bits, 15), 1)
+  firm exp-bits, bitwise-and(unsigned-shift-right(bits, 10), 31)
+  firm mantissa, bitwise-and(bits, 1023)
+  firm sign
+    fork test, is-equal(sign-bit, 1)
+      hold
+        -1.0
+      miss
+        1.0
+
+  fork test, is-equal(exp-bits, 0)
+    hold
+      fork test, is-equal(mantissa, 0)
+        hold back 0.0
+
+      back
+        multiply sign, multiply(power(2.0, -14.0), divide(to-decimal(mantissa), 1024.0))
+
+  fork test, is-equal(exp-bits, 31)
+    hold back multiply(sign, 65504.0)
+
+  firm exp-val, subtract(exp-bits, 15)
+  firm frac, add(1.0, divide(to-decimal(mantissa), 1024.0))
+
+  back multiply(sign, multiply(power(2.0, to-decimal(exp-val)), frac))
+
+# Decode a bfloat16 16-bit pattern to float via exact upper-16
+# binary32 bit shift.
+task decode-bfloat16
+  take bits, like number
+  like float
+
+  back bits-to-float32(shift-left(bitwise-and(bits, 65535), 16))
+
+# Decode one GGML `Q8_0` binary block (34 bytes: f16 scale + 32
+# signed int8 weights) at `offset` into 32 floats.
+task unpack-q8-block
+  take data, like bytes
+  take offset, like number
+  like list, like float
+
+  firm scale, decode-float16(read-u16-le(data, offset))
+
+  flex out, like list, like float
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, 32)
+    hook hold
+      firm raw, byte-at-or(data, add(add(offset, 2), idx), 0)
+      firm signed
+        fork test, is-minimum(raw, 128)
+          hold
+            subtract(raw, 256)
+          miss
+            raw
+
+      out.push(multiply(to-decimal(signed), scale))
+
+      save idx, add(idx, 1)
+
+  back out
+
+# Decode one GGML `Q4_0` binary block (18 bytes: f16 scale + 16
+# packed nibble bytes = 32 weights with `-8` offset) into 32
+# floats.
+task unpack-q4-block
+  take data, like bytes
+  take offset, like number
+  like list, like float
+
+  firm scale, decode-float16(read-u16-le(data, offset))
+
+  flex out, like list, like float
+    make list
+  flex low-idx, 0
+
+  # GGML Q4_0 stores first 16 values in low nibbles, next 16 in
+  # high nibbles.
+  walk test
+    hook test, is-below(low-idx, 16)
+    hook hold
+      firm packed, byte-at-or(data, add(add(offset, 2), low-idx), 0)
+      firm low-nib, subtract(bitwise-and(packed, 15), 8)
+
+      out.push(multiply(to-decimal(low-nib), scale))
+
+      save low-idx, add(low-idx, 1)
+
+  flex high-idx, 0
+
+  walk test
+    hook test, is-below(high-idx, 16)
+    hook hold
+      firm packed, byte-at-or(data, add(add(offset, 2), high-idx), 0)
+      firm high-nib, subtract(bitwise-and(unsigned-shift-right(packed, 4), 15), 8)
+
+      out.push(multiply(to-decimal(high-nib), scale))
+
+      save high-idx, add(high-idx, 1)
+
+  back out
+
+# Map a numeric GGML type ID to `ggml-type`.
+task decode-ggml-type, mark private
+  take code, like number
+  like ggml-type
+
+  fork test, is-equal(code, 0)
+    hold back make ggml-type.f32
+  fork test, is-equal(code, 1)
+    hold back make ggml-type.f16
+  fork test, is-equal(code, 2)
+    hold back make ggml-type.q4-0
+  fork test, is-equal(code, 8)
+    hold back make ggml-type.q8-0
+  fork test, is-equal(code, 30)
+    hold back make ggml-type.bf16
+
+  back make ggml-type.unknown
+
+# Round `offset` up to the next multiple of `alignment`.
+task align-offset, mark private
+  take offset, like number
+  take alignment, like number
+  like number
+
+  firm rem, modulo(offset, alignment)
+
+  fork test, is-equal(rem, 0)
+    hold back offset
+
+  back add(offset, subtract(alignment, rem))
+
+# Parse a binary GGUF v2/v3 byte buffer into a `gguf-archive`.
+task parse-archive
+  take data, like bytes
+  like result
+    like gguf-archive
+    like intelligence-fault
+
+  firm total-len, bytes-length(data)
+
+  fork test, is-below(total-len, 24)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'gguf buffer shorter than 24-byte header'
+
+  # Verify magic "GGUF" (0x46554747 little-endian).
+  firm magic, read-u32-le(data, 0)
+
+  fork test, is-unequal(magic, 1179993927)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'invalid GGUF magic header (expected GGUF)'
+
+  firm version, read-u32-le(data, 4)
+
+  fork test
+    hook test, or(is-below(version, 2), is-above(version, 3))
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.unsupported
+              bind detail, 'unsupported GGUF version (expected v2 or v3)'
+
+  firm tensor-count, read-u64-le(data, 8)
+  firm kv-count, read-u64-le(data, 16)
+
+  flex cursor, 24
+  flex meta
+    like hash
+      like text
+      like metadata-value
+    make hash
+  flex kv-idx, 0
+
+  walk test
+    hook test, is-below(kv-idx, kv-count)
+    hook hold
+      firm key-len, read-u64-le(data, cursor)
+      save cursor, add(cursor, 8)
+      firm key-name, to-text(bytes-slice(data, cursor, add(cursor, key-len)))
+      save cursor, add(cursor, key-len)
+      firm val-type, read-u32-le(data, cursor)
+      save cursor, add(cursor, 4)
+
+      fork test, is-equal(val-type, 4)
+        hold
+          firm u32-val, read-u32-le(data, cursor)
+          save cursor, add(cursor, 4)
+
+          meta.set key-name, make metadata-value.unsigned-integer, bind value, u32-val
+        miss
+          fork test, is-equal(val-type, 6)
+            hold
+              firm f32-val, bits-to-float32(read-u32-le(data, cursor))
+              save cursor, add(cursor, 4)
+
+              meta.set key-name, make metadata-value.floating, bind value, f32-val
+            miss
+              fork test, is-equal(val-type, 7)
+                hold
+                  firm flag-byte, byte-at-or(data, cursor, 0)
+                  save cursor, add(cursor, 1)
+
+                  meta.set key-name
+                    make metadata-value.flag, bind value, is-unequal(flag-byte, 0)
+                miss
+                  fork test, is-equal(val-type, 8)
+                    hold
+                      firm str-len, read-u64-le(data, cursor)
+                      save cursor, add(cursor, 8)
+                      firm str-val
+                        to-text(bytes-slice(data, cursor, add(cursor, str-len)))
+                      save cursor, add(cursor, str-len)
+
+                      meta.set key-name
+                        make metadata-value.string-value, bind value, str-val
+                    miss
+                      fork test, is-equal(val-type, 10)
+                        hold
+                          firm u64-val, read-u64-le(data, cursor)
+                          save cursor, add(cursor, 8)
+
+                          meta.set key-name
+                            make metadata-value.unsigned-integer, bind value, u64-val
+                        miss
+                          back
+                            make error
+                              bind value
+                                make-fault
+                                  bind code, make fault-code.unsupported
+                                  bind detail, 'unsupported GGUF metadata type code'
+
+      save kv-idx, add(kv-idx, 1)
+
+  flex tensors
+    like hash
+      like text
+      like gguf-tensor-record
+    make hash
+  flex tensor-names, like list, like text
+    make list
+  flex t-idx, 0
+
+  walk test
+    hook test, is-below(t-idx, tensor-count)
+    hook hold
+      firm name-len, read-u64-le(data, cursor)
+      save cursor, add(cursor, 8)
+      firm t-name, to-text(bytes-slice(data, cursor, add(cursor, name-len)))
+      save cursor, add(cursor, name-len)
+      firm n-dims, read-u32-le(data, cursor)
+      save cursor, add(cursor, 4)
+      flex dims, like list, like number
+        make list
+      flex d-idx, 0
+
+      walk test
+        hook test, is-below(d-idx, n-dims)
+        hook hold
+          dims.push(read-u64-le(data, cursor))
+
+          save cursor, add(cursor, 8)
+          save d-idx, add(d-idx, 1)
+
+      firm type-code, read-u32-le(data, cursor)
+      save cursor, add(cursor, 4)
+      firm rel-off, read-u64-le(data, cursor)
+      save cursor, add(cursor, 8)
+
+      tensors.set t-name
+        make gguf-tensor-record
+          bind name, t-name
+          bind dimensions, dims
+          bind tensor-type, decode-ggml-type(type-code)
+          bind relative-offset, rel-off
+      tensor-names.push(t-name)
+
+      save t-idx, add(t-idx, 1)
+
+  firm alignment, 32
+  firm data-offset, align-offset(cursor, alignment)
+
+  back
+    make okay
+      bind value
+        make gguf-archive
+          bind version, version
+          bind alignment, alignment
+          bind data-offset, data-offset
+          bind metadata, meta
+          bind tensors, tensors
+          bind tensor-names, tensor-names
+          bind raw-bytes, data
+
+# Read a tensor's flat float values from a parsed `gguf-archive`
+# (supports `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0`).
+task read-tensor-floats
+  take archive, like gguf-archive
+  take tensor-name, like text
+  like result
+    like list, like float
+    like intelligence-fault
+
+  fork test, not(archive.tensors.has(tensor-name))
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.missing
+              bind detail, 'tensor not found in GGUF archive: {tensor-name}'
+
+  firm rec, archive.tensors.get(tensor-name)
+
+  flex elem-count, 1
+  flex d-idx, 0
+  firm rank, rec.dimensions.length
+
+  walk test
+    hook test, is-below(d-idx, rank)
+    hook hold
+      save elem-count, multiply(elem-count, get(rec.dimensions, d-idx))
+      save d-idx, add(d-idx, 1)
+
+  firm start, add(archive.data-offset, rec.relative-offset)
+  flex values, like list, like float
+    make list
+
+  sift rec.tensor-type
+    case f32
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, elem-count)
+        hook hold
+          values.push
+            bits-to-float32(read-u32-le(archive.raw-bytes, add(start, multiply(i, 4))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case f16
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, elem-count)
+        hook hold
+          values.push
+            decode-float16(read-u16-le(archive.raw-bytes, add(start, multiply(i, 2))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case bf16
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, elem-count)
+        hook hold
+          values.push
+            decode-bfloat16(read-u16-le(archive.raw-bytes, add(start, multiply(i, 2))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case q8-0
+      firm blocks, divide(elem-count, 32)
+      flex b, 0
+
+      walk test
+        hook test, is-below(b, blocks)
+        hook hold
+          firm unpacked, unpack-q8-block(archive.raw-bytes, add(start, multiply(b, 34)))
+          flex j, 0
+
+          walk test
+            hook test, is-below(j, 32)
+            hook hold
+              values.push(get(unpacked, j))
+
+              save j, add(j, 1)
+
+          save b, add(b, 1)
+
+      back make okay, bind value, values
+
+    case q4-0
+      firm blocks, divide(elem-count, 32)
+      flex b, 0
+
+      walk test
+        hook test, is-below(b, blocks)
+        hook hold
+          firm unpacked, unpack-q4-block(archive.raw-bytes, add(start, multiply(b, 18)))
+          flex j, 0
+
+          walk test
+            hook test, is-below(j, 32)
+            hook hold
+              values.push(get(unpacked, j))
+
+              save j, add(j, 1)
+
+          save b, add(b, 1)
+
+      back make okay, bind value, values
+
+    case unknown
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.unsupported
+              bind detail, 'unsupported GGML tensor element type'
+
+# Internal helper registering a 1D or 2D F32 tensor into GGUF
+# directory and payload lists.
+form staged-tensor, mark hide
+  link name, like text
+  link dims, like list, like number
+  link values, like list, like float
+
+# Stage a 1D float vector tensor for GGUF writing.
+task stage-1d, mark private
+  take list-out, like list, like staged-tensor
+  take name, like text
+  take values, like list, like float
+  like number
+
+  flex dims, like list, like number
+    make list
+
+  dims.push(values.length)
+  list-out.push
+    make staged-tensor
+      bind name, name
+      bind dims, dims
+      bind values, values
+
+  back 1
+
+# Stage a 2D `linear-weights` matrix for GGUF writing.
+task stage-2d, mark private
+  take list-out, like list, like staged-tensor
+  take name, like text
+  take mat, like linear-weights
+  like number
+
+  flex dims, like list, like number
+    make list
+
+  dims.push(mat.output-dimension)
+  dims.push(mat.input-dimension)
+  list-out.push
+    make staged-tensor
+      bind name, name
+      bind dims, dims
+      bind values, mat.values
+
+  back 1
+
+# Serialize a live executable `transformer-model` into a valid
+# 32-byte-aligned binary GGUF v3 byte buffer.
+task write-model
+  take model, like transformer-model
+  take model-name, like text
+  like bytes
+
+  firm cfg, model.configuration
+  flex staged, like list, like staged-tensor
+    make list
+
+  stage-2d(staged, 'token_embd.weight', model.token-embeddings)
+  stage-1d(staged, 'output_norm.weight', model.final-norm-scale)
+  stage-2d(staged, 'output.weight', model.output-head)
+
+  flex l-idx, 0
+  firm layer-count, model.layers.length
+
+  walk test
+    hook test, is-below(l-idx, layer-count)
+    hook hold
+      firm layer, get(model.layers, l-idx)
+
+      stage-1d(staged, 'blk.{l-idx}.attn_norm.weight', layer.attention-norm-scale)
+      stage-2d(staged, 'blk.{l-idx}.attn_q.weight', layer.query-projection)
+      stage-2d(staged, 'blk.{l-idx}.attn_k.weight', layer.key-projection)
+      stage-2d(staged, 'blk.{l-idx}.attn_v.weight', layer.value-projection)
+      stage-2d(staged, 'blk.{l-idx}.attn_output.weight', layer.output-projection)
+      stage-1d(staged, 'blk.{l-idx}.attn_q_norm.weight', layer.query-norm-scale)
+      stage-1d(staged, 'blk.{l-idx}.attn_k_norm.weight', layer.key-norm-scale)
+      stage-1d(staged, 'blk.{l-idx}.ffn_norm.weight', layer.feedforward-norm-scale)
+      stage-2d(staged, 'blk.{l-idx}.ffn_gate.weight', layer.feedforward.gate-projection)
+      stage-2d(staged, 'blk.{l-idx}.ffn_up.weight', layer.feedforward.up-projection)
+      stage-2d(staged, 'blk.{l-idx}.ffn_down.weight', layer.feedforward.down-projection)
+
+      save l-idx, add(l-idx, 1)
+
+  firm builder, make-byte-builder()
+
+  # Magic "GGUF" + version 3 + tensor_count + 16 metadata KV
+  # pairs.
+  write-u32-le(builder, 1179993927)
+  write-u32-le(builder, 3)
+  write-u64-le(builder, staged.length)
+  write-u64-le(builder, 16)
+  write-meta-string(builder, 'general.architecture', 'llama')
+  write-meta-string(builder, 'general.name', model-name)
+  write-meta-u32(builder, 'llama.vocab_size', cfg.vocabulary-size)
+  write-meta-u32(builder, 'llama.embedding_length', cfg.hidden-dimension)
+  write-meta-u32(builder, 'llama.block_count', cfg.layer-count)
+  write-meta-u32(builder, 'llama.attention.head_count', cfg.query-head-count)
+  write-meta-u32(builder, 'llama.attention.head_count_kv', cfg.key-value-head-count)
+  write-meta-u32(builder, 'llama.attention.key_length', cfg.head-dimension)
+  write-meta-u32(builder, 'llama.feed_forward_length', cfg.feedforward-dimension)
+  write-meta-u32(builder, 'llama.context_length', cfg.maximum-context-length)
+  write-meta-f32(builder, 'llama.rope.freq_base', cfg.rope-theta)
+  write-meta-f32(builder, 'llama.rope.scale', cfg.rope-scale)
+  write-meta-f32(builder, 'llama.attention.layer_norm_rms_epsilon', cfg.rms-epsilon)
+  write-meta-u32(builder, 'llama.attention.sliding_window', cfg.sliding-window-size)
+  write-meta-bool(builder, 'llama.attention.use_qk_norm', cfg.use-qk-norm)
+  write-meta-f32(builder, 'llama.final_logit_softcapping', cfg.logit-softcap)
+
+  # Write tensor info directory with 32-byte-aligned relative
+  # offsets.
+  flex rel-offset, 0
+  flex dir-idx, 0
+  firm staged-count, staged.length
+
+  walk test
+    hook test, is-below(dir-idx, staged-count)
+    hook hold
+      firm item, get(staged, dir-idx)
+
+      write-gguf-string(builder, item.name)
+      write-u32-le(builder, item.dims.length)
+
+      flex d, 0
+      firm rank, item.dims.length
+
+      walk test
+        hook test, is-below(d, rank)
+        hook hold
+          write-u64-le(builder, get(item.dims, d))
+
+          save d, add(d, 1)
+
+      # ggml_type = 0 (F32)
+      write-u32-le(builder, 0)
+      write-u64-le(builder, rel-offset)
+
+      firm byte-size, multiply(item.values.length, 4)
+      save rel-offset, align-offset(add(rel-offset, byte-size), 32)
+      save dir-idx, add(dir-idx, 1)
+
+  # Pad header to 32-byte alignment boundary before tensor data.
+  firm header-pad, subtract(align-offset(builder.length(), 32), builder.length())
+  flex p-idx, 0
+
+  walk test
+    hook test, is-below(p-idx, header-pad)
+    hook hold
+      builder.append-byte(0)
+
+      save p-idx, add(p-idx, 1)
+
+  # Write aligned F32 tensor payloads.
+  flex w-idx, 0
+
+  walk test
+    hook test, is-below(w-idx, staged-count)
+    hook hold
+      firm item, get(staged, w-idx)
+      firm val-count, item.values.length
+      flex v-idx, 0
+
+      walk test
+        hook test, is-below(v-idx, val-count)
+        hook hold
+          write-f32-le(builder, get(item.values, v-idx))
+
+          save v-idx, add(v-idx, 1)
+
+      firm written-bytes, multiply(val-count, 4)
+      firm pad-bytes, subtract(align-offset(written-bytes, 32), written-bytes)
+      flex tp, 0
+
+      walk test
+        hook test, is-below(tp, pad-bytes)
+        hook hold
+          builder.append-byte(0)
+
+          save tp, add(tp, 1)
+
+      save w-idx, add(w-idx, 1)
+
+  back builder.finish()
+
+# Read a required uint32 metadata value with fallback.
+task meta-number, mark private
+  take archive, like gguf-archive
+  take key, like text
+  take fallback, like number
+  like number
+
+  fork test, not(archive.metadata.has(key))
+    hold back fallback
+
+  firm entry, archive.metadata.get(key)
+
+  sift entry
+    case unsigned-integer
+      back entry.value
+    case signed-integer
+      back entry.value
+    case floating
+      back fallback
+    case flag
+      back fallback
+    case string-value
+      back fallback
+
+# Read a float32 metadata value with fallback.
+task meta-float, mark private
+  take archive, like gguf-archive
+  take key, like text
+  take fallback, like float
+  like float
+
+  fork test, not(archive.metadata.has(key))
+    hold back fallback
+
+  firm entry, archive.metadata.get(key)
+
+  sift entry
+    case floating
+      back entry.value
+    case unsigned-integer
+      back to-decimal(entry.value)
+    case signed-integer
+      back to-decimal(entry.value)
+    case flag
+      back fallback
+    case string-value
+      back fallback
+
+# Read a boolean metadata value with fallback.
+task meta-bool, mark private
+  take archive, like gguf-archive
+  take key, like text
+  take fallback, like boolean
+  like boolean
+
+  fork test, not(archive.metadata.has(key))
+    hold back fallback
+
+  firm entry, archive.metadata.get(key)
+
+  sift entry
+    case flag
+      back entry.value
+    case unsigned-integer
+      back fallback
+    case signed-integer
+      back fallback
+    case floating
+      back fallback
+    case string-value
+      back fallback
+
+# Read a 2D `linear-weights` matrix out of `archive`.
+task load-linear-tensor, mark private
+  take archive, like gguf-archive
+  take name, like text
+  like result
+    like linear-weights
+    like intelligence-fault
+
+  firm floats-res, read-tensor-floats(archive, name)
+
+  sift floats-res
+    case error
+      back make error, bind value, floats-res.value
+
+    case okay
+      firm rec, archive.tensors.get(name)
+
+      back
+        make okay
+          bind value
+            make linear-weights
+              bind output-dimension, get(rec.dimensions, 0)
+              bind input-dimension, get(rec.dimensions, 1)
+              bind values, floats-res.value
+
+# Parse binary GGUF v3 `data` directly into a live executable
+# `transformer-model`.
+task load-model
+  take data, like bytes
+  like result
+    like transformer-model
+    like intelligence-fault
+
+  firm parsed-res, parse-archive(data)
+
+  fork test, parsed-res.is-error()
+    hold back make error, bind value, parsed-res.unwrap-error()
+
+  firm archive, parsed-res.unwrap()
+  firm cfg
+    make model-configuration
+      bind vocabulary-size, meta-number(archive, 'llama.vocab_size', 16)
+      bind hidden-dimension, meta-number(archive, 'llama.embedding_length', 8)
+      bind layer-count, meta-number(archive, 'llama.block_count', 1)
+      bind query-head-count, meta-number(archive, 'llama.attention.head_count', 4)
+      bind key-value-head-count
+        meta-number(archive, 'llama.attention.head_count_kv', 2)
+      bind head-dimension, meta-number(archive, 'llama.attention.key_length', 2)
+      bind feedforward-dimension, meta-number(archive, 'llama.feed_forward_length', 16)
+      bind maximum-context-length, meta-number(archive, 'llama.context_length', 64)
+      bind rope-theta, meta-float(archive, 'llama.rope.freq_base', 500000.0)
+      bind rope-scale, meta-float(archive, 'llama.rope.scale', 1.0)
+      bind rms-epsilon
+        meta-float(archive, 'llama.attention.layer_norm_rms_epsilon', 0.00001)
+      bind sliding-window-size
+        meta-number(archive, 'llama.attention.sliding_window', 0)
+      bind use-qk-norm, meta-bool(archive, 'llama.attention.use_qk_norm', true)
+      bind attention-softcap, 0.0
+      bind logit-softcap, meta-float(archive, 'llama.final_logit_softcapping', 0.0)
+  firm emb-res, load-linear-tensor(archive, 'token_embd.weight')
+  firm norm-res, read-tensor-floats(archive, 'output_norm.weight')
+  firm head-res, load-linear-tensor(archive, 'output.weight')
+
+  fork test
+    hook test
+      or
+        emb-res.is-error()
+        norm-res.is-error()
+        head-res.is-error()
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.missing
+              bind detail, 'missing required root tensors in GGUF archive'
+
+  flex layers, like list, like decoder-layer-weights
+    make list
+  flex l-idx, 0
+  firm count, cfg.layer-count
+
+  walk test
+    hook test, is-below(l-idx, count)
+    hook hold
+      firm an, read-tensor-floats(archive, 'blk.{l-idx}.attn_norm.weight')
+      firm wq, load-linear-tensor(archive, 'blk.{l-idx}.attn_q.weight')
+      firm wk, load-linear-tensor(archive, 'blk.{l-idx}.attn_k.weight')
+      firm wv, load-linear-tensor(archive, 'blk.{l-idx}.attn_v.weight')
+      firm wo, load-linear-tensor(archive, 'blk.{l-idx}.attn_output.weight')
+      firm qn, read-tensor-floats(archive, 'blk.{l-idx}.attn_q_norm.weight')
+      firm kn, read-tensor-floats(archive, 'blk.{l-idx}.attn_k_norm.weight')
+      firm fn, read-tensor-floats(archive, 'blk.{l-idx}.ffn_norm.weight')
+      firm fg, load-linear-tensor(archive, 'blk.{l-idx}.ffn_gate.weight')
+      firm fu, load-linear-tensor(archive, 'blk.{l-idx}.ffn_up.weight')
+      firm fd, load-linear-tensor(archive, 'blk.{l-idx}.ffn_down.weight')
+
+      fork test
+        hook test
+          or
+            an.is-error()
+            wq.is-error()
+            wk.is-error()
+            wv.is-error()
+            wo.is-error()
+            qn.is-error()
+            kn.is-error()
+            fn.is-error()
+            fg.is-error()
+            fu.is-error()
+            fd.is-error()
+        hold
+          back
+            make error
+              bind value
+                make-fault
+                  bind code, make fault-code.missing
+                  bind detail, 'missing required tensor in GGUF layer {l-idx}'
+
+      layers.push
+        make decoder-layer-weights
+          bind attention-norm-scale, an.unwrap()
+          bind query-projection, wq.unwrap()
+          bind key-projection, wk.unwrap()
+          bind value-projection, wv.unwrap()
+          bind output-projection, wo.unwrap()
+          bind query-norm-scale, qn.unwrap()
+          bind key-norm-scale, kn.unwrap()
+          bind feedforward-norm-scale, fn.unwrap()
+          bind feedforward
+            make swiglu-weights
+              bind gate-projection, fg.unwrap()
+              bind up-projection, fu.unwrap()
+              bind down-projection, fd.unwrap()
+
+      save l-idx, add(l-idx, 1)
+
+  back
+    make okay
+      bind value
+        make transformer-model
+          bind configuration, cfg
+          bind token-embeddings, emb-res.unwrap()
+          bind layers, layers
+          bind final-norm-scale, norm-res.unwrap()
+          bind output-head, head-res.unwrap()
