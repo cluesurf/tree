@@ -1,0 +1,478 @@
+# LLM weight formats, quantized matrix-vector inference kernels
+# (`Q8_0`, `Q4_0`, `FP8 E4M3`), GGUF/Safetensors metadata IR,
+# VRAM budget calculator, and native engine bridge descriptors
+# (`llama.cpp`, `vllm`, `mlx`, `candle`) for
+# `@tree/intelligence`.
+mark stable
+
+load @term/base/float
+  find absolute
+  find power
+  find round
+  find round-down
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find trim
+
+load ../base/fault
+  find clamp-float
+  find fault-code
+  find intelligence-fault
+  find issue, name make-fault
+  find maximum-float
+
+load ../neural/tensor
+  find dequantize-int4
+  find dequantize-int8
+  find quantize-int4
+  find quantize-int8
+  find quantized-int4
+  find quantized-int8
+  find tensor
+
+load ./transformer
+  find linear-weights
+  find model-configuration
+
+# Weight quantization and storage formats used in modern LLMs.
+form weight-format
+  case float-32
+  case float-16
+  case bfloat-16
+  case fp8-e4m3
+  case q8-0
+  case q4-0
+  case q4-k-m
+
+# Quantized 2D matrix stored in symmetric row-major `Q8_0`
+# blocks.
+form quantized-linear-q8
+  link output-dimension, like number
+  link input-dimension, like number
+  link block-size, like number
+  link scales, like list, like float
+  link values, like list, like number
+
+# Quantized 2D matrix stored in `Q4_0` blockwise 4-bit weights.
+form quantized-linear-q4
+  link output-dimension, like number
+  link input-dimension, like number
+  link block-size, like number
+  link scales, like list, like float
+  link values, like list, like number
+
+# GGUF tensor entry metadata header.
+form gguf-tensor-header
+  link name, like text
+  link dimensions, like list, like number
+  link format, like weight-format
+  link byte-offset, like number
+
+# GGUF model archive header descriptor.
+form gguf-header
+  link version, like number
+  link architecture, like text
+  link model-name, like text
+  link parameter-count, like number
+  link format, like weight-format
+  link tensors, like list, like gguf-tensor-header
+
+# Memory footprint estimate in megabytes for deploying an LLM.
+form memory-budget-estimate
+  link weight-megabytes, like float
+  link kv-cache-megabytes, like float
+  link activation-overhead-megabytes, like float
+  link total-megabytes, like float
+
+# Native frontier inference engine target.
+form serving-backend
+  case native-term
+  case llama-cpp
+  case vllm
+  case mlx
+  case candle
+
+# Serving runtime bridge descriptor with hardware fit
+# constraints.
+form serving-runtime-descriptor
+  link backend, like serving-backend
+  link model-path, like text
+  link weight-format, like weight-format
+  link kv-cache-format, like weight-format
+  link tensor-parallel-size, like number
+    fall 1
+  link gpu-memory-megabytes, like number
+    fall 24576
+  link enable-prefix-cache, like boolean
+    fall true
+  link enable-flash-attention, like boolean
+    fall true
+
+# Average bits per weight parameter for `format`.
+task bits-per-weight
+  take format, like weight-format
+  like float
+
+  sift format
+    case float-32
+      back 32.0
+    case float-16
+      back 16.0
+    case bfloat-16
+      back 16.0
+    case fp8-e4m3
+      back 8.0
+    case q8-0
+      back 8.5
+    case q4-0
+      back 4.5
+    case q4-k-m
+      back 4.85
+
+# Estimate total GPU/unified memory footprint (MB) for serving
+# `config` at `batch-size` and `sequence-length` with given
+# weight and KV-cache formats.
+task estimate-memory-budget
+  take config, like model-configuration
+  take weight-format, like weight-format
+  take kv-format, like weight-format
+  take batch-size, like number
+  like memory-budget-estimate
+
+  firm hidden, to-decimal(config.hidden-dimension)
+  firm vocab, to-decimal(config.vocabulary-size)
+  firm layers, to-decimal(config.layer-count)
+  firm ffn, to-decimal(config.feedforward-dimension)
+  firm kv-dim, to-decimal(multiply(config.key-value-head-count, config.head-dimension))
+
+  # Parameters per layer: Q + O (2*h^2) + K + V (2*h*kv) +
+  # SwiGLU (3*h*ffn).
+  firm attn-params
+    add multiply(2.0, multiply(hidden, hidden)), multiply(2.0, multiply(hidden, kv-dim))
+  firm ffn-params, multiply(3.0, multiply(hidden, ffn))
+  firm embed-params, multiply(2.0, multiply(vocab, hidden))
+  firm total-params, add(embed-params, multiply(layers, add(attn-params, ffn-params)))
+  firm bytes-per-param, divide(bits-per-weight(weight-format), 8.0)
+  firm weight-mb, divide(multiply(total-params, bytes-per-param), 1048576.0)
+
+  # KV cache: 2 (K and V) * layers * batch * context * kv_dim *
+  # bytes_per_kv.
+  firm kv-bytes, divide(bits-per-weight(kv-format), 8.0)
+  firm kv-elements
+    multiply 2.0
+      multiply layers
+        multiply to-decimal(batch-size)
+          multiply(to-decimal(config.maximum-context-length), kv-dim)
+  firm kv-mb, divide(multiply(kv-elements, kv-bytes), 1048576.0)
+  firm activation-mb, multiply(0.1, add(weight-mb, kv-mb))
+
+  back
+    make memory-budget-estimate
+      bind weight-megabytes, weight-mb
+      bind kv-cache-megabytes, kv-mb
+      bind activation-overhead-megabytes, activation-mb
+      bind total-megabytes, add(add(weight-mb, kv-mb), activation-mb)
+
+# Quantize a 2D `linear-weights` matrix into blockwise `Q8_0`.
+task quantize-linear-q8
+  take weights, like linear-weights
+  take block-size, like number
+    fall 32
+  like quantized-linear-q8
+
+  firm total, weights.values.length
+  firm safe-block
+    fork test, is-below(block-size, 1)
+      hold
+        1
+      miss
+        block-size
+  firm block-count, divide(add(total, subtract(safe-block, 1)), safe-block)
+
+  flex scales, like list, like float
+    make list
+  flex values, like list, like number
+    make list
+  flex block-idx, 0
+
+  walk test
+    hook test, is-below(block-idx, block-count)
+    hook hold
+      firm start, multiply(block-idx, safe-block)
+      firm raw-end, add(start, safe-block)
+      firm end
+        fork test, is-above(raw-end, total)
+          hold
+            total
+          miss
+            raw-end
+      flex max-abs, 0.0
+      flex scan, start
+
+      walk test
+        hook test, is-below(scan, end)
+        hook hold
+          save max-abs, maximum-float(max-abs, absolute(get(weights.values, scan)))
+          save scan, add(scan, 1)
+
+      firm scale
+        fork test, is-maximum(max-abs, 0.000000000001)
+          hold
+            1.0
+          miss
+            divide(max-abs, 127.0)
+
+      scales.push(scale)
+
+      flex write-idx, start
+
+      walk test
+        hook test, is-below(write-idx, end)
+        hook hold
+          firm q
+            clamp-float round(divide(get(weights.values, write-idx), scale))
+              -127.0
+              127.0
+
+          values.push(to-number(q))
+
+          save write-idx, add(write-idx, 1)
+
+      save block-idx, add(block-idx, 1)
+
+  back
+    make quantized-linear-q8
+      bind output-dimension, weights.output-dimension
+      bind input-dimension, weights.input-dimension
+      bind block-size, safe-block
+      bind scales, scales
+      bind values, values
+
+# Direct quantized matrix-vector multiply `Q8_0 * input` without
+# allocating a dequantized matrix buffer.
+task matvec-q8
+  take weights, like quantized-linear-q8
+  take input, like list, like float
+  like list, like float
+
+  firm rows, weights.output-dimension
+  firm cols, weights.input-dimension
+  firm block-size, weights.block-size
+
+  flex output, like list, like float
+    make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, rows)
+    hook hold
+      firm base, multiply(row, cols)
+      flex acc, 0.0
+      flex col, 0
+
+      walk test
+        hook test, is-below(col, cols)
+        hook hold
+          firm flat, add(base, col)
+          firm scale, get(weights.scales, divide(flat, block-size))
+          firm w, multiply(to-decimal(get(weights.values, flat)), scale)
+          save acc, add(acc, multiply(w, get(input, col)))
+          save col, add(col, 1)
+
+      output.push(acc)
+
+      save row, add(row, 1)
+
+  back output
+
+# Quantize a 2D `linear-weights` matrix into blockwise `Q4_0`.
+task quantize-linear-q4
+  take weights, like linear-weights
+  take block-size, like number
+    fall 32
+  like quantized-linear-q4
+
+  flex shape, like list, like number
+    make list
+
+  shape.push(weights.output-dimension)
+  shape.push(weights.input-dimension)
+
+  firm t
+    make tensor
+      bind shape, shape
+      bind values, weights.values
+  firm q4, quantize-int4(t, block-size)
+
+  back
+    make quantized-linear-q4
+      bind output-dimension, weights.output-dimension
+      bind input-dimension, weights.input-dimension
+      bind block-size, q4.block-size
+      bind scales, q4.scales
+      bind values, q4.values
+
+# Direct quantized matrix-vector multiply `Q4_0 * input`.
+task matvec-q4
+  take weights, like quantized-linear-q4
+  take input, like list, like float
+  like list, like float
+
+  firm rows, weights.output-dimension
+  firm cols, weights.input-dimension
+  firm block-size, weights.block-size
+
+  flex output, like list, like float
+    make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, rows)
+    hook hold
+      firm base, multiply(row, cols)
+      flex acc, 0.0
+      flex col, 0
+
+      walk test
+        hook test, is-below(col, cols)
+        hook hold
+          firm flat, add(base, col)
+          firm scale, get(weights.scales, divide(flat, block-size))
+          firm w, multiply(to-decimal(get(weights.values, flat)), scale)
+          save acc, add(acc, multiply(w, get(input, col)))
+          save col, add(col, 1)
+
+      output.push(acc)
+
+      save row, add(row, 1)
+
+  back output
+
+# Round-trip FP8 E4M3 quantization simulation (4-bit exponent
+# bias 7, 3-bit mantissa, max finite value 448.0).
+task quantize-fp8-e4m3
+  take value, like float
+  like float
+
+  firm clamped, clamp-float(value, -448.0, 448.0)
+  firm mag, absolute(clamped)
+
+  fork test, is-below(mag, 0.001953125)
+    hold back 0.0
+
+  firm sign
+    fork test, is-below(clamped, 0.0)
+      hold
+        -1.0
+      miss
+        1.0
+
+  # Find power-of-two bin and quantize mantissa to 3 bits (8
+  # steps).
+  flex exp-val, -9
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, 18)
+    hook hold
+      firm candidate-exp, subtract(step, 9)
+      firm lower, power(2.0, to-decimal(candidate-exp))
+
+      fork test, is-minimum(mag, lower)
+        hold
+          save exp-val, candidate-exp
+
+      save step, add(step, 1)
+
+  firm bin-base, power(2.0, to-decimal(exp-val))
+  firm mantissa-steps, round(multiply(subtract(divide(mag, bin-base), 1.0), 8.0))
+  firm quantized-mag, multiply(bin-base, add(1.0, divide(mantissa-steps, 8.0)))
+
+  back multiply(sign, clamp-float(quantized-mag, 0.0, 448.0))
+
+# Validate a GGUF header descriptor.
+task check-gguf-header
+  take header, like gguf-header
+  like result
+    like boolean
+    like intelligence-fault
+
+  fork test, is-below(header.version, 2)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.unsupported
+              bind detail, 'gguf header version must be 2 or higher'
+  fork test
+    hook test
+      or
+        is-equal(trim(header.architecture), '')
+        is-equal(trim(header.model-name), '')
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'gguf header requires non-empty architecture and model-name'
+  fork test, is-equal(header.tensors.length, 0)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'gguf header must declare at least one tensor'
+
+  back make okay, bind value, true
+
+# Verify a serving runtime descriptor fits within available GPU
+# memory for `config` and `batch-size`.
+task check-serving-fit
+  take descriptor, like serving-runtime-descriptor
+  take config, like model-configuration
+  take batch-size, like number
+  like result
+    like memory-budget-estimate
+    like intelligence-fault
+
+  fork test, is-below(descriptor.tensor-parallel-size, 1)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'tensor-parallel-size must be at least 1'
+
+  firm budget
+    estimate-memory-budget
+      bind config, config
+      bind weight-format, descriptor.weight-format
+      bind kv-format, descriptor.kv-cache-format
+      bind batch-size, batch-size
+  firm cluster-vram
+    multiply to-decimal(descriptor.gpu-memory-megabytes)
+      to-decimal(descriptor.tensor-parallel-size)
+
+  fork test, is-above(budget.total-megabytes, cluster-vram)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.budget-exceeded
+              bind detail, 'estimated model + KV footprint exceeds available GPU VRAM'
+
+  back make okay, bind value, budget

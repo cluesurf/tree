@@ -1,0 +1,724 @@
+# Model Context Protocol (MCP) JSON-RPC 2.0 client and server
+# for `@tree/intelligence`: protocol version negotiation, tool
+# discovery and invocation, resource listing and reads, prompt
+# templates, and transport descriptors (`stdio`,
+# `streamable-http`, `in-process`).
+mark stable
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/json
+  find as-number
+  find as-text
+  find format, name json-format
+  find from-boolean
+  find from-number
+  find from-text
+  find get-field
+  find is-null
+  find is-object
+  find is-text
+  find make-array
+  find make-object
+  find object-keys
+  find parse, name json-parse
+  find push-item
+  find set-field
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find replace-all
+  find trim
+
+load ../base/fault
+  find fault-code
+  find intelligence-fault
+  find issue, name make-fault
+
+# Supported MCP transport mechanisms.
+form mcp-transport-kind
+  case stdio
+  case streamable-http
+  case in-process
+
+# Configuration descriptor for connecting an MCP client or
+# server.
+form mcp-transport-descriptor
+  link kind, like mcp-transport-kind
+  link endpoint, like text
+  link protocol-version, like text
+    fall '2025-03-26'
+  link timeout-milliseconds, like number
+    fall 30000
+
+# Tool metadata published by an MCP server.
+form mcp-tool-spec
+  link name, like text
+  link description, like text
+  link input-schema-json, like text
+
+# Registered MCP tool with its execution handler.
+form mcp-tool-entry
+  link spec, like mcp-tool-spec
+  link handler
+    like task
+      take arguments-json, like text
+      like result
+        like text
+        like text
+
+# Static or dynamic resource published by an MCP server.
+form mcp-resource-spec
+  link uri, like text
+  link name, like text
+  link mime-type, like text
+  link content, like text
+
+# Parameterized prompt template published by an MCP server.
+form mcp-prompt-spec
+  link name, like text
+  link description, like text
+  link template, like text
+  link argument-names, like list, like text
+
+# Parsed JSON-RPC response envelope returned by `mcp-client`.
+form mcp-response
+  link request-id, like number
+  link is-error, like boolean
+  link error-code, like number
+  link error-message, like text
+  link result-json, like text
+
+# In-process Model Context Protocol (MCP) JSON-RPC 2.0 server.
+form mcp-server, mark shared
+  link server-name, like text
+  link server-version, like text
+  link protocol-version, like text
+  link tools
+    like hash
+      like text
+      like mcp-tool-entry
+  link resources
+    like hash
+      like text
+      like mcp-resource-spec
+  link prompts
+    like hash
+      like text
+      like mcp-prompt-spec
+
+  # Register a callable MCP tool.
+  task register-tool
+    take self
+    take spec, like mcp-tool-spec
+    take handler
+      like task
+        take arguments-json, like text
+        like result
+          like text
+          like text
+    like boolean
+
+    self.tools.set spec.name
+      make mcp-tool-entry
+        bind spec, spec
+        bind handler, handler
+
+    back true
+
+  # Register a readable MCP resource by URI.
+  task register-resource
+    take self
+    take resource, like mcp-resource-spec
+    like boolean
+
+    self.resources.set(resource.uri, resource)
+    back true
+
+  # Register a parameterized MCP prompt template.
+  task register-prompt
+    take self
+    take prompt, like mcp-prompt-spec
+    like boolean
+
+    self.prompts.set(prompt.name, prompt)
+    back true
+
+  # Process one JSON-RPC 2.0 request payload and return a
+  # serialized JSON-RPC 2.0 response string.
+  task handle-json
+    take self
+    take raw-request, like text
+    like text
+
+    firm parsed, json-parse(raw-request)
+
+    fork test, not(is-object(parsed))
+      hold
+        back build-error-envelope(0, -32600, 'invalid JSON-RPC request object')
+
+    firm id-field, get-field(parsed, 'id')
+    firm req-id
+      fork test, is-null(id-field)
+        hold
+          0
+        miss
+          to-number(as-number(id-field))
+    firm method-field, get-field(parsed, 'method')
+
+    fork test, not(is-text(method-field))
+      hold
+        back build-error-envelope(req-id, -32600, 'missing JSON-RPC method string')
+
+    firm method, as-text(method-field)
+    firm params, get-field(parsed, 'params')
+
+    fork test, is-equal(method, 'initialize')
+      hold
+        firm result-obj, make-object()
+
+        set-field(result-obj, 'protocolVersion', from-text(self.protocol-version))
+
+        firm info-obj, make-object()
+
+        set-field(info-obj, 'name', from-text(self.server-name))
+        set-field(info-obj, 'version', from-text(self.server-version))
+        set-field(result-obj, 'serverInfo', info-obj)
+
+        firm caps, make-object()
+
+        set-field(caps, 'tools', make-object())
+        set-field(caps, 'resources', make-object())
+        set-field(caps, 'prompts', make-object())
+        set-field(result-obj, 'capabilities', caps)
+
+        back build-ok-envelope(req-id, result-obj)
+
+    fork test, is-equal(method, 'ping')
+      hold back build-ok-envelope(req-id, make-object())
+
+    fork test, is-equal(method, 'tools/list')
+      hold
+        firm items, make-array()
+        firm names, keys(self.tools)
+        flex index, 0
+        firm total, names.length
+
+        walk test
+          hook test, is-below(index, total)
+          hook hold
+            firm entry, self.tools.get(get(names, index))
+            firm obj, make-object()
+
+            set-field(obj, 'name', from-text(entry.spec.name))
+            set-field(obj, 'description', from-text(entry.spec.description))
+            set-field(obj, 'inputSchema', json-parse(entry.spec.input-schema-json))
+            push-item(items, obj)
+
+            save index, add(index, 1)
+
+        firm result-obj, make-object()
+
+        set-field(result-obj, 'tools', items)
+        back build-ok-envelope(req-id, result-obj)
+
+    fork test, is-equal(method, 'tools/call')
+      hold
+        fork test, not(is-object(params))
+          hold
+            back
+              build-error-envelope(req-id, -32602, 'tools/call requires params object')
+
+        firm name-val, get-field(params, 'name')
+
+        fork test, not(is-text(name-val))
+          hold
+            back build-error-envelope(req-id, -32602, 'tools/call requires tool name')
+
+        firm tool-name, as-text(name-val)
+
+        fork test, not(self.tools.has(tool-name))
+          hold
+            back build-error-envelope(req-id, -32602, 'unknown tool: {tool-name}')
+
+        firm args-val, get-field(params, 'arguments')
+        firm args-json
+          fork test, is-null(args-val)
+            hold
+              '{}'
+            miss
+              json-format(args-val)
+        firm entry, self.tools.get(tool-name)
+        firm handler-fn, entry.handler
+        firm outcome, call handler-fn, args-json
+        firm content-arr, make-array()
+        firm block, make-object()
+
+        set-field(block, 'type', from-text('text'))
+
+        sift outcome
+          case okay
+            set-field(block, 'text', from-text(outcome.value))
+            push-item(content-arr, block)
+
+            firm result-obj, make-object()
+
+            set-field(result-obj, 'content', content-arr)
+            set-field(result-obj, 'isError', from-boolean(false))
+
+            back build-ok-envelope(req-id, result-obj)
+
+          case error
+            set-field(block, 'text', from-text(outcome.value))
+            push-item(content-arr, block)
+
+            firm result-obj, make-object()
+
+            set-field(result-obj, 'content', content-arr)
+            set-field(result-obj, 'isError', from-boolean(true))
+
+            back build-ok-envelope(req-id, result-obj)
+
+    fork test, is-equal(method, 'resources/list')
+      hold
+        firm items, make-array()
+        firm uris, keys(self.resources)
+        flex index, 0
+        firm total, uris.length
+
+        walk test
+          hook test, is-below(index, total)
+          hook hold
+            firm res, self.resources.get(get(uris, index))
+            firm obj, make-object()
+
+            set-field(obj, 'uri', from-text(res.uri))
+            set-field(obj, 'name', from-text(res.name))
+            set-field(obj, 'mimeType', from-text(res.mime-type))
+            push-item(items, obj)
+
+            save index, add(index, 1)
+
+        firm result-obj, make-object()
+
+        set-field(result-obj, 'resources', items)
+        back build-ok-envelope(req-id, result-obj)
+
+    fork test, is-equal(method, 'resources/read')
+      hold
+        fork test, not(is-object(params))
+          hold
+            back
+              build-error-envelope req-id
+                -32602
+                'resources/read requires params object'
+
+        firm uri-val, get-field(params, 'uri')
+
+        fork test, not(is-text(uri-val))
+          hold
+            back
+              build-error-envelope(req-id, -32602, 'resources/read requires uri string')
+
+        firm uri, as-text(uri-val)
+
+        fork test, not(self.resources.has(uri))
+          hold
+            back build-error-envelope(req-id, -32602, 'resource not found: {uri}')
+
+        firm res, self.resources.get(uri)
+        firm contents, make-array()
+        firm item, make-object()
+
+        set-field(item, 'uri', from-text(res.uri))
+        set-field(item, 'mimeType', from-text(res.mime-type))
+        set-field(item, 'text', from-text(res.content))
+        push-item(contents, item)
+
+        firm result-obj, make-object()
+
+        set-field(result-obj, 'contents', contents)
+        back build-ok-envelope(req-id, result-obj)
+
+    fork test, is-equal(method, 'prompts/list')
+      hold
+        firm items, make-array()
+        firm names, keys(self.prompts)
+        flex index, 0
+        firm total, names.length
+
+        walk test
+          hook test, is-below(index, total)
+          hook hold
+            firm prompt, self.prompts.get(get(names, index))
+            firm obj, make-object()
+
+            set-field(obj, 'name', from-text(prompt.name))
+            set-field(obj, 'description', from-text(prompt.description))
+            push-item(items, obj)
+
+            save index, add(index, 1)
+
+        firm result-obj, make-object()
+
+        set-field(result-obj, 'prompts', items)
+        back build-ok-envelope(req-id, result-obj)
+
+    fork test, is-equal(method, 'prompts/get')
+      hold
+        fork test, not(is-object(params))
+          hold
+            back
+              build-error-envelope(req-id, -32602, 'prompts/get requires params object')
+
+        firm name-val, get-field(params, 'name')
+
+        fork test, not(is-text(name-val))
+          hold
+            back
+              build-error-envelope(req-id, -32602, 'prompts/get requires prompt name')
+
+        firm prompt-name, as-text(name-val)
+
+        fork test, not(self.prompts.has(prompt-name))
+          hold
+            back build-error-envelope(req-id, -32602, 'prompt not found: {prompt-name}')
+
+        firm prompt, self.prompts.get(prompt-name)
+        flex rendered, prompt.template
+        firm args-val, get-field(params, 'arguments')
+
+        fork test, is-object(args-val)
+          hold
+            firm arg-keys, object-keys(args-val)
+            flex arg-index, 0
+            firm arg-count, arg-keys.length
+
+            walk test
+              hook test, is-below(arg-index, arg-count)
+              hook hold
+                firm key, get(arg-keys, arg-index)
+                firm val, get-field(args-val, key)
+
+                fork test, is-text(val)
+                  hold
+                    firm placeholder, '\{{key}\}'
+                    save rendered, replace-all(rendered, placeholder, as-text(val))
+
+                save arg-index, add(arg-index, 1)
+
+        firm messages, make-array()
+        firm msg, make-object()
+
+        set-field(msg, 'role', from-text('user'))
+
+        firm content-obj, make-object()
+
+        set-field(content-obj, 'type', from-text('text'))
+        set-field(content-obj, 'text', from-text(rendered))
+        set-field(msg, 'content', content-obj)
+        push-item(messages, msg)
+
+        firm result-obj, make-object()
+
+        set-field(result-obj, 'description', from-text(prompt.description))
+        set-field(result-obj, 'messages', messages)
+
+        back build-ok-envelope(req-id, result-obj)
+
+    back build-error-envelope(req-id, -32601, 'method not found: {method}')
+
+# Stateful MCP client issuing JSON-RPC 2.0 requests and decoding
+# responses.
+form mcp-client, mark shared
+  link client-name, like text
+  link client-version, like text
+  link protocol-version, like text
+  link next-request-id, like number
+
+  # Build a JSON-RPC 2.0 `initialize` request string.
+  task build-initialize
+    take self
+    like text
+
+    firm req-id, self.next-request-id
+    save self.next-request-id, add(req-id, 1)
+    firm params, make-object()
+
+    set-field(params, 'protocolVersion', from-text(self.protocol-version))
+
+    firm info, make-object()
+
+    set-field(info, 'name', from-text(self.client-name))
+    set-field(info, 'version', from-text(self.client-version))
+    set-field(params, 'clientInfo', info)
+    set-field(params, 'capabilities', make-object())
+
+    back build-request-envelope(req-id, 'initialize', params)
+
+  # Build a JSON-RPC 2.0 `tools/list` request string.
+  task build-tools-list
+    take self
+    like text
+
+    firm req-id, self.next-request-id
+    save self.next-request-id, add(req-id, 1)
+
+    back build-request-envelope(req-id, 'tools/list', make-object())
+
+  # Build a JSON-RPC 2.0 `tools/call` request string.
+  task build-tools-call
+    take self
+    take tool-name, like text
+    take arguments-json, like text
+    like text
+
+    firm req-id, self.next-request-id
+    save self.next-request-id, add(req-id, 1)
+    firm params, make-object()
+
+    set-field(params, 'name', from-text(tool-name))
+    set-field(params, 'arguments', json-parse(arguments-json))
+
+    back build-request-envelope(req-id, 'tools/call', params)
+
+  # Build a JSON-RPC 2.0 `resources/read` request string.
+  task build-resource-read
+    take self
+    take uri, like text
+    like text
+
+    firm req-id, self.next-request-id
+    save self.next-request-id, add(req-id, 1)
+    firm params, make-object()
+
+    set-field(params, 'uri', from-text(uri))
+    back build-request-envelope(req-id, 'resources/read', params)
+
+  # Build a JSON-RPC 2.0 `prompts/get` request string.
+  task build-prompt-get
+    take self
+    take prompt-name, like text
+    take arguments-json, like text
+    like text
+
+    firm req-id, self.next-request-id
+    save self.next-request-id, add(req-id, 1)
+    firm params, make-object()
+
+    set-field(params, 'name', from-text(prompt-name))
+    set-field(params, 'arguments', json-parse(arguments-json))
+
+    back build-request-envelope(req-id, 'prompts/get', params)
+
+  # Send a raw JSON-RPC request directly to an in-process
+  # `server` and decode the `mcp-response`.
+  task call-local
+    take self
+    take server, like mcp-server
+    take request-json, like text
+    like mcp-response
+
+    firm raw-response, server.handle-json(request-json)
+    back parse-mcp-response(raw-response)
+
+# Serialize a JSON-RPC 2.0 request envelope.
+task build-request-envelope, mark private
+  take req-id, like number
+  take method, like text
+  take params, like dynamic
+  like text
+
+  firm env, make-object()
+
+  set-field(env, 'jsonrpc', from-text('2.0'))
+  set-field(env, 'id', from-number(to-decimal(req-id)))
+  set-field(env, 'method', from-text(method))
+  set-field(env, 'params', params)
+
+  back json-format(env)
+
+# Serialize a JSON-RPC 2.0 success response envelope.
+task build-ok-envelope, mark private
+  take req-id, like number
+  take result-obj, like dynamic
+  like text
+
+  firm env, make-object()
+
+  set-field(env, 'jsonrpc', from-text('2.0'))
+  set-field(env, 'id', from-number(to-decimal(req-id)))
+  set-field(env, 'result', result-obj)
+
+  back json-format(env)
+
+# Serialize a JSON-RPC 2.0 error response envelope.
+task build-error-envelope, mark private
+  take req-id, like number
+  take code, like number
+  take message, like text
+  like text
+
+  firm env, make-object()
+
+  set-field(env, 'jsonrpc', from-text('2.0'))
+  set-field(env, 'id', from-number(to-decimal(req-id)))
+
+  firm err, make-object()
+
+  set-field(err, 'code', from-number(to-decimal(code)))
+  set-field(err, 'message', from-text(message))
+  set-field(env, 'error', err)
+
+  back json-format(env)
+
+# Create an empty `mcp-server`.
+task make-mcp-server
+  take server-name, like text
+  take server-version, like text
+    fall '0.1.0'
+  like mcp-server
+
+  flex tools
+    like hash
+      like text
+      like mcp-tool-entry
+    make hash
+  flex resources
+    like hash
+      like text
+      like mcp-resource-spec
+    make hash
+  flex prompts
+    like hash
+      like text
+      like mcp-prompt-spec
+    make hash
+
+  back
+    make mcp-server
+      bind server-name, server-name
+      bind server-version, server-version
+      bind protocol-version, '2025-03-26'
+      bind tools, tools
+      bind resources, resources
+      bind prompts, prompts
+
+# Create a stateful `mcp-client`.
+task make-mcp-client
+  take client-name, like text
+  take client-version, like text
+    fall '0.1.0'
+  like mcp-client
+
+  back
+    make mcp-client
+      bind client-name, client-name
+      bind client-version, client-version
+      bind protocol-version, '2025-03-26'
+      bind next-request-id, 1
+
+# Parse a JSON-RPC 2.0 response string into `mcp-response`.
+task parse-mcp-response
+  take raw-response, like text
+  like mcp-response
+
+  firm parsed, json-parse(raw-response)
+  firm id-val, get-field(parsed, 'id')
+  firm req-id
+    fork test, is-null(id-val)
+      hold
+        0
+      miss
+        to-number(as-number(id-val))
+  firm err-val, get-field(parsed, 'error')
+
+  fork test, is-object(err-val)
+    hold
+      firm code, to-number(as-number(get-field(err-val, 'code')))
+      firm msg, as-text(get-field(err-val, 'message'))
+
+      back
+        make mcp-response
+          bind request-id, req-id
+          bind is-error, true
+          bind error-code, code
+          bind error-message, msg
+          bind result-json, ''
+
+  firm res-val, get-field(parsed, 'result')
+
+  back
+    make mcp-response
+      bind request-id, req-id
+      bind is-error, false
+      bind error-code, 0
+      bind error-message, ''
+      bind result-json, json-format(res-val)
+
+# Validate an `mcp-transport-descriptor`.
+task check-transport
+  take descriptor, like mcp-transport-descriptor
+  like result
+    like boolean
+    like intelligence-fault
+
+  fork test, is-equal(trim(descriptor.protocol-version), '')
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.protocol-error
+              bind detail, 'mcp transport requires a non-empty protocol-version'
+  fork test, is-below(descriptor.timeout-milliseconds, 100)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'mcp transport timeout must be at least 100ms'
+
+  sift descriptor.kind
+    case in-process
+      back make okay, bind value, true
+
+    case stdio
+      fork test, is-equal(trim(descriptor.endpoint), '')
+        hold
+          back
+            make error
+              bind value
+                make-fault
+                  bind code, make fault-code.invalid
+                  bind detail, 'stdio mcp transport requires a command endpoint'
+
+      back make okay, bind value, true
+
+    case streamable-http
+      fork test, is-equal(trim(descriptor.endpoint), '')
+        hold
+          back
+            make error
+              bind value
+                make-fault
+                  bind code, make fault-code.invalid
+                  bind detail, 'streamable-http mcp transport requires a URL endpoint'
+
+      back make okay, bind value, true

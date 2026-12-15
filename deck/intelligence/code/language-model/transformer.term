@@ -1,0 +1,1143 @@
+# Cutting-edge decoder-only Transformer LLM architecture for
+# `@tree/intelligence`:
+#
+# - Grouped-Query Attention (GQA) with QK-RMSNorm stability
+# - Rotary Position Embeddings (RoPE) with YaRN / NTK scaling
+# - Single-pass Flash-style online softmax causal attention
+# - Sliding-window hybrid attention & Gemma-style logit softcapping
+# - SwiGLU gated feed-forward layers
+# - DeepSeek-V3 style Sparse Mixture of Experts (MoE) with top-k
+#   gating, shared experts, and auxiliary load-balancing loss
+# - Multi-Head Latent Attention (MLA) low-rank KV compression
+# - Incremental KV-cache prefill and token-by-token generation
+mark stable
+
+load @term/base/float
+  find absolute
+  find cosine
+  find exponent
+  find hyperbolic-tangent
+  find power
+  find sine
+  find square-root
+  find to-decimal
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load ../base/fault
+  find argmax-float
+  find dot-product
+  find fault-code
+  find intelligence-fault
+  find issue, name make-fault
+  find maximum-float
+  find safe-divide
+  find sigmoid
+  find softmax
+  find zero-vector
+
+load ../neural/tensor
+  find rms-norm
+
+load ./inference
+  find sample-token
+  find sampling-options
+
+# Complete architectural hyperparameters for a modern frontier
+# decoder-only language model.
+form model-configuration
+  link vocabulary-size, like number
+  link hidden-dimension, like number
+  link layer-count, like number
+  link query-head-count, like number
+  link key-value-head-count, like number
+  link head-dimension, like number
+  link feedforward-dimension, like number
+  link maximum-context-length, like number
+  link rope-theta, like float
+    fall 500000.0
+  link rope-scale, like float
+    fall 1.0
+  link rms-epsilon, like float
+    fall 0.00001
+  link sliding-window-size, like number
+    fall 0
+  link use-qk-norm, like boolean
+    fall true
+  link attention-softcap, like float
+    fall 0.0
+  link logit-softcap, like float
+    fall 0.0
+
+# Dense 2D projection weight matrix stored row-major as
+# `[output-dimension, input-dimension]`.
+form linear-weights
+  link output-dimension, like number
+  link input-dimension, like number
+  link values, like list, like float
+
+# SwiGLU feed-forward block weights:
+# `down(silu(gate(x)) * up(x))`.
+form swiglu-weights
+  link gate-projection, like linear-weights
+  link up-projection, like linear-weights
+  link down-projection, like linear-weights
+
+# Single transformer decoder block weights (Pre-RMSNorm + GQA +
+# optional QK-Norm + SwiGLU).
+form decoder-layer-weights
+  link attention-norm-scale, like list, like float
+  link query-projection, like linear-weights
+  link key-projection, like linear-weights
+  link value-projection, like linear-weights
+  link output-projection, like linear-weights
+  link query-norm-scale, like list, like float
+  link key-norm-scale, like list, like float
+  link feedforward-norm-scale, like list, like float
+  link feedforward, like swiglu-weights
+
+# Complete executable decoder-only LLM weights.
+form transformer-model
+  link configuration, like model-configuration
+  link token-embeddings, like linear-weights
+  link layers, like list, like decoder-layer-weights
+  link final-norm-scale, like list, like float
+  link output-head, like linear-weights
+
+# Per-layer key/value cache storing projected K and V vectors
+# for each cached sequence position (`[position][kv-dim]`).
+form layer-kv-cache, mark shared
+  link keys, like list, like list, like float
+  link values, like list, like list, like float
+
+# Multi-layer KV cache across all transformer blocks.
+form model-kv-cache, mark shared
+  link layers, like list, like layer-kv-cache
+  link sequence-length, like number
+
+# Precomputed RoPE cosine and sine frequencies for half-head
+# pairs.
+form rope-frequencies
+  link half-dimension, like number
+  link inverse-frequencies, like list, like float
+
+# Sparse Mixture of Experts (MoE) routing decision for one
+# token.
+form moe-routing
+  link expert-indices, like list, like number
+  link expert-weights, like list, like float
+  link full-probabilities, like list, like float
+
+# DeepSeek-V3 style Mixture of Experts layer combining always-on
+# shared experts with top-k routed experts.
+form moe-layer
+  link router, like linear-weights
+  link top-k, like number
+  link routed-experts, like list, like swiglu-weights
+  link shared-expert, like maybe, like swiglu-weights
+    fall make none
+
+# Multi-Head Latent Attention (MLA) low-rank KV compression
+# block (DeepSeek-V2/V3 style).
+form mla-projection
+  link kv-down-projection, like linear-weights
+  link key-up-projection, like linear-weights
+  link value-up-projection, like linear-weights
+  link latent-dimension, like number
+
+# Result of autoregressive generation from a
+# `transformer-model`.
+form generation-result
+  link prompt-tokens, like list, like number
+  link generated-tokens, like list, like number
+  link all-tokens, like list, like number
+  link final-logits, like list, like float
+
+# Validate architectural invariants of `model-configuration`.
+task check-model-configuration
+  take config, like model-configuration
+  like result
+    like boolean
+    like intelligence-fault
+
+  fork test
+    hook test
+      or
+        is-below(config.vocabulary-size, 2)
+        is-below(config.hidden-dimension, 2)
+        is-below(config.layer-count, 1)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail
+                'vocabulary-size, hidden-dimension, and layer-count must be positive'
+  fork test
+    hook test
+      or
+        is-below(config.query-head-count, 1)
+        is-below(config.key-value-head-count, 1)
+        is-below(config.head-dimension, 2)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail
+                'attention head counts must be positive and head-dimension >= 2'
+  fork test, is-unequal(modulo(config.head-dimension, 2), 0)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'RoPE requires an even head-dimension'
+  fork test, is-unequal(modulo(config.query-head-count, config.key-value-head-count), 0)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail
+                'query-head-count must be a multiple of key-value-head-count for GQA'
+  fork test
+    hook test
+      is-unequal multiply(config.query-head-count, config.head-dimension)
+        config.hidden-dimension
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail
+                'query-head-count * head-dimension must equal hidden-dimension'
+
+  back make okay, bind value, true
+
+# Apply Gemma-style soft-capping `cap * tanh(value / cap)` when
+# `cap > 0.0`.
+task softcap
+  take value, like float
+  take cap, like float
+  like float
+
+  fork test, is-maximum(cap, 0.0)
+    hold back value
+
+  back multiply(cap, hyperbolic-tangent(divide(value, cap)))
+
+# Matrix-vector multiplication `W * input` for `linear-weights`.
+task project-linear
+  take weights, like linear-weights
+  take input, like list, like float
+  like list, like float
+
+  firm rows, weights.output-dimension
+  firm cols, weights.input-dimension
+
+  flex output, like list, like float
+    make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, rows)
+    hook hold
+      firm base-offset, multiply(row, cols)
+      flex acc, 0.0
+      flex col, 0
+
+      walk test
+        hook test, is-below(col, cols)
+        hook hold
+          firm weight-val, get(weights.values, add(base-offset, col))
+          save acc, add(acc, multiply(weight-val, get(input, col)))
+          save col, add(col, 1)
+
+      output.push(acc)
+
+      save row, add(row, 1)
+
+  back output
+
+# RMSNorm scaled by learned weight vector `scale`.
+task scaled-rms-norm
+  take values, like list, like float
+  take scale, like list, like float
+  take epsilon, like float
+    fall 0.00001
+  like list, like float
+
+  firm normed, rms-norm(values, epsilon)
+  firm total, normed.length
+
+  flex output, like list, like float
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      output.push(multiply(get(normed, index), get(scale, index)))
+
+      save index, add(index, 1)
+
+  back output
+
+# Precompute RoPE inverse frequencies
+# `theta^(-2i/d) / rope-scale`.
+task make-rope-frequencies
+  take head-dimension, like number
+  take rope-theta, like float
+    fall 500000.0
+  take rope-scale, like float
+    fall 1.0
+  like rope-frequencies
+
+  firm half, divide(head-dimension, 2)
+  firm dim-float, to-decimal(head-dimension)
+  firm safe-scale
+    fork test, is-maximum(rope-scale, 0.00001)
+      hold
+        1.0
+      miss
+        rope-scale
+
+  flex inv-freqs, like list, like float
+    make list
+  flex pair-index, 0
+
+  walk test
+    hook test, is-below(pair-index, half)
+    hook hold
+      firm exponent-val, divide(to-decimal(multiply(2, pair-index)), dim-float)
+      firm freq, divide(1.0, multiply(power(rope-theta, exponent-val), safe-scale))
+
+      inv-freqs.push(freq)
+
+      save pair-index, add(pair-index, 1)
+
+  back
+    make rope-frequencies
+      bind half-dimension, half
+      bind inverse-frequencies, inv-freqs
+
+# Apply exact Rotary Position Embedding (RoPE) to a single head
+# vector at `position`. Preserves L2 norm and encodes exact
+# relative position `(pos_q - pos_k)` in inner products.
+task apply-rope-head
+  take head-vector, like list, like float
+  take position, like number
+  take frequencies, like rope-frequencies
+  like list, like float
+
+  firm half, frequencies.half-dimension
+  firm pos-float, to-decimal(position)
+
+  flex rotated, zero-vector(multiply(2, half))
+  flex pair-index, 0
+
+  walk test
+    hook test, is-below(pair-index, half)
+    hook hold
+      firm angle, multiply(pos-float, get(frequencies.inverse-frequencies, pair-index))
+      firm cos-a, cosine(angle)
+      firm sin-a, sine(angle)
+      firm even-idx, multiply(2, pair-index)
+      firm odd-idx, add(even-idx, 1)
+      firm x0, get(head-vector, even-idx)
+      firm x1, get(head-vector, odd-idx)
+
+      rotated.set(even-idx, subtract(multiply(x0, cos-a), multiply(x1, sin-a)))
+      rotated.set(odd-idx, add(multiply(x0, sin-a), multiply(x1, cos-a)))
+
+      save pair-index, add(pair-index, 1)
+
+  back rotated
+
+# Slice `[start, start + length)` out of a float vector.
+task slice-vector, mark private
+  take source, like list, like float
+  take start, like number
+  take length, like number
+  like list, like float
+
+  flex out, like list, like float
+    make list
+  flex offset, 0
+
+  walk test
+    hook test, is-below(offset, length)
+    hook hold
+      out.push(get(source, add(start, offset)))
+
+      save offset, add(offset, 1)
+
+  back out
+
+# Add two equal-length float vectors elementwise.
+task add-vectors, mark private
+  take left, like list, like float
+  take right, like list, like float
+  like list, like float
+
+  firm total, left.length
+
+  flex out, like list, like float
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      out.push(add(get(left, index), get(right, index)))
+
+      save index, add(index, 1)
+
+  back out
+
+# Window and head slicing bounds for `online-attention-head`.
+form attention-window
+  link kv-head-offset, like number
+  link head-dimension, like number
+  link start-position, like number
+  link end-position, like number
+  link attention-softcap, like float
+    fall 0.0
+
+# Single-pass FlashAttention-style online softmax attention for
+# one query head attending over cached `[keys, values]` in
+# `[start, end)`. Computes exact `softmax(Q K^T / sqrt(d)) V`
+# without allocating an `O(sequence-length)` attention score
+# buffer.
+task online-attention-head
+  take query-head, like list, like float
+  take cache, like layer-kv-cache
+  take window, like attention-window
+  like list, like float
+
+  firm cached-keys, cache.keys
+  firm cached-values, cache.values
+  firm kv-head-offset, window.kv-head-offset
+  firm head-dimension, window.head-dimension
+  firm start-position, window.start-position
+  firm end-position, window.end-position
+  firm attention-softcap, window.attention-softcap
+  firm inv-sqrt-d, divide(1.0, square-root(to-decimal(head-dimension)))
+
+  flex running-max, -1000000000.0
+  flex running-sum, 0.0
+  flex output, zero-vector(head-dimension)
+  firm span, subtract(end-position, start-position)
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, span)
+    hook hold
+      firm pos, add(start-position, step)
+      firm key-row, get(cached-keys, pos)
+      firm val-row, get(cached-values, pos)
+      flex score, 0.0
+      flex dim, 0
+
+      walk test
+        hook test, is-below(dim, head-dimension)
+        hook hold
+          firm k-val, get(key-row, add(kv-head-offset, dim))
+          save score, add(score, multiply(get(query-head, dim), k-val))
+          save dim, add(dim, 1)
+
+      firm scaled-score, softcap(multiply(score, inv-sqrt-d), attention-softcap)
+      firm next-max, maximum-float(running-max, scaled-score)
+      firm rescale-old, exponent(subtract(running-max, next-max))
+      firm weight-new, exponent(subtract(scaled-score, next-max))
+      save running-sum, add(multiply(running-sum, rescale-old), weight-new)
+      flex out-dim, 0
+
+      walk test
+        hook test, is-below(out-dim, head-dimension)
+        hook hold
+          firm v-val, get(val-row, add(kv-head-offset, out-dim))
+          firm prior, multiply(get(output, out-dim), rescale-old)
+
+          output.set(out-dim, add(prior, multiply(weight-new, v-val)))
+
+          save out-dim, add(out-dim, 1)
+
+      save running-max, next-max
+      save step, add(step, 1)
+
+  flex norm-dim, 0
+
+  walk test
+    hook test, is-below(norm-dim, head-dimension)
+    hook hold
+      output.set(norm-dim, safe-divide(get(output, norm-dim), running-sum, 0.0))
+
+      save norm-dim, add(norm-dim, 1)
+
+  back output
+
+# SwiGLU gated MLP forward pass: `down(silu(gate(x)) * up(x))`.
+task forward-swiglu
+  take weights, like swiglu-weights
+  take input, like list, like float
+  like list, like float
+
+  firm gated, project-linear(weights.gate-projection, input)
+  firm up-val, project-linear(weights.up-projection, input)
+  firm width, gated.length
+
+  flex hidden, like list, like float
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, width)
+    hook hold
+      firm g, get(gated, index)
+      firm silu-g, multiply(g, sigmoid(g))
+
+      hidden.push(multiply(silu-g, get(up-val, index)))
+
+      save index, add(index, 1)
+
+  back project-linear(weights.down-projection, hidden)
+
+# Route a token hidden state to the top-`top-k` MoE experts with
+# renormalized softmax weights.
+task route-moe
+  take router, like linear-weights
+  take hidden, like list, like float
+  take top-k, like number
+  like moe-routing
+
+  firm logits, project-linear(router, hidden)
+  firm probs, softmax(logits)
+  firm expert-count, probs.length
+  firm effective-k
+    fork test, is-below(top-k, expert-count)
+      hold
+        top-k
+      miss
+        expert-count
+
+  flex used, like list, like boolean
+    make list
+  flex init-idx, 0
+
+  walk test
+    hook test, is-below(init-idx, expert-count)
+    hook hold
+      used.push(false)
+
+      save init-idx, add(init-idx, 1)
+
+  flex indices, like list, like number
+    make list
+  flex raw-weights, like list, like float
+    make list
+  flex weight-sum, 0.0
+  flex pick, 0
+
+  walk test
+    hook test, is-below(pick, effective-k)
+    hook hold
+      flex best-idx, 0
+      flex best-prob, -1.0
+      flex scan, 0
+
+      walk test
+        hook test, is-below(scan, expert-count)
+        hook hold
+          fork test, not(get(used, scan))
+            hold
+              firm candidate, get(probs, scan)
+
+              fork test, is-above(candidate, best-prob)
+                hold
+                  save best-prob, candidate
+                  save best-idx, scan
+
+          save scan, add(scan, 1)
+
+      used.set(best-idx, true)
+      indices.push(best-idx)
+      raw-weights.push(best-prob)
+
+      save weight-sum, add(weight-sum, best-prob)
+      save pick, add(pick, 1)
+
+  flex norm-weights, like list, like float
+    make list
+  flex w-idx, 0
+
+  walk test
+    hook test, is-below(w-idx, effective-k)
+    hook hold
+      norm-weights.push(safe-divide(get(raw-weights, w-idx), weight-sum, 0.0))
+
+      save w-idx, add(w-idx, 1)
+
+  back
+    make moe-routing
+      bind expert-indices, indices
+      bind expert-weights, norm-weights
+      bind full-probabilities, probs
+
+# Execute a DeepSeek-V3 style Sparse MoE layer (top-k routed
+# experts + optional always-on shared expert).
+task forward-moe
+  take layer, like moe-layer
+  take hidden, like list, like float
+  like list, like float
+
+  firm routing, route-moe(layer.router, hidden, layer.top-k)
+  flex output, zero-vector(hidden.length)
+  firm selected, routing.expert-indices.length
+  flex sel-index, 0
+
+  walk test
+    hook test, is-below(sel-index, selected)
+    hook hold
+      firm expert-id, get(routing.expert-indices, sel-index)
+      firm gate-weight, get(routing.expert-weights, sel-index)
+      firm expert-out, forward-swiglu(get(layer.routed-experts, expert-id), hidden)
+      flex dim, 0
+      firm width, output.length
+
+      walk test
+        hook test, is-below(dim, width)
+        hook hold
+          firm delta, multiply(gate-weight, get(expert-out, dim))
+
+          output.set(dim, add(get(output, dim), delta))
+
+          save dim, add(dim, 1)
+
+      save sel-index, add(sel-index, 1)
+
+  sift layer.shared-expert
+    case none
+      back output
+    case some
+      link value, name shared
+      firm shared-out, forward-swiglu(shared, hidden)
+
+      back add-vectors(output, shared-out)
+
+# Switch-Transformer / DeepSeek auxiliary MoE load-balancing
+# loss `N * sum_i (f_i * P_i)` across a batch of token routings
+# (equals `1.0` at perfect uniform balance).
+task moe-balance-loss
+  take routings, like list, like moe-routing
+  like float
+
+  firm token-count, routings.length
+
+  fork test, is-equal(token-count, 0)
+    hold back 0.0
+
+  firm expert-count, get(routings, 0).full-probabilities.length
+
+  flex dispatch-counts, zero-vector(expert-count)
+  flex mean-probs, zero-vector(expert-count)
+  flex tok-idx, 0
+
+  walk test
+    hook test, is-below(tok-idx, token-count)
+    hook hold
+      firm r, get(routings, tok-idx)
+      flex e-idx, 0
+
+      walk test
+        hook test, is-below(e-idx, expert-count)
+        hook hold
+          mean-probs.set e-idx
+            add(get(mean-probs, e-idx), get(r.full-probabilities, e-idx))
+
+          save e-idx, add(e-idx, 1)
+
+      flex pick-idx, 0
+      firm pick-count, r.expert-indices.length
+
+      walk test
+        hook test, is-below(pick-idx, pick-count)
+        hook hold
+          firm chosen, get(r.expert-indices, pick-idx)
+
+          dispatch-counts.set(chosen, add(get(dispatch-counts, chosen), 1.0))
+
+          save pick-idx, add(pick-idx, 1)
+
+      save tok-idx, add(tok-idx, 1)
+
+  firm tok-float, to-decimal(token-count)
+  firm total-picks
+    multiply(tok-float, to-decimal(get(routings, 0).expert-indices.length))
+
+  flex dot-val, 0.0
+  flex sum-idx, 0
+
+  walk test
+    hook test, is-below(sum-idx, expert-count)
+    hook hold
+      firm f-i, safe-divide(get(dispatch-counts, sum-idx), total-picks, 0.0)
+      firm p-i, safe-divide(get(mean-probs, sum-idx), tok-float, 0.0)
+      save dot-val, add(dot-val, multiply(f-i, p-i))
+      save sum-idx, add(sum-idx, 1)
+
+  back multiply(to-decimal(expert-count), dot-val)
+
+# Compress a token hidden state into a compact MLA latent KV
+# vector.
+task compress-mla-latent
+  take mla, like mla-projection
+  take hidden, like list, like float
+  like list, like float
+
+  back project-linear(mla.kv-down-projection, hidden)
+
+# Reconstruct keys from an MLA latent KV vector on the fly.
+task decompress-mla-key
+  take mla, like mla-projection
+  take latent, like list, like float
+  like list, like float
+
+  back project-linear(mla.key-up-projection, latent)
+
+# Reconstruct values from an MLA latent KV vector on the fly.
+task decompress-mla-value
+  take mla, like mla-projection
+  take latent, like list, like float
+  like list, like float
+
+  back project-linear(mla.value-up-projection, latent)
+
+# Create an empty `model-kv-cache` sized for `layer-count`
+# layers.
+task make-kv-cache
+  take layer-count, like number
+  like model-kv-cache
+
+  flex layers, like list, like layer-kv-cache
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, layer-count)
+    hook hold
+      flex k-list, like list, like list, like float
+        make list
+      flex v-list, like list, like list, like float
+        make list
+
+      layers.push
+        make layer-kv-cache
+          bind keys, k-list
+          bind values, v-list
+
+      save index, add(index, 1)
+
+  back
+    make model-kv-cache
+      bind layers, layers
+      bind sequence-length, 0
+
+# Runtime context for a single token decoder layer step.
+form layer-step
+  link configuration, like model-configuration
+  link rope, like rope-frequencies
+  link position, like number
+
+# Run one token at `step.position` through a single decoder
+# layer, appending its K/V projections into `layer-cache`.
+task forward-decoder-layer
+  take layer, like decoder-layer-weights
+  take step, like layer-step
+  take hidden, like list, like float
+  take layer-cache, like layer-kv-cache
+  like list, like float
+
+  firm config, step.configuration
+  firm rope, step.rope
+  firm position, step.position
+  firm normed, scaled-rms-norm(hidden, layer.attention-norm-scale, config.rms-epsilon)
+  firm q-flat, project-linear(layer.query-projection, normed)
+  firm k-flat, project-linear(layer.key-projection, normed)
+  firm v-flat, project-linear(layer.value-projection, normed)
+  firm head-dim, config.head-dimension
+  firm q-heads, config.query-head-count
+  firm kv-heads, config.key-value-head-count
+  firm group-size, divide(q-heads, kv-heads)
+
+  # Apply optional QK-RMSNorm and RoPE to each K head before
+  # caching.
+  flex rotated-k-flat, like list, like float
+    make list
+  flex kv-h, 0
+
+  walk test
+    hook test, is-below(kv-h, kv-heads)
+    hook hold
+      firm raw-k, slice-vector(k-flat, multiply(kv-h, head-dim), head-dim)
+      firm normed-k
+        fork test, config.use-qk-norm
+          hold
+            scaled-rms-norm(raw-k, layer.key-norm-scale, config.rms-epsilon)
+          miss
+            raw-k
+      firm rot-k, apply-rope-head(normed-k, position, rope)
+      flex d, 0
+
+      walk test
+        hook test, is-below(d, head-dim)
+        hook hold
+          rotated-k-flat.push(get(rot-k, d))
+
+          save d, add(d, 1)
+
+      save kv-h, add(kv-h, 1)
+
+  layer-cache.keys.push(rotated-k-flat)
+  layer-cache.values.push(v-flat)
+
+  firm total-cached, layer-cache.keys.length
+  firm window-start
+    fork test
+      hook test
+        and
+          is-above(config.sliding-window-size, 0)
+          is-above(total-cached, config.sliding-window-size)
+      hold
+        subtract(total-cached, config.sliding-window-size)
+      miss
+        0
+
+  # Compute GQA online-softmax attention for every query head.
+  flex attn-concat, like list, like float
+    make list
+  flex q-h, 0
+
+  walk test
+    hook test, is-below(q-h, q-heads)
+    hook hold
+      firm raw-q, slice-vector(q-flat, multiply(q-h, head-dim), head-dim)
+      firm normed-q
+        fork test, config.use-qk-norm
+          hold
+            scaled-rms-norm(raw-q, layer.query-norm-scale, config.rms-epsilon)
+          miss
+            raw-q
+      firm rot-q, apply-rope-head(normed-q, position, rope)
+      firm mapped-kv-head, divide(q-h, group-size)
+      firm window
+        make attention-window
+          bind kv-head-offset, multiply(mapped-kv-head, head-dim)
+          bind head-dimension, head-dim
+          bind start-position, window-start
+          bind end-position, total-cached
+          bind attention-softcap, config.attention-softcap
+      firm head-out
+        online-attention-head
+          bind query-head, rot-q
+          bind cache, layer-cache
+          bind window, window
+      flex d, 0
+
+      walk test
+        hook test, is-below(d, head-dim)
+        hook hold
+          attn-concat.push(get(head-out, d))
+
+          save d, add(d, 1)
+
+      save q-h, add(q-h, 1)
+
+  firm attn-proj, project-linear(layer.output-projection, attn-concat)
+  firm post-attn, add-vectors(hidden, attn-proj)
+  firm ffn-normed
+    scaled-rms-norm(post-attn, layer.feedforward-norm-scale, config.rms-epsilon)
+  firm ffn-out, forward-swiglu(layer.feedforward, ffn-normed)
+
+  back add-vectors(post-attn, ffn-out)
+
+# Look up embedding row `token-id` from `token-embeddings`.
+task lookup-embedding, mark private
+  take embeddings, like linear-weights
+  take token-id, like number
+  like list, like float
+
+  firm dim, embeddings.input-dimension
+  firm safe-id
+    fork test
+      hook test
+        and
+          is-minimum(token-id, 0)
+          is-below(token-id, embeddings.output-dimension)
+      hold
+        token-id
+      miss
+        0
+
+  back slice-vector(embeddings.values, multiply(safe-id, dim), dim)
+
+# Run one token through the full `transformer-model`, updating
+# `cache` and returning unnormalized vocabulary logits.
+task forward-token
+  take model, like transformer-model
+  take token-id, like number
+  take cache, like model-kv-cache
+  like list, like float
+
+  firm config, model.configuration
+  firm position, cache.sequence-length
+  firm rope
+    make-rope-frequencies
+      bind head-dimension, config.head-dimension
+      bind rope-theta, config.rope-theta
+      bind rope-scale, config.rope-scale
+  flex hidden, lookup-embedding(model.token-embeddings, token-id)
+  firm layer-count, model.layers.length
+  flex layer-idx, 0
+  firm step-context
+    make layer-step
+      bind configuration, config
+      bind rope, rope
+      bind position, position
+
+  walk test
+    hook test, is-below(layer-idx, layer-count)
+    hook hold
+      firm layer, get(model.layers, layer-idx)
+      firm l-cache, get(cache.layers, layer-idx)
+      save hidden
+        forward-decoder-layer
+          bind layer, layer
+          bind step, step-context
+          bind hidden, hidden
+          bind layer-cache, l-cache
+      save layer-idx, add(layer-idx, 1)
+
+  save cache.sequence-length, add(position, 1)
+  firm final-hidden, scaled-rms-norm(hidden, model.final-norm-scale, config.rms-epsilon)
+  firm raw-logits, project-linear(model.output-head, final-hidden)
+
+  fork test, is-maximum(config.logit-softcap, 0.0)
+    hold back raw-logits
+
+  flex capped, like list, like float
+    make list
+  flex idx, 0
+  firm vocab, raw-logits.length
+
+  walk test
+    hook test, is-below(idx, vocab)
+    hook hold
+      capped.push(softcap(get(raw-logits, idx), config.logit-softcap))
+
+      save idx, add(idx, 1)
+
+  back capped
+
+# Prefill a prompt token sequence through `model`, returning the
+# final position's next-token logits.
+task prefill-tokens
+  take model, like transformer-model
+  take prompt-tokens, like list, like number
+  take cache, like model-kv-cache
+  like list, like float
+
+  flex logits, like list, like float
+    make list
+  firm count, prompt-tokens.length
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      save logits, forward-token(model, get(prompt-tokens, idx), cache)
+      save idx, add(idx, 1)
+
+  back logits
+
+# Autoregressively generate up to `options.maximum-tokens`
+# tokens from `prompt-tokens`, stopping early on
+# `stop-token-id`.
+task generate-tokens
+  take model, like transformer-model
+  take prompt-tokens, like list, like number
+  take options, like sampling-options
+  take stop-token-id, like number
+    fall -1
+  like generation-result
+
+  firm cache, make-kv-cache(model.configuration.layer-count)
+
+  flex all-tokens, like list, like number
+    make list
+  flex generated, like list, like number
+    make list
+  flex p-idx, 0
+  firm p-count, prompt-tokens.length
+
+  walk test
+    hook test, is-below(p-idx, p-count)
+    hook hold
+      all-tokens.push(get(prompt-tokens, p-idx))
+
+      save p-idx, add(p-idx, 1)
+
+  flex logits, prefill-tokens(model, prompt-tokens, cache)
+  firm max-new, options.maximum-tokens
+
+  flex step, 0
+  flex stopped, false
+
+  walk test
+    hook test, is-below(step, max-new)
+    hook hold
+      fork test, not(stopped)
+        hold
+          firm quantile
+            divide(to-decimal(modulo(add(multiply(step, 37), 13), 100)), 100.0)
+          firm next-id, sample-token(logits, all-tokens, options, quantile)
+
+          generated.push(next-id)
+          all-tokens.push(next-id)
+
+          fork test, is-equal(next-id, stop-token-id)
+            hold
+              save stopped, true
+            miss
+              save logits, forward-token(model, next-id, cache)
+
+      save step, add(step, 1)
+
+  back
+    make generation-result
+      bind prompt-tokens, prompt-tokens
+      bind generated-tokens, generated
+      bind all-tokens, all-tokens
+      bind final-logits, logits
+
+# Deterministic trig-seeded weight matrix builder for
+# reproducible tests and initialization without external PRNGs.
+task make-deterministic-linear
+  take output-dimension, like number
+  take input-dimension, like number
+  take seed-offset, like number
+  take scale, like float
+    fall 0.15
+  like linear-weights
+
+  firm total, multiply(output-dimension, input-dimension)
+
+  flex values, like list, like float
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      firm phase, multiply(to-decimal(add(idx, seed-offset)), 0.7319)
+
+      values.push(multiply(scale, sine(phase)))
+
+      save idx, add(idx, 1)
+
+  back
+    make linear-weights
+      bind output-dimension, output-dimension
+      bind input-dimension, input-dimension
+      bind values, values
+
+# Build a unit-filled norm scale vector of length `length`.
+task ones-vector, mark private
+  take length, like number
+  like list, like float
+
+  flex out, like list, like float
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, length)
+    hook hold
+      out.push(1.0)
+
+      save idx, add(idx, 1)
+
+  back out
+
+# Build a small deterministic executable `transformer-model`
+# from `config` for testing, verification, and prototyping.
+task build-model
+  take config, like model-configuration
+  take seed, like number
+    fall 1
+  like transformer-model
+
+  firm hidden, config.hidden-dimension
+  firm kv-dim, multiply(config.key-value-head-count, config.head-dimension)
+  firm ffn-dim, config.feedforward-dimension
+  firm embeddings, make-deterministic-linear(config.vocabulary-size, hidden, seed, 0.2)
+  firm output-head
+    make-deterministic-linear(config.vocabulary-size, hidden, add(seed, 997), 0.2)
+
+  flex layers, like list, like decoder-layer-weights
+    make list
+  flex layer-idx, 0
+  firm layer-count, config.layer-count
+
+  walk test
+    hook test, is-below(layer-idx, layer-count)
+    hook hold
+      firm base-seed, add(seed, multiply(add(layer-idx, 1), 131))
+      firm ffn
+        make swiglu-weights
+          bind gate-projection
+            make-deterministic-linear(ffn-dim, hidden, add(base-seed, 41), 0.12)
+          bind up-projection
+            make-deterministic-linear(ffn-dim, hidden, add(base-seed, 53), 0.12)
+          bind down-projection
+            make-deterministic-linear(hidden, ffn-dim, add(base-seed, 67), 0.12)
+
+      layers.push
+        make decoder-layer-weights
+          bind attention-norm-scale, ones-vector(hidden)
+          bind query-projection
+            make-deterministic-linear(hidden, hidden, add(base-seed, 7), 0.15)
+          bind key-projection
+            make-deterministic-linear(kv-dim, hidden, add(base-seed, 17), 0.15)
+          bind value-projection
+            make-deterministic-linear(kv-dim, hidden, add(base-seed, 29), 0.15)
+          bind output-projection
+            make-deterministic-linear(hidden, hidden, add(base-seed, 37), 0.15)
+          bind query-norm-scale, ones-vector(config.head-dimension)
+          bind key-norm-scale, ones-vector(config.head-dimension)
+          bind feedforward-norm-scale, ones-vector(hidden)
+          bind feedforward, ffn
+
+      save layer-idx, add(layer-idx, 1)
+
+  back
+    make transformer-model
+      bind configuration, config
+      bind token-embeddings, embeddings
+      bind layers, layers
+      bind final-norm-scale, ones-vector(hidden)
+      bind output-head, output-head

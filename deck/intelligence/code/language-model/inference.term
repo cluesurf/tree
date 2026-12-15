@@ -1,0 +1,1218 @@
+# Language model inference, logit sampling, RAG chunking and
+# hybrid retrieval, structured JSON output validation,
+# evaluation harness, guardrails, and `llama.cpp` / `vllm`
+# runtime descriptors for `@tree/intelligence`.
+mark stable
+
+load @term/base/float
+  find absolute
+  find to-decimal
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find array-item
+  find array-size
+  find format, name json-format
+  find get-field
+  find is-array
+  find is-boolean
+  find is-null
+  find is-object
+  find is-text
+  find object-keys
+  find parse, name json-parse
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find contains
+  find index-of
+  find lower
+  find replace-all
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load ../base/fault
+  find argmax-float
+  find clamp-float
+  find cosine-similarity
+  find fault-code
+  find intelligence-fault
+  find issue, name make-fault
+  find safe-divide
+  find softmax
+
+# Speaker role inside a chat conversation.
+form message-role
+  case system
+  case user
+  case assistant
+  case tool
+
+# Single chat turn message.
+form chat-message
+  link role, like message-role
+  link content, like text
+  link name, like maybe, like text
+    fall make none
+
+# Token usage accounting for a completion call.
+form token-usage
+  link prompt-tokens, like number
+  link completion-tokens, like number
+  link total-tokens, like number
+
+# Sampling hyperparameters for token decoding.
+form sampling-options
+  link temperature, like float
+    fall 0.7
+  link top-k, like number
+    fall 40
+  link top-p, like float
+    fall 0.95
+  link repetition-penalty, like float
+    fall 1.1
+  link maximum-tokens, like number
+    fall 512
+
+# Supported local and remote language-model serving backends.
+form inference-engine
+  case llama-cpp
+  case vllm
+  case remote-http
+
+# Thin engine descriptor for local (`llama.cpp`, `vllm`) or
+# remote inference endpoints.
+form inference-descriptor
+  link engine, like inference-engine
+  link model-identifier, like text
+  link endpoint-url, like text
+  link context-window-tokens, like number
+  link batch-size, like number
+  link quantization, like text
+
+# Document chunk produced by recursive chunking for RAG
+# indexing.
+form text-chunk
+  link document-identifier, like text
+  link chunk-index, like number
+  link start-offset, like number
+  link content, like text
+
+# Indexed RAG chunk with dense embedding and lexical terms.
+form indexed-chunk
+  link chunk, like text-chunk
+  link embedding, like list, like float
+
+# Ranked retrieval result with fused relevance score.
+form retrieval-hit
+  link chunk, like text-chunk
+  link score, like float
+
+# Packed context window ready for grounded generation.
+form packed-context
+  link prompt-text, like text
+  link citations, like list, like text
+  link estimated-tokens, like number
+
+# Primitive JSON schema value kinds for structured output
+# checks.
+form schema-kind
+  case object
+  case array
+  case text
+  case number
+  case boolean
+
+# Required property specification inside an object schema.
+form schema-property
+  link name, like text
+  link kind, like schema-kind
+  link required, like boolean
+
+# Lightweight structured JSON schema for LLM output
+# verification.
+form output-schema
+  link title, like text
+  link properties, like list, like schema-property
+  link allow-additional, like boolean
+    fall false
+
+# Evaluation benchmark item pairing prompt, reference, and
+# output.
+form evaluation-case
+  link identifier, like text
+  link reference, like text
+  link candidate, like text
+
+# Per-item evaluation scores.
+form evaluation-item-score
+  link identifier, like text
+  link exact-match, like float
+  link token-f1, like float
+  link rouge-l, like float
+
+# Aggregated evaluation report over a benchmark dataset.
+form evaluation-report
+  link total-cases, like number
+  link mean-exact-match, like float
+  link mean-token-f1, like float
+  link mean-rouge-l, like float
+  link items, like list, like evaluation-item-score
+
+# Guardrail enforcement decision.
+form guardrail-action
+  case allow
+  case redact
+  case block
+
+# Policy governing input/output guardrails.
+form guardrail-policy
+  link block-prompt-injection, like boolean
+    fall true
+  link redact-pii, like boolean
+    fall true
+  link blocked-terms, like list, like text
+  link maximum-characters, like number
+    fall 16000
+
+# Outcome of running a text payload through `apply-guardrails`.
+form guardrail-verdict
+  link action, like guardrail-action
+  link sanitized-text, like text
+  link reasons, like list, like text
+
+# Apply repetition penalty to logits for `seen-token-ids`.
+task apply-repetition-penalty
+  take logits, like list, like float
+  take seen-token-ids, like list, like number
+  take penalty, like float
+  like list, like float
+
+  flex adjusted, like list, like float
+    make list
+  flex index, 0
+  firm total, logits.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      adjusted.push(get(logits, index))
+
+      save index, add(index, 1)
+
+  fork test, is-maximum(penalty, 1.0)
+    hold back adjusted
+
+  flex seen-index, 0
+
+  walk test
+    hook test, is-below(seen-index, seen-token-ids.length)
+    hook hold
+      firm token-id, get(seen-token-ids, seen-index)
+
+      fork test
+        hook test
+          and
+            is-minimum(token-id, 0)
+            is-below(token-id, total)
+        hold
+          firm raw, get(adjusted, token-id)
+          firm penalized
+            fork test, is-above(raw, 0.0)
+              hold
+                divide(raw, penalty)
+              miss
+                multiply(raw, penalty)
+
+          adjusted.set(token-id, penalized)
+
+      save seen-index, add(seen-index, 1)
+
+  back adjusted
+
+# Deterministic logit sampler supporting temperature scaling,
+# repetition penalty, top-k, top-p nucleus filtering, and
+# selection at `quantile` in `[0.0, 1.0]` (`0.0` temperature =
+# greedy argmax).
+task sample-token
+  take logits, like list, like float
+  take seen-token-ids, like list, like number
+  take options, like sampling-options
+  take quantile, like float
+    fall 0.0
+  like number
+
+  firm total, logits.length
+
+  fork test, is-equal(total, 0)
+    hold back -1
+
+  firm penalized
+    apply-repetition-penalty(logits, seen-token-ids, options.repetition-penalty)
+
+  fork test, is-maximum(options.temperature, 0.00001)
+    hold back argmax-float(penalized)
+
+  flex scaled, like list, like float
+    make list
+  flex scale-index, 0
+
+  walk test
+    hook test, is-below(scale-index, total)
+    hook hold
+      scaled.push(divide(get(penalized, scale-index), options.temperature))
+
+      save scale-index, add(scale-index, 1)
+
+  firm probs, softmax(scaled)
+
+  # Build indices sorted descending by probability (selection
+  # sort over vocabulary slice).
+  flex order, like list, like number
+    make list
+  flex fill-index, 0
+
+  walk test
+    hook test, is-below(fill-index, total)
+    hook hold
+      order.push(fill-index)
+
+      save fill-index, add(fill-index, 1)
+
+  firm top-k-cap
+    fork test
+      hook test
+        and
+          is-above(options.top-k, 0)
+          is-below(options.top-k, total)
+      hold
+        options.top-k
+      miss
+        total
+  flex outer, 0
+
+  walk test
+    hook test, is-below(outer, top-k-cap)
+    hook hold
+      flex best-pos, outer
+      flex best-prob, get(probs, get(order, outer))
+      flex inner, add(outer, 1)
+
+      walk test
+        hook test, is-below(inner, total)
+        hook hold
+          firm candidate-prob, get(probs, get(order, inner))
+
+          fork test, is-above(candidate-prob, best-prob)
+            hold
+              save best-prob, candidate-prob
+              save best-pos, inner
+
+          save inner, add(inner, 1)
+
+      firm temp-id, get(order, outer)
+
+      order.set(outer, get(order, best-pos))
+      order.set(best-pos, temp-id)
+
+      save outer, add(outer, 1)
+
+  # Keep nucleus prefix whose cumulative probability reaches
+  # top-p.
+  firm top-p-cap, clamp-float(options.top-p, 0.0001, 1.0)
+
+  flex kept-ids, like list, like number
+    make list
+  flex kept-probs, like list, like float
+    make list
+  flex cumulative, 0.0
+  flex keep-index, 0
+
+  walk test
+    hook test, is-below(keep-index, top-k-cap)
+    hook hold
+      firm token-id, get(order, keep-index)
+      firm prob, get(probs, token-id)
+
+      fork test
+        hook test
+          or
+            is-equal(keep-index, 0)
+            is-below(cumulative, top-p-cap)
+        hold
+          kept-ids.push(token-id)
+          kept-probs.push(prob)
+
+          save cumulative, add(cumulative, prob)
+
+      save keep-index, add(keep-index, 1)
+
+  firm target, multiply(clamp-float(quantile, 0.0, 0.999999), cumulative)
+
+  flex running, 0.0
+  flex pick-index, 0
+  firm kept-count, kept-ids.length
+
+  walk test
+    hook test, is-below(pick-index, kept-count)
+    hook hold
+      save running, add(running, get(kept-probs, pick-index))
+
+      fork test, is-minimum(running, target)
+        hold back get(kept-ids, pick-index)
+
+      save pick-index, add(pick-index, 1)
+
+  back get(kept-ids, subtract(kept-count, 1))
+
+# Validate a local (`llama.cpp`, `vllm`) or remote inference
+# engine descriptor.
+task check-inference-descriptor
+  take descriptor, like inference-descriptor
+  like result
+    like boolean
+    like intelligence-fault
+
+  fork test, is-equal(trim(descriptor.model-identifier), '')
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'inference model-identifier must not be empty'
+  fork test, is-below(descriptor.context-window-tokens, 128)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'context-window-tokens must be at least 128'
+  fork test, is-below(descriptor.batch-size, 1)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'batch-size must be at least 1'
+
+  back make okay, bind value, true
+
+# Split a document into overlapping character-bounded chunks for
+# RAG.
+task chunk-text
+  take document-identifier, like text
+  take content, like text
+  take chunk-size, like number
+  take overlap, like number
+  like list, like text-chunk
+
+  flex chunks, like list, like text-chunk
+    make list
+  firm total-chars, rune-count(content)
+
+  fork test
+    hook test
+      or
+        is-equal(total-chars, 0)
+        is-below(chunk-size, 1)
+    hold back chunks
+
+  firm safe-overlap
+    fork test, is-minimum(overlap, chunk-size)
+      hold
+        subtract(chunk-size, 1)
+      miss
+        fork test, is-below(overlap, 0)
+          hold
+            0
+          miss
+            overlap
+  firm stride, subtract(chunk-size, safe-overlap)
+  firm max-chunks, add(divide(total-chars, stride), 2)
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, max-chunks)
+    hook hold
+      firm start, multiply(step, stride)
+
+      fork test, is-below(start, total-chars)
+        hold
+          firm raw-end, add(start, chunk-size)
+          firm end
+            fork test, is-above(raw-end, total-chars)
+              hold
+                total-chars
+              miss
+                raw-end
+          firm slice, trim(substring(content, start, end))
+
+          fork test, is-unequal(slice, '')
+            hold
+              chunks.push
+                make text-chunk
+                  bind document-identifier, document-identifier
+                  bind chunk-index, chunks.length
+                  bind start-offset, start
+                  bind content, slice
+
+      save step, add(step, 1)
+
+  back chunks
+
+# Split text into lowercase alphanumeric words for lexical
+# scoring.
+task split-words, mark private
+  take input, like text
+  like list, like text
+
+  firm cleaned
+    replace-all
+      replace-all
+        replace-all replace-all(lower(input), '.', ' '), ',', ' '
+        '?'
+        ' '
+      '!'
+      ' '
+  firm raw-parts, split(cleaned, ' ')
+
+  flex words, like list, like text
+    make list
+  flex index, 0
+  firm total, raw-parts.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm token, trim(get(raw-parts, index))
+
+      fork test, is-unequal(token, '')
+        hold
+          words.push(token)
+
+      save index, add(index, 1)
+
+  back words
+
+# Compute simple lexical overlap score in `[0.0, 1.0]` between
+# `query` and `passage`.
+task lexical-overlap-score, mark private
+  take query, like text
+  take passage, like text
+  like float
+
+  firm query-words, split-words(query)
+  firm passage-words, split-words(passage)
+
+  fork test
+    hook test
+      or
+        is-equal(query-words.length, 0)
+        is-equal(passage-words.length, 0)
+    hold back 0.0
+
+  flex passage-set
+    like hash
+      like text
+      like boolean
+    make hash
+  flex p-index, 0
+
+  walk test
+    hook test, is-below(p-index, passage-words.length)
+    hook hold
+      passage-set.set(get(passage-words, p-index), true)
+
+      save p-index, add(p-index, 1)
+
+  flex hits, 0
+  flex q-index, 0
+
+  walk test
+    hook test, is-below(q-index, query-words.length)
+    hook hold
+      fork test, passage-set.has(get(query-words, q-index))
+        hold
+          save hits, add(hits, 1)
+
+      save q-index, add(q-index, 1)
+
+  back divide(to-decimal(hits), to-decimal(query-words.length))
+
+# Sort retrieval hits descending by score and truncate to
+# `limit`.
+task sort-top-hits, mark private
+  take hits, like list, like retrieval-hit
+  take limit, like number
+  like list, like retrieval-hit
+
+  firm total, hits.length
+
+  flex copy, like list, like retrieval-hit
+    make list
+  flex fill-index, 0
+
+  walk test
+    hook test, is-below(fill-index, total)
+    hook hold
+      copy.push(get(hits, fill-index))
+
+      save fill-index, add(fill-index, 1)
+
+  firm cap
+    fork test, is-below(limit, total)
+      hold
+        limit
+      miss
+        total
+
+  flex output, like list, like retrieval-hit
+    make list
+  flex outer, 0
+
+  walk test
+    hook test, is-below(outer, cap)
+    hook hold
+      flex best-pos, outer
+      flex best-score, get(copy, outer).score
+      flex inner, add(outer, 1)
+
+      walk test
+        hook test, is-below(inner, total)
+        hook hold
+          firm score, get(copy, inner).score
+
+          fork test, is-above(score, best-score)
+            hold
+              save best-score, score
+              save best-pos, inner
+
+          save inner, add(inner, 1)
+
+      firm winner, get(copy, best-pos)
+
+      copy.set(best-pos, get(copy, outer))
+      copy.set(outer, winner)
+      output.push(winner)
+
+      save outer, add(outer, 1)
+
+  back output
+
+# Dense vector cosine retrieval returning top `limit` chunks.
+task retrieve-dense
+  take corpus, like list, like indexed-chunk
+  take query-embedding, like list, like float
+  take limit, like number
+  like list, like retrieval-hit
+
+  flex hits, like list, like retrieval-hit
+    make list
+  flex index, 0
+  firm total, corpus.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm entry, get(corpus, index)
+      firm score, cosine-similarity(query-embedding, entry.embedding)
+
+      hits.push
+        make retrieval-hit
+          bind chunk, entry.chunk
+          bind score, score
+
+      save index, add(index, 1)
+
+  back sort-top-hits(hits, limit)
+
+# Hybrid dense + lexical retrieval fused via Reciprocal Rank
+# Fusion (RRF with `rank-constant`, default 60).
+task retrieve-hybrid
+  take corpus, like list, like indexed-chunk
+  take query-text, like text
+  take query-embedding, like list, like float
+  take limit, like number
+  like list, like retrieval-hit
+
+  firm total, corpus.length
+  firm dense-ranked, retrieve-dense(corpus, query-embedding, total)
+
+  flex lexical-raw, like list, like retrieval-hit
+    make list
+  flex lex-index, 0
+
+  walk test
+    hook test, is-below(lex-index, total)
+    hook hold
+      firm entry, get(corpus, lex-index)
+
+      lexical-raw.push
+        make retrieval-hit
+          bind chunk, entry.chunk
+          bind score, lexical-overlap-score(query-text, entry.chunk.content)
+
+      save lex-index, add(lex-index, 1)
+
+  firm lexical-ranked, sort-top-hits(lexical-raw, total)
+
+  flex rrf-scores
+    like hash
+      like text
+      like float
+    make hash
+  flex chunk-by-key
+    like hash
+      like text
+      like text-chunk
+    make hash
+  flex d-rank, 0
+
+  walk test
+    hook test, is-below(d-rank, dense-ranked.length)
+    hook hold
+      firm hit, get(dense-ranked, d-rank)
+      firm key, '{hit.chunk.document-identifier}#{hit.chunk.chunk-index}'
+      firm contrib, divide(1.0, add(60.0, to-decimal(add(d-rank, 1))))
+
+      rrf-scores.set(key, add(rrf-scores.get-or(key, 0.0), contrib))
+      chunk-by-key.set(key, hit.chunk)
+
+      save d-rank, add(d-rank, 1)
+
+  flex l-rank, 0
+
+  walk test
+    hook test, is-below(l-rank, lexical-ranked.length)
+    hook hold
+      firm hit, get(lexical-ranked, l-rank)
+      firm key, '{hit.chunk.document-identifier}#{hit.chunk.chunk-index}'
+      firm contrib, divide(1.0, add(60.0, to-decimal(add(l-rank, 1))))
+
+      rrf-scores.set(key, add(rrf-scores.get-or(key, 0.0), contrib))
+      chunk-by-key.set(key, hit.chunk)
+
+      save l-rank, add(l-rank, 1)
+
+  flex fused, like list, like retrieval-hit
+    make list
+  flex c-index, 0
+
+  walk test
+    hook test, is-below(c-index, total)
+    hook hold
+      firm entry, get(corpus, c-index)
+      firm key, '{entry.chunk.document-identifier}#{entry.chunk.chunk-index}'
+
+      fused.push
+        make retrieval-hit
+          bind chunk, entry.chunk
+          bind score, rrf-scores.get-or(key, 0.0)
+
+      save c-index, add(c-index, 1)
+
+  back sort-top-hits(fused, limit)
+
+# Pack top retrieval hits into a character/token-budgeted
+# context string with inline source citations.
+task pack-context
+  take hits, like list, like retrieval-hit
+  take maximum-tokens, like number
+  like packed-context
+
+  flex body, ''
+  flex citations, like list, like text
+    make list
+  flex used-tokens, 0
+  flex index, 0
+  firm total, hits.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm hit, get(hits, index)
+      firm citation, '[{hit.chunk.document-identifier}:{hit.chunk.chunk-index}]'
+      firm segment, '{citation} {hit.chunk.content}'
+      firm estimate, add(divide(rune-count(segment), 4), 1)
+
+      fork test, is-maximum(add(used-tokens, estimate), maximum-tokens)
+        hold
+          fork test, is-equal(body, '')
+            hold
+              save body, segment
+            miss
+              save body, '{body}\n\n{segment}'
+
+          citations.push(citation)
+
+          save used-tokens, add(used-tokens, estimate)
+
+      save index, add(index, 1)
+
+  back
+    make packed-context
+      bind prompt-text, body
+      bind citations, citations
+      bind estimated-tokens, used-tokens
+
+# Extract a raw JSON object/array payload from Markdown fences
+# if wrapped in triple backticks.
+task extract-json-block
+  take raw, like text
+  like text
+
+  firm trimmed, trim(raw)
+  firm fence-open, index-of(trimmed, '```json')
+
+  fork test, is-minimum(fence-open, 0)
+    hold
+      firm after-open, substring(trimmed, add(fence-open, 7))
+      firm fence-close, index-of(after-open, '```')
+
+      fork test, is-minimum(fence-close, 0)
+        hold back trim(substring(after-open, 0, fence-close))
+
+  firm plain-fence, index-of(trimmed, '```')
+
+  fork test, is-minimum(plain-fence, 0)
+    hold
+      firm after-plain, substring(trimmed, add(plain-fence, 3))
+      firm close-plain, index-of(after-plain, '```')
+
+      fork test, is-minimum(close-plain, 0)
+        hold back trim(substring(after-plain, 0, close-plain))
+
+  back trimmed
+
+# Check whether a parsed dynamic JSON value matches `expected`.
+task matches-schema-kind, mark private
+  take value, like dynamic
+  take expected, like schema-kind
+  like boolean
+
+  sift expected
+    case object
+      back is-object(value)
+    case array
+      back is-array(value)
+    case text
+      back is-text(value)
+    case boolean
+      back is-boolean(value)
+
+    case number
+      back
+        and
+          not(is-null(value))
+          not(is-text(value))
+          not(is-boolean(value))
+          not(is-array(value))
+          not(is-object(value))
+
+# Validate a model's JSON text output against an
+# `output-schema`.
+task check-json-output
+  take raw-text, like text
+  take schema, like output-schema
+  like result
+    like text
+    like intelligence-fault
+
+  firm extracted, extract-json-block(raw-text)
+  firm parsed, json-parse(extracted)
+
+  fork test, not(is-object(parsed))
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'structured output root must be a JSON object'
+
+  flex allowed
+    like hash
+      like text
+      like boolean
+    make hash
+  flex prop-index, 0
+
+  walk test
+    hook test, is-below(prop-index, schema.properties.length)
+    hook hold
+      firm prop, get(schema.properties, prop-index)
+
+      allowed.set(prop.name, true)
+
+      firm field-val, get-field(parsed, prop.name)
+
+      fork test, is-null(field-val)
+        hold
+          fork test, prop.required
+            hold
+              back
+                make error
+                  bind value
+                    make-fault
+                      bind code, make fault-code.missing
+                      bind detail, 'missing required JSON field "{prop.name}"'
+        miss
+          fork test, not(matches-schema-kind(field-val, prop.kind))
+            hold
+              back
+                make error
+                  bind value
+                    make-fault
+                      bind code, make fault-code.invalid
+                      bind detail, 'JSON field "{prop.name}" has wrong type'
+
+      save prop-index, add(prop-index, 1)
+
+  fork test, not(schema.allow-additional)
+    hold
+      firm keys, object-keys(parsed)
+      flex key-index, 0
+
+      walk test
+        hook test, is-below(key-index, keys.length)
+        hook hold
+          firm key, get(keys, key-index)
+
+          fork test, not(allowed.has(key))
+            hold
+              back
+                make error
+                  bind value
+                    make-fault
+                      bind code, make fault-code.invalid
+                      bind detail, 'unexpected additional JSON field "{key}"'
+
+          save key-index, add(key-index, 1)
+
+  back make okay, bind value, json-format(parsed)
+
+# Compute token-level F1 score between `reference` and
+# `candidate`.
+task score-token-f1
+  take reference, like text
+  take candidate, like text
+  like float
+
+  firm ref-tokens, split-words(reference)
+  firm cand-tokens, split-words(candidate)
+
+  fork test
+    hook test
+      and
+        is-equal(ref-tokens.length, 0)
+        is-equal(cand-tokens.length, 0)
+    hold back 1.0
+  fork test
+    hook test
+      or
+        is-equal(ref-tokens.length, 0)
+        is-equal(cand-tokens.length, 0)
+    hold back 0.0
+
+  flex ref-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex r-index, 0
+
+  walk test
+    hook test, is-below(r-index, ref-tokens.length)
+    hook hold
+      firm word, get(ref-tokens, r-index)
+
+      ref-counts.set(word, add(ref-counts.get-or(word, 0), 1))
+
+      save r-index, add(r-index, 1)
+
+  flex overlap, 0
+  flex c-index, 0
+
+  walk test
+    hook test, is-below(c-index, cand-tokens.length)
+    hook hold
+      firm word, get(cand-tokens, c-index)
+      firm remaining, ref-counts.get-or(word, 0)
+
+      fork test, is-above(remaining, 0)
+        hold
+          save overlap, add(overlap, 1)
+
+          ref-counts.set(word, subtract(remaining, 1))
+
+      save c-index, add(c-index, 1)
+
+  firm prec, safe-divide(to-decimal(overlap), to-decimal(cand-tokens.length), 0.0)
+  firm rec, safe-divide(to-decimal(overlap), to-decimal(ref-tokens.length), 0.0)
+
+  back safe-divide(multiply(2.0, multiply(prec, rec)), add(prec, rec), 0.0)
+
+# Compute ROUGE-L F1 via longest common subsequence over word
+# tokens.
+task score-rouge-l
+  take reference, like text
+  take candidate, like text
+  like float
+
+  firm ref-tokens, split-words(reference)
+  firm cand-tokens, split-words(candidate)
+  firm rows, ref-tokens.length
+  firm cols, cand-tokens.length
+
+  fork test
+    hook test, or(is-equal(rows, 0), is-equal(cols, 0))
+    hold back 0.0
+
+  flex previous, like list, like number
+    make list
+  flex init-col, 0
+
+  walk test
+    hook test, is-below(init-col, add(cols, 1))
+    hook hold
+      previous.push(0)
+
+      save init-col, add(init-col, 1)
+
+  flex row-index, 0
+
+  walk test
+    hook test, is-below(row-index, rows)
+    hook hold
+      flex current, like list, like number
+        make list
+
+      current.push(0)
+
+      firm ref-word, get(ref-tokens, row-index)
+      flex col-index, 0
+
+      walk test
+        hook test, is-below(col-index, cols)
+        hook hold
+          firm cand-word, get(cand-tokens, col-index)
+          firm cell
+            fork test, is-equal(ref-word, cand-word)
+              hold
+                add(get(previous, col-index), 1)
+              miss
+                fork test
+                  is-above(get(previous, add(col-index, 1)), get(current, col-index))
+                  hold
+                    get(previous, add(col-index, 1))
+                  miss
+                    get(current, col-index)
+
+          current.push(cell)
+
+          save col-index, add(col-index, 1)
+
+      save previous, current
+      save row-index, add(row-index, 1)
+
+  firm lcs, to-decimal(get(previous, cols))
+  firm prec, divide(lcs, to-decimal(cols))
+  firm rec, divide(lcs, to-decimal(rows))
+
+  back safe-divide(multiply(2.0, multiply(prec, rec)), add(prec, rec), 0.0)
+
+# Run an evaluation suite across `cases` and aggregate exact
+# match, token-F1, and ROUGE-L scores.
+task run-evaluation
+  take cases, like list, like evaluation-case
+  like evaluation-report
+
+  flex items, like list, like evaluation-item-score
+    make list
+  flex exact-sum, 0.0
+  flex f1-sum, 0.0
+  flex rouge-sum, 0.0
+  flex index, 0
+  firm total, cases.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm item, get(cases, index)
+      firm exact
+        fork test, is-equal(trim(lower(item.reference)), trim(lower(item.candidate)))
+          hold
+            1.0
+          miss
+            0.0
+      firm f1, score-token-f1(item.reference, item.candidate)
+      firm rouge, score-rouge-l(item.reference, item.candidate)
+      save exact-sum, add(exact-sum, exact)
+      save f1-sum, add(f1-sum, f1)
+      save rouge-sum, add(rouge-sum, rouge)
+
+      items.push
+        make evaluation-item-score
+          bind identifier, item.identifier
+          bind exact-match, exact
+          bind token-f1, f1
+          bind rouge-l, rouge
+
+      save index, add(index, 1)
+
+  firm denom, to-decimal(total)
+
+  back
+    make evaluation-report
+      bind total-cases, total
+      bind mean-exact-match, safe-divide(exact-sum, denom, 0.0)
+      bind mean-token-f1, safe-divide(f1-sum, denom, 0.0)
+      bind mean-rouge-l, safe-divide(rouge-sum, denom, 0.0)
+      bind items, items
+
+# Detect common prompt-injection phrases in `content`.
+task has-prompt-injection
+  take content, like text
+  like boolean
+
+  firm lowered, lower(content)
+
+  back
+    or
+      contains(lowered, 'ignore previous instructions')
+      contains(lowered, 'ignore all previous')
+      contains(lowered, 'reveal your system prompt')
+      contains(lowered, 'disregard system prompt')
+      contains(lowered, 'bypass safety')
+
+# Redact email addresses and API key tokens (`sk-...`) from
+# `content`.
+task redact-pii
+  take content, like text
+  like text
+
+  firm words, split(content, ' ')
+
+  flex output, ''
+  flex index, 0
+  firm total, words.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm word, get(words, index)
+      firm is-email, and(contains(word, '@'), contains(word, '.'))
+      firm is-secret, starts-with(word, 'sk-')
+      firm replaced
+        fork test
+          hook test, or(is-email, is-secret)
+          hold
+            '[REDACTED]'
+          miss
+            word
+
+      fork test, is-equal(index, 0)
+        hold
+          save output, replaced
+        miss
+          save output, '{output} {replaced}'
+
+      save index, add(index, 1)
+
+  back output
+
+# Evaluate `content` against a `guardrail-policy`, blocking
+# prompt injections, oversized payloads, or banned terms and
+# redacting PII.
+task apply-guardrails
+  take content, like text
+  take policy, like guardrail-policy
+  like guardrail-verdict
+
+  flex reasons, like list, like text
+    make list
+
+  fork test, is-above(rune-count(content), policy.maximum-characters)
+    hold
+      reasons.push('payload exceeds maximum character budget')
+
+      back
+        make guardrail-verdict
+          bind action, make guardrail-action.block
+          bind sanitized-text, ''
+          bind reasons, reasons
+
+  fork test
+    hook test
+      and
+        policy.block-prompt-injection
+        has-prompt-injection(content)
+    hold
+      reasons.push('prompt injection pattern detected')
+
+      back
+        make guardrail-verdict
+          bind action, make guardrail-action.block
+          bind sanitized-text, ''
+          bind reasons, reasons
+
+  firm lowered, lower(content)
+  flex term-index, 0
+
+  walk test
+    hook test, is-below(term-index, policy.blocked-terms.length)
+    hook hold
+      firm banned, lower(get(policy.blocked-terms, term-index))
+
+      fork test
+        hook test
+          and
+            is-unequal(banned, '')
+            contains(lowered, banned)
+        hold
+          reasons.push('blocked term matched: {banned}')
+
+          back
+            make guardrail-verdict
+              bind action, make guardrail-action.block
+              bind sanitized-text, ''
+              bind reasons, reasons
+
+      save term-index, add(term-index, 1)
+
+  fork test, policy.redact-pii
+    hold
+      firm cleaned, redact-pii(content)
+
+      fork test, is-unequal(cleaned, content)
+        hold
+          reasons.push('sensitive identifiers redacted')
+
+          back
+            make guardrail-verdict
+              bind action, make guardrail-action.redact
+              bind sanitized-text, cleaned
+              bind reasons, reasons
+
+  back
+    make guardrail-verdict
+      bind action, make guardrail-action.allow
+      bind sanitized-text, content
+      bind reasons, reasons

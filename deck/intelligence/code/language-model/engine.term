@@ -1,0 +1,899 @@
+# Cutting-edge LLM serving systems for `@tree/intelligence`:
+#
+# - PagedAttention KV block pool with copy-on-write forking and
+#   automatic prefix caching (RadixAttention-style block reuse)
+# - Continuous batching iteration scheduler with chunked prefill
+#   and KV-pressure preemption (vLLM / Orca architecture)
+# - Lossless speculative decoding verifier (exact draft/target
+#   rejection sampling + residual distribution recovery)
+# - Grammar/constrained decoding logit masker
+# - Hot-swappable LoRA adapter forward pass and weight merging
+mark stable
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load ../base/fault
+  find clamp-float
+  find fault-code
+  find intelligence-fault
+  find issue, name make-fault
+  find maximum-float
+  find safe-divide
+  find zero-vector
+
+load ./transformer
+  find linear-weights
+  find project-linear
+
+# Single fixed-capacity physical KV-cache block in
+# PagedAttention.
+form kv-block
+  link block-id, like number
+  link reference-count, like number
+  link prefix-key, like text
+  link token-count, like number
+
+# Logical-to-physical KV block mapping for one active sequence.
+form sequence-block-table
+  link sequence-id, like text
+  link block-ids, like list, like number
+  link token-count, like number
+
+# PagedAttention physical KV block manager with automatic prefix
+# caching and copy-on-write sharing.
+form paged-kv-pool, mark shared
+  link block-size, like number
+  link total-blocks, like number
+  link blocks, like list, like kv-block
+  link free-block-ids, like list, like number
+  link prefix-cache
+    like hash
+      like text
+      like number
+  link tables
+    like hash
+      like text
+      like sequence-block-table
+  link cache-hits, like number
+  link cache-misses, like number
+
+  # Count of currently free physical KV blocks.
+  task available-blocks
+    take self
+    like number
+
+    back self.free-block-ids.length
+
+  # Allocate or reuse cached prefix blocks for `sequence-id`
+  # given its full prompt `token-ids`.
+  task allocate-sequence
+    take self
+    take sequence-id, like text
+    take token-ids, like list, like number
+    like result
+      like sequence-block-table
+      like intelligence-fault
+
+    firm token-count, token-ids.length
+    firm size, self.block-size
+    firm needed-blocks
+      fork test, is-equal(token-count, 0)
+        hold
+          1
+        miss
+          divide(add(token-count, subtract(size, 1)), size)
+
+    flex assigned, like list, like number
+      make list
+    flex prefix-cursor, ''
+    flex block-idx, 0
+
+    walk test
+      hook test, is-below(block-idx, needed-blocks)
+      hook hold
+        firm start, multiply(block-idx, size)
+        firm raw-end, add(start, size)
+        firm end
+          fork test, is-above(raw-end, token-count)
+            hold
+              token-count
+            miss
+              raw-end
+        firm span, subtract(end, start)
+        firm is-full-block, is-equal(span, size)
+        flex key-builder, prefix-cursor
+        flex pos, start
+
+        walk test
+          hook test, is-below(pos, end)
+          hook hold
+            firm tok, get(token-ids, pos)
+            save key-builder, '{key-builder}/{tok}'
+            save pos, add(pos, 1)
+
+        save prefix-cursor, key-builder
+
+        fork test
+          hook test
+            and
+              is-full-block
+              self.prefix-cache.has(prefix-cursor)
+          hold
+            firm cached-id, self.prefix-cache.get(prefix-cursor)
+            firm existing, get(self.blocks, cached-id)
+
+            self.blocks.set cached-id
+              make kv-block
+                bind block-id, existing.block-id
+                bind reference-count, add(existing.reference-count, 1)
+                bind prefix-key, existing.prefix-key
+                bind token-count, existing.token-count
+            assigned.push(cached-id)
+
+            save self.cache-hits, add(self.cache-hits, 1)
+          miss
+            fork test, is-equal(self.free-block-ids.length, 0)
+              hold
+                # Roll back any blocks already acquired for this
+                # sequence.
+                release-block-list(self, assigned)
+
+                back
+                  make error
+                    bind value
+                      make-fault
+                        bind code, make fault-code.budget-exceeded
+                        bind detail, 'paged KV block pool exhausted during allocation'
+
+            firm physical-id, self.free-block-ids.pop()
+            firm stored-key
+              fork test, is-full-block
+                hold
+                  prefix-cursor
+                miss
+                  ''
+
+            self.blocks.set physical-id
+              make kv-block
+                bind block-id, physical-id
+                bind reference-count, 1
+                bind prefix-key, stored-key
+                bind token-count, span
+
+            fork test, is-full-block
+              hold
+                self.prefix-cache.set(prefix-cursor, physical-id)
+
+            assigned.push(physical-id)
+
+            save self.cache-misses, add(self.cache-misses, 1)
+
+        save block-idx, add(block-idx, 1)
+
+    firm table
+      make sequence-block-table
+        bind sequence-id, sequence-id
+        bind block-ids, assigned
+        bind token-count, token-count
+
+    self.tables.set(sequence-id, table)
+    back make okay, bind value, table
+
+  # Zero-copy copy-on-write fork of `source-sequence-id` into
+  # `target-sequence-id` (for beam search / parallel sampling).
+  task fork-sequence
+    take self
+    take source-sequence-id, like text
+    take target-sequence-id, like text
+    like result
+      like sequence-block-table
+      like intelligence-fault
+
+    fork test, not(self.tables.has(source-sequence-id))
+      hold
+        back
+          make error
+            bind value
+              make-fault
+                bind code, make fault-code.missing
+                bind detail, 'cannot fork unknown sequence: {source-sequence-id}'
+
+    firm source-table, self.tables.get(source-sequence-id)
+
+    flex copied-ids, like list, like number
+      make list
+    flex idx, 0
+    firm count, source-table.block-ids.length
+
+    walk test
+      hook test, is-below(idx, count)
+      hook hold
+        firm bid, get(source-table.block-ids, idx)
+        firm blk, get(self.blocks, bid)
+
+        self.blocks.set bid
+          make kv-block
+            bind block-id, blk.block-id
+            bind reference-count, add(blk.reference-count, 1)
+            bind prefix-key, blk.prefix-key
+            bind token-count, blk.token-count
+        copied-ids.push(bid)
+
+        save idx, add(idx, 1)
+
+    firm forked
+      make sequence-block-table
+        bind sequence-id, target-sequence-id
+        bind block-ids, copied-ids
+        bind token-count, source-table.token-count
+
+    self.tables.set(target-sequence-id, forked)
+    back make okay, bind value, forked
+
+  # Release a sequence's block table, decrementing refcounts and
+  # returning zero-ref blocks to the free list.
+  task release-sequence
+    take self
+    take sequence-id, like text
+    like boolean
+
+    fork test, not(self.tables.has(sequence-id))
+      hold back false
+
+    firm table, self.tables.get(sequence-id)
+
+    release-block-list(self, table.block-ids)
+    self.tables.remove(sequence-id)
+
+    back true
+
+# Lifecycle status of a sequence inside the continuous batcher.
+form request-state
+  case waiting
+  case running
+  case preempted
+  case finished
+
+# Tracked inference request inside `batch-scheduler`.
+form scheduled-request
+  link request-id, like text
+  link prompt-length, like number
+  link prefilled-tokens, like number
+  link generated-tokens, like number
+  link maximum-new-tokens, like number
+  link priority, like number
+  link state, like request-state
+
+# Single iteration execution plan produced by
+# `schedule-iteration`.
+form iteration-batch
+  link step-number, like number
+  link prefill-request-ids, like list, like text
+  link prefill-token-counts, like list, like number
+  link decode-request-ids, like list, like text
+  link preempted-request-ids, like list, like text
+  link finished-request-ids, like list, like text
+  link total-scheduled-tokens, like number
+
+# Continuous batching iteration-level scheduler with chunked
+# prefill and KV-block pressure preemption.
+form batch-scheduler, mark shared
+  link maximum-batch-tokens, like number
+  link maximum-running-requests, like number
+  link step-counter, like number
+  link requests, like list, like scheduled-request
+
+  # Push a new prompt generation request onto the queue.
+  task push
+    take self
+    take request-id, like text
+    take prompt-length, like number
+    take maximum-new-tokens, like number
+    take priority, like number
+      fall 0
+    like number
+
+    self.requests.push
+      make scheduled-request
+        bind request-id, request-id
+        bind prompt-length, prompt-length
+        bind prefilled-tokens, 0
+        bind generated-tokens, 0
+        bind maximum-new-tokens, maximum-new-tokens
+        bind priority, priority
+        bind state, make request-state.waiting
+
+    back self.requests.length
+
+  # Plan and advance one continuous-batching iteration under
+  # `available-kv-blocks` memory capacity.
+  task schedule-iteration
+    take self
+    take available-kv-blocks, like number
+    like iteration-batch
+
+    firm step, self.step-counter
+
+    save self.step-counter, add(step, 1)
+    flex prefill-ids, like list, like text
+      make list
+    flex prefill-counts, like list, like number
+      make list
+    flex decode-ids, like list, like text
+      make list
+    flex preempted-ids, like list, like text
+      make list
+    flex finished-ids, like list, like text
+      make list
+    flex remaining-budget, self.maximum-batch-tokens
+    flex running-count, 0
+    firm total, self.requests.length
+
+    # 1. Advance currently running requests first (decode + chunked prefill).
+    flex idx, 0
+
+    walk test
+      hook test, is-below(idx, total)
+      hook hold
+        firm req, get(self.requests, idx)
+
+        sift req.state
+          case running
+            fork test, is-minimum(running-count, available-kv-blocks)
+              hold
+                # Preempt excess running request when KV blocks
+                # drop.
+                self.requests.set idx
+                  make scheduled-request
+                    bind request-id, req.request-id
+                    bind prompt-length, req.prompt-length
+                    bind prefilled-tokens, req.prefilled-tokens
+                    bind generated-tokens, req.generated-tokens
+                    bind maximum-new-tokens, req.maximum-new-tokens
+                    bind priority, req.priority
+                    bind state, make request-state.preempted
+                preempted-ids.push(req.request-id)
+              miss
+                save running-count, add(running-count, 1)
+                firm left-prefill, subtract(req.prompt-length, req.prefilled-tokens)
+
+                fork test, is-above(left-prefill, 0)
+                  hold
+                    fork test, is-above(remaining-budget, 0)
+                      hold
+                        firm chunk
+                          fork test, is-below(left-prefill, remaining-budget)
+                            hold
+                              left-prefill
+                            miss
+                              remaining-budget
+                        save remaining-budget, subtract(remaining-budget, chunk)
+
+                        prefill-ids.push(req.request-id)
+                        prefill-counts.push(chunk)
+                        self.requests.set idx
+                          make scheduled-request
+                            bind request-id, req.request-id
+                            bind prompt-length, req.prompt-length
+                            bind prefilled-tokens, add(req.prefilled-tokens, chunk)
+                            bind generated-tokens, req.generated-tokens
+                            bind maximum-new-tokens, req.maximum-new-tokens
+                            bind priority, req.priority
+                            bind state, make request-state.running
+                  miss
+                    fork test, is-above(remaining-budget, 0)
+                      hold
+                        save remaining-budget, subtract(remaining-budget, 1)
+
+                        decode-ids.push(req.request-id)
+
+                        firm next-gen, add(req.generated-tokens, 1)
+                        firm done, is-minimum(next-gen, req.maximum-new-tokens)
+                        firm next-state
+                          fork test, done
+                            hold
+                              make request-state.finished
+                            miss
+                              make request-state.running
+
+                        fork test, done
+                          hold
+                            finished-ids.push(req.request-id)
+
+                        self.requests.set idx
+                          make scheduled-request
+                            bind request-id, req.request-id
+                            bind prompt-length, req.prompt-length
+                            bind prefilled-tokens, req.prefilled-tokens
+                            bind generated-tokens, next-gen
+                            bind maximum-new-tokens, req.maximum-new-tokens
+                            bind priority, req.priority
+                            bind state, next-state
+
+          case waiting
+          case preempted
+          case finished
+
+        save idx, add(idx, 1)
+
+    # 2. Admit preempted or waiting requests while slots and budget remain.
+    flex admit-idx, 0
+
+    walk test
+      hook test, is-below(admit-idx, total)
+      hook hold
+        firm req, get(self.requests, admit-idx)
+        firm can-admit
+          and
+            is-below(running-count, self.maximum-running-requests)
+            is-below(running-count, available-kv-blocks)
+            is-above(remaining-budget, 0)
+
+        fork test, can-admit
+          hold
+            sift req.state
+              case waiting
+                save running-count, add(running-count, 1)
+                firm left-prefill, subtract(req.prompt-length, req.prefilled-tokens)
+                firm chunk
+                  fork test, is-below(left-prefill, remaining-budget)
+                    hold
+                      left-prefill
+                    miss
+                      remaining-budget
+                save remaining-budget, subtract(remaining-budget, chunk)
+
+                prefill-ids.push(req.request-id)
+                prefill-counts.push(chunk)
+                self.requests.set admit-idx
+                  make scheduled-request
+                    bind request-id, req.request-id
+                    bind prompt-length, req.prompt-length
+                    bind prefilled-tokens, add(req.prefilled-tokens, chunk)
+                    bind generated-tokens, req.generated-tokens
+                    bind maximum-new-tokens, req.maximum-new-tokens
+                    bind priority, req.priority
+                    bind state, make request-state.running
+
+              case preempted
+                save running-count, add(running-count, 1)
+                save remaining-budget, subtract(remaining-budget, 1)
+
+                decode-ids.push(req.request-id)
+
+                firm next-gen, add(req.generated-tokens, 1)
+                firm done, is-minimum(next-gen, req.maximum-new-tokens)
+                firm next-state
+                  fork test, done
+                    hold
+                      make request-state.finished
+                    miss
+                      make request-state.running
+
+                fork test, done
+                  hold
+                    finished-ids.push(req.request-id)
+
+                self.requests.set admit-idx
+                  make scheduled-request
+                    bind request-id, req.request-id
+                    bind prompt-length, req.prompt-length
+                    bind prefilled-tokens, req.prefilled-tokens
+                    bind generated-tokens, next-gen
+                    bind maximum-new-tokens, req.maximum-new-tokens
+                    bind priority, req.priority
+                    bind state, next-state
+
+              case running
+              case finished
+
+        save admit-idx, add(admit-idx, 1)
+
+    firm scheduled-tokens, subtract(self.maximum-batch-tokens, remaining-budget)
+
+    back
+      make iteration-batch
+        bind step-number, step
+        bind prefill-request-ids, prefill-ids
+        bind prefill-token-counts, prefill-counts
+        bind decode-request-ids, decode-ids
+        bind preempted-request-ids, preempted-ids
+        bind finished-request-ids, finished-ids
+        bind total-scheduled-tokens, scheduled-tokens
+
+# Outcome of verifying a speculative decoding draft sequence.
+form speculative-result
+  link accepted-tokens, like list, like number
+  link accepted-draft-count, like number
+  link rejected-at-position, like number
+  link bonus-or-correction-token, like number
+
+# Low-Rank Adaptation (LoRA) adapter
+# `delta-W = (alpha / rank) * B * A`.
+form lora-adapter
+  link name, like text
+  link rank, like number
+  link alpha, like float
+  link matrix-a, like linear-weights
+  link matrix-b, like linear-weights
+
+# Internal helper decrementing refcounts for a list of block
+# IDs.
+task release-block-list, mark private
+  take pool, like paged-kv-pool
+  take block-ids, like list, like number
+  like number
+
+  flex idx, 0
+  firm count, block-ids.length
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm bid, get(block-ids, idx)
+      firm blk, get(pool.blocks, bid)
+      firm next-ref, subtract(blk.reference-count, 1)
+
+      fork test, is-maximum(next-ref, 0)
+        hold
+          fork test, is-unequal(blk.prefix-key, '')
+            hold
+              pool.prefix-cache.remove(blk.prefix-key)
+
+          pool.blocks.set bid
+            make kv-block
+              bind block-id, bid
+              bind reference-count, 0
+              bind prefix-key, ''
+              bind token-count, 0
+          pool.free-block-ids.push(bid)
+        miss
+          pool.blocks.set bid
+            make kv-block
+              bind block-id, bid
+              bind reference-count, next-ref
+              bind prefix-key, blk.prefix-key
+              bind token-count, blk.token-count
+
+      save idx, add(idx, 1)
+
+  back count
+
+# Create a `paged-kv-pool` with `total-blocks` physical blocks
+# of `block-size` tokens each.
+task make-kv-pool
+  take total-blocks, like number
+  take block-size, like number
+    fall 16
+  like paged-kv-pool
+
+  flex blocks, like list, like kv-block
+    make list
+  flex free-ids, like list, like number
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, total-blocks)
+    hook hold
+      blocks.push
+        make kv-block
+          bind block-id, idx
+          bind reference-count, 0
+          bind prefix-key, ''
+          bind token-count, 0
+      free-ids.push(subtract(subtract(total-blocks, 1), idx))
+
+      save idx, add(idx, 1)
+
+  flex cache
+    like hash
+      like text
+      like number
+    make hash
+  flex tables
+    like hash
+      like text
+      like sequence-block-table
+    make hash
+
+  back
+    make paged-kv-pool
+      bind block-size, block-size
+      bind total-blocks, total-blocks
+      bind blocks, blocks
+      bind free-block-ids, free-ids
+      bind prefix-cache, cache
+      bind tables, tables
+      bind cache-hits, 0
+      bind cache-misses, 0
+
+# Create a continuous batching `batch-scheduler`.
+task make-batch-scheduler
+  take maximum-batch-tokens, like number
+    fall 2048
+  take maximum-running-requests, like number
+    fall 32
+  like batch-scheduler
+
+  flex reqs, like list, like scheduled-request
+    make list
+
+  back
+    make batch-scheduler
+      bind maximum-batch-tokens, maximum-batch-tokens
+      bind maximum-running-requests, maximum-running-requests
+      bind step-counter, 0
+      bind requests, reqs
+
+# Exact lossless speculative decoding verification (Leviathan et
+# al.): given `draft-tokens`, draft distributions `q`, target
+# distributions `p` (length `K + 1`, including bonus position),
+# and deterministic uniform draws `draws` in `[0, 1)`, accepts
+# tokens with probability `min(1, p(x) / q(x))` and recovers
+# exact residual distribution `(p - q)_+` on first rejection.
+task verify-speculative
+  take draft-tokens, like list, like number
+  take draft-probs, like list, like list, like float
+  take target-probs, like list, like list, like float
+  take draws, like list, like float
+  like speculative-result
+
+  firm draft-count, draft-tokens.length
+
+  flex accepted, like list, like number
+    make list
+  flex rejected-pos, -1
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, draft-count)
+    hook hold
+      fork test, is-equal(rejected-pos, -1)
+        hold
+          firm tok, get(draft-tokens, step)
+          firm q-dist, get(draft-probs, step)
+          firm p-dist, get(target-probs, step)
+          firm q-val, get(q-dist, tok)
+          firm p-val, get(p-dist, tok)
+          firm accept-prob, clamp-float(safe-divide(p-val, q-val, 1.0), 0.0, 1.0)
+          firm draw, get(draws, step)
+
+          fork test, is-maximum(draw, accept-prob)
+            hold
+              accepted.push(tok)
+            miss
+              save rejected-pos, step
+
+      save step, add(step, 1)
+
+  # If all draft tokens were accepted, sample bonus token from
+  # p[K].
+  fork test, is-equal(rejected-pos, -1)
+    hold
+      firm bonus-dist, get(target-probs, draft-count)
+      firm bonus-draw
+        fork test, is-below(draft-count, draws.length)
+          hold
+            get(draws, draft-count)
+          miss
+            0.5
+      firm bonus-tok, sample-categorical(bonus-dist, bonus-draw)
+
+      accepted.push(bonus-tok)
+
+      back
+        make speculative-result
+          bind accepted-tokens, accepted
+          bind accepted-draft-count, draft-count
+          bind rejected-at-position, -1
+          bind bonus-or-correction-token, bonus-tok
+
+  # On rejection at `rejected-pos`, sample from normalized
+  # `(p - q)_+`.
+  firm rej-p, get(target-probs, rejected-pos)
+  firm rej-q, get(draft-probs, rejected-pos)
+  firm vocab, rej-p.length
+
+  flex residual, like list, like float
+    make list
+  flex res-sum, 0.0
+  flex v-idx, 0
+
+  walk test
+    hook test, is-below(v-idx, vocab)
+    hook hold
+      firm diff, maximum-float(subtract(get(rej-p, v-idx), get(rej-q, v-idx)), 0.0)
+
+      residual.push(diff)
+
+      save res-sum, add(res-sum, diff)
+      save v-idx, add(v-idx, 1)
+
+  flex norm-res, like list, like float
+    make list
+  flex n-idx, 0
+
+  walk test
+    hook test, is-below(n-idx, vocab)
+    hook hold
+      norm-res.push(safe-divide(get(residual, n-idx), res-sum, 0.0))
+
+      save n-idx, add(n-idx, 1)
+
+  firm corr-draw
+    fork test, is-below(draft-count, draws.length)
+      hold
+        get(draws, draft-count)
+      miss
+        0.5
+  firm correction-tok, sample-categorical(norm-res, corr-draw)
+
+  accepted.push(correction-tok)
+
+  back
+    make speculative-result
+      bind accepted-tokens, accepted
+      bind accepted-draft-count, rejected-pos
+      bind rejected-at-position, rejected-pos
+      bind bonus-or-correction-token, correction-tok
+
+# Deterministic inverse-CDF draw from a probability vector.
+task sample-categorical, mark private
+  take probabilities, like list, like float
+  take draw, like float
+  like number
+
+  firm total, probabilities.length
+
+  fork test, is-equal(total, 0)
+    hold back 0
+
+  firm target, clamp-float(draw, 0.0, 0.999999)
+
+  flex running, 0.0
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      save running, add(running, get(probabilities, idx))
+
+      fork test, is-minimum(running, target)
+        hold back idx
+
+      save idx, add(idx, 1)
+
+  back subtract(total, 1)
+
+# Mask logits for grammar-constrained decoding: every token ID
+# NOT present in `allowed-token-ids` is set to `-1e9`.
+task mask-constrained-logits
+  take logits, like list, like float
+  take allowed-token-ids, like list, like number
+  like list, like float
+
+  flex allowed
+    like hash
+      like number
+      like boolean
+    make hash
+  flex a-idx, 0
+  firm a-count, allowed-token-ids.length
+
+  walk test
+    hook test, is-below(a-idx, a-count)
+    hook hold
+      allowed.set(get(allowed-token-ids, a-idx), true)
+
+      save a-idx, add(a-idx, 1)
+
+  flex masked, like list, like float
+    make list
+  flex idx, 0
+  firm total, logits.length
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      fork test, allowed.has(idx)
+        hold
+          masked.push(get(logits, idx))
+        miss
+          masked.push(-1000000000.0)
+
+      save idx, add(idx, 1)
+
+  back masked
+
+# Forward pass through a frozen base linear layer plus a
+# hot-swappable LoRA adapter:
+# `W * x + (alpha / rank) * B * (A * x)`.
+task apply-lora-linear
+  take base-weights, like linear-weights
+  take adapter, like lora-adapter
+  take input, like list, like float
+  like list, like float
+
+  firm base-out, project-linear(base-weights, input)
+  firm low-rank, project-linear(adapter.matrix-a, input)
+  firm delta, project-linear(adapter.matrix-b, low-rank)
+  firm scale, safe-divide(adapter.alpha, to-decimal(adapter.rank), 1.0)
+  firm width, base-out.length
+
+  flex output, like list, like float
+    make list
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, width)
+    hook hold
+      output.push(add(get(base-out, idx), multiply(scale, get(delta, idx))))
+
+      save idx, add(idx, 1)
+
+  back output
+
+# Permanently merge a `lora-adapter` into `base-weights` for
+# zero-overhead inference:
+# `W_merged = W + (alpha / rank) * B * A`.
+task merge-lora-weights
+  take base-weights, like linear-weights
+  take adapter, like lora-adapter
+  like linear-weights
+
+  firm rows, base-weights.output-dimension
+  firm cols, base-weights.input-dimension
+  firm rank, adapter.rank
+  firm scale, safe-divide(adapter.alpha, to-decimal(rank), 1.0)
+
+  flex merged, like list, like float
+    make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, rows)
+    hook hold
+      flex col, 0
+
+      walk test
+        hook test, is-below(col, cols)
+        hook hold
+          flex ba-val, 0.0
+          flex r, 0
+
+          walk test
+            hook test, is-below(r, rank)
+            hook hold
+              firm b-elem, get(adapter.matrix-b.values, add(multiply(row, rank), r))
+              firm a-elem, get(adapter.matrix-a.values, add(multiply(r, cols), col))
+              save ba-val, add(ba-val, multiply(b-elem, a-elem))
+              save r, add(r, 1)
+
+          firm base-elem, get(base-weights.values, add(multiply(row, cols), col))
+
+          merged.push(add(base-elem, multiply(scale, ba-val)))
+
+          save col, add(col, 1)
+
+      save row, add(row, 1)
+
+  back
+    make linear-weights
+      bind output-dimension, rows
+      bind input-dimension, cols
+      bind values, merged

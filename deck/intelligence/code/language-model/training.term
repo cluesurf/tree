@@ -1,0 +1,457 @@
+# Cutting-edge LLM pre-training, fine-tuning, and post-training
+# alignment primitives for `@tree/intelligence`:
+#
+# - Cosine learning-rate schedule with linear warmup
+# - Global L2 gradient norm clipping
+# - Exact next-token cross-entropy loss, perplexity, and analytical
+#   softmax-cross-entropy logit gradients
+# - Direct Preference Optimization (DPO) loss and reward margins
+# - Group Relative Policy Optimization (GRPO / DeepSeek-R1 RLVR)
+#   group advantage normalization and clipped surrogate + KL loss
+# - Exact analytical LoRA backpropagation and parameter update
+mark stable
+
+load @term/base/float
+  find cosine
+  find exponent
+  find natural-logarithm
+  find pi
+  find square-root
+  find to-decimal
+
+load @term/base/list
+  find get
+  find list
+
+load ../base/fault
+  find clamp-float
+  find l2-norm
+  find maximum-float
+  find mean-float
+  find minimum-float
+  find safe-divide
+  find sigmoid
+  find softmax
+  find standard-deviation
+  find zero-vector
+
+load ./engine
+  find apply-lora-linear
+  find lora-adapter
+
+load ./transformer
+  find linear-weights
+  find project-linear
+
+# Learning-rate schedule configuration for pre-training or SFT.
+form schedule-options
+  link peak-learning-rate, like float
+  link minimum-learning-rate, like float
+  link warmup-steps, like number
+  link total-steps, like number
+
+# Aggregated sequence language-modeling loss and perplexity.
+form sequence-loss-report
+  link mean-cross-entropy, like float
+  link perplexity, like float
+  link token-count, like number
+
+# Preference pair log-probabilities for Direct Preference
+# Optimization (DPO).
+form dpo-sample
+  link policy-chosen-logprob, like float
+  link policy-rejected-logprob, like float
+  link reference-chosen-logprob, like float
+  link reference-rejected-logprob, like float
+
+# DPO objective and implicit reward diagnostics.
+form dpo-report
+  link loss, like float
+  link chosen-reward, like float
+  link rejected-reward, like float
+  link reward-margin, like float
+  link preference-accurate, like boolean
+
+# Hyperparameters for Group Relative Policy Optimization (GRPO).
+form grpo-options
+  link clip-epsilon, like float
+    fall 0.2
+  link kl-coefficient, like float
+    fall 0.04
+
+# Output of one analytical LoRA training step.
+form lora-step-report
+  link adapter, like lora-adapter
+  link loss-before, like float
+  link loss-after, like float
+
+# Cosine annealing learning rate with linear warmup and minimum
+# floor.
+task cosine-warmup-rate
+  take step, like number
+  take options, like schedule-options
+  like float
+
+  fork test, is-below(step, options.warmup-steps)
+    hold
+      firm progress
+        safe-divide(to-decimal(add(step, 1)), to-decimal(options.warmup-steps), 1.0)
+
+      back multiply(options.peak-learning-rate, progress)
+
+  fork test, is-minimum(step, options.total-steps)
+    hold back options.minimum-learning-rate
+
+  firm decay-span, subtract(options.total-steps, options.warmup-steps)
+  firm decay-step, subtract(step, options.warmup-steps)
+  firm ratio
+    clamp-float safe-divide(to-decimal(decay-step), to-decimal(decay-span), 1.0)
+      0.0
+      1.0
+  firm coeff, multiply(0.5, add(1.0, cosine(multiply(pi(), ratio))))
+  firm range, subtract(options.peak-learning-rate, options.minimum-learning-rate)
+
+  back add(options.minimum-learning-rate, multiply(range, coeff))
+
+# Clip a flat gradient vector so its global L2 norm never
+# exceeds `maximum-norm`.
+task clip-gradients
+  take gradients, like list, like float
+  take maximum-norm, like float
+  like list, like float
+
+  firm norm, l2-norm(gradients)
+
+  fork test, is-maximum(norm, maximum-norm)
+    hold back gradients
+
+  firm scale, safe-divide(maximum-norm, norm, 1.0)
+
+  flex clipped, like list, like float
+    make list
+  flex idx, 0
+  firm total, gradients.length
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      clipped.push(multiply(get(gradients, idx), scale))
+
+      save idx, add(idx, 1)
+
+  back clipped
+
+# Exact analytical gradient of cross-entropy loss with respect
+# to unnormalized `logits`:
+# `softmax(logits) - one_hot(target-token)`.
+task cross-entropy-gradient
+  take logits, like list, like float
+  take target-token, like number
+  like list, like float
+
+  firm probs, softmax(logits)
+
+  flex grad, like list, like float
+    make list
+  flex idx, 0
+  firm total, probs.length
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      firm p, get(probs, idx)
+
+      fork test, is-equal(idx, target-token)
+        hold
+          grad.push(subtract(p, 1.0))
+        miss
+          grad.push(p)
+
+      save idx, add(idx, 1)
+
+  back grad
+
+# Compute average next-token cross-entropy loss and perplexity
+# over a sequence of per-position `logit-rows` and
+# `target-tokens`.
+task evaluate-sequence-loss
+  take logit-rows, like list, like list, like float
+  take target-tokens, like list, like number
+  like sequence-loss-report
+
+  firm count, logit-rows.length
+
+  fork test, is-equal(count, 0)
+    hold
+      back
+        make sequence-loss-report
+          bind mean-cross-entropy, 0.0
+          bind perplexity, 1.0
+          bind token-count, 0
+
+  flex loss-sum, 0.0
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm probs, softmax(get(logit-rows, idx))
+      firm target-id, get(target-tokens, idx)
+      firm prob, clamp-float(get(probs, target-id), 0.000000000001, 1.0)
+      save loss-sum, add(loss-sum, subtract(0.0, natural-logarithm(prob)))
+      save idx, add(idx, 1)
+
+  firm mean-loss, divide(loss-sum, to-decimal(count))
+
+  back
+    make sequence-loss-report
+      bind mean-cross-entropy, mean-loss
+      bind perplexity, exponent(mean-loss)
+      bind token-count, count
+
+# Direct Preference Optimization (DPO) loss and implicit reward
+# margin for a `(chosen, rejected)` completion pair.
+task compute-dpo-loss
+  take sample, like dpo-sample
+  take beta, like float
+    fall 0.1
+  like dpo-report
+
+  firm chosen-logratio
+    subtract(sample.policy-chosen-logprob, sample.reference-chosen-logprob)
+  firm rejected-logratio
+    subtract(sample.policy-rejected-logprob, sample.reference-rejected-logprob)
+  firm chosen-reward, multiply(beta, chosen-logratio)
+  firm rejected-reward, multiply(beta, rejected-logratio)
+  firm margin, subtract(chosen-reward, rejected-reward)
+  firm prob, clamp-float(sigmoid(margin), 0.000000000001, 1.0)
+  firm loss, subtract(0.0, natural-logarithm(prob))
+
+  back
+    make dpo-report
+      bind loss, loss
+      bind chosen-reward, chosen-reward
+      bind rejected-reward, rejected-reward
+      bind reward-margin, margin
+      bind preference-accurate, is-above(margin, 0.0)
+
+# Group Relative Policy Optimization (GRPO) advantage
+# normalization: `A_i = (r_i - mean(r)) / (std(r) + 1e-8)`.
+task compute-grpo-advantages
+  take group-rewards, like list, like float
+  like list, like float
+
+  firm avg, mean-float(group-rewards)
+  firm std, standard-deviation(group-rewards)
+  firm denom, add(std, 0.00000001)
+
+  flex advantages, like list, like float
+    make list
+  flex idx, 0
+  firm total, group-rewards.length
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      advantages.push(divide(subtract(get(group-rewards, idx), avg), denom))
+
+      save idx, add(idx, 1)
+
+  back advantages
+
+# Rollout log-probabilities and group advantages for GRPO.
+form grpo-rollout
+  link policy-logprobs, like list, like float
+  link old-logprobs, like list, like float
+  link reference-logprobs, like list, like float
+  link advantages, like list, like float
+
+# DeepSeek-R1 style GRPO clipped surrogate + Schulman KL penalty
+# objective across a rollout group.
+task compute-grpo-loss
+  take rollout, like grpo-rollout
+  take options, like grpo-options
+  like float
+
+  firm policy-logprobs, rollout.policy-logprobs
+  firm old-logprobs, rollout.old-logprobs
+  firm reference-logprobs, rollout.reference-logprobs
+  firm advantages, rollout.advantages
+  firm count, policy-logprobs.length
+
+  fork test, is-equal(count, 0)
+    hold back 0.0
+
+  flex total-loss, 0.0
+  flex idx, 0
+  firm low-clip, subtract(1.0, options.clip-epsilon)
+  firm high-clip, add(1.0, options.clip-epsilon)
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm logp, get(policy-logprobs, idx)
+      firm old-logp, get(old-logprobs, idx)
+      firm ref-logp, get(reference-logprobs, idx)
+      firm adv, get(advantages, idx)
+      firm ratio, exponent(subtract(logp, old-logp))
+      firm clipped, clamp-float(ratio, low-clip, high-clip)
+      firm surr, minimum-float(multiply(ratio, adv), multiply(clipped, adv))
+
+      # Unbiased k3 KL estimator: exp(ref - logp) - (ref - logp)
+      #
+      # - 1.
+      firm ref-diff, subtract(ref-logp, logp)
+      firm kl, subtract(subtract(exponent(ref-diff), ref-diff), 1.0)
+      firm item-loss, add(subtract(0.0, surr), multiply(options.kl-coefficient, kl))
+      save total-loss, add(total-loss, item-loss)
+      save idx, add(idx, 1)
+
+  back divide(total-loss, to-decimal(count))
+
+# Compute half-MSE loss `0.5 * sum((pred - target)^2)`.
+task vector-half-mse, mark private
+  take predicted, like list, like float
+  take target, like list, like float
+  like float
+
+  flex sum-sq, 0.0
+  flex idx, 0
+  firm total, predicted.length
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      firm diff, subtract(get(predicted, idx), get(target, idx))
+      save sum-sq, add(sum-sq, multiply(diff, diff))
+      save idx, add(idx, 1)
+
+  back multiply(0.5, sum-sq)
+
+# Single supervised input/target pair for LoRA adaptation.
+form lora-example
+  link input, like list, like float
+  link target-output, like list, like float
+
+# Perform one exact analytical gradient-descent step updating
+# ONLY the low-rank `lora-adapter` matrices `A` and `B` while
+# keeping `base-weights` frozen.
+task train-lora-step
+  take base-weights, like linear-weights
+  take adapter, like lora-adapter
+  take example, like lora-example
+  take learning-rate, like float
+  like lora-step-report
+
+  firm input, example.input
+  firm target-output, example.target-output
+  firm out-dim, base-weights.output-dimension
+  firm in-dim, base-weights.input-dimension
+  firm rank, adapter.rank
+  firm scale, safe-divide(adapter.alpha, to-decimal(rank), 1.0)
+  firm pred-before, apply-lora-linear(base-weights, adapter, input)
+  firm loss-before, vector-half-mse(pred-before, target-output)
+  firm hidden-h, project-linear(adapter.matrix-a, input)
+
+  # dL/dy = pred - target
+  flex d-out, like list, like float
+    make list
+  flex o-idx, 0
+
+  walk test
+    hook test, is-below(o-idx, out-dim)
+    hook hold
+      d-out.push(subtract(get(pred-before, o-idx), get(target-output, o-idx)))
+
+      save o-idx, add(o-idx, 1)
+
+  # dL/dh = scale * B^T * dL/dy
+  flex d-hidden, zero-vector(rank)
+  flex r-idx, 0
+
+  walk test
+    hook test, is-below(r-idx, rank)
+    hook hold
+      flex acc, 0.0
+      flex row, 0
+
+      walk test
+        hook test, is-below(row, out-dim)
+        hook hold
+          firm b-val, get(adapter.matrix-b.values, add(multiply(row, rank), r-idx))
+          save acc, add(acc, multiply(b-val, get(d-out, row)))
+          save row, add(row, 1)
+
+      d-hidden.set(r-idx, multiply(scale, acc))
+
+      save r-idx, add(r-idx, 1)
+
+  # Update B: B[row, r] -= lr * scale * dL/dy[row] * h[r]
+  flex next-b, like list, like float
+    make list
+  flex b-row, 0
+
+  walk test
+    hook test, is-below(b-row, out-dim)
+    hook hold
+      firm dy, get(d-out, b-row)
+      flex b-r, 0
+
+      walk test
+        hook test, is-below(b-r, rank)
+        hook hold
+          firm cur, get(adapter.matrix-b.values, add(multiply(b-row, rank), b-r))
+          firm grad, multiply(scale, multiply(dy, get(hidden-h, b-r)))
+
+          next-b.push(subtract(cur, multiply(learning-rate, grad)))
+
+          save b-r, add(b-r, 1)
+
+      save b-row, add(b-row, 1)
+
+  # Update A: A[r, col] -= lr * dL/dh[r] * input[col]
+  flex next-a, like list, like float
+    make list
+  flex a-r, 0
+
+  walk test
+    hook test, is-below(a-r, rank)
+    hook hold
+      firm dh, get(d-hidden, a-r)
+      flex a-col, 0
+
+      walk test
+        hook test, is-below(a-col, in-dim)
+        hook hold
+          firm cur, get(adapter.matrix-a.values, add(multiply(a-r, in-dim), a-col))
+          firm grad, multiply(dh, get(input, a-col))
+
+          next-a.push(subtract(cur, multiply(learning-rate, grad)))
+
+          save a-col, add(a-col, 1)
+
+      save a-r, add(a-r, 1)
+
+  firm updated-adapter
+    make lora-adapter
+      bind name, adapter.name
+      bind rank, rank
+      bind alpha, adapter.alpha
+      bind matrix-a
+        make linear-weights
+          bind output-dimension, rank
+          bind input-dimension, in-dim
+          bind values, next-a
+      bind matrix-b
+        make linear-weights
+          bind output-dimension, out-dim
+          bind input-dimension, rank
+          bind values, next-b
+  firm pred-after, apply-lora-linear(base-weights, updated-adapter, input)
+  firm loss-after, vector-half-mse(pred-after, target-output)
+
+  back
+    make lora-step-report
+      bind adapter, updated-adapter
+      bind loss-before, loss-before
+      bind loss-after, loss-after

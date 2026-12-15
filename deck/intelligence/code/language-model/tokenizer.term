@@ -1,0 +1,334 @@
+# LLM tokenizer trainer and chat template engine for
+# `@tree/intelligence`:
+#
+# - Deterministic BPE merge trainer learning subword vocabularies
+#   directly from raw text corpora
+# - Lossless BPE encode/decode with special-token support
+# - ChatML (`<|im_start|>`) and Llama-3 (`<|start_header_id|>`)
+#   chat prompt template rendering
+# - Stop-sequence detection and response trimming
+mark stable
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/text
+  find contains
+  find index-of
+  find rune-at
+  find rune-count
+  find substring
+
+load ../language/nlp
+  find bpe-merge
+  find bpe-tokenizer
+  find decode-bpe
+  find encode-bpe
+  find make-bpe-tokenizer
+
+load ./inference
+  find chat-message
+  find message-role
+
+# Standard chat prompt serialization templates used by frontier
+# LLMs.
+form chat-template-kind
+  case chatml
+  case llama-3
+  case plain
+
+# Merge adjacent `(left, right)` pairs inside one token
+# sequence.
+task merge-sequence-pair, mark private
+  take sequence, like list, like text
+  take left, like text
+  take right, like text
+  like list, like text
+
+  flex output, like list, like text
+    make list
+  firm total, sequence.length
+
+  flex idx, 0
+  flex skip, false
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      fork test, skip
+        hold
+          save skip, false
+        miss
+          firm cur, get(sequence, idx)
+
+          fork test
+            hook test
+              and
+                is-below(add(idx, 1), total)
+                is-equal(cur, left)
+                is-equal(get(sequence, add(idx, 1)), right)
+            hold
+              output.push('{left}{right}')
+
+              save skip, true
+            miss
+              output.push(cur)
+
+      save idx, add(idx, 1)
+
+  back output
+
+# Train a Byte-Pair Encoding (BPE) tokenizer from scratch on
+# `corpus` for up to `merge-count` greedy frequency merges.
+task train-bpe
+  take corpus, like list, like text
+  take merge-count, like number
+  like bpe-tokenizer
+
+  flex vocabulary, like list, like text
+    make list
+
+  vocabulary.push('<unk>')
+
+  flex seen-vocab
+    like hash
+      like text
+      like boolean
+    make hash
+
+  seen-vocab.set('<unk>', true)
+
+  # Split every document into initial single-rune pieces.
+  flex sequences, like list, like list, like text
+    make list
+  firm doc-count, corpus.length
+  flex doc-idx, 0
+
+  walk test
+    hook test, is-below(doc-idx, doc-count)
+    hook hold
+      firm text-val, get(corpus, doc-idx)
+      firm char-len, rune-count(text-val)
+      flex seq, like list, like text
+        make list
+      flex c-idx, 0
+
+      walk test
+        hook test, is-below(c-idx, char-len)
+        hook hold
+          firm ch, rune-at(text-val, c-idx)
+
+          seq.push(ch)
+
+          fork test, not(seen-vocab.has(ch))
+            hold
+              seen-vocab.set(ch, true)
+              vocabulary.push(ch)
+
+          save c-idx, add(c-idx, 1)
+
+      sequences.push(seq)
+
+      save doc-idx, add(doc-idx, 1)
+
+  flex merges, like list, like bpe-merge
+    make list
+  flex round, 0
+
+  walk test
+    hook test, is-below(round, merge-count)
+    hook hold
+      flex pair-counts
+        like hash
+          like text
+          like number
+        make hash
+      flex pair-left
+        like hash
+          like text
+          like text
+        make hash
+      flex pair-right
+        like hash
+          like text
+          like text
+        make hash
+      flex s-idx, 0
+
+      walk test
+        hook test, is-below(s-idx, doc-count)
+        hook hold
+          firm seq, get(sequences, s-idx)
+          firm limit, subtract(seq.length, 1)
+          flex p-idx, 0
+
+          walk test
+            hook test, is-below(p-idx, limit)
+            hook hold
+              firm a, get(seq, p-idx)
+              firm b, get(seq, add(p-idx, 1))
+              firm pair-key, '{a}\u001f{b}'
+
+              pair-counts.set(pair-key, add(pair-counts.get-or(pair-key, 0), 1))
+              pair-left.set(pair-key, a)
+              pair-right.set(pair-key, b)
+
+              save p-idx, add(p-idx, 1)
+
+          save s-idx, add(s-idx, 1)
+
+      firm all-keys, keys(pair-counts)
+      firm key-total, all-keys.length
+      flex best-key, ''
+      flex best-count, 1
+      flex k-idx, 0
+
+      walk test
+        hook test, is-below(k-idx, key-total)
+        hook hold
+          firm candidate, get(all-keys, k-idx)
+          firm freq, pair-counts.get(candidate)
+
+          fork test, is-above(freq, best-count)
+            hold
+              save best-count, freq
+              save best-key, candidate
+
+          save k-idx, add(k-idx, 1)
+
+      fork test, is-unequal(best-key, '')
+        hold
+          firm win-left, pair-left.get(best-key)
+          firm win-right, pair-right.get(best-key)
+          firm combined, '{win-left}{win-right}'
+
+          merges.push
+            make bpe-merge
+              bind left, win-left
+              bind right, win-right
+
+          fork test, not(seen-vocab.has(combined))
+            hold
+              seen-vocab.set(combined, true)
+              vocabulary.push(combined)
+
+          flex apply-idx, 0
+
+          walk test
+            hook test, is-below(apply-idx, doc-count)
+            hook hold
+              sequences.set apply-idx
+                merge-sequence-pair(get(sequences, apply-idx), win-left, win-right)
+
+              save apply-idx, add(apply-idx, 1)
+
+      save round, add(round, 1)
+
+  back make-bpe-tokenizer(vocabulary, merges, 0)
+
+# Convert a `message-role` into its canonical template string.
+task role-label, mark private
+  take role, like message-role
+  like text
+
+  sift role
+    case system
+      back 'system'
+    case user
+      back 'user'
+    case assistant
+      back 'assistant'
+    case tool
+      back 'tool'
+
+# Render a conversation into a formatted LLM prompt string using
+# ChatML, Llama-3, or plain role markers, optionally appending
+# the open assistant generation header.
+task render-chat-prompt
+  take messages, like list, like chat-message
+  take template, like chat-template-kind
+  take add-generation-prompt, like boolean
+    fall true
+  like text
+
+  flex output
+    sift template
+      case chatml
+        ''
+      case llama-3
+        '<|begin_of_text|>'
+      case plain
+        ''
+  firm count, messages.length
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm msg, get(messages, idx)
+      firm role, role-label(msg.role)
+
+      sift template
+        case chatml
+          save output, '{output}<|im_start|>{role}\n{msg.content}<|im_end|>\n'
+        case llama-3
+          save output
+            '{output}<|start_header_id|>{role}<|end_header_id|>\n\n{msg.content}<|eot_id|>'
+        case plain
+          save output, '{output}{role}: {msg.content}\n'
+
+      save idx, add(idx, 1)
+
+  fork test, add-generation-prompt
+    hold
+      sift template
+        case chatml
+          save output, '{output}<|im_start|>assistant\n'
+        case llama-3
+          save output, '{output}<|start_header_id|>assistant<|end_header_id|>\n\n'
+        case plain
+          save output, '{output}assistant: '
+
+  back output
+
+# Truncate generated text at the earliest occurrence of any stop
+# sequence in `stop-sequences`.
+task trim-at-stop
+  take generated, like text
+  take stop-sequences, like list, like text
+  like text
+
+  flex best-pos, -1
+  firm count, stop-sequences.length
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm stop, get(stop-sequences, idx)
+
+      fork test, is-unequal(stop, '')
+        hold
+          firm found, index-of(generated, stop)
+
+          fork test, is-minimum(found, 0)
+            hold
+              fork test
+                hook test
+                  or
+                    is-equal(best-pos, -1)
+                    is-below(found, best-pos)
+                hold
+                  save best-pos, found
+
+      save idx, add(idx, 1)
+
+  fork test, is-equal(best-pos, -1)
+    hold back generated
+
+  back substring(generated, 0, best-pos)

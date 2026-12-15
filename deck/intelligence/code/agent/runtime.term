@@ -1,0 +1,817 @@
+# Agent runtime for `@tree/intelligence`: typed tool definitions
+# and registry, fail-closed execution sandbox policies, working,
+# episodic, and semantic memory stores, and a bounded ReAct
+# agent loop with cycle detection and budget enforcement.
+mark stable
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find contains
+  find lower
+  find rune-count
+  find split
+  find starts-with
+  find trim
+
+load ../base/fault
+  find cosine-similarity
+  find fault-code
+  find intelligence-fault
+  find issue, name make-fault
+  find safe-divide
+
+load ../language-model/inference
+  find chat-message
+  find message-role
+
+# Capability category declared by a tool before sandbox checks.
+form tool-capability
+  case pure
+  case read-file
+  case write-file
+  case network
+  case shell
+
+# Metadata describing a callable agent tool.
+form tool-definition
+  link name, like text
+  link description, like text
+  link capability, like tool-capability
+  link requires-approval, like boolean
+    fall false
+
+# Request issued by an agent planner to invoke a tool.
+form tool-call
+  link call-identifier, like text
+  link tool-name, like text
+  link argument-text, like text
+  link target-path, like maybe, like text
+    fall make none
+  link target-host, like maybe, like text
+    fall make none
+
+# Output returned from invoking a registered tool.
+form tool-output
+  link call-identifier, like text
+  link tool-name, like text
+  link content, like text
+  link succeeded, like boolean
+
+# Bound handler entry inside a `tool-registry`.
+form registered-tool
+  link definition, like tool-definition
+  link handler
+    like task
+      take argument-text, like text
+      like result
+        like text
+        like text
+
+# Registry of typed callable tools.
+form tool-registry, mark shared
+  link tools
+    like hash
+      like text
+      like registered-tool
+
+  # Register a tool definition and its handler task.
+  task register
+    take self
+    take definition, like tool-definition
+    take handler
+      like task
+        take argument-text, like text
+        like result
+          like text
+          like text
+    like boolean
+
+    self.tools.set definition.name
+      make registered-tool
+        bind definition, definition
+        bind handler, handler
+
+    back true
+
+  # True when a tool with `name` is registered.
+  task has
+    take self
+    take name, like text
+    like boolean
+
+    back self.tools.has(name)
+
+  # List all registered tool definitions.
+  task list-definitions
+    take self
+    like list, like tool-definition
+
+    firm names, keys(self.tools)
+
+    flex defs, like list, like tool-definition
+      make list
+    flex index, 0
+    firm total, names.length
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        firm entry, self.tools.get(get(names, index))
+
+        defs.push(entry.definition)
+
+        save index, add(index, 1)
+
+    back defs
+
+  # Invoke a registered tool directly by `request`.
+  task invoke
+    take self
+    take request, like tool-call
+    like tool-output
+
+    fork test, not(self.tools.has(request.tool-name))
+      hold
+        back
+          make tool-output
+            bind call-identifier, request.call-identifier
+            bind tool-name, request.tool-name
+            bind content, 'unknown tool: {request.tool-name}'
+            bind succeeded, false
+
+    firm entry, self.tools.get(request.tool-name)
+    firm handler-fn, entry.handler
+    firm outcome, call handler-fn, request.argument-text
+
+    sift outcome
+      case okay
+        back
+          make tool-output
+            bind call-identifier, request.call-identifier
+            bind tool-name, request.tool-name
+            bind content, outcome.value
+            bind succeeded, true
+
+      case error
+        back
+          make tool-output
+            bind call-identifier, request.call-identifier
+            bind tool-name, request.tool-name
+            bind content, outcome.value
+            bind succeeded, false
+
+# Fail-closed capability sandbox policy governing tool
+# execution.
+form sandbox-policy
+  link allow-read-prefixes, like list, like text
+  link allow-write-prefixes, like list, like text
+  link allow-hosts, like list, like text
+  link allow-shell, like boolean
+    fall false
+  link denied-patterns, like list, like text
+  link maximum-memory-megabytes, like number
+    fall 512
+  link timeout-milliseconds, like number
+    fall 15000
+
+# Sandbox check outcome.
+form sandbox-verdict
+  link permitted, like boolean
+  link reason, like text
+
+# Working memory holding a pinned system prompt and a
+# token-budgeted sliding window of recent messages.
+form working-memory, mark shared
+  link system-prompt, like text
+  link maximum-tokens, like number
+  link messages, like list, like chat-message
+
+  # Append a message and evict oldest turns until within token
+  # budget.
+  task push-message
+    take self
+    take message, like chat-message
+    like number
+
+    self.messages.push(message)
+
+    firm system-cost, add(divide(rune-count(self.system-prompt), 4), 1)
+    firm budget, self.maximum-tokens
+    firm limit, self.messages.length
+    flex evict-step, 0
+
+    walk test
+      hook test, is-below(evict-step, limit)
+      hook hold
+        firm current-cost, add(system-cost, estimate-messages-tokens(self.messages))
+
+        fork test
+          hook test
+            and
+              is-above(current-cost, budget)
+              is-above(self.messages.length, 1)
+          hold
+            self.messages.splice(0, 1)
+
+        save evict-step, add(evict-step, 1)
+
+    back self.messages.length
+
+  # Render full prompt history starting with the pinned system
+  # message.
+  task snapshot
+    take self
+    like list, like chat-message
+
+    flex out, like list, like chat-message
+      make list
+    firm no-name, like maybe, like text
+      make none
+
+    out.push
+      make chat-message
+        bind role, make message-role.system
+        bind content, self.system-prompt
+        bind name, no-name
+
+    flex index, 0
+    firm total, self.messages.length
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        out.push(get(self.messages, index))
+
+        save index, add(index, 1)
+
+    back out
+
+# Timestamped episodic interaction entry.
+form episode-entry
+  link identifier, like text
+  link recorded-at, like number
+  link summary, like text
+  link tags, like list, like text
+
+# Episodic memory store retrieving relevant recent interactions.
+form episodic-memory, mark shared
+  link entries, like list, like episode-entry
+
+  # Append an episode record.
+  task record
+    take self
+    take entry, like episode-entry
+    like number
+
+    self.entries.push(entry)
+    back self.entries.length
+
+  # Retrieve up to `limit` entries matching `query` weighted by
+  # lexical match and recency.
+  task recall
+    take self
+    take query, like text
+    take limit, like number
+    like list, like episode-entry
+
+    firm total, self.entries.length
+    firm query-words, split(lower(trim(query)), ' ')
+
+    flex scores, like list, like float
+      make list
+    flex index, 0
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        firm entry, get(self.entries, index)
+        firm haystack, lower(entry.summary)
+        flex matched, 0
+        flex w-index, 0
+        firm word-count, query-words.length
+
+        walk test
+          hook test, is-below(w-index, word-count)
+          hook hold
+            firm word, get(query-words, w-index)
+
+            fork test
+              hook test
+                and
+                  is-unequal(word, '')
+                  contains(haystack, word)
+              hold
+                save matched, add(matched, 1)
+
+            save w-index, add(w-index, 1)
+
+        firm relevance, safe-divide(to-decimal(matched), to-decimal(word-count), 0.0)
+        firm recency, safe-divide(to-decimal(add(index, 1)), to-decimal(total), 0.0)
+
+        scores.push(add(multiply(0.8, relevance), multiply(0.2, recency)))
+
+        save index, add(index, 1)
+
+    flex used, like list, like boolean
+      make list
+    flex init-index, 0
+
+    walk test
+      hook test, is-below(init-index, total)
+      hook hold
+        used.push(false)
+
+        save init-index, add(init-index, 1)
+
+    firm cap
+      fork test, is-below(limit, total)
+        hold
+          limit
+        miss
+          total
+
+    flex results, like list, like episode-entry
+      make list
+    flex pick, 0
+
+    walk test
+      hook test, is-below(pick, cap)
+      hook hold
+        flex best-idx, -1
+        flex best-score, -1.0
+        flex scan, 0
+
+        walk test
+          hook test, is-below(scan, total)
+          hook hold
+            fork test, not(get(used, scan))
+              hold
+                firm score, get(scores, scan)
+
+                fork test, is-above(score, best-score)
+                  hold
+                    save best-score, score
+                    save best-idx, scan
+
+            save scan, add(scan, 1)
+
+        fork test, is-minimum(best-idx, 0)
+          hold
+            used.set(best-idx, true)
+            results.push(get(self.entries, best-idx))
+
+        save pick, add(pick, 1)
+
+    back results
+
+# Keyed semantic fact with optional dense embedding vector.
+form semantic-fact
+  link key, like text
+  link statement, like text
+  link embedding, like list, like float
+
+# Semantic memory store supporting keyed lookup and vector
+# search.
+form semantic-memory, mark shared
+  link facts
+    like hash
+      like text
+      like semantic-fact
+
+  # Store or update a semantic fact by key.
+  task upsert
+    take self
+    take fact, like semantic-fact
+    like boolean
+
+    self.facts.set(fact.key, fact)
+    back true
+
+  # Look up a fact by exact `key`.
+  task get-fact
+    take self
+    take key, like text
+    like maybe, like semantic-fact
+
+    fork test, self.facts.has(key)
+      hold back make some, bind value, self.facts.get(key)
+
+    back make none
+
+  # Find the closest semantic fact by cosine similarity.
+  task search-nearest
+    take self
+    take query-embedding, like list, like float
+    like maybe, like semantic-fact
+
+    firm fact-keys, keys(self.facts)
+    firm total, fact-keys.length
+
+    fork test, is-equal(total, 0)
+      hold back make none
+
+    flex best-key, get(fact-keys, 0)
+    flex best-sim, -2.0
+    flex index, 0
+
+    walk test
+      hook test, is-below(index, total)
+      hook hold
+        firm key, get(fact-keys, index)
+        firm fact, self.facts.get(key)
+        firm sim, cosine-similarity(query-embedding, fact.embedding)
+
+        fork test, is-above(sim, best-sim)
+          hold
+            save best-sim, sim
+            save best-key, key
+
+        save index, add(index, 1)
+
+    back make some, bind value, self.facts.get(best-key)
+
+# Decision emitted by the agent planner at each step.
+form agent-decision
+  case invoke-tool
+    link request, like tool-call
+  case finish
+    link answer, like text
+
+# Recorded step inside an agent execution trace.
+form agent-step
+  link step-number, like number
+  link action-kind, like text
+  link detail, like text
+  link observation, like text
+
+# Bounded configuration for an agent loop run.
+form agent-options
+  link maximum-steps, like number
+    fall 8
+  link detect-cycles, like boolean
+    fall true
+
+# Terminal status of an agent run.
+form agent-status
+  case completed
+  case budget-exceeded
+  case cycle-detected
+  case blocked
+
+# Outcome of executing `run-agent`.
+form agent-result
+  link status, like agent-status
+  link final-answer, like text
+  link steps, like list, like agent-step
+
+# Estimate tokens for a message list (`~4 chars/token`).
+task estimate-messages-tokens, mark private
+  take messages, like list, like chat-message
+  like number
+
+  flex total, 0
+  flex index, 0
+  firm count, messages.length
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm msg, get(messages, index)
+      save total, add(total, add(divide(rune-count(msg.content), 4), 1))
+      save index, add(index, 1)
+
+  back total
+
+# Check if `path` starts with any prefix in `prefixes`.
+task matches-any-prefix, mark private
+  take path, like text
+  take prefixes, like list, like text
+  like boolean
+
+  flex index, 0
+  firm total, prefixes.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      fork test, starts-with(path, get(prefixes, index))
+        hold back true
+
+      save index, add(index, 1)
+
+  back false
+
+# Create an empty `tool-registry`.
+task make-tool-registry
+  like tool-registry
+
+  flex tools
+    like hash
+      like text
+      like registered-tool
+    make hash
+
+  back make tool-registry, bind tools, tools
+
+# Create a `working-memory` with a pinned system prompt and
+# budget.
+task make-working-memory
+  take system-prompt, like text
+  take maximum-tokens, like number
+    fall 4096
+  like working-memory
+
+  flex messages, like list, like chat-message
+    make list
+
+  back
+    make working-memory
+      bind system-prompt, system-prompt
+      bind maximum-tokens, maximum-tokens
+      bind messages, messages
+
+# Create an empty `episodic-memory`.
+task make-episodic-memory
+  like episodic-memory
+
+  flex entries, like list, like episode-entry
+    make list
+
+  back make episodic-memory, bind entries, entries
+
+# Create an empty `semantic-memory`.
+task make-semantic-memory
+  like semantic-memory
+
+  flex facts
+    like hash
+      like text
+      like semantic-fact
+    make hash
+
+  back make semantic-memory, bind facts, facts
+
+# Enforce a fail-closed `sandbox-policy` on a `tool-definition`
+# and `tool-call` before execution.
+task check-sandbox
+  take policy, like sandbox-policy
+  take definition, like tool-definition
+  take request, like tool-call
+  like sandbox-verdict
+
+  firm lowered-arg, lower(request.argument-text)
+  flex deny-index, 0
+  firm deny-count, policy.denied-patterns.length
+
+  walk test
+    hook test, is-below(deny-index, deny-count)
+    hook hold
+      firm pattern, lower(get(policy.denied-patterns, deny-index))
+
+      fork test
+        hook test
+          and
+            is-unequal(pattern, '')
+            contains(lowered-arg, pattern)
+        hold
+          back
+            make sandbox-verdict
+              bind permitted, false
+              bind reason, 'argument matched denied sandbox pattern: {pattern}'
+
+      save deny-index, add(deny-index, 1)
+
+  sift definition.capability
+    case pure
+      back
+        make sandbox-verdict
+          bind permitted, true
+          bind reason, 'pure tool allowed'
+
+    case shell
+      fork test, not(policy.allow-shell)
+        hold
+          back
+            make sandbox-verdict
+              bind permitted, false
+              bind reason, 'shell execution disabled by sandbox policy'
+
+      back
+        make sandbox-verdict
+          bind permitted, true
+          bind reason, 'shell execution explicitly allowed'
+
+    case read-file
+      sift request.target-path
+        case none
+          back
+            make sandbox-verdict
+              bind permitted, false
+              bind reason, 'read-file tool call requires target-path'
+
+        case some
+          link value, name target
+
+          fork test, matches-any-prefix(target, policy.allow-read-prefixes)
+            hold
+              back
+                make sandbox-verdict
+                  bind permitted, true
+                  bind reason, 'read path permitted'
+            miss
+              back
+                make sandbox-verdict
+                  bind permitted, false
+                  bind reason, 'read path outside sandbox allowlist: {target}'
+
+    case write-file
+      sift request.target-path
+        case none
+          back
+            make sandbox-verdict
+              bind permitted, false
+              bind reason, 'write-file tool call requires target-path'
+
+        case some
+          link value, name target
+
+          fork test, matches-any-prefix(target, policy.allow-write-prefixes)
+            hold
+              back
+                make sandbox-verdict
+                  bind permitted, true
+                  bind reason, 'write path permitted'
+            miss
+              back
+                make sandbox-verdict
+                  bind permitted, false
+                  bind reason, 'write path outside sandbox allowlist: {target}'
+
+    case network
+      sift request.target-host
+        case none
+          back
+            make sandbox-verdict
+              bind permitted, false
+              bind reason, 'network tool call requires target-host'
+
+        case some
+          link value, name host
+
+          fork test, matches-any-prefix(host, policy.allow-hosts)
+            hold
+              back
+                make sandbox-verdict
+                  bind permitted, true
+                  bind reason, 'network host permitted'
+            miss
+              back
+                make sandbox-verdict
+                  bind permitted, false
+                  bind reason, 'network host outside sandbox allowlist: {host}'
+
+# Execution context bundling registry, sandbox policy, and
+# options.
+form run-context
+  link registry, like tool-registry
+  link policy, like sandbox-policy
+  link options, like agent-options
+
+# Execute a bounded ReAct agent loop using `planner` and
+# `context`.
+task run
+  take goal, like text
+  take context, like run-context
+  take planner
+    like task
+      take history, like list, like chat-message
+      take step-index, like number
+      like agent-decision
+  like agent-result
+
+  firm registry, context.registry
+  firm policy, context.policy
+  firm options, context.options
+  firm memory, make-working-memory('autonomous tool-using agent', 4096)
+  firm no-name, like maybe, like text
+    make none
+
+  memory.push-message
+    make chat-message
+      bind role, make message-role.user
+      bind content, goal
+      bind name, no-name
+
+  flex steps, like list, like agent-step
+    make list
+  flex seen-calls
+    like hash
+      like text
+      like boolean
+    make hash
+  firm max-steps, options.maximum-steps
+  flex step-index, 0
+
+  walk test
+    hook test, is-below(step-index, max-steps)
+    hook hold
+      firm history, memory.snapshot()
+      firm decision, call planner, history, step-index
+
+      sift decision
+        case finish
+          link answer, name final-text
+          steps.push
+            make agent-step
+              bind step-number, step-index
+              bind action-kind, 'finish'
+              bind detail, final-text
+              bind observation, ''
+
+          back
+            make agent-result
+              bind status, make agent-status.completed
+              bind final-answer, final-text
+              bind steps, steps
+
+        case invoke-tool
+          link request, name call-req
+          firm signature, '{call-req.tool-name}:{call-req.argument-text}'
+
+          fork test
+            hook test
+              and
+                options.detect-cycles
+                seen-calls.has(signature)
+            hold
+              back
+                make agent-result
+                  bind status, make agent-status.cycle-detected
+                  bind final-answer, 'stopped repeated tool call: {signature}'
+                  bind steps, steps
+
+          seen-calls.set(signature, true)
+
+          fork test, not(registry.has(call-req.tool-name))
+            hold
+              back
+                make agent-result
+                  bind status, make agent-status.blocked
+                  bind final-answer, 'unregistered tool requested: {call-req.tool-name}'
+                  bind steps, steps
+
+          firm registered, registry.tools.get(call-req.tool-name)
+          firm verdict, check-sandbox(policy, registered.definition, call-req)
+
+          fork test, not(verdict.permitted)
+            hold
+              steps.push
+                make agent-step
+                  bind step-number, step-index
+                  bind action-kind, 'sandbox-blocked'
+                  bind detail, call-req.tool-name
+                  bind observation, verdict.reason
+
+              back
+                make agent-result
+                  bind status, make agent-status.blocked
+                  bind final-answer, verdict.reason
+                  bind steps, steps
+
+          firm output, registry.invoke(call-req)
+
+          steps.push
+            make agent-step
+              bind step-number, step-index
+              bind action-kind, 'tool:{call-req.tool-name}'
+              bind detail, call-req.argument-text
+              bind observation, output.content
+          memory.push-message
+            make chat-message
+              bind role, make message-role.tool
+              bind content, output.content
+              bind name, make some, bind value, call-req.tool-name
+
+      save step-index, add(step-index, 1)
+
+  back
+    make agent-result
+      bind status, make agent-status.budget-exceeded
+      bind final-answer, 'agent exceeded maximum step budget'
+      bind steps, steps
