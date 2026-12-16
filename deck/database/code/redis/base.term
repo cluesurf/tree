@@ -20,6 +20,15 @@ load @term/base/maybe
 load @term/base/text
   find split
 
+load @term/base/text-builder
+  find make-text-builder
+
+load @term/base/json
+  find as-boolean
+  find as-text
+  find get-field
+  find parse
+
 # Connection parameters for a Redis or Valkey server.
 form redis-connection
   link host, like text
@@ -281,21 +290,211 @@ task redis-stream-add
       bind fifth, value
 
 # Encode a `redis-command` as a standard RESP2 bulk-string array
-# (`*N\r\n$L\r\n...\r\n`) using UTF-8 byte lengths.
+# (`*N\r\n$L\r\n...\r\n`) using UTF-8 byte lengths in O(N) time.
 task encode-resp-command
   take command, like redis-command
   like text
 
   firm crlf, '\r\n'
-  flex encoded, '*{command.arguments.length}{crlf}'
+  firm builder, make-text-builder()
+
+  builder.append('*{command.arguments.length}{crlf}')
 
   walk command.arguments
     take item
     firm octets, from-text(item)
     firm octet-count, byte-length(octets)
-    save encoded, '{encoded}${octet-count}{crlf}{item}{crlf}'
+    builder.append('${octet-count}{crlf}{item}{crlf}')
 
-  back encoded
+  back builder.finish()
+
+# Typed reply envelope returned by `send-redis-command`.
+form redis-reply
+  link ok, like boolean
+  link value, like text
+  link error-message, like text
+
+# Send a pre-encoded RESP2 wire payload over a live TCP or TLS
+# socket and read one RESP2 reply frame, returning JSON
+# `{"ok":true,"value":"..."}` or `{"ok":false,"error":"..."}`.
+bind host-redis-send-resp2
+  mark async
+  take host, like text
+  take port, like number
+  take use-tls, like boolean
+  take wire-payload, like text
+  take timeout-milliseconds, like number
+  like text
+
+  case node
+    role typescript
+      (async (host: string, port: number, useTls: boolean, wirePayload: string, timeoutMs: number): Promise<string> => {
+        const fail = (error: string) => JSON.stringify({ ok: false, error });
+        const netMod = process.getBuiltinModule("node:net") as typeof import("node:net");
+        const tlsMod = process.getBuiltinModule("node:tls") as typeof import("node:tls");
+        return await new Promise<string>((resolve) => {
+          let settled = false;
+          const done = (out: string) => {
+            if (!settled) {
+              settled = true;
+              resolve(out);
+            }
+          };
+          const socket = useTls
+            ? tlsMod.connect({ host, port, servername: host })
+            : netMod.createConnection({ host, port });
+          socket.setTimeout(Math.max(100, Math.floor(timeoutMs)));
+          const chunks: Buffer[] = [];
+          const tryParse = (buf: Buffer): string | null => {
+            const text = buf.toString("utf8");
+            const nl = text.indexOf("\r\n");
+            if (nl < 0) return null;
+            const prefix = text[0];
+            const firstLine = text.slice(1, nl);
+            if (prefix === "+" || prefix === ":") {
+              return JSON.stringify({ ok: true, value: firstLine });
+            }
+            if (prefix === "-") {
+              return fail(firstLine);
+            }
+            if (prefix === "$") {
+              const len = parseInt(firstLine, 10);
+              if (len < 0) return JSON.stringify({ ok: true, value: "" });
+              const headerBytes = Buffer.byteLength(text.slice(0, nl + 2), "utf8");
+              if (buf.length < headerBytes + len + 2) return null;
+              return JSON.stringify({ ok: true, value: buf.subarray(headerBytes, headerBytes + len).toString("utf8") });
+            }
+            return JSON.stringify({ ok: true, value: text });
+          };
+          socket.on("connect", () => {
+            socket.write(wirePayload, "utf8");
+          });
+          socket.on("data", (chunk: Buffer) => {
+            chunks.push(chunk);
+            const parsed = tryParse(Buffer.concat(chunks));
+            if (parsed !== null) {
+              socket.destroy();
+              done(parsed);
+            }
+          });
+          socket.on("timeout", () => {
+            socket.destroy();
+            done(fail("redis socket timeout"));
+          });
+          socket.on("error", (err: Error) => {
+            socket.destroy();
+            done(fail(err.message || "redis socket error"));
+          });
+          socket.on("end", () => {
+            if (!settled) {
+              const parsed = tryParse(Buffer.concat(chunks));
+              done(parsed ?? fail("redis connection closed before reply"));
+            }
+          });
+        });
+      })({host}, {port}, {use-tls}, {wire-payload}, {timeout-milliseconds})
+  case rust
+    role rust
+      {
+        let __host = ({host}).to_string();
+        let __port = ({port}) as u16;
+        let __tls = ({use-tls}) as bool;
+        let __wire = ({wire-payload}).to_string();
+        let __timeout = ({timeout-milliseconds}) as u64;
+        async move {
+          if __tls {
+            return "{\"ok\":false,\"error\":\"redis rust TLS client requires rustls transport\"}".to_string();
+          }
+          let addr = format!("{}:{}", __host, __port);
+          let timeout = std::time::Duration::from_millis(__timeout.max(100));
+          match std::net::TcpStream::connect(&addr) {
+            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+            Ok(mut stream) => {
+              use std::io::{Read, Write};
+              let _ = stream.set_read_timeout(Some(timeout));
+              let _ = stream.set_write_timeout(Some(timeout));
+              if let Err(e) = stream.write_all(__wire.as_bytes()) {
+                return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();
+              }
+              let mut buf = [0u8; 4096];
+              match stream.read(&mut buf) {
+                Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+                Ok(n) => {
+                  let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                  if let Some(rest) = text.strip_prefix('-') {
+                    let msg = rest.split("\r\n").next().unwrap_or(rest);
+                    serde_json::json!({ "ok": false, "error": msg }).to_string()
+                  } else if let Some(rest) = text.strip_prefix('+').or_else(|| text.strip_prefix(':')) {
+                    let val = rest.split("\r\n").next().unwrap_or(rest);
+                    serde_json::json!({ "ok": true, "value": val }).to_string()
+                  } else if let Some(rest) = text.strip_prefix('$') {
+                    let mut parts = rest.splitn(2, "\r\n");
+                    let len_s = parts.next().unwrap_or("-1");
+                    let body = parts.next().unwrap_or("");
+                    if len_s.starts_with('-') {
+                      serde_json::json!({ "ok": true, "value": "" }).to_string()
+                    } else {
+                      let val = body.strip_suffix("\r\n").unwrap_or(body);
+                      serde_json::json!({ "ok": true, "value": val }).to_string()
+                    }
+                  } else {
+                    serde_json::json!({ "ok": true, "value": text }).to_string()
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+  case browser
+    role typescript
+      (async (): Promise<string> => JSON.stringify({ ok: false, error: "redis TCP sockets are unavailable in browser" }))()
+  case cloudflare
+    role typescript
+      (async (): Promise<string> => JSON.stringify({ ok: false, error: "redis raw TCP requires Cloudflare connect() socket" }))()
+  case swift
+    role swift
+      ({ () async -> String in "{\"ok\":false,\"error\":\"redis TCP socket not configured on swift\"}" })()
+  case kotlin
+    role kotlin
+      run { "{\"ok\":false,\"error\":\"redis TCP socket not configured on kotlin\"}" }
+
+# Send a `redis-command` to a live Redis or Valkey server over
+# RESP2 TCP/TLS and return a typed `redis-reply`.
+task send-redis-command
+  mark async
+  mark roam
+  take connection, like redis-connection
+  take command, like redis-command
+  take timeout-milliseconds, like number
+    fall 5000
+  like redis-reply
+
+  firm wire, encode-resp-command(command)
+  firm raw
+    host-redis-send-resp2
+      bind host, connection.host
+      bind port, connection.port
+      bind use-tls, connection.use-tls
+      bind wire-payload, wire
+      bind timeout-milliseconds, timeout-milliseconds
+      wait true
+  firm parsed, parse(raw)
+  firm ok-flag, as-boolean(get-field(parsed, 'ok'))
+
+  fork test, ok-flag
+    hold
+      back
+        make redis-reply
+          bind ok, true
+          bind value, as-text(get-field(parsed, 'value'))
+          bind error-message, ''
+
+  back
+    make redis-reply
+      bind ok, false
+      bind value, ''
+      bind error-message, as-text(get-field(parsed, 'error'))
 
 # Map a single ASCII decimal digit string to its integer value,
 # returning `-1` for any non-digit.
@@ -402,6 +601,11 @@ form redis-store, mark shared
     like hash
       like text
       like list, like text
+  link list-heads
+    like hash
+      like text
+      like number
+    fall make hash
 
   # Set the deterministic store clock to `seconds`.
   task set-clock
@@ -433,6 +637,7 @@ form redis-store, mark shared
         self.strings.delete(key)
         self.hashes.delete(key)
         self.lists.delete(key)
+        self.list-heads.delete(key)
         self.expirations.delete(key)
 
         back true
@@ -451,6 +656,7 @@ form redis-store, mark shared
 
     self.hashes.delete(key)
     self.lists.delete(key)
+    self.list-heads.delete(key)
     self.strings.set(key, value)
 
     fork test, is-above(ttl-seconds, 0)
@@ -492,6 +698,7 @@ form redis-store, mark shared
     self.strings.delete(key)
     self.hashes.delete(key)
     self.lists.delete(key)
+    self.list-heads.delete(key)
     self.expirations.delete(key)
 
     back existed
@@ -544,10 +751,20 @@ form redis-store, mark shared
       hook test, self.lists.has(from-key)
       hold
         firm items, self.lists.get(from-key)
+        flex head-offset, 0
+
+        fork test, self.list-heads.has(from-key)
+          hold
+            save head-offset, self.list-heads.get(from-key)
 
         self.delete-key(to-key)
         self.lists.set(to-key, items)
         self.lists.delete(from-key)
+        self.list-heads.delete(from-key)
+
+        fork test, is-above(head-offset, 0)
+          hold
+            self.list-heads.set(to-key, head-offset)
 
         save moved, true
 
@@ -591,6 +808,7 @@ form redis-store, mark shared
     self.prune-if-expired(key)
     self.strings.delete(key)
     self.lists.delete(key)
+    self.list-heads.delete(key)
 
     fork test, not(self.hashes.has(key))
       hold
@@ -671,7 +889,7 @@ form redis-store, mark shared
     back bucket.keys()
 
   # Push `value` onto the tail of the list at `key` and return
-  # the new list length.
+  # the new active list length.
   task list-push
     take self
     take key, like text
@@ -688,13 +906,23 @@ form redis-store, mark shared
           make list
 
         self.lists.set(key, fresh)
+        self.list-heads.delete(key)
 
     firm items, self.lists.get(key)
 
     items.push(value)
-    back items.length
 
-  # Pop and return the head element of the list at `key` (FIFO).
+    flex head-offset, 0
+
+    fork test, self.list-heads.has(key)
+      hold
+        save head-offset, self.list-heads.get(key)
+
+    back subtract(items.length, head-offset)
+
+  # Pop and return the head element of the list at `key` (FIFO)
+  # in amortized O(1) time using a head cursor with periodic
+  # compaction.
   task list-pop
     take self
     take key, like text
@@ -706,29 +934,47 @@ form redis-store, mark shared
       hold back make none
 
     firm items, self.lists.get(key)
+    flex head-offset, 0
 
-    fork test, is-equal(items.length, 0)
-      hold back make none
+    fork test, self.list-heads.has(key)
+      hold
+        save head-offset, self.list-heads.get(key)
 
-    firm head, get(items, 0)
-
-    flex remaining, like list, like text
-      make list
-    flex index, 1
-
-    walk test
-      hook test, is-below(index, items.length)
-      hook hold
-        remaining.push(get(items, index))
-
-        save index, add(index, 1)
-
-    fork test, is-equal(remaining.length, 0)
+    fork test, is-minimum(head-offset, items.length)
       hold
         self.lists.delete(key)
+        self.list-heads.delete(key)
+        self.expirations.delete(key)
+        back make none
+
+    firm head, get(items, head-offset)
+    firm next-offset, add(head-offset, 1)
+
+    fork test, is-minimum(next-offset, items.length)
+      hold
+        self.lists.delete(key)
+        self.list-heads.delete(key)
         self.expirations.delete(key)
       miss
-        self.lists.set(key, remaining)
+        fork test
+          and
+            is-minimum(next-offset, 64)
+            is-minimum(multiply(next-offset, 2), items.length)
+          hold
+            flex compacted, like list, like text
+              make list
+            flex cursor, next-offset
+
+            walk test
+              hook test, is-below(cursor, items.length)
+              hook hold
+                compacted.push(get(items, cursor))
+                save cursor, add(cursor, 1)
+
+            self.lists.set(key, compacted)
+            self.list-heads.delete(key)
+          miss
+            self.list-heads.set(key, next-offset)
 
     back make some, bind value, head
 
@@ -779,6 +1025,11 @@ task make-redis-store
       like text
       like list, like text
     make hash
+  flex list-heads
+    like hash
+      like text
+      like number
+    make hash
 
   back
     make redis-store
@@ -787,3 +1038,4 @@ task make-redis-store
       bind expirations, expirations
       bind hashes, hashes
       bind lists, lists
+      bind list-heads, list-heads

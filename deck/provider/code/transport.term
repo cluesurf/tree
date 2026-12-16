@@ -4,6 +4,11 @@
 # Dev).
 mark stable
 
+load @term/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+
 load @term/base/clock
   find sleep
 
@@ -15,21 +20,39 @@ load @term/base/list
   find get
   find list
 
+load @term/base/maybe
+  find maybe
+
 load @term/base/network/http
   find request
+
+load @term/base/network/sse
+  find feed-sse-chunk
+  find make-sse-parser
+  find sse-event
 
 load @term/base/result
   find result
 
 load @term/base/text
+  find contains
   find ends-with
+  find index-of
   find lower
   find replace-all
+  find rune-at
   find rune-count
+  find split
   find starts-with
   find substring
   find trim
   find upper
+
+load @term/base/text/base64
+  find encode-base64
+
+load @term/base/text/unicode
+  find rune-to-text
 
 load @term/base/text-builder
   find make-text-builder
@@ -79,7 +102,6 @@ form api-request
   link method, like text
   link path, like text
   link action, like text
-    fall ''
   link content-type, like text
     fall 'application/json'
   link auth-kind, like text
@@ -149,26 +171,59 @@ task join-url
 
   back '{clean-base}/{clean-path}'
 
-# Percent-encode reserved URL/form characters for safe query
-# strings and `application/x-www-form-urlencoded` bodies.
+# Return true if `octet` is an RFC 3986 unreserved ASCII byte
+# (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`).
+task is-unreserved-byte, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      and
+        is-minimum(octet, 65)
+        is-maximum(octet, 90)
+      and
+        is-minimum(octet, 97)
+        is-maximum(octet, 122)
+      and
+        is-minimum(octet, 48)
+        is-maximum(octet, 57)
+      is-equal(octet, 45)
+      is-equal(octet, 46)
+      is-equal(octet, 95)
+      is-equal(octet, 126)
+
+# Full RFC 3986 UTF-8 byte percent-encoding for safe URL paths,
+# query strings, and `application/x-www-form-urlencoded` bodies.
 task percent-encode
   take value, like text
   like text
 
-  flex out, replace-all(value, '%', '%25')
-  save out, replace-all(out, ' ', '%20')
-  save out, replace-all(out, '&', '%26')
-  save out, replace-all(out, '=', '%3D')
-  save out, replace-all(out, '+', '%2B')
-  save out, replace-all(out, '?', '%3F')
-  save out, replace-all(out, '#', '%23')
-  save out, replace-all(out, '/', '%2F')
-  save out, replace-all(out, ':', '%3A')
-  save out, replace-all(out, '@', '%40')
-  save out, replace-all(out, '[', '%5B')
-  save out, replace-all(out, ']', '%5D')
+  firm raw, from-text(value)
+  firm total, bytes-length(raw)
+  firm hex-digits, '0123456789ABCDEF'
+  firm builder, make-text-builder()
+  flex index, 0
 
-  back out
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm octet, byte-at-or(raw, index, 0)
+
+      fork test, is-unreserved-byte(octet)
+        hold
+          builder.append(rune-to-text(octet))
+        miss
+          firm high, divide(octet, 16)
+          firm low, modulo(octet, 16)
+
+          builder.append('%')
+          builder.append(rune-at(hex-digits, high))
+          builder.append(rune-at(hex-digits, low))
+
+      save index, add(index, 1)
+
+  back builder.finish()
 
 # Encode key-value pairs as `application/x-www-form-urlencoded`.
 task encode-form-fields
@@ -233,8 +288,146 @@ task make-bearer-headers
 
   back headers
 
+# Build standard Basic Authorization + Content-Type headers.
+task make-basic-headers
+  take username, like text
+  take password, like text
+  take content-type, like text
+    fall 'application/json'
+  like hash
+    like text
+    like text
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  fork test, is-unequal(trim(content-type), '')
+    hold
+      headers.set('content-type', content-type)
+
+  firm encoded, encode-base64('{username}:{password}')
+
+  headers.set('authorization', 'Basic {encoded}')
+
+  back headers
+
+# Read a header value case-insensitively by checking lowercase
+# and title-case keys.
+task read-transport-header, mark private
+  take headers
+    like hash
+      like text
+      like text
+  take lower-name, like text
+  take title-name, like text
+  like text
+
+  fork test, headers.has(lower-name)
+    hold back headers.get(lower-name)
+  fork test, headers.has(title-name)
+    hold back headers.get(title-name)
+
+  back ''
+
+# Parse a non-negative integer `Retry-After` delta-seconds
+# header into milliseconds (returns 0 when absent or non-numeric).
+task parse-retry-after-milliseconds
+  take headers
+    like hash
+      like text
+      like text
+  like number
+
+  firm raw, trim(read-transport-header(headers, 'retry-after', 'Retry-After'))
+  firm total-runes, rune-count(raw)
+
+  fork test, is-equal(total-runes, 0)
+    hold back 0
+
+  flex seconds, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total-runes)
+    hook hold
+      firm letter, rune-at(raw, index)
+      flex digit, -1
+
+      sift letter
+        case '0'
+          save digit, 0
+        case '1'
+          save digit, 1
+        case '2'
+          save digit, 2
+        case '3'
+          save digit, 3
+        case '4'
+          save digit, 4
+        case '5'
+          save digit, 5
+        case '6'
+          save digit, 6
+        case '7'
+          save digit, 7
+        case '8'
+          save digit, 8
+        case '9'
+          save digit, 9
+        miss
+          back 0
+
+      save seconds, add(multiply(seconds, 10), digit)
+      save index, add(index, 1)
+
+  back multiply(seconds, 1000)
+
+# Execute a single HTTP request attempt, catching transport-level
+# exceptions into a retryable `provider-error`.
+task perform-single-http-call
+  mark async
+  mark private
+  take call, like service-call
+  like result
+    like service-reply
+    like provider-error
+
+  fork
+    mark unsafe
+    firm resp
+      request call.method
+        call.url
+        call.body
+        call.headers
+        call.timeout-milliseconds
+        wait true
+
+    back
+      make okay
+        bind value
+          make service-reply
+            bind status, resp.status
+            bind body, resp.body
+            bind headers, resp.headers
+
+  halt take
+    take problem
+    back
+      make error
+        bind value
+          make provider-error
+            bind kind, make error-kind.network-error
+            bind status-code, 0
+            bind message, problem.note
+            bind retryable, true
+
 # Execute a live HTTP call with unified `provider-error`
-# classification and exponential retry backoff on 429 and 5xx.
+# classification, `halt take` transport-exception resilience,
+# `Retry-After` handling on 429/503, and exponential retry
+# backoff on 429 and 5xx.
 task send-service-call, mark async
   take call, like service-call
   like result
@@ -254,38 +447,54 @@ task send-service-call, mark async
   walk test
     hook test, is-below(attempt, max-attempts)
     hook hold
-      firm resp
-        request call.method
-          call.url
-          call.body
-          call.headers
-          call.timeout-milliseconds
-          wait true
+      firm attempt-result, perform-single-http-call(call, wait true)
 
-      fork test
-        hook test
-          and
-            is-minimum(resp.status, 200)
-            is-below(resp.status, 300)
-        hold
-          back
-            make okay
-              bind value
-                make service-reply
-                  bind status, resp.status
-                  bind body, resp.body
-                  bind headers, resp.headers
+      sift attempt-result
+        case error
+          save last-err, attempt-result.value
 
-      save last-err, classify-status(resp.status, resp.body)
+          fork test, is-below(add(attempt, 1), max-attempts)
+            hold
+              sleep(backoff-milliseconds(attempt, 200), wait true)
+            miss back make error, bind value, last-err
+        case okay
+          firm resp, attempt-result.value
 
-      fork test
-        hook test
-          and
-            last-err.retryable
-            is-below(add(attempt, 1), max-attempts)
-        hold
-          sleep(backoff-milliseconds(attempt, 200), wait true)
-        miss back make error, bind value, last-err
+          fork test
+            hook test
+              and
+                is-minimum(resp.status, 200)
+                is-below(resp.status, 300)
+            hold
+              back make okay, bind value, resp
+
+          save last-err, classify-status(resp.status, resp.body)
+
+          fork test
+            hook test
+              and
+                last-err.retryable
+                is-below(add(attempt, 1), max-attempts)
+            hold
+              firm retry-after-ms, parse-retry-after-milliseconds(resp.headers)
+              flex delay-milliseconds, backoff-milliseconds(attempt, 200)
+
+              fork test
+                hook test
+                  and
+                    is-above(retry-after-ms, 0)
+                    or
+                      is-equal(resp.status, 429)
+                      is-equal(resp.status, 503)
+                hold
+                  save delay-milliseconds, retry-after-ms
+
+                  fork test, is-above(delay-milliseconds, 60000)
+                    hold
+                      save delay-milliseconds, 60000
+
+              sleep(delay-milliseconds, wait true)
+            miss back make error, bind value, last-err
 
       save attempt, add(attempt, 1)
 
@@ -401,6 +610,17 @@ task build-api-call
                 raw-auth-header
 
           headers.set(auth-header-name, 'Bearer {trimmed-key}')
+        case 'basic'
+          firm raw-auth-header, trim(request.auth-header)
+          firm auth-header-name
+            fork test, is-equal(raw-auth-header, '')
+              hold
+                'authorization'
+              miss
+                raw-auth-header
+          firm encoded-credentials, encode-base64(trimmed-key)
+
+          headers.set(auth-header-name, 'Basic {encoded-credentials}')
         case 'header'
           firm raw-auth-header, trim(request.auth-header)
           firm auth-header-name
@@ -455,3 +675,165 @@ task execute-api-request, mark async
 
   firm call, build-api-call(request, credentials, input)
   back send-service-call(call)
+
+# Extract the `rel="next"` target URL from an RFC 8288 `Link`
+# HTTP response header.
+task extract-next-link-url
+  take headers
+    like hash
+      like text
+      like text
+  like maybe, like text
+
+  firm raw-link, trim(read-transport-header(headers, 'link', 'Link'))
+
+  fork test, is-equal(raw-link, '')
+    hold back make none
+
+  firm parts, split(raw-link, ',')
+  firm count, parts.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm segment, trim(get(parts, index))
+      firm lowered, lower(segment)
+      firm is-next
+        or
+          contains(lowered, 'rel="next"')
+          contains(lowered, 'rel=next')
+
+      fork test, is-next
+        hold
+          firm open-angle, index-of(segment, '<')
+          firm close-angle, index-of(segment, '>')
+
+          fork test
+            hook test
+              and
+                is-minimum(open-angle, 0)
+                is-above(close-angle, add(open-angle, 1))
+            hold
+              firm target, trim(substring(segment, add(open-angle, 1), close-angle))
+
+              fork test, is-unequal(target, '')
+                hold back make some, bind value, target
+
+      save index, add(index, 1)
+
+  back make none
+
+# Follow `Link: <url>; rel="next"` headers (or an optional
+# custom next-URL cursor extractor) across paginated HTTP
+# endpoints up to `maximum-pages`.
+task collect-paginated-pages, mark async
+  take initial-call, like service-call
+  take maximum-pages, like number
+    fall 10
+  like result
+    like list, like service-reply
+    like provider-error
+
+  flex pages, like list, like service-reply
+    make list
+  flex current-call, initial-call
+  flex page-count, 0
+  flex has-more, true
+
+  walk test
+    hook test
+      and
+        has-more
+        is-below(page-count, maximum-pages)
+    hook hold
+      firm reply-result, send-service-call(current-call, wait true)
+
+      sift reply-result
+        case error
+          back make error, bind value, reply-result.value
+        case okay
+          firm reply, reply-result.value
+
+          pages.push(reply)
+          save page-count, add(page-count, 1)
+
+          firm next-link, extract-next-link-url(reply.headers)
+
+          sift next-link
+            case none
+              save has-more, false
+            case some
+              firm next-url, next-link.value
+              save current-call
+                make service-call
+                  bind method, current-call.method
+                  bind url, next-url
+                  bind body, ''
+                  bind headers, current-call.headers
+                  bind timeout-milliseconds, current-call.timeout-milliseconds
+                  bind maximum-retries, current-call.maximum-retries
+
+  back make okay, bind value, pages
+
+# Parse a Server-Sent Events (`text/event-stream`) response body
+# into a list of decoded `sse-event` frames.
+task parse-sse-events
+  take stream-body, like text
+  like list, like sse-event
+
+  firm parser, make-sse-parser()
+  firm initial-events, feed-sse-chunk(parser, stream-body)
+  firm flushed-events, feed-sse-chunk(parser, '\n\n')
+
+  flex collected, like list, like sse-event
+    make list
+  flex initial-index, 0
+  firm initial-total, initial-events.length
+
+  walk test
+    hook test, is-below(initial-index, initial-total)
+    hook hold
+      collected.push(get(initial-events, initial-index))
+      save initial-index, add(initial-index, 1)
+
+  flex flushed-index, 0
+  firm flushed-total, flushed-events.length
+
+  walk test
+    hook test, is-below(flushed-index, flushed-total)
+    hook hold
+      collected.push(get(flushed-events, flushed-index))
+      save flushed-index, add(flushed-index, 1)
+
+  back collected
+
+# Execute a declarative `api-request` mold and decode the 2xx
+# response body with a typed `decoder` task.
+task execute-api-request-with-decoder, mark async
+  suit output
+  suit error
+  take request
+    like api-request
+      head output
+      head error
+  take credentials, like api-credentials
+  take input, like api-call-input
+  take decoder
+    like task
+      take body, like text
+      like result
+        like output
+        like provider-error
+  like result
+    like output
+    like provider-error
+
+  firm reply-result, execute-api-request(request, credentials, input, wait true)
+
+  sift reply-result
+    case error
+      back make error, bind value, reply-result.value
+    case okay
+      firm reply, reply-result.value
+      back decoder(reply.body)

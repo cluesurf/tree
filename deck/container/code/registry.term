@@ -1,12 +1,34 @@
-# OCI Distribution Spec v2 image reference parser and registry URL
-# builders.
+# OCI Distribution Spec v2 image reference parser, registry URL
+# builders, and live HTTP registry v2 client helpers.
 mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find as-text
+  find get-field
+  find is-object
+  find is-text
+  find parse
+
+load @term/base/network/http
+  find fetch, name http-fetch
+  find post, name http-post
+  find put, name http-put
+
+load @term/base/network/response
+  find http-response
+
+load @term/base/result
+  find result
 
 load @term/base/text
   find contains
   find index-of
   find is-empty
   find last-index-of
+  find starts-with
   find substring
   find trim
 
@@ -101,3 +123,255 @@ task registry-blob-url
   like text
 
   back 'https://{reference.registry}/v2/{reference.repository}/blobs/{digest}'
+
+# Response metadata returned by live OCI Distribution v2 HTTP
+# registry operations.
+form registry-response
+  link status, like number
+  link body, like text
+  link digest, like text
+  link content-type, like text
+  link location, like text
+
+# Extract an optional header from an `http-response` headers map.
+task read-response-header, mark private
+  take headers
+    like hash
+      like text
+      like text
+  take name, like text
+  like text
+
+  fork test, headers.has(name)
+    hold back headers.get(name)
+
+  back ''
+
+# Convert an `http-response` into a `registry-response`.
+task to-registry-response, mark private
+  take response, like http-response
+  like registry-response
+
+  back
+    make registry-response
+      bind status, response.status
+      bind body, response.body
+      bind digest, read-response-header(response.headers, 'docker-content-digest')
+      bind content-type, read-response-header(response.headers, 'content-type')
+      bind location, read-response-header(response.headers, 'location')
+
+# Request a bearer token from an OCI/Docker v2 token authentication
+# endpoint (`GET <auth-url>?service=<service>&scope=<scope>`).
+task fetch-registry-token, mark async
+  take auth-url, like text
+  take service, like text
+  take scope, like text
+  take basic-authorization, like text, fall ''
+  take timeout-milliseconds, like number, fall 30000
+  like result
+    like text
+    like text
+
+  firm separator
+    fork test, contains(auth-url, '?')
+      hold '&'
+      miss '?'
+  firm request-url, '{auth-url}{separator}service={service}&scope={scope}'
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('Accept', 'application/json')
+
+  fork test, not(is-empty(basic-authorization))
+    hold
+      headers.set('Authorization', basic-authorization)
+
+  fork
+    mark unsafe
+    firm response, http-fetch(request-url, headers, timeout-milliseconds, wait true)
+
+    fork test, or(is-below(response.status, 200), is-minimum(response.status, 300))
+      hold back make error, bind value, 'registry token request failed with status {response.status}'
+
+    firm parsed, parse(response.body)
+
+    fork test, not(is-object(parsed))
+      hold back make error, bind value, 'registry token response must be a JSON object'
+
+    firm token-field, get-field(parsed, 'token')
+
+    fork test, is-text(token-field)
+      hold
+        firm token-value, as-text(token-field)
+
+        fork test, not(is-empty(token-value))
+          hold back make okay, bind value, token-value
+
+    firm access-field, get-field(parsed, 'access_token')
+
+    fork test, is-text(access-field)
+      hold
+        firm access-value, as-text(access-field)
+
+        fork test, not(is-empty(access-value))
+          hold back make okay, bind value, access-value
+
+    back make error, bind value, 'registry token response missing token field'
+
+  halt take
+    take problem
+    back make error, bind value, problem.note
+
+# Pull an OCI or Docker v2 manifest live over HTTPS.
+task pull-manifest-live, mark async
+  take reference, like image-reference
+  take bearer-token, like text, fall ''
+  take timeout-milliseconds, like number, fall 30000
+  like result
+    like registry-response
+    like text
+
+  firm manifest-url, registry-manifest-url(reference)
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  firm accept-header
+    'application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+
+  headers.set('Accept', accept-header)
+
+  fork test, not(is-empty(bearer-token))
+    hold
+      headers.set('Authorization', 'Bearer {bearer-token}')
+
+  fork
+    mark unsafe
+    firm response, http-fetch(manifest-url, headers, timeout-milliseconds, wait true)
+
+    fork test, or(is-below(response.status, 200), is-minimum(response.status, 300))
+      hold back make error, bind value, 'pull manifest failed with status {response.status}'
+
+    back make okay, bind value, to-registry-response(response)
+
+  halt take
+    take problem
+    back make error, bind value, problem.note
+
+# Push an OCI or Docker v2 manifest live over HTTPS (`PUT`).
+task push-manifest-live, mark async
+  take reference, like image-reference
+  take manifest-json, like text
+  take media-type, like text, fall 'application/vnd.oci.image.manifest.v1+json'
+  take bearer-token, like text, fall ''
+  take timeout-milliseconds, like number, fall 30000
+  like result
+    like registry-response
+    like text
+
+  firm manifest-url, registry-manifest-url(reference)
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('Content-Type', media-type)
+
+  fork test, not(is-empty(bearer-token))
+    hold
+      headers.set('Authorization', 'Bearer {bearer-token}')
+
+  fork
+    mark unsafe
+    firm response
+      http-put(manifest-url, manifest-json, headers, timeout-milliseconds, wait true)
+
+    fork test, or(is-below(response.status, 200), is-minimum(response.status, 300))
+      hold back make error, bind value, 'push manifest failed with status {response.status}'
+
+    back make okay, bind value, to-registry-response(response)
+
+  halt take
+    take problem
+    back make error, bind value, problem.note
+
+# Upload a blob live over HTTPS using the OCI Distribution v2
+# two-step monolithic upload (`POST /blobs/uploads/` then `PUT` to
+# the returned `Location` with `digest=<digest>`).
+task upload-blob-live, mark async
+  take reference, like image-reference
+  take digest, like text
+  take payload, like text
+  take bearer-token, like text, fall ''
+  take timeout-milliseconds, like number, fall 30000
+  like result
+    like registry-response
+    like text
+
+  firm start-url, 'https://{reference.registry}/v2/{reference.repository}/blobs/uploads/'
+
+  flex start-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  fork test, not(is-empty(bearer-token))
+    hold
+      start-headers.set('Authorization', 'Bearer {bearer-token}')
+
+  fork
+    mark unsafe
+    firm start-response
+      http-post(start-url, '', start-headers, timeout-milliseconds, wait true)
+
+    fork test, or(is-below(start-response.status, 200), is-minimum(start-response.status, 300))
+      hold back make error, bind value, 'blob upload initiation failed with status {start-response.status}'
+
+    firm raw-location, read-response-header(start-response.headers, 'location')
+
+    fork test, is-empty(raw-location)
+      hold back make error, bind value, 'blob upload initiation missing Location header'
+
+    firm base-location
+      fork test, starts-with(raw-location, '/')
+        hold 'https://{reference.registry}{raw-location}'
+        miss raw-location
+    firm separator
+      fork test, contains(base-location, '?')
+        hold '&'
+        miss '?'
+    firm upload-url, '{base-location}{separator}digest={digest}'
+
+    flex upload-headers
+      like hash
+        like text
+        like text
+      make hash
+
+    upload-headers.set('Content-Type', 'application/octet-stream')
+
+    fork test, not(is-empty(bearer-token))
+      hold
+        upload-headers.set('Authorization', 'Bearer {bearer-token}')
+
+    firm upload-response
+      http-put(upload-url, payload, upload-headers, timeout-milliseconds, wait true)
+
+    fork test, or(is-below(upload-response.status, 200), is-minimum(upload-response.status, 300))
+      hold back make error, bind value, 'blob upload failed with status {upload-response.status}'
+
+    back make okay, bind value, to-registry-response(upload-response)
+
+  halt take
+    take problem
+    back make error, bind value, problem.note

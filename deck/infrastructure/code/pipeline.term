@@ -1,6 +1,10 @@
 # Deploy and automatic rollback pipeline engine for progressive
-# infrastructure and application rollouts.
+# infrastructure and application rollouts, with strategy-aware
+# canary traffic stages and HTTP health probing.
 mark stable
+
+load @term/base/hash
+  find hash
 
 load @term/base/list
   find get
@@ -8,6 +12,9 @@ load @term/base/list
 
 load @term/base/maybe
   find maybe
+
+load @term/base/network/http
+  find fetch, name http-fetch
 
 # Traffic cutover strategy for a release deployment.
 form deploy-strategy
@@ -87,6 +94,98 @@ task update-history-active, mark private
 
   back updated
 
+# Clamp canary `initial-percent` into `[1, 100]` (defaulting to
+# `10` when non-positive).
+task normalize-canary-percent, mark private
+  take raw-percent, like number
+  like number
+
+  fork test, is-maximum(raw-percent, 0)
+    hold back 10
+  fork test, is-above(raw-percent, 100)
+    hold back 100
+
+  back raw-percent
+
+# Plan the progressive traffic rollout stages for `strategy` and
+# `release-identifier`. For `canary`, begins at `initial-percent`
+# and doubles each step up to `100%`.
+task plan-rollout-stages
+  take strategy, like deploy-strategy
+  take release-identifier, like text
+  like list, like deploy-stage-result
+
+  flex planned, like list, like deploy-stage-result
+    make list
+
+  sift strategy
+    case rolling
+      planned.push
+        make-stage-result
+          bind stage-name, 'rollout-rolling'
+          bind succeeded, true
+          bind detail, 'rolling rollout for {release-identifier}'
+    case blue-green
+      planned.push
+        make-stage-result
+          bind stage-name, 'stage-green'
+          bind succeeded, true
+          bind detail, 'staged green fleet for {release-identifier}'
+      planned.push
+        make-stage-result
+          bind stage-name, 'cutover-blue-green'
+          bind succeeded, true
+          bind detail, 'switched traffic to green for {release-identifier}'
+    case canary
+      flex percent, normalize-canary-percent(initial-percent)
+
+      planned.push
+        make-stage-result
+          bind stage-name, 'canary-{percent}%'
+          bind succeeded, true
+          bind detail, 'shifted {percent}% canary traffic to {release-identifier}'
+
+      walk test
+        hook test, is-below(percent, 100)
+        hook hold
+          firm doubled, multiply(percent, 2)
+          save percent
+            fork test, is-above(doubled, 100)
+              hold 100
+              miss doubled
+
+          planned.push
+            make-stage-result
+              bind stage-name, 'canary-{percent}%'
+              bind succeeded, true
+              bind detail, 'ramped canary traffic to {percent}% for {release-identifier}'
+
+  back planned
+
+# Live HTTP health-probe hook: issues a `GET` request to `url`
+# and returns `true` only when the response status matches
+# `expected-status` before `timeout-milliseconds`.
+task probe-release-health, mark async
+  take url, like text
+  take expected-status, like number, fall 200
+  take timeout-milliseconds, like number, fall 5000
+  like boolean
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  fork
+    mark unsafe
+    firm response, http-fetch(url, headers, timeout-milliseconds, wait true)
+    back is-equal(response.status, expected-status)
+
+  halt take
+    take problem
+    back false
+
 # Mutable deployment pipeline tracking release history and the
 # active release for one environment.
 form deploy-pipeline, mark shared
@@ -125,6 +224,12 @@ form deploy-pipeline, mark shared
 
     stages.push(record-stage)
 
+    firm rollout-stages, plan-rollout-stages(release.strategy, release.release-identifier)
+
+    fork test, is-above(rollout-stages.length, 0)
+      hold
+        stages.push(get(rollout-stages, 0))
+
     firm healthy, health-check(release)
 
     fork test, healthy
@@ -136,6 +241,14 @@ form deploy-pipeline, mark shared
             bind detail, 'health check passed'
 
         stages.push(pass-stage)
+
+        flex ramp-index, 1
+
+        walk test
+          hook test, is-below(ramp-index, rollout-stages.length)
+          hook hold
+            stages.push(get(rollout-stages, ramp-index))
+            save ramp-index, add(ramp-index, 1)
 
         firm promoted, copy-release-active(release, true)
         flex next-history, update-history-active(self.history, '')

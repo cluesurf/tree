@@ -1,0 +1,401 @@
+# Symmetric POSIX ustar, PAX (IEEE 1003.1-2001), and GNU tar
+# binary serializer powered by `@term/base/lace/bytes`. Produces
+# exact 512-byte header blocks with valid POSIX unsigned-byte
+# checksums, octal numeric fields, PAX extended header blocks,
+# 512-byte payload padding, and the two-block (1024-byte) zero
+# end-of-archive terminator.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+
+load @term/base/bytes
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find byte-at-or
+
+load @term/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find finish-octet-list
+  find make-byte-sink
+  find write-octet-list
+  find write-u8
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find rune-at
+  find rune-code-at
+
+load ./form
+  find tar-archive
+  find tar-entry
+  find tar-header
+  find tar-pax-record
+
+task write-zero-bytes-into, mark private
+  take sink, like byte-sink
+  take count, like number
+  like byte-sink
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook step
+      write-u8(sink, 0)
+      save index, add(index, 1)
+
+  back sink
+
+task write-fixed-ascii-into, mark private
+  take sink, like byte-sink
+  take value, like text
+  take field-width, like number
+  like byte-sink
+
+  firm utf8, from-text(value)
+  firm total, bytes-length(utf8)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, field-width)
+    hook step
+      fork test, is-below(index, total)
+        hold write-u8(sink, byte-at-or(utf8, index, 0))
+        miss write-u8(sink, 0)
+
+      save index, add(index, 1)
+
+  back sink
+
+# Format a non-negative integer into `digit-count` zero-padded octal
+# ASCII digits.
+task format-octal-digits
+  take value, like number
+  take digit-count, like number
+  like text
+
+  firm octal-alphabet, '01234567'
+  flex reversed, like list, like text
+    make list
+  flex remaining, value
+
+  fork test, is-below(remaining, 0)
+    hold save remaining, 0
+
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, digit-count)
+    hook step
+      firm quotient, divide(remaining, 8)
+      firm digit, subtract(remaining, multiply(quotient, 8))
+
+      reversed.push(rune-at(octal-alphabet, digit))
+      save remaining, quotient
+      save step, add(step, 1)
+
+  flex ordered, like list, like text
+    make list
+  flex index, subtract(digit-count, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook step
+      ordered.push(reversed.get(index))
+      save index, subtract(index, 1)
+
+  back ordered.join('')
+
+task write-octal-field-into, mark private
+  take sink, like byte-sink
+  take value, like number
+  take field-width, like number
+  like byte-sink
+
+  firm digit-count, subtract(field-width, 1)
+  firm digits, format-octal-digits(value, digit-count)
+
+  write-fixed-ascii-into(sink, digits, digit-count)
+  write-u8(sink, 0)
+  back sink
+
+# Compute the POSIX unsigned-byte checksum of a 512-byte tar header
+# block (treating checksum field bytes 148..155 as ASCII space 0x20).
+task compute-tar-header-checksum
+  take block, like list, like number
+  like number
+
+  flex sum, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 512)
+    hook step
+      fork test
+        hook test, is-below(index, 148)
+        hold save sum, add(sum, bitwise-and(block.get(index), 255))
+        hook test, is-below(index, 156)
+        hold save sum, add(sum, 32)
+        miss save sum, add(sum, bitwise-and(block.get(index), 255))
+
+      save index, add(index, 1)
+
+  back sum
+
+# Parse the 8-byte octal checksum stored at bytes 148..155 of a
+# 512-byte tar header block.
+task read-tar-header-checksum-field
+  take block, like list, like number
+  like number
+
+  flex total, 0
+  flex index, 148
+
+  walk test
+    hook test, is-below(index, 156)
+    hook step
+      firm octet, block.get(index)
+
+      fork test, is-minimum(octet, 48)
+        hold
+          fork test, is-maximum(octet, 55)
+            hold
+              save total, add(multiply(total, 8), subtract(octet, 48))
+
+      save index, add(index, 1)
+
+  back total
+
+# Verify that a 512-byte tar header block matches its POSIX unsigned
+# byte checksum.
+task verify-tar-header-checksum
+  take block, like list, like number
+  like boolean
+
+  fork test, is-unequal(block.length, 512)
+    hold back false
+
+  firm computed, compute-tar-header-checksum(block)
+  firm stored, read-tar-header-checksum-field(block)
+
+  back is-equal(computed, stored)
+
+# Serialize a single 512-byte POSIX ustar / GNU tar header block
+# with its exact computed checksum at bytes 148..155.
+task write-tar-header-octets
+  take header, like tar-header
+  like list, like number
+
+  firm draft-sink, make-byte-sink()
+
+  write-fixed-ascii-into(draft-sink, header.path, 100)
+  write-octal-field-into(draft-sink, header.mode, 8)
+  write-octal-field-into(draft-sink, header.owner-identifier, 8)
+  write-octal-field-into(draft-sink, header.group-identifier, 8)
+  write-octal-field-into(draft-sink, header.size, 12)
+  write-octal-field-into(draft-sink, header.modified-time, 12)
+
+  # Placeholder 8 ASCII spaces (0x20) during checksum computation.
+  flex space-index, 0
+
+  walk test
+    hook test, is-below(space-index, 8)
+    hook step
+      write-u8(draft-sink, 32)
+      save space-index, add(space-index, 1)
+
+  write-u8(draft-sink, header.type-flag)
+  write-fixed-ascii-into(draft-sink, header.link-name, 100)
+  write-fixed-ascii-into(draft-sink, header.magic, 6)
+  write-fixed-ascii-into(draft-sink, header.version, 2)
+  write-fixed-ascii-into(draft-sink, header.owner-name, 32)
+  write-fixed-ascii-into(draft-sink, header.group-name, 32)
+  write-octal-field-into(draft-sink, header.device-major, 8)
+  write-octal-field-into(draft-sink, header.device-minor, 8)
+  write-fixed-ascii-into(draft-sink, header.path-prefix, 155)
+  write-zero-bytes-into(draft-sink, 12)
+
+  firm draft-block, finish-octet-list(draft-sink)
+  firm checksum-value, compute-tar-header-checksum(draft-block)
+  firm checksum-digits, format-octal-digits(checksum-value, 6)
+
+  firm final-sink, make-byte-sink()
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 148)
+    hook step
+      write-u8(final-sink, draft-block.get(index))
+      save index, add(index, 1)
+
+  # Standard POSIX ustar checksum field: 6 octal digits + NUL + space.
+  flex digit-index, 0
+
+  walk test
+    hook test, is-below(digit-index, 6)
+    hook step
+      firm digit-rune, rune-at(checksum-digits, digit-index)
+
+      write-u8(final-sink, rune-code-at(digit-rune, 0))
+      save digit-index, add(digit-index, 1)
+
+  write-u8(final-sink, 0)
+  write-u8(final-sink, 32)
+
+  save index, 156
+
+  walk test
+    hook test, is-below(index, 512)
+    hook step
+      write-u8(final-sink, draft-block.get(index))
+      save index, add(index, 1)
+
+  back finish-octet-list(final-sink)
+
+# Encode a list of PAX extended header records (`<length> <key>=<value>\n`)
+# into raw UTF-8 octets.
+task encode-pax-records-octets
+  take records, like list, like tar-pax-record
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  walk records
+    take record
+    firm body, ' {record.key}={record.value}\n'
+    firm body-bytes, bytes-length(from-text(body))
+    flex total-length, add(body-bytes, 1)
+    flex candidate, '{total-length}{body}'
+    flex candidate-length, bytes-length(from-text(candidate))
+    flex pass, 0
+
+    walk test
+      hook test, is-below(pass, 8)
+      hook step
+        fork test, is-unequal(candidate-length, total-length)
+          hold
+            save total-length, candidate-length
+            save candidate, '{total-length}{body}'
+            save candidate-length, bytes-length(from-text(candidate))
+
+        save pass, add(pass, 1)
+
+    firm encoded, from-text(candidate)
+    flex byte-index, 0
+
+    walk test
+      hook test, is-below(byte-index, candidate-length)
+      hook step
+        write-u8(sink, byte-at-or(encoded, byte-index, 0))
+        save byte-index, add(byte-index, 1)
+
+  back finish-octet-list(sink)
+
+task write-padded-payload-into, mark private
+  take sink, like byte-sink
+  take payload, like list, like number
+  like byte-sink
+
+  write-octet-list(sink, payload)
+
+  firm total, payload.length
+  firm remainder, subtract(total, multiply(divide(total, 512), 512))
+
+  fork test, is-above(remainder, 0)
+    hold write-zero-bytes-into(sink, subtract(512, remainder))
+
+  back sink
+
+# Stream one `tar-entry` (optional PAX header + 512-byte ustar header
+# + 512-byte-aligned payload) directly into `sink`.
+task write-tar-entry-into
+  take sink, like byte-sink
+  take entry, like tar-entry
+  like byte-sink
+
+  fork test, is-above(entry.pax-records.length, 0)
+    hold
+      firm pax-payload, encode-pax-records-octets(entry.pax-records)
+      firm pax-header
+        make tar-header
+          bind path, 'PaxHeader/{entry.header.path}'
+          bind mode, 420
+          bind owner-identifier, 0
+          bind group-identifier, 0
+          bind size, pax-payload.length
+          bind modified-time, entry.header.modified-time
+          bind checksum, 0
+          bind type-flag, 120
+          bind link-name, ''
+          bind magic, 'ustar'
+          bind version, '00'
+          bind owner-name, ''
+          bind group-name, ''
+          bind device-major, 0
+          bind device-minor, 0
+          bind path-prefix, ''
+
+      write-octet-list(sink, write-tar-header-octets(pax-header))
+      write-padded-payload-into(sink, pax-payload)
+
+  firm effective-header
+    make tar-header
+      bind path, entry.header.path
+      bind mode, entry.header.mode
+      bind owner-identifier, entry.header.owner-identifier
+      bind group-identifier, entry.header.group-identifier
+      bind size, entry.payload.length
+      bind modified-time, entry.header.modified-time
+      bind checksum, 0
+      bind type-flag, entry.header.type-flag
+      bind link-name, entry.header.link-name
+      bind magic, entry.header.magic
+      bind version, entry.header.version
+      bind owner-name, entry.header.owner-name
+      bind group-name, entry.header.group-name
+      bind device-major, entry.header.device-major
+      bind device-minor, entry.header.device-minor
+      bind path-prefix, entry.header.path-prefix
+
+  write-octet-list(sink, write-tar-header-octets(effective-header))
+  write-padded-payload-into(sink, entry.payload)
+  back sink
+
+# Stream a complete `tar-archive` (all entries plus two 512-byte
+# end-of-archive zero blocks) directly into `sink`.
+task write-tar-archive-into
+  take sink, like byte-sink
+  take archive, like tar-archive
+  like byte-sink
+
+  walk archive.entries
+    take entry
+    write-tar-entry-into(sink, entry)
+
+  write-zero-bytes-into(sink, 1024)
+  back sink
+
+# Serialize a `tar-archive` to a list of unsigned octets.
+task write-tar-archive-octets
+  take archive, like tar-archive
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  write-tar-archive-into(sink, archive)
+  back finish-octet-list(sink)
+
+# Serialize a `tar-archive` to native `bytes`.
+task write-tar-archive-bytes
+  take archive, like tar-archive
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-tar-archive-into(sink, archive)
+  back finish-bytes(sink)

@@ -3,10 +3,17 @@
 # `tofu show -json` plan diff parsing, and deploy/rollback
 # pipelines.
 
+load @term/base/file
+  find read-text
+
+load @term/base/file/temporary
+  find make, name make-temporary
+
 load @term/base/json
   find as-boolean
   find as-text
   find get-field
+  find is-object
   find parse
 
 load @term/base/list
@@ -29,10 +36,12 @@ load ../../deck/infrastructure/code/tofu
   find compile-tofu-json
   find parse-tofu-plan-json
   find tofu-action
+  find write-stack-to-disk
 
 load ../../deck/infrastructure/code/pipeline
   find deploy-strategy
   find make-deploy-pipeline
+  find plan-rollout-stages
   find release-record
 
 task healthy-release-check
@@ -272,3 +281,121 @@ test 'deploy-pipeline promotes canary and rolls back failures'
       want hold, value.active
     case none
       want hold, false
+
+test 'tofu malformed JSON safety and write-stack-to-disk'
+  firm backend, make infra-backend.local-backend, bind path, 'terraform.tfstate'
+  firm stack, make-infra-stack('malformed-safety', backend)
+
+  stack.add-provider
+    make infra-provider
+      bind name, 'bad-provider'
+      bind source, 'example/bad'
+      bind version-constraint, '~> 1.0'
+      bind settings-json, '\{unclosed-json'
+
+  firm bad-default, like maybe, like text
+    make some, bind value, '[broken'
+
+  stack.add-variable
+    make infra-variable
+      bind name, 'bad_var'
+      bind value-type, 'string'
+      bind default-json, bad-default
+
+  stack.add-resource
+    make infra-resource
+      bind resource-type, 'null_resource'
+      bind name, 'safe_fallback'
+      bind attributes-json, 'not-valid-json'
+
+  # Must never throw uncaught on malformed fragments; emits valid JSON.
+  firm compiled, compile-tofu-json(stack)
+  firm parsed, parse(compiled)
+
+  want hold, is-object(parsed)
+  want hold, is-object(get-field(parsed, 'terraform'))
+  want hold, is-object(get-field(parsed, 'provider'))
+  want hold, is-object(get-field(parsed, 'resource'))
+
+  # Malformed plan JSON returns typed error instead of crashing.
+  sift parse-tofu-plan-json('\{broken-plan')
+    case okay
+      want hold, false
+    case error
+      want equal, value, 'malformed plan JSON'
+
+  # Write compiled .tf.json to disk and verify round-trip read.
+  firm stack-directory, make-temporary('directory', 'tree-tofu-stack-', '', wait true)
+  firm write-outcome, write-stack-to-disk(stack, stack-directory, 'main.tf.json', wait true)
+
+  sift write-outcome
+    case okay
+      firm read-outcome, read-text(value, wait true)
+
+      sift read-outcome
+        case okay
+          want equal, value, compiled
+        case error
+          want hold, false
+    case error
+      want hold, false
+
+test 'deploy-pipeline honors canary initial-percent rollout stages'
+  firm strategy-10, make deploy-strategy.canary, bind initial-percent, 10
+  firm stages-10, plan-rollout-stages(strategy-10, 'rel-10')
+
+  want equal, stages-10.length, 5
+  want equal, get(stages-10, 0).stage-name, 'canary-10%'
+  want equal, get(stages-10, 1).stage-name, 'canary-20%'
+  want equal, get(stages-10, 2).stage-name, 'canary-40%'
+  want equal, get(stages-10, 3).stage-name, 'canary-80%'
+  want equal, get(stages-10, 4).stage-name, 'canary-100%'
+
+  firm strategy-25, make deploy-strategy.canary, bind initial-percent, 25
+  firm stages-25, plan-rollout-stages(strategy-25, 'rel-25')
+
+  want equal, stages-25.length, 3
+  want equal, get(stages-25, 0).stage-name, 'canary-25%'
+  want equal, get(stages-25, 1).stage-name, 'canary-50%'
+  want equal, get(stages-25, 2).stage-name, 'canary-100%'
+
+  # Healthy canary deploy emits initial canary stage before health-check
+  # and ramps to 100% after passing.
+  firm pipeline, make-deploy-pipeline('staging')
+  firm release
+    make release-record
+      bind release-identifier, 'rel-canary-25'
+      bind artifact-digest, 'sha256:cccc3333'
+      bind environment-name, 'staging'
+      bind strategy, make deploy-strategy.canary, bind initial-percent, 25
+      bind deployed-at-seconds, 1765841000
+      bind active, false
+  firm outcome, pipeline.deploy-release(release, healthy-release-check)
+
+  want hold, outcome.succeeded
+  # Stages: record-release, canary-25%, health-check, canary-50%, canary-100%, promote
+  want equal, outcome.stages.length, 6
+  want equal, get(outcome.stages, 1).stage-name, 'canary-25%'
+  want equal, get(outcome.stages, 2).stage-name, 'health-check'
+  want equal, get(outcome.stages, 3).stage-name, 'canary-50%'
+  want equal, get(outcome.stages, 4).stage-name, 'canary-100%'
+  want equal, get(outcome.stages, 5).stage-name, 'promote'
+
+  # Failing canary stops at initial-percent and rolls back without ramping.
+  firm bad-canary
+    make release-record
+      bind release-identifier, 'rel-canary-fail'
+      bind artifact-digest, 'sha256:dddd4444'
+      bind environment-name, 'staging'
+      bind strategy, make deploy-strategy.canary, bind initial-percent, 15
+      bind deployed-at-seconds, 1765841200
+      bind active, false
+  firm fail-outcome, pipeline.deploy-release(bad-canary, failing-release-check)
+
+  want hold, not(fail-outcome.succeeded)
+  want hold, fail-outcome.rolled-back
+  # Stages: record-release, canary-15%, health-check (failed), rollback
+  want equal, fail-outcome.stages.length, 4
+  want equal, get(fail-outcome.stages, 1).stage-name, 'canary-15%'
+  want equal, get(fail-outcome.stages, 2).stage-name, 'health-check'
+  want equal, get(fail-outcome.stages, 3).stage-name, 'rollback'

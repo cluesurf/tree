@@ -1,10 +1,18 @@
-# OpenTofu `.tf.json` compiler, safe CLI argument builder, and
+# OpenTofu `.tf.json` compiler, `.tf.json` disk writer, safe CLI
+# argument builder, live `tofu` subprocess wrappers, and
 # `tofu show -json` plan diff analyzer.
 #
-# Safety invariant: `build-tofu-arguments` never emits
-# `-auto-approve`, `-y`, or `--yes`. Human review is always
-# required before applying or destroying infrastructure.
+# Safety invariant: `build-tofu-arguments` and every `execute-tofu-*`
+# wrapper never emit `-auto-approve`, `-y`, or `--yes`. Human review
+# is always required before applying or destroying infrastructure.
 mark stable
+
+load @term/base/file
+  find write-options
+  find write-text
+
+load @term/base/hash
+  find hash
 
 load @term/base/json
   find array-item
@@ -30,6 +38,12 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
+load @term/base/path
+  find join, name path-join
+
+load @term/base/process/run
+  find run, name run-subprocess
+
 load @term/base/result
   find result
 
@@ -44,8 +58,9 @@ load ./stack
   find infra-stack
   find infra-variable
 
-# Parse a JSON fragment string, falling back to an empty JSON
-# object when the input is blank.
+# Parse a JSON fragment string safely via `try-parse-json`, falling
+# back to an empty JSON object when the input is blank, malformed,
+# or not a JSON object.
 task parse-json-object-or-empty, mark private
   take source, like text
   like dynamic
@@ -55,7 +70,13 @@ task parse-json-object-or-empty, mark private
   fork test, is-equal(trimmed, '')
     hold back make-object()
 
-  back parse(trimmed)
+  sift try-parse-json(trimmed)
+    case okay
+      fork test, is-object(value)
+        hold back value
+        miss back make-object()
+    case error
+      back make-object()
 
 # Build the `terraform.backend` JSON object for an
 # `infra-backend`.
@@ -141,7 +162,11 @@ task compile-tofu-json
 
         sift variable.default-json
           case some
-            set-field(entry, 'default', parse(value))
+            sift try-parse-json(value)
+              case okay
+                set-field(entry, 'default', value)
+              case error
+                void
           case none
             void
 
@@ -460,3 +485,133 @@ task parse-tofu-plan-json
       bind changes, changes
 
   back make okay, bind value, summary
+
+# Captured result of running an OpenTofu CLI subprocess.
+form tofu-command-result
+  link succeeded, like boolean
+  link exit-code, like number
+  link stdout, like text
+  link stderr, like text
+  link arguments, like list, like text
+
+# Compile `stack` into deterministic `.tf.json` and write it
+# atomically to `<output-directory>/<file-name>`.
+task write-stack-to-disk, mark async
+  take stack, like infra-stack
+  take output-directory, like text
+  take file-name, like text, fall 'main.tf.json'
+  like result
+    like text
+    like text
+
+  firm compiled, compile-tofu-json(stack)
+  firm output-path, path-join(output-directory, file-name)
+  firm options
+    make write-options
+      bind create-directories, true
+      bind atomic, true
+  firm write-outcome, write-text(output-path, compiled, options, wait true)
+
+  sift write-outcome
+    case okay
+      back make okay, bind value, output-path
+    case error
+      back make error, bind value, 'failed to write stack file: {output-path}'
+
+# Execute one OpenTofu CLI action using `build-tofu-arguments`.
+# Never passes `-auto-approve`, `-y`, or `--yes`.
+task execute-tofu-action, mark async
+  mark private
+  take action, like tofu-action
+  take working-directory, like text
+  take binary-path, like text, fall 'tofu'
+  take timeout-milliseconds, like number, fall 0
+  like result
+    like tofu-command-result
+    like text
+
+  firm arguments, build-tofu-arguments(action, working-directory)
+  flex empty-environment
+    like hash
+      like text
+      like text
+    make hash
+
+  fork
+    mark unsafe
+    firm process-result
+      run-subprocess
+        bind command, binary-path
+        bind argument-list, arguments
+        bind directory, ''
+        bind environment, empty-environment
+        bind limit, timeout-milliseconds
+        bind group, false
+        wait true
+    firm command-result
+      make tofu-command-result
+        bind succeeded, is-equal(process-result.code, 0)
+        bind exit-code, process-result.code
+        bind stdout, process-result.output
+        bind stderr, process-result.error
+        bind arguments, arguments
+
+    back make okay, bind value, command-result
+
+  halt take
+    take problem
+    back make error, bind value, problem.note
+
+# Run `tofu -chdir=<working-directory> validate -json`.
+task execute-tofu-validate, mark async
+  take working-directory, like text
+  take binary-path, like text, fall 'tofu'
+  take timeout-milliseconds, like number, fall 0
+  like result
+    like tofu-command-result
+    like text
+
+  back
+    execute-tofu-action
+      bind action, make tofu-action.tofu-validate
+      bind working-directory, working-directory
+      bind binary-path, binary-path
+      bind timeout-milliseconds, timeout-milliseconds
+      wait true
+
+# Run `tofu -chdir=<working-directory> plan -input=false [-out=<out-file>]`.
+task execute-tofu-plan, mark async
+  take working-directory, like text
+  take out-file, like text, fall ''
+  take binary-path, like text, fall 'tofu'
+  take timeout-milliseconds, like number, fall 0
+  like result
+    like tofu-command-result
+    like text
+
+  back
+    execute-tofu-action
+      bind action, make tofu-action.tofu-plan, bind out-file, out-file
+      bind working-directory, working-directory
+      bind binary-path, binary-path
+      bind timeout-milliseconds, timeout-milliseconds
+      wait true
+
+# Run `tofu -chdir=<working-directory> apply [<plan-file>]`.
+# Never passes `-auto-approve`, `-y`, or `--yes`.
+task execute-tofu-apply, mark async
+  take working-directory, like text
+  take plan-file, like text, fall ''
+  take binary-path, like text, fall 'tofu'
+  take timeout-milliseconds, like number, fall 0
+  like result
+    like tofu-command-result
+    like text
+
+  back
+    execute-tofu-action
+      bind action, make tofu-action.tofu-apply, bind plan-file, plan-file
+      bind working-directory, working-directory
+      bind binary-path, binary-path
+      bind timeout-milliseconds, timeout-milliseconds
+      wait true
