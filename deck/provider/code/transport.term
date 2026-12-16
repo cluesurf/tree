@@ -9,6 +9,7 @@ load @term/base/clock
 
 load @term/base/hash
   find hash
+  find merge
 
 load @term/base/list
   find get
@@ -22,11 +23,16 @@ load @term/base/result
 
 load @term/base/text
   find ends-with
+  find lower
   find replace-all
   find rune-count
   find starts-with
   find substring
   find trim
+  find upper
+
+load @term/base/text-builder
+  find make-text-builder
 
 load ./intelligence/base
   find backoff-milliseconds
@@ -83,6 +89,41 @@ form api-request
   link auth-query, like text
     fall ''
 
+# Connection credentials and retry configuration for executing any
+# declarative `api-request` mold.
+form api-credentials
+  link api-key, like text
+    fall ''
+
+  link base-url, like text
+
+  link extra-headers
+    like hash
+      like text
+      like text
+    fall make hash
+
+  link timeout-milliseconds, like number
+    fall 30000
+
+  link maximum-retries, like number
+    fall 2
+
+# Runtime parameter values supplied when executing a declarative
+# `api-request` mold.
+form api-call-input
+  link path-parameters, like list, like field-pair
+    fall make list
+
+  link query-parameters, like list, like field-pair
+    fall make list
+
+  link header-parameters, like list, like field-pair
+    fall make list
+
+  link body, like text
+    fall ''
+
 # Join a base URL and path segment without duplicate slashes.
 task join-url
   take base-url, like text
@@ -131,7 +172,7 @@ task encode-form-fields
   take pairs, like list, like field-pair
   like text
 
-  flex out, ''
+  firm builder, make-text-builder()
   firm count, pairs.length
   flex idx, 0
 
@@ -139,17 +180,18 @@ task encode-form-fields
     hook test, is-below(idx, count)
     hook hold
       firm pair, get(pairs, idx)
-      firm piece, '{percent-encode(pair.key)}={percent-encode(pair.value)}'
 
-      fork test, is-equal(idx, 0)
+      fork test, is-above(idx, 0)
         hold
-          save out, piece
-        miss
-          save out, '{out}&{piece}'
+          builder.append('&')
+
+      builder.append(percent-encode(pair.key))
+      builder.append('=')
+      builder.append(percent-encode(pair.value))
 
       save idx, add(idx, 1)
 
-  back out
+  back builder.finish()
 
 # Encode key-value pairs into a query string (`?a=1&b=2` or
 # `""`).
@@ -245,3 +287,159 @@ task send-service-call, mark async
       save attempt, add(attempt, 1)
 
   back make error, bind value, last-err
+
+# Replace `{name}` path placeholders with percent-encoded parameter
+# values.
+task interpolate-path
+  take template, like text
+  take parameters, like list, like field-pair
+  like text
+
+  flex resolved, template
+  firm count, parameters.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm pair, get(parameters, index)
+      firm token, '\{{pair.key}\}'
+      save resolved, replace-all(resolved, token, percent-encode(pair.value))
+      save index, add(index, 1)
+
+  back resolved
+
+# Build a `service-call` from any declarative `api-request` mold,
+# connection credentials, and runtime parameter input.
+task build-api-call
+  suit output
+  suit error
+  take request
+    like api-request
+      head output
+      head error
+  take credentials, like api-credentials
+  take input, like api-call-input
+  like service-call
+
+  firm resolved-path, interpolate-path(request.path, input.path-parameters)
+  firm auth-kind, lower(trim(request.auth-kind))
+  firm trimmed-key, trim(credentials.api-key)
+  firm trimmed-auth-query, trim(request.auth-query)
+
+  firm needs-query-auth
+    and
+      is-equal(auth-kind, 'query')
+      is-unequal(trimmed-key, '')
+      is-unequal(trimmed-auth-query, '')
+
+  firm query-string
+    fork test, needs-query-auth
+      hold
+        flex query-list, like list, like field-pair
+          make list
+
+        firm query-count, input.query-parameters.length
+        flex query-index, 0
+
+        walk test
+          hook test, is-below(query-index, query-count)
+          hook hold
+            query-list.push(get(input.query-parameters, query-index))
+            save query-index, add(query-index, 1)
+
+        query-list.push
+          make field-pair
+            bind key, trimmed-auth-query
+            bind value, trimmed-key
+
+        encode-query-string(query-list)
+      miss
+        encode-query-string(input.query-parameters)
+
+  firm base-joined, join-url(credentials.base-url, resolved-path)
+  firm final-url, '{base-joined}{query-string}'
+  firm method-name, upper(trim(request.method))
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  firm needs-content-type
+    or
+      is-unequal(input.body, '')
+      is-equal(method-name, 'POST')
+      is-equal(method-name, 'PUT')
+      is-equal(method-name, 'PATCH')
+
+  firm trimmed-content-type, trim(request.content-type)
+
+  fork test
+    hook test
+      and
+        needs-content-type
+        is-unequal(trimmed-content-type, '')
+    hold
+      headers.set('content-type', trimmed-content-type)
+
+  firm raw-auth-header, trim(request.auth-header)
+  firm auth-header-name
+    fork test, is-equal(raw-auth-header, '')
+      hold
+        'authorization'
+      miss
+        raw-auth-header
+
+  fork test, is-unequal(trimmed-key, '')
+    hold
+      sift auth-kind
+        case 'bearer'
+          headers.set(auth-header-name, 'Bearer {trimmed-key}')
+        case 'header'
+          headers.set(auth-header-name, trimmed-key)
+        case 'query'
+          void
+        case 'none'
+          void
+        miss void
+
+  merge(headers, credentials.extra-headers)
+
+  firm header-count, input.header-parameters.length
+  flex header-index, 0
+
+  walk test
+    hook test, is-below(header-index, header-count)
+    hook hold
+      firm header-pair, get(input.header-parameters, header-index)
+      headers.set(header-pair.key, header-pair.value)
+      save header-index, add(header-index, 1)
+
+  back
+    make service-call
+      bind method, method-name
+      bind url, final-url
+      bind body, input.body
+      bind headers, headers
+      bind timeout-milliseconds, credentials.timeout-milliseconds
+      bind maximum-retries, credentials.maximum-retries
+
+# Execute any declarative `api-request` mold through the shared
+# retryable HTTP transport.
+task execute-api-request, mark async
+  suit output
+  suit error
+  take request
+    like api-request
+      head output
+      head error
+  take credentials, like api-credentials
+  take input, like api-call-input
+  like result
+    like service-reply
+    like provider-error
+
+  firm call, build-api-call(request, credentials, input)
+  back send-service-call(call)

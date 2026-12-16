@@ -1,0 +1,533 @@
+# Unit and integration tests for `@tree/telemetry` (`metrics` and `observe`).
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find contains
+
+load @tree/telemetry/metrics
+  find make-metric-registry
+  find is-forbidden-label-key
+  find register-metric-label
+  find increment-counter
+  find set-gauge
+  find observe-histogram
+  find read-counter
+  find read-gauge
+  find read-histogram
+  find escape-prometheus-label-value
+  find format-prometheus-exposition
+  find build-otlp-metrics-json
+
+load @tree/telemetry/observe
+  find make-tracer
+  find parse-traceparent
+  find format-traceparent
+  find build-otlp-traces-payload
+  find traffic-decision-to-http-headers
+
+load @tree/workspace/traffic-control
+  find traffic-decision
+
+test 'telemetry metrics: counter increments, accumulation, and validation'
+  firm reg, make-metric-registry(16)
+  want hold reg.register-label('method')
+  want hold reg.register-label('route')
+
+  flex labels
+    like hash
+      like text
+      like text
+    make hash
+  labels.set('method', 'GET')
+  labels.set('route', '/orders')
+
+  firm r1, reg.increment('http.requests', labels, 1)
+  flex key1, ''
+  sift r1
+    case metric-recorded
+      link series-key
+      save key1, series-key
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'should-not-reject'
+
+  want equal key1, 'http.requests|method=GET|route=/orders'
+  want equal read-counter(reg, key1), 1
+
+  firm r2, increment-counter(reg, 'http.requests', labels, 4)
+  sift r2
+    case metric-recorded
+      link series-key
+      want equal series-key, key1
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'should-not-reject'
+
+  want equal read-counter(reg, key1), 5
+  want equal read-counter(reg, 'missing-series'), 0
+
+  # Negative delta is rejected.
+  firm neg, reg.increment('http.requests', labels, -2)
+  sift neg
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'counter-delta-negative'
+    case metric-recorded
+      link series-key
+      want equal series-key, 'should-reject-negative'
+
+  # Empty metric name is rejected.
+  firm empty-name, reg.increment('   ', labels, 1)
+  sift empty-name
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'empty-metric-name'
+    case metric-recorded
+      link series-key
+      want equal series-key, 'should-reject-empty-name'
+
+test 'telemetry metrics: gauges set, overwrite, and missing lookup'
+  firm reg, make-metric-registry(8)
+  want hold reg.register-label('pool')
+
+  flex labels
+    like hash
+      like text
+      like text
+    make hash
+  labels.set('pool', 'primary')
+
+  firm g1, reg.record-gauge('db.connections', labels, 12)
+  flex series, ''
+  sift g1
+    case metric-recorded
+      link series-key
+      save series, series-key
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'should-record-gauge'
+
+  sift read-gauge(reg, series)
+    case some
+      link val
+      want equal val, 12
+    case none
+      want equal 1, 0
+
+  firm g2, set-gauge(reg, 'db.connections', labels, 7)
+  sift g2
+    case metric-recorded
+      link series-key
+      want equal series-key, series
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'should-update-gauge'
+
+  sift read-gauge(reg, series)
+    case some
+      link val
+      want equal val, 7
+    case none
+      want equal 1, 0
+
+  sift read-gauge(reg, 'absent-gauge')
+    case none
+      want hold true
+    case some
+      link val
+      want equal val, -1
+
+test 'telemetry metrics: histogram observations compute count, sum, min, max, and cumulative buckets'
+  firm reg, make-metric-registry(8)
+  want hold reg.register-label('op')
+
+  flex labels
+    like hash
+      like text
+      like text
+    make hash
+  labels.set('op', 'query')
+
+  # Default bounds: [5, 10, 25, 50, 100, 250, 500, 1000, 5000]
+  firm o1, reg.observe('db.latency', labels, 4)
+  firm o2, observe-histogram(reg, 'db.latency', labels, 25)
+  firm o3, reg.observe('db.latency', labels, 120)
+  firm o4, reg.observe('db.latency', labels, 9000)
+
+  flex series, ''
+  sift o1
+    case metric-recorded
+      link series-key
+      save series, series-key
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'should-record-hist'
+
+  sift read-histogram(reg, series)
+    case some
+      link snap
+      want equal snap.count, 4
+      want equal snap.sum, 9149
+      want equal snap.minimum, 4
+      want equal snap.maximum, 9000
+      # Bucket counts: <=5: 1, <=10: 1, <=25: 2, <=50: 2, <=100: 2, <=250: 3, <=500: 3, <=1000: 3, <=5000: 3
+      want equal snap.bucket-counts.get(0), 1
+      want equal snap.bucket-counts.get(1), 1
+      want equal snap.bucket-counts.get(2), 2
+      want equal snap.bucket-counts.get(4), 2
+      want equal snap.bucket-counts.get(5), 3
+      want equal snap.bucket-counts.get(8), 3
+    case none
+      want equal 1, 0
+
+test 'telemetry metrics: low-cardinality label guardrails reject forbidden keys, bad values, and cap overflow'
+  # Forbidden label keys are always blocked.
+  want hold is-forbidden-label-key('user_id')
+  want hold is-forbidden-label-key('account-id')
+  want hold is-forbidden-label-key('request_id')
+  want hold is-forbidden-label-key('trace_id')
+  want hold is-forbidden-label-key('session_id')
+  want hold is-forbidden-label-key('email')
+  want hold is-forbidden-label-key('ip')
+  want hold is-forbidden-label-key('url')
+  want hold is-forbidden-label-key('auth_token')
+  want hold not(is-forbidden-label-key('status'))
+
+  firm reg, make-metric-registry(2)
+  want hold not(reg.register-label('user_id'))
+  want hold not(reg.register-label(''))
+
+  flex permitted-status, like list, like text
+    make list
+  permitted-status.push('200')
+  permitted-status.push('404')
+  permitted-status.push('500')
+  want hold register-metric-label(reg, 'status', permitted-status)
+  want hold reg.register-label('region')
+
+  # Undeclared label key rejected.
+  flex undeclared
+    like hash
+      like text
+      like text
+    make hash
+  undeclared.set('tier', 'pro')
+  sift reg.increment('api.calls', undeclared, 1)
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal label-key, 'tier'
+      want equal reason, 'undeclared-label-key'
+    case metric-recorded
+      link series-key
+      want equal series-key, 'should-reject-undeclared'
+
+  # Closed value set rejects unlisted value.
+  flex bad-status
+    like hash
+      like text
+      like text
+    make hash
+  bad-status.set('status', '418')
+  sift reg.increment('api.calls', bad-status, 1)
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'value-not-in-allowed-set'
+    case metric-recorded
+      link series-key
+      want equal series-key, 'should-reject-unlisted'
+
+  # High-cardinality values (UUID, email, URL, 8+ digits) rejected.
+  flex uuid-lbl
+    like hash
+      like text
+      like text
+    make hash
+  uuid-lbl.set('region', '550e8400-e29b-41d4-a716-446655440000')
+  sift reg.increment('api.calls', uuid-lbl, 1)
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'high-cardinality-label-value'
+    case metric-recorded
+      link series-key
+      want equal series-key, 'should-reject-uuid'
+
+  flex email-lbl
+    like hash
+      like text
+      like text
+    make hash
+  email-lbl.set('region', 'alice@example.com')
+  sift reg.increment('api.calls', email-lbl, 1)
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'high-cardinality-label-value'
+    case metric-recorded
+      link series-key
+      want equal series-key, 'should-reject-email'
+
+  flex digits-lbl
+    like hash
+      like text
+      like text
+    make hash
+  digits-lbl.set('region', 'ord12345678')
+  sift reg.increment('api.calls', digits-lbl, 1)
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'high-cardinality-label-value'
+    case metric-recorded
+      link series-key
+      want equal series-key, 'should-reject-digits'
+
+  # Per-label dynamic cardinality cap = 2.
+  flex r-us
+    like hash
+      like text
+      like text
+    make hash
+  r-us.set('region', 'us-east')
+  flex r-eu
+    like hash
+      like text
+      like text
+    make hash
+  r-eu.set('region', 'eu-west')
+  flex r-ap
+    like hash
+      like text
+      like text
+    make hash
+  r-ap.set('region', 'ap-south')
+
+  sift reg.increment('api.calls', r-us, 1)
+    case metric-recorded
+      link series-key
+      want hold contains(series-key, 'region=us-east')
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'should-allow-first'
+
+  sift reg.increment('api.calls', r-eu, 1)
+    case metric-recorded
+      link series-key
+      want hold contains(series-key, 'region=eu-west')
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'should-allow-second'
+
+  # Reusing an already observed value still succeeds.
+  sift reg.increment('api.calls', r-us, 2)
+    case metric-recorded
+      link series-key
+      want equal read-counter(reg, series-key), 3
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'should-allow-repeat'
+
+  # 3rd distinct value exceeds cap of 2.
+  sift reg.increment('api.calls', r-ap, 1)
+    case metric-label-rejected
+      link label-key
+      link reason
+      want equal reason, 'label-cardinality-cap-exceeded'
+    case metric-recorded
+      link series-key
+      want equal series-key, 'should-reject-cap'
+
+test 'telemetry metrics: Prometheus exposition and OTLP JSON export'
+  firm reg, make-metric-registry(8)
+  want hold reg.register-label('env')
+
+  flex labels
+    like hash
+      like text
+      like text
+    make hash
+  labels.set('env', 'prod')
+
+  reg.increment('http-requests.total', labels, 3)
+  reg.record-gauge('queue-depth', labels, 9)
+  reg.observe('rpc-latency', labels, 15)
+
+  firm prom, format-prometheus-exposition(reg)
+  want hold contains(prom, '# TYPE http_requests_total counter')
+  want hold contains(prom, 'http_requests_total{env="prod"} 3')
+  want hold contains(prom, '# TYPE queue_depth gauge')
+  want hold contains(prom, 'queue_depth{env="prod"} 9')
+  want hold contains(prom, '# TYPE rpc_latency histogram')
+  want hold contains(prom, 'rpc_latency_bucket{env="prod",le="25"} 1')
+  want hold contains(prom, 'rpc_latency_bucket{env="prod",le="+Inf"} 1')
+  want hold contains(prom, 'rpc_latency_sum{env="prod"} 15')
+  want hold contains(prom, 'rpc_latency_count{env="prod"} 1')
+
+  want equal escape-prometheus-label-value('a\\b"c\nd'), 'a\\\\b\\"c\\nd'
+
+  firm otlp, build-otlp-metrics-json(reg, 'billing-svc', 1700000000000)
+  want hold contains(otlp, '"resourceMetrics"')
+  want hold contains(otlp, '"billing-svc"')
+  want hold contains(otlp, '"@tree/telemetry/metrics"')
+  want hold contains(otlp, '"http_requests_total"')
+  want hold contains(otlp, '"queue_depth"')
+  want hold contains(otlp, '"rpc_latency"')
+  want hold contains(otlp, '"explicitBounds"')
+
+test 'telemetry observe: W3C traceparent parsing, validation, and formatting'
+  firm valid-hdr, '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'
+  sift parse-traceparent(valid-hdr)
+    case okay
+      link ctx
+      want equal ctx.version, '00'
+      want equal ctx.trace-identifier, '4bf92f3577b34da6a3ce929d0e0e4736'
+      want equal ctx.parent-span-identifier, '00f067aa0ba902b7'
+      want equal ctx.trace-flags, '01'
+      want hold ctx.sampled
+      want equal format-traceparent(ctx), valid-hdr
+    case error
+      link err
+      want equal err, 'should-parse-valid'
+
+  # Unsampled flag (even last nibble) and uppercase normalization.
+  sift parse-traceparent('  00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-00  ')
+    case okay
+      link ctx
+      want hold not(ctx.sampled)
+      want equal ctx.trace-identifier, '4bf92f3577b34da6a3ce929d0e0e4736'
+    case error
+      link err
+      want equal err, 'should-parse-uppercase'
+
+  # Invalid cases.
+  sift parse-traceparent('00-short-span')
+    case error
+      link err
+      want equal err, 'invalid-traceparent-format'
+    case okay
+      link ctx
+      want equal ctx.version, 'should-fail-format'
+
+  sift parse-traceparent('ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01')
+    case error
+      link err
+      want equal err, 'invalid-traceparent-version'
+    case okay
+      link ctx
+      want equal ctx.version, 'should-fail-version'
+
+  sift parse-traceparent('00-00000000000000000000000000000000-00f067aa0ba902b7-01')
+    case error
+      link err
+      want equal err, 'invalid-trace-identifier'
+    case okay
+      link ctx
+      want equal ctx.version, 'should-fail-zero-trace'
+
+  sift parse-traceparent('00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01')
+    case error
+      link err
+      want equal err, 'invalid-parent-span-identifier'
+    case okay
+      link ctx
+      want equal ctx.version, 'should-fail-zero-parent'
+
+  sift parse-traceparent('00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-zz')
+    case error
+      link err
+      want equal err, 'invalid-trace-flags'
+    case okay
+      link ctx
+      want equal ctx.version, 'should-fail-flags'
+
+test 'telemetry observe: tracer spans, parent-child propagation, immutability after end, and OTLP export'
+  firm tr, make-tracer('checkout-api', '2.1.0')
+  firm root, tr.start-span('http.server', 1000)
+  root.set-attribute('http.method', 'POST')
+  want equal root.duration-milliseconds(), 0
+
+  firm child, tr.start-child-span(root, 'db.query', 1010)
+  want equal child.trace-identifier, root.trace-identifier
+  sift child.parent-span-identifier
+    case some
+      link pid
+      want equal pid, root.span-identifier
+    case none
+      want equal 1, 0
+
+  child.record-error('connection timeout', 1045)
+  child.end-span(1050)
+  want equal child.duration-milliseconds(), 40
+  # Idempotent end and post-end mutations ignored.
+  child.end-span(2000)
+  want equal child.duration-milliseconds(), 40
+  child.set-attribute('late', 'ignored')
+  want hold not(child.attributes.has('late'))
+
+  # Unfinished root span is not included in finished-spans yet.
+  want equal tr.finished-spans().length, 1
+
+  root.end-span(1125)
+  want equal root.duration-milliseconds(), 125
+  want equal tr.finished-spans().length, 2
+
+  firm tp, root.to-traceparent(true)
+  sift parse-traceparent(tp)
+    case okay
+      link parsed
+      want equal parsed.trace-identifier, root.trace-identifier
+      want equal parsed.parent-span-identifier, root.span-identifier
+      want hold parsed.sampled
+    case error
+      link err
+      want equal err, 'should-roundtrip-traceparent'
+
+  firm json, tr.build-otlp-traces-json()
+  want hold contains(json, '"resourceSpans"')
+  want hold contains(json, '"checkout-api"')
+  want hold contains(json, '"2.1.0"')
+  want hold contains(json, '"db.query"')
+  want hold contains(json, '"connection timeout"')
+  want hold contains(json, '"exception"')
+  want hold contains(json, '"1010000000"')
+
+test 'telemetry observe: traffic decisions map to HTTP rate-limit headers'
+  firm admitted-dec
+    make traffic-admitted
+      bind remaining-tokens, 42
+      bind limit, 100
+  firm ok-out, traffic-decision-to-http-headers(admitted-dec)
+  want hold ok-out.admitted
+  want equal ok-out.http-status, 200
+  want equal ok-out.headers.get('x-ratelimit-limit'), '100'
+  want equal ok-out.headers.get('x-ratelimit-remaining'), '42'
+
+  firm limited-dec
+    make traffic-limited
+      bind retry-after-seconds, 17
+      bind limit, 100
+      bind reason, 'burst-exceeded'
+  firm lim-out, traffic-decision-to-http-headers(limited-dec)
+  want hold not(lim-out.admitted)
+  want equal lim-out.http-status, 429
+  want equal lim-out.headers.get('x-ratelimit-limit'), '100'
+  want equal lim-out.headers.get('x-ratelimit-remaining'), '0'
+  want equal lim-out.headers.get('retry-after'), '17'
+  want equal lim-out.headers.get('x-ratelimit-reason'), 'burst-exceeded'

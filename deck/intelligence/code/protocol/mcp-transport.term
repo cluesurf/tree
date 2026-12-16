@@ -1,0 +1,437 @@
+# Live Model Context Protocol (MCP) transports for
+# `@tree/intelligence`: Streamable-HTTP client over
+# `@term/base/network/http` with direct JSON and Server-Sent
+# Events (`text/event-stream`) decoding, plus newline-delimited
+# stdio framing and batch dispatch for `mcp-server`.
+mark stable
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find format, name json-format
+  find from-number
+  find from-text
+  find make-object
+  find set-field
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/network/http
+  find request
+
+load @term/base/network/sse
+  find feed-sse-chunk
+  find make-sse-parser
+
+load @term/base/text
+  find contains
+  find lines
+  find lower
+  find replace-all
+  find starts-with
+  find trim
+
+load @term/base/text-builder
+  find make-text-builder
+
+load ./mcp
+  find mcp-client
+  find mcp-response
+  find mcp-server
+  find parse-mcp-response
+
+# Build a JSON-RPC 2.0 request envelope for any MCP method.
+task build-json-rpc-request, mark private
+  take request-identifier, like number
+  take method, like text
+  take parameters, like dynamic
+  like text
+
+  firm envelope, make-object()
+
+  set-field(envelope, 'jsonrpc', from-text('2.0'))
+  set-field(envelope, 'id', from-number(to-decimal(request-identifier)))
+  set-field(envelope, 'method', from-text(method))
+  set-field(envelope, 'params', parameters)
+
+  back json-format(envelope)
+
+# Build a JSON-RPC 2.0 `resources/list` request string using
+# `client`'s request counter.
+task build-resources-list-request
+  take client, like mcp-client
+  like text
+
+  firm request-identifier, client.next-request-id
+  save client.next-request-id, add(request-identifier, 1)
+
+  back build-json-rpc-request(request-identifier, 'resources/list', make-object())
+
+# Build a JSON-RPC 2.0 `prompts/list` request string using
+# `client`'s request counter.
+task build-prompts-list-request
+  take client, like mcp-client
+  like text
+
+  firm request-identifier, client.next-request-id
+  save client.next-request-id, add(request-identifier, 1)
+
+  back build-json-rpc-request(request-identifier, 'prompts/list', make-object())
+
+# Parse a Server-Sent Events stream body containing one or more
+# `data: {...}` MCP JSON-RPC 2.0 envelopes into an
+# `mcp-response`.
+task parse-mcp-sse-response, mark roam
+  take stream-body, like text
+  like mcp-response
+
+  firm parser, make-sse-parser()
+  firm initial-events, feed-sse-chunk(parser, stream-body)
+  firm flushed-events, feed-sse-chunk(parser, '\n\n')
+
+  flex payload-text, ''
+  flex index, 0
+  firm initial-total, initial-events.length
+
+  walk test
+    hook test, is-below(index, initial-total)
+    hook hold
+      firm event, get(initial-events, index)
+      firm candidate, trim(event.data)
+
+      fork test, starts-with(candidate, '{')
+        hold
+          save payload-text, candidate
+
+      save index, add(index, 1)
+
+  flex flush-index, 0
+  firm flushed-total, flushed-events.length
+
+  walk test
+    hook test, is-below(flush-index, flushed-total)
+    hook hold
+      firm event, get(flushed-events, flush-index)
+      firm candidate, trim(event.data)
+
+      fork test, starts-with(candidate, '{')
+        hold
+          save payload-text, candidate
+
+      save flush-index, add(flush-index, 1)
+
+  fork test, is-equal(payload-text, '')
+    hold
+      back
+        make mcp-response
+          bind request-id, 0
+          bind is-error, true
+          bind error-code, -32700
+          bind error-message, 'no JSON-RPC payload found in SSE response'
+          bind result-json, ''
+
+  back parse-mcp-response(payload-text)
+
+# Parse an MCP HTTP response body supporting both direct
+# `application/json` and `text/event-stream` SSE responses.
+task parse-mcp-http-body, mark roam
+  take body, like text
+  take content-type, like text
+    fall ''
+  like mcp-response
+
+  firm lowered-content-type, lower(content-type)
+  firm trimmed-body, trim(body)
+
+  fork test
+    hook test
+      or
+        contains(lowered-content-type, 'text/event-stream')
+        starts-with(trimmed-body, 'data:')
+        starts-with(trimmed-body, 'event:')
+        starts-with(trimmed-body, ':')
+    hold back parse-mcp-sse-response(body)
+
+  fork test, is-equal(trimmed-body, '')
+    hold
+      back
+        make mcp-response
+          bind request-id, 0
+          bind is-error, true
+          bind error-code, -32700
+          bind error-message, 'empty MCP HTTP response body'
+          bind result-json, ''
+
+  back parse-mcp-response(trimmed-body)
+
+# Send a JSON-RPC 2.0 request to an MCP Streamable-HTTP
+# `endpoint` and decode either a direct JSON response or an
+# SSE `data: {...}` event envelope into `mcp-response`.
+task send-mcp-http
+  mark async
+  mark roam
+  take endpoint, like text
+  take request-json, like text
+  take protocol-version, like text
+    fall '2025-03-26'
+  take timeout-milliseconds, like number
+    fall 30000
+  take session-identifier, like text
+    fall ''
+  like mcp-response
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('content-type', 'application/json')
+  headers.set('accept', 'application/json, text/event-stream')
+  headers.set('mcp-protocol-version', protocol-version)
+
+  fork test, is-unequal(trim(session-identifier), '')
+    hold
+      headers.set('mcp-session-id', session-identifier)
+
+  firm http-answer
+    request 'POST'
+      endpoint
+      request-json
+      headers
+      timeout-milliseconds
+      wait true
+      halt kink
+
+  fork test
+    hook test
+      or
+        is-below(http-answer.status, 200)
+        is-minimum(http-answer.status, 300)
+    hold
+      firm detail, trim(http-answer.body)
+
+      back
+        make mcp-response
+          bind request-id, 0
+          bind is-error, true
+          bind error-code, http-answer.status
+          bind error-message, 'HTTP {http-answer.status}: {detail}'
+          bind result-json, ''
+
+  flex response-content-type, ''
+
+  fork test, http-answer.headers.has('content-type')
+    hold
+      save response-content-type, http-answer.headers.get('content-type')
+
+  back parse-mcp-http-body(http-answer.body, response-content-type)
+
+# Send an MCP `initialize` request over Streamable-HTTP.
+task mcp-http-initialize
+  mark async
+  mark roam
+  take client, like mcp-client
+  take endpoint, like text
+  take timeout-milliseconds, like number
+    fall 30000
+  like mcp-response
+
+  firm payload, client.build-initialize()
+
+  back
+    send-mcp-http endpoint
+      payload
+      client.protocol-version
+      timeout-milliseconds
+      ''
+      halt kink
+
+# Send an MCP `tools/list` request over Streamable-HTTP.
+task mcp-http-tools-list
+  mark async
+  mark roam
+  take client, like mcp-client
+  take endpoint, like text
+  take timeout-milliseconds, like number
+    fall 30000
+  like mcp-response
+
+  firm payload, client.build-tools-list()
+
+  back
+    send-mcp-http endpoint
+      payload
+      client.protocol-version
+      timeout-milliseconds
+      ''
+      halt kink
+
+# Send an MCP `tools/call` request over Streamable-HTTP.
+task mcp-http-tools-call
+  mark async
+  mark roam
+  take client, like mcp-client
+  take endpoint, like text
+  take tool-name, like text
+  take arguments-json, like text
+  take timeout-milliseconds, like number
+    fall 30000
+  like mcp-response
+
+  firm payload, client.build-tools-call(tool-name, arguments-json)
+
+  back
+    send-mcp-http endpoint
+      payload
+      client.protocol-version
+      timeout-milliseconds
+      ''
+      halt kink
+
+# Send an MCP `resources/list` request over Streamable-HTTP.
+task mcp-http-resources-list
+  mark async
+  mark roam
+  take client, like mcp-client
+  take endpoint, like text
+  take timeout-milliseconds, like number
+    fall 30000
+  like mcp-response
+
+  firm payload, build-resources-list-request(client)
+
+  back
+    send-mcp-http endpoint
+      payload
+      client.protocol-version
+      timeout-milliseconds
+      ''
+      halt kink
+
+# Send an MCP `resources/read` request over Streamable-HTTP.
+task mcp-http-resources-read
+  mark async
+  mark roam
+  take client, like mcp-client
+  take endpoint, like text
+  take resource-uri, like text
+  take timeout-milliseconds, like number
+    fall 30000
+  like mcp-response
+
+  firm payload, client.build-resource-read(resource-uri)
+
+  back
+    send-mcp-http endpoint
+      payload
+      client.protocol-version
+      timeout-milliseconds
+      ''
+      halt kink
+
+# Send an MCP `prompts/list` request over Streamable-HTTP.
+task mcp-http-prompts-list
+  mark async
+  mark roam
+  take client, like mcp-client
+  take endpoint, like text
+  take timeout-milliseconds, like number
+    fall 30000
+  like mcp-response
+
+  firm payload, build-prompts-list-request(client)
+
+  back
+    send-mcp-http endpoint
+      payload
+      client.protocol-version
+      timeout-milliseconds
+      ''
+      halt kink
+
+# Send an MCP `prompts/get` request over Streamable-HTTP.
+task mcp-http-prompts-get
+  mark async
+  mark roam
+  take client, like mcp-client
+  take endpoint, like text
+  take prompt-name, like text
+  take arguments-json, like text
+  take timeout-milliseconds, like number
+    fall 30000
+  like mcp-response
+
+  firm payload, client.build-prompt-get(prompt-name, arguments-json)
+
+  back
+    send-mcp-http endpoint
+      payload
+      client.protocol-version
+      timeout-milliseconds
+      ''
+      halt kink
+
+# Encode a single JSON-RPC 2.0 message as a newline-delimited
+# MCP stdio frame (stripping embedded CR/LF line breaks).
+task encode-stdio-frame
+  take payload, like text
+  like text
+
+  firm without-carriage, replace-all(payload, '\r', '')
+  firm single-line, trim(replace-all(without-carriage, '\n', ' '))
+
+  back '{single-line}\n'
+
+# Decode a single newline-delimited MCP stdio frame, returning
+# `none` for blank lines.
+task decode-stdio-frame
+  take frame, like text
+  like maybe, like text
+
+  firm cleaned, trim(frame)
+
+  fork test, is-equal(cleaned, '')
+    hold back make none
+
+  back make some, bind value, cleaned
+
+# Process a batch of newline-delimited JSON-RPC 2.0 stdio
+# frames through `server` and return the concatenated
+# newline-delimited response frames.
+task process-stdio-batch, mark roam
+  take server, like mcp-server
+  take stream-text, like text
+  like text
+
+  firm input-lines, lines(stream-text)
+  firm output-builder, make-text-builder()
+  flex index, 0
+  firm total, input-lines.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm decoded, decode-stdio-frame(get(input-lines, index))
+
+      sift decoded
+        case some
+          link value, name request-line
+          firm response-json, server.handle-json(request-line)
+
+          output-builder.append(encode-stdio-frame(response-json))
+        case none
+          void
+
+      save index, add(index, 1)
+
+  back output-builder.finish()
