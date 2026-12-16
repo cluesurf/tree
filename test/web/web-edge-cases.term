@@ -1,0 +1,811 @@
+# Exhaustive edge-case, standard-spec, and negative-error-path test suite
+# for `@tree/network` WebSocket client and `@tree/web` (`hmr`, `worker`,
+# `route`, `cache`, `dev`).
+
+load @term/base/hash
+  find get, name hash-get
+
+load @term/base/json
+  find as-boolean
+  find as-number
+  find as-text
+  find get-field
+  find parse, name parse-json
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find contains
+  find index-of
+  find last-index-of
+  find substring
+
+load ../../deck/network/code/http/websocket-client
+  find compute-reconnect-delay
+  find heartbeat-policy
+  find make-websocket-client
+  find reconnect-policy
+  find websocket-client-options
+
+load ../../deck/web/code/hmr/base
+  find decode-hmr-message
+  find hmr-error-payload
+  find island
+  find make-hmr-client
+  find make-hmr-graph
+  find make-hmr-hub
+  find script
+  find stylesheet
+
+load ../../deck/web/code/worker/base
+  find cache-first
+  find cache-only
+  find decode-worker-request
+  find decode-worker-response
+  find make-service-worker-router
+  find make-worker-channel
+  find make-worker-host
+  find make-worker-pool
+  find make-worker-request
+  find make-worker-response
+  find network-first
+  find network-only
+  find stale-while-revalidate
+  find transferable-descriptor
+  find worker-response
+
+load ../../deck/web/code/route/base
+  find cache-data
+  find cache-link
+  find cache-live
+  find cache-private
+  find cache-static
+  find make-route-manifest
+  find match-route
+  find route-entry
+
+load ../../deck/web/code/cache/base
+  find compute-weak-etag
+  find etag-matches
+  find evaluate-conditional-get
+
+load ../../deck/web/code/dev/base
+  find dev-server-config
+  find inject-hmr-script
+  find make-dev-server
+  find make-dev-server-config
+
+# Helper returning a single GET method list for route registration.
+task make-edge-get-methods
+  like list, like text
+
+  flex methods, like list, like text
+    make list
+
+  methods.push('GET')
+  back methods
+
+# Helper SSR renderer with uppercase `</BODY>` for dev-server tests.
+task render-uppercase-page
+  take path, like text
+  like text
+
+  back '<!doctype html><HTML><BODY><main>{path}</main></BODY></HTML>'
+
+test 'websocket client: queue overflow, backoff, close, heartbeat'
+  # 1. Exponential backoff boundary cases: attempt <= 0 and huge attempt (50).
+  firm policy
+    make reconnect-policy
+      bind enabled, true
+      bind initial-delay-milliseconds, 100
+      bind maximum-delay-milliseconds, 5000
+      bind backoff-multiplier, 2.0
+      bind maximum-attempts, 5
+
+  want equal, compute-reconnect-delay(policy, 0), 100
+  want equal, compute-reconnect-delay(policy, -4), 100
+  want equal, compute-reconnect-delay(policy, 1), 100
+  want equal, compute-reconnect-delay(policy, 2), 200
+  want equal, compute-reconnect-delay(policy, 50), 5000
+
+  firm zero-cap
+    make reconnect-policy
+      bind enabled, true
+      bind initial-delay-milliseconds, 250
+      bind maximum-delay-milliseconds, 0
+      bind backoff-multiplier, 2.0
+      bind maximum-attempts, 5
+  want equal, compute-reconnect-delay(zero-cap, 3), 0
+
+  # 2. Bounded outbound queue overflow returns false without exceeding limit.
+  flex sent-frames, like list, like text
+    make list
+  flex close-calls, like list, like number
+    make list
+  flex error-messages, like list, like text
+    make list
+  flex received-messages, like list, like text
+    make list
+
+  firm bounded-options
+    make websocket-client-options
+      bind url, 'wss://example.com/socket'
+      bind reconnect, policy
+      bind heartbeat
+        make heartbeat-policy
+          bind enabled, true
+          bind interval-milliseconds, 1000
+          bind timeout-milliseconds, 500
+          bind ping-payload, '__ping__'
+          bind pong-payload, '__pong__'
+      bind maximum-queue-size, 2
+
+  firm client
+    make-websocket-client
+      bind options, bounded-options
+      bind transport-send
+        task record-send
+          take data, like text
+          like void
+
+          sent-frames.push(data)
+      bind transport-close
+        task record-close
+          take code, like number
+          take reason, like text
+          like void
+
+          read reason
+          close-calls.push(code)
+
+  client.on-error
+    task record-error
+      take message, like text
+      like void
+
+      error-messages.push(message)
+
+  client.on-message
+    task record-message
+      take data, like text
+      like void
+
+      received-messages.push(data)
+
+  want hold, client.send-text('frame-1')
+  want hold, client.send-text('frame-2')
+  want hold, not(client.send-text('frame-3-overflow'))
+  want equal, client.outbound-queue.length, 2
+
+  # Opening flushes queued frames in FIFO order.
+  client.handle-open()
+  want hold, client.is-open()
+  want equal, sent-frames.length, 2
+  want equal, sent-frames.get(0), 'frame-1'
+  want equal, sent-frames.get(1), 'frame-2'
+  want equal, client.outbound-queue.length, 0
+
+  # 3. Exact missed-heartbeat threshold disconnect.
+  want hold, client.tick-heartbeat()
+  want equal, client.missed-heartbeats, 1
+  want equal, sent-frames.get(2), '__ping__'
+
+  # Pong resets missed counter without incrementing received-count.
+  client.handle-message('__pong__')
+  want equal, client.missed-heartbeats, 0
+  want equal, client.received-count, 0
+  want equal, received-messages.length, 0
+
+  # Unanswered ping followed by next tick triggers heartbeat timeout disconnect.
+  want hold, client.tick-heartbeat()
+  want equal, client.missed-heartbeats, 1
+  want hold, not(client.tick-heartbeat())
+  want equal, error-messages.length, 1
+  want equal, error-messages.get(0), 'heartbeat timeout'
+  want equal, client.state-name(), 'reconnecting'
+  want equal, close-calls.length, 1
+
+  # 4. Close idempotency from reconnecting and already-closed states.
+  client.close(1000, 'shutdown')
+  want equal, client.state-name(), 'closed'
+  want equal, close-calls.length, 2
+
+  client.close(1000, 'duplicate')
+  want equal, client.state-name(), 'closed'
+  want equal, close-calls.length, 2
+  want hold, not(client.send-text('after-close'))
+
+  # 5. Heartbeat disabled never sends pings and forwards pong payloads.
+  flex quiet-sent, like list, like text
+    make list
+  flex quiet-received, like list, like text
+    make list
+
+  firm disabled-options
+    make websocket-client-options
+      bind url, 'wss://example.com/no-hb'
+      bind heartbeat
+        make heartbeat-policy
+          bind enabled, false
+          bind interval-milliseconds, 1000
+          bind timeout-milliseconds, 500
+          bind ping-payload, '__ping__'
+          bind pong-payload, '__pong__'
+      bind maximum-queue-size, 0
+
+  firm quiet-client
+    make-websocket-client
+      bind options, disabled-options
+      bind transport-send
+        task record-quiet-send
+          take data, like text
+          like void
+
+          quiet-sent.push(data)
+      bind transport-close
+        task ignore-quiet-close
+          take code, like number
+          take reason, like text
+          like void
+
+          read code
+          read reason
+
+  quiet-client.on-message
+    task record-quiet-message
+      take data, like text
+      like void
+
+      quiet-received.push(data)
+
+  # Zero maximum-queue-size rejects queuing while connecting.
+  want hold, not(quiet-client.send-text('blocked'))
+  quiet-client.handle-open()
+  want hold, quiet-client.tick-heartbeat()
+  want hold, quiet-client.tick-heartbeat()
+  want equal, quiet-sent.length, 0
+  want equal, quiet-client.missed-heartbeats, 0
+  quiet-client.handle-message('__pong__')
+  want equal, quiet-received.length, 1
+  want equal, quiet-received.get(0), '__pong__'
+
+test 'hmr graph: unknown file, diamond graph, pure non-accepting vs accepting cycles'
+  firm script-kind, make script
+  firm island-kind, make island
+
+  # 1. Invalidating an unknown file escalates to full reload.
+  firm unknown-graph, make-hmr-graph()
+  firm unknown-plan, unknown-graph.invalidate('/missing/file.term', 100)
+  want hold, unknown-plan.needs-full-reload
+  want equal, unknown-plan.updates.length, 0
+  want equal, unknown-plan.invalidated-paths.length, 1
+  want equal, unknown-plan.invalidated-paths.get(0), '/missing/file.term'
+
+  # 2. Diamond dependency graph converges to a single deduplicated update.
+  firm diamond, make-hmr-graph()
+  diamond.register-module('/d/root.term', island-kind, true)
+  diamond.register-module('/d/left.term', script-kind, false)
+  diamond.register-module('/d/right.term', script-kind, false)
+  diamond.register-module('/d/leaf.term', script-kind, false)
+  diamond.link-dependency('/d/root.term', '/d/left.term')
+  diamond.link-dependency('/d/root.term', '/d/right.term')
+  diamond.link-dependency('/d/left.term', '/d/leaf.term')
+  diamond.link-dependency('/d/right.term', '/d/leaf.term')
+
+  firm diamond-plan, diamond.invalidate('/d/leaf.term', 200)
+  want hold, not(diamond-plan.needs-full-reload)
+  want equal, diamond-plan.updates.length, 1
+  want equal, diamond-plan.updates.get(0).accepted-path, '/d/root.term'
+  want equal, diamond-plan.invalidated-paths.length, 4
+
+  # 3. Pure non-accepting 3-node cycle escalates to full reload.
+  firm bad-cycle, make-hmr-graph()
+  bad-cycle.register-module('/c/a.term', script-kind, false)
+  bad-cycle.register-module('/c/b.term', script-kind, false)
+  bad-cycle.register-module('/c/c.term', script-kind, false)
+  bad-cycle.link-dependency('/c/a.term', '/c/b.term')
+  bad-cycle.link-dependency('/c/b.term', '/c/c.term')
+  bad-cycle.link-dependency('/c/c.term', '/c/a.term')
+
+  firm bad-cycle-plan, bad-cycle.invalidate('/c/a.term', 300)
+  want hold, bad-cycle-plan.needs-full-reload
+  want equal, bad-cycle-plan.updates.length, 0
+
+  # 4. Accepting cycle terminates with bounded single update.
+  firm good-cycle, make-hmr-graph()
+  good-cycle.register-module('/g/a.term', script-kind, false)
+  good-cycle.register-module('/g/b.term', island-kind, true)
+  good-cycle.link-dependency('/g/a.term', '/g/b.term')
+  good-cycle.link-dependency('/g/b.term', '/g/a.term')
+
+  firm good-cycle-plan, good-cycle.invalidate('/g/a.term', 400)
+  want hold, not(good-cycle-plan.needs-full-reload)
+  want equal, good-cycle-plan.updates.length, 1
+  want equal, good-cycle-plan.updates.get(0).accepted-path, '/g/b.term'
+
+test 'hmr protocol and hub: malformed json, duplicate sub, error replay'
+  # 1. Negative decode cases for `decode-hmr-message`.
+  flex bad-payloads, like list, like text
+    make list
+  bad-payloads.push('not-json{{{')
+  bad-payloads.push('[1,2,3]')
+  bad-payloads.push('"just-a-string"')
+  bad-payloads.push('{}')
+  bad-payloads.push('{"type":42}')
+  bad-payloads.push('{"type":"unknown-kind"}')
+  bad-payloads.push('{"type":"update"}')
+  bad-payloads.push('{"type":"update","updates":[{"kind":"script-update"}]}')
+  firm bad-kind-item, '{"kind":"bad","path":"/a","acceptedPath":"/a"}'
+  bad-payloads.push('{"type":"update","updates":[{bad-kind-item}]}')
+  bad-payloads.push('{"type":"prune"}')
+  bad-payloads.push('{"type":"prune","paths":[123]}')
+  bad-payloads.push('{"type":"error-overlay","error":"not-an-object"}')
+
+  walk bad-payloads
+    take site, name raw-bad
+
+    firm decoded, decode-hmr-message(raw-bad)
+    sift decoded
+      case error
+        want hold, true
+      case okay
+        want hold, false
+
+  # 2. Duplicate subscribe replaces sender cleanly and unsubscribe is idempotent.
+  firm graph, make-hmr-graph()
+  firm hub, make-hmr-hub(graph)
+  flex tab-one-first, like list, like text
+    make list
+  flex tab-one-second, like list, like text
+    make list
+
+  hub.subscribe
+    bind client-identifier, 'tab-1'
+    bind sender
+      task capture-first
+        take payload, like text
+        like void
+
+        tab-one-first.push(payload)
+
+  hub.subscribe
+    bind client-identifier, 'tab-1'
+    bind sender
+      task capture-second
+        take payload, like text
+        like void
+
+        tab-one-second.push(payload)
+
+  want equal, hub.client-count(), 1
+
+  # 3. Active error is replayed to late joiners and cleared cleanly.
+  firm active-error
+    make hmr-error-payload
+      bind message, 'syntax failure'
+      bind file-path, '/app/page.term'
+      bind line, 7
+      bind column, 2
+      bind frame, '7 | firm x'
+
+  firm delivered, hub.broadcast-error(active-error)
+  want equal, delivered, 1
+
+  firm late-client, make-hmr-client()
+  flex late-messages, like list, like text
+    make list
+
+  hub.subscribe
+    bind client-identifier, 'tab-late'
+    bind sender
+      task forward-late
+        take payload, like text
+        like void
+
+        late-messages.push(payload)
+        late-client.apply-message-json(payload)
+
+  want equal, hub.client-count(), 2
+  want equal, late-messages.length, 2
+  want hold, late-client.is-connected
+  sift late-client.active-error-overlay
+    case some
+      want equal, value.message, 'syntax failure'
+    case none
+      want hold, false
+
+  # Clearing error stops replay to subsequent joiners.
+  hub.clear-error()
+  sift late-client.active-error-overlay
+    case none
+      want hold, true
+    case some
+      want hold, false
+
+  flex post-clear-messages, like list, like text
+    make list
+
+  hub.subscribe
+    bind client-identifier, 'tab-clean'
+    bind sender
+      task capture-clean
+        take payload, like text
+        like void
+
+        post-clear-messages.push(payload)
+
+  want equal, post-clear-messages.length, 1
+  want hold, contains(post-clear-messages.get(0), 'connected')
+
+  want hold, hub.unsubscribe('tab-1')
+  want hold, not(hub.unsubscribe('tab-1'))
+  want equal, hub.client-count(), 2
+
+test 'worker protocol, channel, pool: malformed json, terminate, respawn'
+  # 1. Malformed JSON throws cleanly in decode-worker-request and response.
+  flex request-threw, false
+  fork
+    mark unsafe
+    decode-worker-request('invalid-json ]]]')
+  halt take
+    take problem
+    read problem
+    save request-threw, true
+  want hold, request-threw
+
+  flex response-threw, false
+  fork
+    mark unsafe
+    decode-worker-response('invalid-json ]]]')
+  halt take
+    take problem
+    read problem
+    save response-threw, true
+  want hold, response-threw
+
+  # 2. Unknown task returns succeeded = false; terminated rejects new calls.
+  firm host, make-worker-host()
+  flex transport-calls, like list, like text
+    make list
+
+  firm channel
+    make-worker-channel
+      bind transport
+        task run-transport
+          take request-json, like text
+          like text
+
+          transport-calls.push(request-json)
+          back host.handle-request-json(request-json)
+      bind default-timeout-milliseconds, 1000
+
+  firm unknown-reply, channel.call-task('nonexistent-task', '{}')
+  want hold, not(unknown-reply.succeeded)
+  want equal, transport-calls.length, 1
+  want equal, host.error-count, 1
+
+  channel.terminate()
+  want hold, channel.is-terminated()
+  firm rejected-reply, channel.call-task('nonexistent-task', '{}')
+  want hold, not(rejected-reply.succeeded)
+  want equal, rejected-reply.error-message, 'Worker channel is terminated'
+  want equal, transport-calls.length, 1
+  want equal, channel.pending-count(), 0
+
+  # 3. Worker pool: all crashed -> backpressure -> respawn -> drain.
+  firm pool
+    make-worker-pool
+      bind worker-count, 2
+      bind maximum-queue-size, 1
+      bind executor
+        task run-pool-task
+          take worker-identifier, like text
+          take task-name, like text
+          take payload-json, like text
+          like worker-response
+
+          read payload-json
+          back
+            make-worker-response
+              bind request-identifier, '{worker-identifier}:{task-name}'
+              bind succeeded, true
+              bind result-json, '{"ok":true}'
+              bind error-message, ''
+              bind duration-milliseconds, 2
+
+  want hold, pool.mark-crashed('worker-1')
+  want hold, pool.mark-crashed('worker-2')
+  want hold, not(pool.mark-crashed('worker-missing'))
+
+  firm queued-outcome, pool.submit('job-a', '{}')
+  sift queued-outcome
+    case queued
+      want equal, queued-outcome.queue-position, 1
+    miss
+      want hold, false
+
+  firm rejected-outcome, pool.submit('job-b', '{}')
+  sift rejected-outcome
+    case rejected-backpressure
+      want equal, rejected-outcome.maximum-queue-size, 1
+      want equal, rejected-outcome.current-queue-size, 1
+    miss
+      want hold, false
+
+  # Drain while all workers remain crashed leaves queue intact.
+  firm empty-drain, pool.drain-queue()
+  want equal, empty-drain.length, 0
+  want equal, pool.get-metrics().queued-tasks, 1
+  want equal, pool.get-metrics().crashed-workers, 2
+
+  # Respawn recovers both workers and drain executes the queued task.
+  firm respawned-count, pool.respawn-crashed-workers()
+  want equal, respawned-count, 2
+
+  firm drained, pool.drain-queue()
+  want equal, drained.length, 1
+  firm recovered-metrics, pool.get-metrics()
+  want equal, recovered-metrics.crashed-workers, 0
+  want equal, recovered-metrics.queued-tasks, 0
+  want equal, recovered-metrics.completed-tasks, 1
+  want equal, recovered-metrics.respawn-count, 2
+
+test 'service worker router: exact age boundary and offline 5 strategies'
+  firm router, make-service-worker-router()
+  router.add-route
+    bind path-prefix, '/cf'
+    bind strategy, make cache-first
+    bind cache-name, 'cf'
+    bind maximum-age-seconds, 60
+  router.add-route
+    bind path-prefix, '/nf'
+    bind strategy, make network-first
+    bind cache-name, 'nf'
+    bind maximum-age-seconds, 60
+  router.add-route
+    bind path-prefix, '/swr'
+    bind strategy, make stale-while-revalidate
+    bind cache-name, 'swr'
+    bind maximum-age-seconds, 60
+  router.add-route
+    bind path-prefix, '/no'
+    bind strategy, make network-only
+    bind cache-name, 'no'
+    bind maximum-age-seconds, 60
+  router.add-route
+    bind path-prefix, '/co'
+    bind strategy, make cache-only
+    bind cache-name, 'co'
+    bind maximum-age-seconds, 60
+
+  # Exact cache age boundary: age == 60 is fresh; age == 61 is stale.
+  want equal, router.evaluate-fetch('/cf/item', true, 60, true), 'serve-cache'
+  want equal, router.evaluate-fetch('/cf/item', true, 61, true), 'fetch-network'
+  want equal, router.evaluate-fetch('/co/item', true, 60, true), 'serve-cache'
+  want equal, router.evaluate-fetch('/co/item', true, 61, true), 'offline-error'
+
+  # Offline matrix (online = false) across all 5 cache strategies.
+  # 1. cache-first offline: serves fresh or stale hit, offline-error on miss.
+  want equal, router.evaluate-fetch('/cf/item', true, 60, false), 'serve-cache'
+  want equal, router.evaluate-fetch('/cf/item', true, 61, false), 'serve-cache'
+  want equal, router.evaluate-fetch('/cf/item', false, 0, false), 'offline-error'
+
+  # 2. network-first offline: falls back to cache on hit, offline-error on miss.
+  want equal, router.evaluate-fetch('/nf/item', true, 120, false), 'serve-cache'
+  want equal, router.evaluate-fetch('/nf/item', false, 0, false), 'offline-error'
+
+  # 3. stale-while-revalidate offline: serves cache on hit, offline-error on miss.
+  want equal, router.evaluate-fetch('/swr/item', true, 120, false), 'serve-cache'
+  want equal, router.evaluate-fetch('/swr/item', false, 0, false), 'offline-error'
+
+  # 4. network-only offline: always offline-error regardless of cache hit.
+  want equal, router.evaluate-fetch('/no/item', true, 0, false), 'offline-error'
+  want equal, router.evaluate-fetch('/no/item', false, 0, false), 'offline-error'
+
+  # 5. cache-only offline: serves fresh hit only, offline-error when stale/miss.
+  want equal, router.evaluate-fetch('/co/item', true, 60, false), 'serve-cache'
+  want equal, router.evaluate-fetch('/co/item', true, 61, false), 'offline-error'
+  want equal, router.evaluate-fetch('/co/item', false, 0, false), 'offline-error'
+
+test 'route match and rfc 9110 cache: priority, query+frag, etag, no-304'
+  firm manifest, make-route-manifest('https://example.com')
+
+  # Register in reverse-priority order to prove deterministic priority resolution.
+  manifest.add-route
+    make route-entry
+      bind pattern, '/items/**'
+      bind title, 'Items Catch-All'
+      bind cache-class, make cache-data
+      bind methods, make-edge-get-methods()
+
+  manifest.add-route
+    make route-entry
+      bind pattern, '/items/:id'
+      bind title, 'Item Detail'
+      bind cache-class, make cache-data
+      bind methods, make-edge-get-methods()
+
+  manifest.add-route
+    make route-entry
+      bind pattern, '/items/new'
+      bind title, 'New Item'
+      bind cache-class, make cache-static
+      bind methods, make-edge-get-methods()
+
+  manifest.add-route
+    make route-entry
+      bind pattern, '/:section/about'
+      bind title, 'Dynamic Section About'
+      bind cache-class, make cache-data
+      bind methods, make-edge-get-methods()
+
+  manifest.add-route
+    make route-entry
+      bind pattern, '/docs/:page'
+      bind title, 'Docs Page'
+      bind cache-class, make cache-data
+      bind methods, make-edge-get-methods()
+
+  manifest.add-route
+    make route-entry
+      bind pattern, '/'
+      bind title, 'Root'
+      bind cache-class, make cache-static
+      bind methods, make-edge-get-methods()
+
+  # Root `/` and redundant slashes.
+  sift match-route(manifest, '/')
+    case some
+      want equal, value.route.pattern, '/'
+    case none
+      want hold, false
+
+  sift match-route(manifest, '///')
+    case some
+      want equal, value.route.pattern, '/'
+    case none
+      want hold, false
+
+  # Trailing slashes normalize cleanly.
+  sift match-route(manifest, '/items/new/')
+    case some
+      want equal, value.route.pattern, '/items/new'
+    case none
+      want hold, false
+
+  sift match-route(manifest, '/items/42/')
+    case some
+      link value, name matched
+      want equal, matched.route.pattern, '/items/:id'
+      sift hash-get(matched.params, 'id')
+        case some
+          want equal, value, '42'
+        case none
+          want hold, false
+    case none
+      want hold, false
+
+  # Earlier static segment beats `:param` (`/docs/:page` > `/:section/about`).
+  sift match-route(manifest, '/docs/about')
+    case some
+      want equal, value.route.pattern, '/docs/:page'
+    case none
+      want hold, false
+
+  # Query + fragment and bare fragment stripping.
+  sift match-route(manifest, '/items/77?query=1#frag')
+    case some
+      link value, name matched
+      want equal, matched.route.pattern, '/items/:id'
+      sift hash-get(matched.params, 'id')
+        case some
+          want equal, value, '77'
+        case none
+          want hold, false
+    case none
+      want hold, false
+
+  sift match-route(manifest, '/items/88#section')
+    case some
+      link value, name matched
+      want equal, matched.route.pattern, '/items/:id'
+      sift hash-get(matched.params, 'id')
+        case some
+          want equal, value, '88'
+        case none
+          want hold, false
+    case none
+      want hold, false
+
+  sift match-route(manifest, '/items/new#top?ignored=1')
+    case some
+      want equal, value.route.pattern, '/items/new'
+    case none
+      want hold, false
+
+  # RFC 9110 weak/strong ETag comparison, lists, wildcard, empty header.
+  want hold, etag-matches('W/"abc"', 'W/"abc"')
+  want hold, etag-matches('"abc"', 'W/"abc"')
+  want hold, etag-matches('W/"abc"', '"abc"')
+  want hold, etag-matches('"other", W/"abc", "tail"', 'W/"abc"')
+  want hold, etag-matches('*', 'W/"abc"')
+  want hold, etag-matches('  *  ', 'W/"abc"')
+  want hold, not(etag-matches('', 'W/"abc"'))
+  want hold, not(etag-matches('   ', 'W/"abc"'))
+  want hold, not(etag-matches('"xyz", W/"def"', 'W/"abc"'))
+
+  # Private, link, and live classes NEVER return 304, even on `*` or exact ETag.
+  firm body, '<p>Sensitive</p>'
+  firm etag, compute-weak-etag(body)
+  firm private-class, make cache-private
+  firm link-class, make cache-link
+  firm live-class, make cache-live
+  firm static-class, make cache-static
+  firm data-class, make cache-data
+
+  want equal, evaluate-conditional-get(body, private-class, etag).status, 200
+  want equal, evaluate-conditional-get(body, private-class, '*').status, 200
+  want equal, evaluate-conditional-get(body, link-class, etag).status, 200
+  want equal, evaluate-conditional-get(body, link-class, '*').status, 200
+  want equal, evaluate-conditional-get(body, live-class, etag).status, 200
+  want equal, evaluate-conditional-get(body, live-class, '*').status, 200
+
+  # Public cacheable classes return 304 on strong equivalent and wildcard.
+  firm strong-etag, substring(etag, 2)
+  want equal, evaluate-conditional-get(body, static-class, strong-etag).status, 304
+  want equal, evaluate-conditional-get(body, data-class, '*').status, 304
+
+test 'dev server and injector: </BODY>, double-inject, fragment, status'
+  # 1. Case-insensitive `</BODY>` preserves original closing tag after script.
+  firm upper-html, '<HTML><BODY><p>Hi</p></BODY></HTML>'
+  firm injected-upper, inject-hmr-script(upper-html, '/__hmr')
+  firm script-index, index-of(injected-upper, '<script data-term-hmr="1">')
+  firm close-body-index, last-index-of(injected-upper, '</BODY>')
+
+  want hold, not(is-below(script-index, 0))
+  want hold, is-below(script-index, close-body-index)
+
+  # 2. Idempotent double-injection does not duplicate script tag.
+  firm injected-twice, inject-hmr-script(injected-upper, '/__hmr')
+  want equal, injected-upper, injected-twice
+
+  # 3. Fragment without `</body>` appends script cleanly at the end.
+  firm fragment, '<div id="root">fragment</div>'
+  firm injected-fragment, inject-hmr-script(fragment, '/__hmr')
+  firm expected-fragment, '{fragment}<script data-term-hmr="1">'
+  want hold, contains(injected-fragment, expected-fragment)
+
+  # 4. `/__dev/status` JSON validity (GET and HEAD, plus query/fragment stripping).
+  firm graph, make-hmr-graph()
+  firm hub, make-hmr-hub(graph)
+  firm server, make-dev-server(make-dev-server-config(), hub)
+
+  firm status-path, '/__dev/status?check=1#top'
+  firm status-get, server.handle-request('GET', status-path, render-uppercase-page)
+  want equal, status-get.status, 200
+  want equal, status-get.content-type, 'application/json; charset=utf-8'
+  want equal, status-get.cache-control, 'no-store'
+
+  firm parsed, parse-json(status-get.body)
+  want equal, as-number(get-field(parsed, 'clients')), 0
+  want equal, as-number(get-field(parsed, 'changeCount')), 0
+  want equal, as-number(get-field(parsed, 'reloadCount')), 0
+  want hold, not(as-boolean(get-field(parsed, 'hasError')))
+  want equal, as-text(get-field(parsed, 'hmrEndpoint')), '/__hmr'
+
+  firm status-head
+    server.handle-request('HEAD', '/__dev/status', render-uppercase-page)
+  want equal, status-head.status, 200
+  want equal, status-head.body, ''
+
+  firm page-reply, server.handle-request('GET', '/hello', render-uppercase-page)
+  want equal, page-reply.status, 200
+  want hold, contains(page-reply.body, '<script data-term-hmr="1">')
+  want hold, contains(page-reply.body, '</BODY></HTML>')

@@ -67,6 +67,9 @@ load ./filter
   find decode-stream-pipeline
 
 load ./form
+  find pdf-acroform
+  find pdf-action
+  find pdf-annotation
   find pdf-array
   find pdf-associated-file
   find pdf-boolean
@@ -83,12 +86,15 @@ load ./form
   find pdf-graphics-state-parameters
   find pdf-indirect-object
   find pdf-integer
+  find pdf-linearization
   find pdf-name
   find pdf-name-tree-entry
   find pdf-namespace
   find pdf-null
   find pdf-number-tree-entry
   find pdf-object
+  find pdf-optional-content
+  find pdf-outline-item
   find pdf-output-intent
   find pdf-page
   find pdf-problem
@@ -624,6 +630,21 @@ task decode-pdf-stream-bytes, mark roam
 
 # ---- Indirect object & stream parsing at exact byte offsets ----
 
+task record-problem, mark private
+  take problems, like list, like pdf-problem
+  take offset, like number
+  take message, like text
+  take hint, like text
+  like boolean
+
+  problems.push
+    make pdf-problem
+      bind offset, offset
+      bind message, message
+      bind hint, hint
+
+  back true
+
 task parse-indirect-object-at
   mark private
   mark roam
@@ -633,6 +654,7 @@ task parse-indirect-object-at
     like hash
       like number
       like pdf-object
+  take problems, like list, like pdf-problem
   like maybe, like pdf-indirect-object
 
   firm total, bytes-length(data)
@@ -661,8 +683,9 @@ task parse-indirect-object-at
       bind start, offset
       bind end, header-search-limit
 
-  # Confirm `stream` is immediately followed by LF or CRLF (ISO
-  # 32000-2 §7.3.8.1)
+  # Confirm `stream` is immediately followed by LF or CRLF ONLY
+  # (ISO 32000-2 §7.3.8.1 strictly forbids bare CR after
+  # `stream`)
   flex is-stream-object, false
   flex stream-data-start, 0
 
@@ -684,8 +707,13 @@ task parse-indirect-object-at
           save stream-data-start, add(after-stream, 2)
         hook test, is-equal(first-eol, 13)
         hold
-          save is-stream-object, true
-          save stream-data-start, add(after-stream, 1)
+          record-problem
+            bind problems, problems
+            bind offset, after-stream
+            bind message, 'stream keyword followed by bare CR without LF'
+            bind hint, 'ISO 32000-2 §7.3.8.1 requires CRLF or LF after stream'
+
+          back make none
 
   fork test, is-stream-object
     hold
@@ -742,7 +770,30 @@ task parse-indirect-object-at
                     is-maximum(add(stream-data-start, stream-length), total)
                 hold
                   save stream-data-end, add(stream-data-start, stream-length)
+                  firm after-data, skip-whitespace-bytes(data, stream-data-end)
+
+                  fork test
+                    not
+                      ascii-matches-at
+                        bind data, data
+                        bind offset, after-data
+                        bind pattern, 'endstream'
+                    hold
+                      record-problem
+                        bind problems, problems
+                        bind offset, stream-data-end
+                        bind message, 'stream /Length mismatch before endstream'
+                        bind hint
+                          'declared /Length must end at optional EOL + endstream'
                 miss
+                  fork test, is-above(add(stream-data-start, stream-length), total)
+                    hold
+                      record-problem
+                        bind problems, problems
+                        bind offset, stream-data-start
+                        bind message, 'stream /Length exceeds PDF file size'
+                        bind hint, 'stream payload is truncated or /Length is too large'
+
                   firm endstream-offset
                     find-keyword-bytes
                       bind data, data
@@ -794,7 +845,14 @@ task parse-indirect-object-at
 
   # Non-stream indirect object
   fork test, is-below(endobj-offset, 0)
-    hold back make none
+    hold
+      record-problem
+        bind problems, problems
+        bind offset, offset
+        bind message, 'missing endobj keyword for indirect object'
+        bind hint, 'every indirect object must terminate with endobj'
+
+      back make none
 
   firm object-text
     bytes-window-to-latin1
@@ -806,7 +864,26 @@ task parse-indirect-object-at
   sift header-outcome.value
     case some
       link value, name header-match
-      back make some, bind value, shape-pdf-indirect-object(header-match)
+      firm shaped-indirect, shape-pdf-indirect-object(header-match)
+
+      fork test, is-maximum(shaped-indirect.object-number, 0)
+        hold
+          record-problem
+            bind problems, problems
+            bind offset, offset
+            bind message, 'indirect object number must be a positive integer'
+            bind hint, 'ISO 32000-2 §7.3.10 requires object number > 0'
+
+      fork test, is-above(shaped-indirect.generation, 65535)
+        hold
+          record-problem
+            bind problems, problems
+            bind offset, offset
+            bind message, 'indirect object generation exceeds 65535'
+            bind hint, 'ISO 32000-2 §7.3.10 limits generation numbers to 0..65535'
+
+      back make some, bind value, shaped-indirect
+
     case none
       back make none
 
@@ -855,6 +932,84 @@ task build-xref-stream-entry, mark private
       bind kind, entry-kind
       bind object-stream-number, stream-number
       bind object-stream-index, stream-index
+
+task decode-xref-stream-row, mark private
+  take decoded-bytes, like bytes
+  take byte-cursor, like number
+  take object-number, like number
+  take width-1, like number
+  take width-2, like number
+  take width-3, like number
+  like pdf-xref-entry
+
+  firm field-type
+    read-big-endian-uint
+      bind data, decoded-bytes
+      bind offset, byte-cursor
+      bind width, width-1
+      bind default-value, 1
+  firm field-two
+    read-big-endian-uint
+      bind data, decoded-bytes
+      bind offset, add(byte-cursor, width-1)
+      bind width, width-2
+      bind default-value, 0
+  firm field-three
+    read-big-endian-uint
+      bind data, decoded-bytes
+      bind offset, add(add(byte-cursor, width-1), width-2)
+      bind width, width-3
+      bind default-value, 0
+
+  back
+    build-xref-stream-entry
+      bind object-number, object-number
+      bind field-type, field-type
+      bind field-two, field-two
+      bind field-three, field-three
+
+task decode-xref-stream-subsection, mark private
+  take decoded-bytes, like bytes
+  take start-cursor, like number
+  take decoded-length, like number
+  take subsection-start, like number
+  take subsection-count, like number
+  take width-1, like number
+  take width-2, like number
+  take width-3, like number
+  take all-entries, like list, like pdf-xref-entry
+  like pdf-xref-subsection
+
+  firm row-width, add(add(width-1, width-2), width-3)
+
+  flex section-entries, make list
+  flex byte-cursor, start-cursor
+  flex entry-index, 0
+
+  walk test
+    hook test
+      and
+        is-below(entry-index, subsection-count)
+        is-maximum(add(byte-cursor, row-width), decoded-length)
+    hook step
+      firm entry
+        decode-xref-stream-row
+          bind decoded-bytes, decoded-bytes
+          bind byte-cursor, byte-cursor
+          bind object-number, add(subsection-start, entry-index)
+          bind width-1, width-1
+          bind width-2, width-2
+          bind width-3, width-3
+      section-entries.push(entry)
+      all-entries.push(entry)
+      save byte-cursor, add(byte-cursor, row-width)
+      save entry-index, add(entry-index, 1)
+
+  back
+    make pdf-xref-subsection
+      bind start, subsection-start
+      bind count, subsection-count
+      bind entries, section-entries
 
 task parse-xref-stream-entries
   mark private
@@ -970,55 +1125,26 @@ task parse-xref-stream-entries
       walk test
         hook test, is-below(add(pair-index, 1), pair-count)
         hook step
-          firm subsection-start, get(index-pairs, pair-index)
-          firm subsection-count, get(index-pairs, add(pair-index, 1))
+          firm subsection-start, index-pairs.get(pair-index)
+          firm subsection-count, index-pairs.get(add(pair-index, 1))
           fork test, not(has-first)
             hold
               save first-start, subsection-start
               save has-first, true
-          flex section-entries, make list
-          flex entry-index, 0
-          walk test
-            hook test
-              and
-                is-below(entry-index, subsection-count)
-                is-maximum(add(byte-cursor, row-width), decoded-length)
-            hook step
-              # Decode the three big-endian W fields
-              firm field-type
-                read-big-endian-uint
-                  bind data, decoded-bytes
-                  bind offset, byte-cursor
-                  bind width, width-1
-                  bind default-value, 1
-              firm field-two
-                read-big-endian-uint
-                  bind data, decoded-bytes
-                  bind offset, add(byte-cursor, width-1)
-                  bind width, width-2
-                  bind default-value, 0
-              firm field-three
-                read-big-endian-uint
-                  bind data, decoded-bytes
-                  bind offset, add(add(byte-cursor, width-1), width-2)
-                  bind width, width-3
-                  bind default-value, 0
-              # Classify and append materialized xref entry
-              firm entry
-                build-xref-stream-entry
-                  bind object-number, add(subsection-start, entry-index)
-                  bind field-type, field-type
-                  bind field-two, field-two
-                  bind field-three, field-three
-              section-entries.push(entry)
-              all-entries.push(entry)
-              save byte-cursor, add(byte-cursor, row-width)
-              save entry-index, add(entry-index, 1)
-          push subsections
-            make pdf-xref-subsection
-              bind start, subsection-start
-              bind count, subsection-count
-              bind entries, section-entries
+          firm section
+            decode-xref-stream-subsection
+              bind decoded-bytes, decoded-bytes
+              bind start-cursor, byte-cursor
+              bind decoded-length, decoded-length
+              bind subsection-start, subsection-start
+              bind subsection-count, subsection-count
+              bind width-1, width-1
+              bind width-2, width-2
+              bind width-3, width-3
+              bind all-entries, all-entries
+          subsections.push(section)
+          save byte-cursor
+            add(byte-cursor, multiply(section.entries.length, row-width))
           save pair-index, add(pair-index, 2)
 
       back
@@ -1032,6 +1158,68 @@ task parse-xref-stream-entries
 
 # ---- Object Stream (`/Type /ObjStm`) unpacker ----
 
+task check-objstm-forbidden-item
+  mark private
+  mark roam
+  take item-text, like text
+  take has-diagnostics, like boolean
+  take embedded-number, like number
+  take shaped, like pdf-object
+  take encrypt-object-number, like number
+  take problems, like list, like pdf-problem
+  like boolean
+
+  fork test
+    and
+      has-diagnostics
+      contains(item-text, 'stream')
+    hold
+      record-problem
+        bind problems, problems
+        bind offset, 0
+        bind message, 'forbidden stream object inside /Type /ObjStm ({embedded-number})'
+        bind hint, 'ISO 32000-2 §7.5.7 forbids stream objects inside object streams'
+
+      back true
+
+  fork test
+    and
+      is-above(encrypt-object-number, 0)
+      is-equal(embedded-number, encrypt-object-number)
+    hold
+      record-problem
+        bind problems, problems
+        bind offset, 0
+        bind message, 'forbidden /Encrypt dictionary inside /Type /ObjStm'
+        bind hint, 'ISO 32000-2 §7.5.7 forbids storing /Encrypt in an object stream'
+
+      back true
+
+  sift shaped
+    case pdf-dictionary
+      link entries
+
+      sift dictionary-lookup-name(entries, 'Type')
+        case some
+          link value, name type-name
+
+          fork test, is-equal(type-name, 'ObjStm')
+            hold
+              record-problem
+                bind problems, problems
+                bind offset, 0
+                bind message, 'forbidden nested /Type /ObjStm ({embedded-number})'
+                bind hint, 'ISO 32000-2 §7.5.7 forbids storing an ObjStm in an ObjStm'
+
+              back true
+
+        case none
+          true
+
+    miss true
+
+  back false
+
 task unpack-object-stream
   mark private
   mark roam
@@ -1041,7 +1229,62 @@ task unpack-object-stream
     like hash
       like number
       like pdf-object
+  take unpacked-streams
+    like hash
+      like number
+      like boolean
+  take active-chain
+    like hash
+      like number
+      like boolean
+  take encrypt-object-number, like number
+  take problems, like list, like pdf-problem
   like boolean
+
+  # Follow `/Extends` chain first (DAG-safe cycle detection) per
+  # ISO 32000-2 §7.5.7
+  sift dictionary-lookup(stream-entries, 'Extends')
+    case some
+      link value, name extends-object
+
+      sift extends-object
+        case pdf-reference
+          link object-number, name parent-stream-number
+
+          fork test, active-chain.has(parent-stream-number)
+            hold
+              record-problem
+                bind problems, problems
+                bind offset, 0
+                bind message
+                  'cyclic /ObjStm /Extends reference to {parent-stream-number}'
+                bind hint, 'ISO 32000-2 §7.5.7 forbids cycles in /ObjStm /Extends'
+            hook test, not(unpacked-streams.has(parent-stream-number))
+            hold
+              unpacked-streams.set(parent-stream-number, true)
+              active-chain.set(parent-stream-number, true)
+
+              fork test, target-objects.has(parent-stream-number)
+                hold
+                  sift target-objects.get(parent-stream-number)
+                    case pdf-stream
+                      link entries, name parent-entries
+                      link raw-bytes, name parent-bytes
+                      unpack-object-stream
+                        bind stream-entries, parent-entries
+                        bind raw-bytes, parent-bytes
+                        bind target-objects, target-objects
+                        bind unpacked-streams, unpacked-streams
+                        bind active-chain, active-chain
+                        bind encrypt-object-number, encrypt-object-number
+                        bind problems, problems
+
+                    miss true
+
+        miss true
+
+    case none
+      true
 
   firm decoded-result, decode-pdf-stream-bytes(stream-entries, raw-bytes)
 
@@ -1133,7 +1376,21 @@ task unpack-object-stream
                   sift item-outcome.value
                     case some
                       link value, name object-match
-                      target-objects.set embedded-number, shape-pdf-object(object-match)
+                      firm shaped-item, shape-pdf-object(object-match)
+                      firm forbidden
+                        check-objstm-forbidden-item
+                          bind item-text, item-text
+                          bind has-diagnostics
+                            is-above(item-outcome.diagnostics.length, 0)
+                          bind embedded-number, embedded-number
+                          bind shaped, shaped-item
+                          bind encrypt-object-number, encrypt-object-number
+                          bind problems, problems
+
+                      fork test, not(forbidden)
+                        hold
+                          target-objects.set(embedded-number, shaped-item)
+
                     case none
                       true
               save item-index, add(item-index, 1)
@@ -2364,13 +2621,21 @@ task traverse-page-node
       like number
       like boolean
   take pages, like list, like pdf-page
+  take problems, like list, like pdf-problem
   like boolean
 
   fork test
     and
       is-above(node-number, 0)
       visited.has(node-number)
-    hold back true
+    hold
+      record-problem
+        bind problems, problems
+        bind offset, 0
+        bind message, 'cyclic /Pages tree reference at object {node-number}'
+        bind hint, 'ISO 32000-2 §7.7.3 forbids cycles in the page tree'
+
+      back true
 
   fork test, is-above(node-number, 0)
     hold
@@ -2501,6 +2766,7 @@ task traverse-page-node
                       bind object-table, object-table
                       bind visited, visited
                       bind pages, pages
+                      bind problems, problems
 
                 miss true
 
@@ -3098,14 +3364,24 @@ task parse-pdf-document-bytes, mark roam
     hook step
       firm current-offset, get(pending-offsets, queue-index)
       save queue-index, add(queue-index, 1)
-      fork test
+      fork test, visited-offsets.has(current-offset)
+        hold
+          record-problem
+            bind problems, problems
+            bind offset, current-offset
+            bind message
+              'cyclic cross-reference /Prev chain at offset {current-offset}'
+            bind hint, 'ISO 32000-2 §7.5.6 forbids cycles in /Prev pointers'
         hook test
           or
-            visited-offsets.has(current-offset)
             is-below(current-offset, 0)
             is-minimum(current-offset, total)
         hold
-          true
+          record-problem
+            bind problems, problems
+            bind offset, current-offset
+            bind message, 'out-of-range cross-reference offset {current-offset}'
+            bind hint, 'every /Prev or /XRefStm offset must point inside the PDF file'
         miss
           visited-offsets.set(current-offset, true)
 
@@ -3249,6 +3525,7 @@ task parse-pdf-document-bytes, mark roam
                   bind data, data
                   bind start-offset, aligned
                   bind object-table, empty-object-table
+                  bind problems, problems
 
               sift stream-indirect
                 case some
@@ -3325,8 +3602,15 @@ task parse-pdf-document-bytes, mark roam
   walk xref-order
     take object-number
     firm entry, xref-map.get(object-number)
+    fork test, is-above(entry.generation, 65535)
+      hold
+        record-problem
+          bind problems, problems
+          bind offset, entry.offset
+          bind message, 'xref generation exceeds 65535 for object {object-number}'
+          bind hint, 'ISO 32000-2 §7.3.10 limits generation numbers to 0..65535'
 
-    push(merged-xref-entries, entry)
+    merged-xref-entries.push(entry)
 
     sift entry.kind
       case xref-in-use
@@ -3335,21 +3619,44 @@ task parse-pdf-document-bytes, mark roam
             bind data, data
             bind start-offset, entry.offset
             bind object-table, object-table
+            bind problems, problems
 
         sift parsed-maybe
           case some
             link value, name indirect-obj
             object-table.set(indirect-obj.object-number, indirect-obj.value)
-            push(parsed-objects, indirect-obj)
+            parsed-objects.push(indirect-obj)
           case none
             true
 
       case xref-compressed
-        push(compressed-entries, entry)
+        compressed-entries.push(entry)
       case xref-free
         true
 
   # 5. Unpack any `/Type /ObjStm` object streams referenced by xref type-2 entries
+  flex encrypt-object-number, 0
+
+  sift active-trailer
+    case some
+      link value, name current-trailer
+
+      sift current-trailer.encrypt
+        case some
+          link value, name encrypt-ref
+
+          sift encrypt-ref
+            case pdf-reference
+              link object-number
+              save encrypt-object-number, object-number
+            miss true
+
+        case none
+          true
+
+    case none
+      true
+
   flex unpacked-streams
     like hash
       like number
@@ -3369,16 +3676,27 @@ task parse-pdf-document-bytes, mark roam
               case pdf-stream
                 link entries, name container-entries
                 link raw-bytes, name container-bytes
+                firm active-chain
+                  like hash
+                    like number
+                    like boolean
+                  make hash
+
+                active-chain.set(container-number, true)
                 unpack-object-stream
                   bind stream-entries, container-entries
                   bind raw-bytes, container-bytes
                   bind target-objects, object-table
+                  bind unpacked-streams, unpacked-streams
+                  bind active-chain, active-chain
+                  bind encrypt-object-number, encrypt-object-number
+                  bind problems, problems
 
               miss true
 
     fork test, object-table.has(entry.object-number)
       hold
-        push parsed-objects
+        parsed-objects.push
           make pdf-indirect-object
             bind object-number, entry.object-number
             bind generation, 0
@@ -3444,6 +3762,7 @@ task parse-pdf-document-bytes, mark roam
                 bind object-table, object-table
                 bind visited, visited-pages
                 bind pages, pages
+                bind problems, problems
 
             case none
               true
@@ -3454,13 +3773,16 @@ task parse-pdf-document-bytes, mark roam
     case none
       true
 
+  firm linearization-maybe, extract-linearization-from-objects(parsed-objects)
+
   back
     make pdf-document
-      bind ok, is-equal(list-length(problems), 0)
+      bind ok, is-equal(problems.length, 0)
       bind version-major, version-major
       bind version-minor, version-minor
       bind version-text, version-text
       bind is-linearized, is-linearized
+      bind linearization, linearization-maybe
       bind xref-tables, xref-tables
       bind xref-entries, merged-xref-entries
       bind trailer, active-trailer
@@ -3482,5 +3804,1085 @@ task find-document-object, mark roam
 
     fork test, is-equal(indirect-object.object-number, object-number)
       hold back make some, bind value, indirect-object.value
+
+  back make none
+
+# Build an object lookup table from a parsed `pdf-document`.
+task build-document-object-table, mark roam
+  take document, like pdf-document
+  like hash
+    like number
+    like pdf-object
+
+  flex table
+    like hash
+      like number
+      like pdf-object
+    make hash
+
+  walk document.objects
+    take indirect-object
+    table.set(indirect-object.object-number, indirect-object.value)
+
+  back table
+
+# ---- Annex F Linearized PDF parameter dictionary extractor ----
+
+task extract-linearization-from-objects
+  mark private
+  mark roam
+  take objects, like list, like pdf-indirect-object
+  like maybe, like pdf-linearization
+
+  walk objects
+    take indirect-object
+
+    sift indirect-object.value
+      case pdf-dictionary
+        link entries
+
+        sift dictionary-lookup(entries, 'Linearized')
+          case some
+            link value, name version-object
+            flex version, 1.0
+
+            sift version-object
+              case pdf-real
+                link value, name real-version
+                save version, real-version
+              case pdf-integer
+                link value, name integer-version
+                save version, to-decimal(integer-version)
+              miss true
+
+            flex file-length, 0
+            flex first-page-object, 0
+            flex first-page-end-offset, 0
+            flex page-count, 0
+            flex primary-xref-offset, 0
+            flex hint-offset, 0
+            flex hint-length, 0
+
+            sift dictionary-lookup-integer(entries, 'L')
+              case some
+                link value
+                save file-length, value
+              case none
+                true
+
+            sift dictionary-lookup-integer(entries, 'O')
+              case some
+                link value
+                save first-page-object, value
+              case none
+                true
+
+            sift dictionary-lookup-integer(entries, 'E')
+              case some
+                link value
+                save first-page-end-offset, value
+              case none
+                true
+
+            sift dictionary-lookup-integer(entries, 'N')
+              case some
+                link value
+                save page-count, value
+              case none
+                true
+
+            sift dictionary-lookup-integer(entries, 'T')
+              case some
+                link value
+                save primary-xref-offset, value
+              case none
+                true
+
+            sift dictionary-lookup(entries, 'H')
+              case some
+                link value, name hint-object
+
+                sift hint-object
+                  case pdf-array
+                    link items
+
+                    fork test, is-minimum(items.length, 2)
+                      hold
+                        sift items.get(0)
+                          case pdf-integer
+                            link value
+                            save hint-offset, value
+                          miss true
+
+                        sift items.get(1)
+                          case pdf-integer
+                            link value
+                            save hint-length, value
+                          miss true
+
+                  miss true
+
+              case none
+                true
+
+            back
+              make some
+                bind value
+                  make pdf-linearization
+                    bind version, version
+                    bind file-length, file-length
+                    bind hint-offset, hint-offset
+                    bind hint-length, hint-length
+                    bind first-page-object, first-page-object
+                    bind first-page-end-offset, first-page-end-offset
+                    bind page-count, page-count
+                    bind primary-xref-offset, primary-xref-offset
+
+          case none
+            true
+
+      miss true
+
+  back make none
+
+# ---- Clause 7.7.3.3 Multi-stream page `/Contents` concatenation ----
+
+task append-bytes-into, mark private
+  take source, like bytes
+  take target, like list, like number
+  like boolean
+
+  firm total, bytes-length(source)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook step
+      target.push(byte-at-or(source, index, 0))
+      save index, add(index, 1)
+
+  back true
+
+# Decode and concatenate a page's `/Contents` (single stream or
+# array of indirect streams) separated by LF per ISO 32000-2
+# §7.7.3.3.
+task extract-page-content-bytes, mark roam
+  take document, like pdf-document
+  take page, like pdf-page
+  like result
+    like bytes
+    like text
+
+  firm object-table, build-document-object-table(document)
+
+  flex combined, make list
+  flex stream-index, 0
+
+  walk page.content-references
+    take content-reference
+    firm resolved, resolve-pdf-object(content-reference, object-table)
+
+    sift resolved
+      case pdf-stream
+        link entries
+        link raw-bytes
+        firm decoded-result, decode-pdf-stream-bytes(entries, raw-bytes)
+
+        sift decoded-result
+          case error
+            link value, name reason
+            back make error, bind value, reason
+
+          case okay
+            link value, name decoded-bytes
+
+            fork test, is-above(stream-index, 0)
+              hold
+                combined.push(10)
+
+            append-bytes-into(decoded-bytes, combined)
+
+            save stream-index, add(stream-index, 1)
+
+      miss true
+
+  back make okay, bind value, from-byte-list(combined)
+
+# ---- Clauses 7.9.6 & 7.9.7 Name Trees and Number Trees ----
+
+task walk-name-tree-node
+  mark private
+  mark roam
+  take node-object, like pdf-object
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  take visited
+    like hash
+      like number
+      like boolean
+  take results, like list, like pdf-name-tree-entry
+  take errors, like list, like text
+  like boolean
+
+  sift node-object
+    case pdf-reference
+      link object-number
+
+      fork test, visited.has(object-number)
+        hold
+          errors.push('cyclic name tree reference at object {object-number}')
+          back false
+
+      visited.set(object-number, true)
+
+    miss true
+
+  firm resolved, resolve-pdf-object(node-object, object-table)
+
+  sift resolved
+    case pdf-dictionary
+      link entries
+      firm start-count, results.length
+
+      # Leaf `/Names [key value ...]`
+      sift resolve-maybe(dictionary-lookup(entries, 'Names'), object-table)
+        case some
+          link value, name names-object
+
+          sift names-object
+            case pdf-array
+              link items
+              flex pair-index, 0
+
+              walk test
+                hook test, is-below(add(pair-index, 1), items.length)
+                hook step
+                  sift items.get(pair-index)
+                    case pdf-string
+                      link value, name key-text
+                      results.push
+                        make pdf-name-tree-entry
+                          bind key, key-text
+                          bind value, items.get(add(pair-index, 1))
+
+                    miss errors.push('non-string key in name tree /Names array')
+                  save pair-index, add(pair-index, 2)
+
+            miss true
+
+        case none
+          true
+
+      # Intermediate `/Kids [ref ...]`
+      sift resolve-maybe(dictionary-lookup(entries, 'Kids'), object-table)
+        case some
+          link value, name kids-object
+
+          sift kids-object
+            case pdf-array
+              link items
+
+              walk items
+                take kid
+                walk-name-tree-node
+                  bind node-object, kid
+                  bind object-table, object-table
+                  bind visited, visited
+                  bind results, results
+                  bind errors, errors
+
+            miss true
+
+        case none
+          true
+
+      # Validate `/Limits [min max]` bounds against collected
+      # subtree entries
+      sift resolve-maybe(dictionary-lookup(entries, 'Limits'), object-table)
+        case some
+          link value, name limits-object
+
+          sift limits-object
+            case pdf-array
+              link items
+
+              fork test
+                and
+                  is-equal(items.length, 2)
+                  is-above(results.length, start-count)
+                hold
+                  flex limit-minimum, ''
+                  flex limit-maximum, ''
+
+                  sift items.get(0)
+                    case pdf-string
+                      link value
+                      save limit-minimum, value
+                    miss true
+
+                  sift items.get(1)
+                    case pdf-string
+                      link value
+                      save limit-maximum, value
+                    miss true
+
+                  firm first-key, results.get(start-count).key
+                  firm last-key, results.get(subtract(results.length, 1)).key
+
+                  fork test
+                    or
+                      is-unequal(first-key, limit-minimum)
+                      is-unequal(last-key, limit-maximum)
+                    hold
+                      errors.push('name tree /Limits mismatch')
+
+            miss true
+
+        case none
+          true
+
+      back true
+
+    miss back false
+
+task collect-name-tree-entries, mark roam
+  take root-object, like pdf-object
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  like list, like pdf-name-tree-entry
+
+  flex visited
+    like hash
+      like number
+      like boolean
+    make hash
+  flex results, make list
+  flex errors, make list
+
+  walk-name-tree-node
+    bind node-object, root-object
+    bind object-table, object-table
+    bind visited, visited
+    bind results, results
+    bind errors, errors
+
+  back results
+
+task lookup-name-tree, mark roam
+  take root-object, like pdf-object
+  take key, like text
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  like maybe, like pdf-object
+
+  firm entries, collect-name-tree-entries(root-object, object-table)
+
+  walk entries
+    take entry
+
+    fork test, is-equal(entry.key, key)
+      hold
+        back make some, bind value, resolve-pdf-object(entry.value, object-table)
+
+  back make none
+
+task validate-name-tree, mark roam
+  take root-object, like pdf-object
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  like list, like text
+
+  flex visited
+    like hash
+      like number
+      like boolean
+    make hash
+  flex results, make list
+  flex errors, make list
+
+  walk-name-tree-node
+    bind node-object, root-object
+    bind object-table, object-table
+    bind visited, visited
+    bind results, results
+    bind errors, errors
+
+  back errors
+
+task walk-number-tree-node
+  mark private
+  mark roam
+  take node-object, like pdf-object
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  take visited
+    like hash
+      like number
+      like boolean
+  take results, like list, like pdf-number-tree-entry
+  take errors, like list, like text
+  like boolean
+
+  sift node-object
+    case pdf-reference
+      link object-number
+
+      fork test, visited.has(object-number)
+        hold
+          errors.push('cyclic number tree reference at object {object-number}')
+          back false
+
+      visited.set(object-number, true)
+
+    miss true
+
+  firm resolved, resolve-pdf-object(node-object, object-table)
+
+  sift resolved
+    case pdf-dictionary
+      link entries
+      firm start-count, results.length
+
+      # Leaf `/Nums [integer value ...]`
+      sift resolve-maybe(dictionary-lookup(entries, 'Nums'), object-table)
+        case some
+          link value, name nums-object
+
+          sift nums-object
+            case pdf-array
+              link items
+              flex pair-index, 0
+
+              walk test
+                hook test, is-below(add(pair-index, 1), items.length)
+                hook step
+                  sift items.get(pair-index)
+                    case pdf-integer
+                      link value, name key-number
+                      results.push
+                        make pdf-number-tree-entry
+                          bind key, key-number
+                          bind value, items.get(add(pair-index, 1))
+
+                    miss errors.push('non-integer key in number tree /Nums array')
+                  save pair-index, add(pair-index, 2)
+
+            miss true
+
+        case none
+          true
+
+      # Intermediate `/Kids [ref ...]`
+      sift resolve-maybe(dictionary-lookup(entries, 'Kids'), object-table)
+        case some
+          link value, name kids-object
+
+          sift kids-object
+            case pdf-array
+              link items
+
+              walk items
+                take kid
+                walk-number-tree-node
+                  bind node-object, kid
+                  bind object-table, object-table
+                  bind visited, visited
+                  bind results, results
+                  bind errors, errors
+
+            miss true
+
+        case none
+          true
+
+      # Validate `/Limits [min max]` ordering and bounds
+      sift resolve-maybe(dictionary-lookup(entries, 'Limits'), object-table)
+        case some
+          link value, name limits-object
+
+          sift limits-object
+            case pdf-array
+              link items
+
+              fork test
+                and
+                  is-equal(items.length, 2)
+                  is-above(results.length, start-count)
+                hold
+                  flex limit-minimum, 0
+                  flex limit-maximum, 0
+
+                  sift items.get(0)
+                    case pdf-integer
+                      link value
+                      save limit-minimum, value
+                    miss true
+
+                  sift items.get(1)
+                    case pdf-integer
+                      link value
+                      save limit-maximum, value
+                    miss true
+
+                  firm first-key, results.get(start-count).key
+                  firm last-key, results.get(subtract(results.length, 1)).key
+
+                  fork test
+                    or
+                      is-above(limit-minimum, limit-maximum)
+                      is-below(first-key, limit-minimum)
+                      is-above(last-key, limit-maximum)
+                    hold
+                      errors.push('number tree /Limits violation')
+
+            miss true
+
+        case none
+          true
+
+      back true
+
+    miss back false
+
+task collect-number-tree-entries, mark roam
+  take root-object, like pdf-object
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  like list, like pdf-number-tree-entry
+
+  flex visited
+    like hash
+      like number
+      like boolean
+    make hash
+  flex results, make list
+  flex errors, make list
+
+  walk-number-tree-node
+    bind node-object, root-object
+    bind object-table, object-table
+    bind visited, visited
+    bind results, results
+    bind errors, errors
+
+  back results
+
+task lookup-number-tree, mark roam
+  take root-object, like pdf-object
+  take key, like number
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  like maybe, like pdf-object
+
+  firm entries, collect-number-tree-entries(root-object, object-table)
+
+  walk entries
+    take entry
+
+    fork test, is-equal(entry.key, key)
+      hold
+        back make some, bind value, resolve-pdf-object(entry.value, object-table)
+
+  back make none
+
+task validate-number-tree, mark roam
+  take root-object, like pdf-object
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  like list, like text
+
+  flex visited
+    like hash
+      like number
+      like boolean
+    make hash
+  flex results, make list
+  flex errors, make list
+
+  walk-number-tree-node
+    bind node-object, root-object
+    bind object-table, object-table
+    bind visited, visited
+    bind results, results
+    bind errors, errors
+
+  back errors
+
+# ---- Clause 12 Interactive & Document Interchange extractors ----
+
+# Validate all 28 PDF 2.0 annotation subtypes (ISO 32000-2 Table
+# 171).
+task is-valid-pdf-2-0-annotation-subtype, mark roam
+  take subtype, like text
+  like boolean
+
+  sift subtype
+    # Markup and text annotations
+    case 'Text'
+      back true
+    case 'Link'
+      back true
+    case 'FreeText'
+      back true
+    case 'Line'
+      back true
+    case 'Square'
+      back true
+    case 'Circle'
+      back true
+    case 'Polygon'
+      back true
+    case 'PolyLine'
+      back true
+    case 'Highlight'
+      back true
+    case 'Underline'
+      back true
+    case 'Squiggly'
+      back true
+    case 'StrikeOut'
+      back true
+    case 'Stamp'
+      back true
+    case 'Caret'
+      back true
+
+    # Ink, popup, attachment, media, widget, and PDF 2.0
+    # subtypes
+    case 'Ink'
+      back true
+    case 'Popup'
+      back true
+    case 'FileAttachment'
+      back true
+    case 'Sound'
+      back true
+    case 'Movie'
+      back true
+    case 'Widget'
+      back true
+    case 'Screen'
+      back true
+    case 'PrinterMark'
+      back true
+    case 'TrapNet'
+      back true
+    case 'Watermark'
+      back true
+    case '3D'
+      back true
+    case 'Redact'
+      back true
+    case 'Projection'
+      back true
+    case 'RichMedia'
+      back true
+    miss back false
+
+task extract-action, mark roam
+  take action-object, like pdf-object
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  like maybe, like pdf-action
+
+  firm resolved, resolve-pdf-object(action-object, object-table)
+
+  sift resolved
+    case pdf-dictionary
+      link entries
+      flex action-type, ''
+
+      sift dictionary-lookup-name(entries, 'S')
+        case some
+          link value
+          save action-type, value
+        case none
+          back make none
+
+      firm target-uri, dictionary-lookup-text(entries, 'URI')
+      firm destination, dictionary-lookup(entries, 'D')
+      firm named-action, dictionary-lookup-name(entries, 'N')
+
+      back
+        make some
+          bind value
+            make pdf-action
+              bind action-type, action-type
+              bind target-uri, target-uri
+              bind destination, destination
+              bind named-action, named-action
+
+    miss back make none
+
+task extract-page-annotations, mark roam
+  take document, like pdf-document
+  take page-object-number, like number
+  like list, like pdf-annotation
+
+  firm object-table, build-document-object-table(document)
+  flex annotations, make list
+
+  fork test, not(object-table.has(page-object-number))
+    hold back annotations
+
+  sift object-table.get(page-object-number)
+    case pdf-dictionary
+      link entries
+
+      sift resolve-maybe(dictionary-lookup(entries, 'Annots'), object-table)
+        case some
+          link value, name annots-object
+
+          sift annots-object
+            case pdf-array
+              link items
+
+              walk items
+                take item
+                firm resolved, resolve-pdf-object(item, object-table)
+
+                sift resolved
+                  case pdf-dictionary
+                    link entries, name annot-entries
+                    flex subtype, ''
+
+                    sift dictionary-lookup-name(annot-entries, 'Subtype')
+                      case some
+                        link value
+                        save subtype, value
+                      case none
+                        true
+
+                    flex rectangle, like maybe, like pdf-rectangle
+                      make none
+
+                    sift dictionary-lookup(annot-entries, 'Rect')
+                      case some
+                        link value
+                        save rectangle, extract-pdf-rectangle(value, object-table)
+                      case none
+                        true
+
+                    flex flags, 0
+
+                    sift dictionary-lookup-integer(annot-entries, 'F')
+                      case some
+                        link value
+                        save flags, value
+                      case none
+                        true
+
+                    annotations.push
+                      make pdf-annotation
+                        bind subtype, subtype
+                        bind rectangle, rectangle
+                        bind contents, dictionary-lookup-text(annot-entries, 'Contents')
+                        bind action, dictionary-lookup(annot-entries, 'A')
+                        bind flags, flags
+                        bind is-known-pdf-2-0-subtype
+                          is-valid-pdf-2-0-annotation-subtype(subtype)
+
+                  miss true
+
+            miss true
+
+        case none
+          true
+
+    miss true
+
+  back annotations
+
+task walk-outline-siblings
+  mark private
+  mark roam
+  take first-ref, like maybe, like pdf-object
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  take visited
+    like hash
+      like number
+      like boolean
+  like list, like pdf-outline-item
+
+  flex items, make list
+  flex cursor, first-ref
+  flex guard, 0
+
+  walk test
+    hook test, is-below(guard, 2048)
+    hook step
+      save guard, add(guard, 1)
+      sift cursor
+        case none
+          back items
+
+        case some
+          link value, name node-ref
+          flex node-id, 0
+
+          sift node-ref
+            case pdf-reference
+              link object-number
+              save node-id, object-number
+            miss true
+
+          fork test, and(is-above(node-id, 0), visited.has(node-id))
+            hold back items
+
+          fork test, is-above(node-id, 0)
+            hold
+              visited.set(node-id, true)
+
+          firm resolved, resolve-pdf-object(node-ref, object-table)
+
+          sift resolved
+            case pdf-dictionary
+              link entries
+              flex title, ''
+
+              sift dictionary-lookup-text(entries, 'Title')
+                case some
+                  link value
+                  save title, value
+                case none
+                  true
+
+              flex count, 0
+
+              sift dictionary-lookup-integer(entries, 'Count')
+                case some
+                  link value
+                  save count, value
+                case none
+                  true
+
+              firm children
+                walk-outline-siblings
+                  bind first-ref, dictionary-lookup(entries, 'First')
+                  bind object-table, object-table
+                  bind visited, visited
+
+              items.push
+                make pdf-outline-item
+                  bind title, title
+                  bind destination, dictionary-lookup(entries, 'Dest')
+                  bind action, dictionary-lookup(entries, 'A')
+                  bind count, count
+                  bind children, children
+
+              save cursor, dictionary-lookup(entries, 'Next')
+
+            miss back items
+
+  back items
+
+task extract-outlines, mark roam
+  take document, like pdf-document
+  like list, like pdf-outline-item
+
+  firm object-table, build-document-object-table(document)
+  flex visited
+    like hash
+      like number
+      like boolean
+    make hash
+
+  sift document.trailer
+    case some
+      link value, name final-trailer
+      firm root-object, resolve-pdf-object(final-trailer.root, object-table)
+
+      sift root-object
+        case pdf-dictionary
+          link entries
+
+          sift resolve-maybe(dictionary-lookup(entries, 'Outlines'), object-table)
+            case some
+              link value, name outlines-dict
+
+              sift outlines-dict
+                case pdf-dictionary
+                  link entries, name outline-entries
+                  back
+                    walk-outline-siblings
+                      bind first-ref, dictionary-lookup(outline-entries, 'First')
+                      bind object-table, object-table
+                      bind visited, visited
+
+                miss true
+
+            case none
+              true
+
+        miss true
+
+    case none
+      true
+
+  back make list
+
+task extract-acroform, mark roam
+  take document, like pdf-document
+  like maybe, like pdf-acroform
+
+  firm object-table, build-document-object-table(document)
+
+  sift document.trailer
+    case some
+      link value, name final-trailer
+
+      sift resolve-pdf-object(final-trailer.root, object-table)
+        case pdf-dictionary
+          link entries
+
+          sift resolve-maybe(dictionary-lookup(entries, 'AcroForm'), object-table)
+            case some
+              link value, name form-object
+
+              sift form-object
+                case pdf-dictionary
+                  link entries, name form-entries
+                  firm fields-object
+                    resolve-maybe dictionary-lookup(form-entries, 'Fields')
+                      object-table
+                  firm field-count, count-array-items(fields-object)
+                  flex signature-flags, 0
+
+                  sift dictionary-lookup-integer(form-entries, 'SigFlags')
+                    case some
+                      link value
+                      save signature-flags, value
+                    case none
+                      true
+
+                  flex has-need-appearances, false
+                  flex has-xfa, false
+
+                  sift dictionary-lookup(form-entries, 'NeedAppearances')
+                    case some
+                      save has-need-appearances, true
+                    case none
+                      true
+
+                  sift dictionary-lookup(form-entries, 'XFA')
+                    case some
+                      save has-xfa, true
+                    case none
+                      true
+
+                  back
+                    make some
+                      bind value
+                        make pdf-acroform
+                          bind field-count, field-count
+                          bind signature-flags, signature-flags
+                          bind has-need-appearances, has-need-appearances
+                          bind has-xfa, has-xfa
+
+                miss true
+
+            case none
+              true
+
+        miss true
+
+    case none
+      true
+
+  back make none
+
+task extract-optional-content, mark roam
+  take document, like pdf-document
+  like maybe, like pdf-optional-content
+
+  firm object-table, build-document-object-table(document)
+
+  sift document.trailer
+    case some
+      link value, name final-trailer
+
+      sift resolve-pdf-object(final-trailer.root, object-table)
+        case pdf-dictionary
+          link entries
+
+          sift resolve-maybe(dictionary-lookup(entries, 'OCProperties'), object-table)
+            case some
+              link value, name optional-object
+
+              sift optional-object
+                case pdf-dictionary
+                  link entries, name optional-entries
+                  firm groups-object
+                    resolve-maybe dictionary-lookup(optional-entries, 'OCGs')
+                      object-table
+                  firm group-count, count-array-items(groups-object)
+                  flex default-base-state, 'ON'
+                  flex default-name, like maybe, like text
+                    make none
+
+                  sift
+                    resolve-maybe dictionary-lookup(optional-entries, 'D'), object-table
+
+                    case some
+                      link value, name default-configuration
+
+                      sift default-configuration
+                        case pdf-dictionary
+                          link entries, name configuration-entries
+
+                          sift
+                            dictionary-lookup-name(configuration-entries, 'BaseState')
+                            case some
+                              link value
+                              save default-base-state, value
+                            case none
+                              true
+
+                          save default-name
+                            dictionary-lookup-text(configuration-entries, 'Name')
+
+                        miss true
+
+                    case none
+                      true
+
+                  back
+                    make some
+                      bind value
+                        make pdf-optional-content
+                          bind group-count, group-count
+                          bind default-base-state, default-base-state
+                          bind default-name, default-name
+
+                miss true
+
+            case none
+              true
+
+        miss true
+
+    case none
+      true
 
   back make none

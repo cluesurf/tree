@@ -230,6 +230,14 @@ task ascii85-decode, mark roam
       firm octet, byte-at-or(input, index, 0)
       fork test, is-equal(octet, 126)
         hold
+          fork test
+            or
+              is-minimum(add(index, 1), total)
+              is-unequal(byte-at-or(input, add(index, 1), 0), 62)
+            hold
+              back
+                make error, bind value, 'malformed ASCII85 EOD marker at offset {index}'
+
           save finished, true
         hook test
           or
@@ -270,13 +278,19 @@ task ascii85-decode, mark roam
               walk test
                 hook test, is-below(digit-index, 5)
                 hook step
-                  save value, add(multiply(value, 85), get(group, digit-index))
+                  save value, add(multiply(value, 85), group.get(digit-index))
                   save digit-index, add(digit-index, 1)
 
-              push(output, bitwise-and(unsigned-shift-right(value, 24), 255))
-              push(output, bitwise-and(unsigned-shift-right(value, 16), 255))
-              push(output, bitwise-and(unsigned-shift-right(value, 8), 255))
-              push(output, bitwise-and(value, 255))
+              fork test, is-above(value, 4294967295)
+                hold
+                  back
+                    make error
+                      bind value, 'ASCII85 32-bit tuple overflow at offset {index}'
+
+              output.push(bitwise-and(unsigned-shift-right(value, 24), 255))
+              output.push(bitwise-and(unsigned-shift-right(value, 16), 255))
+              output.push(bitwise-and(unsigned-shift-right(value, 8), 255))
+              output.push(bitwise-and(value, 255))
 
               save group, make list
 
@@ -305,8 +319,12 @@ task ascii85-decode, mark roam
       walk test
         hook test, is-below(digit-index, 5)
         hook step
-          save value, add(multiply(value, 85), get(group, digit-index))
+          save value, add(multiply(value, 85), group.get(digit-index))
           save digit-index, add(digit-index, 1)
+
+      fork test, is-above(value, 4294967295)
+        hold
+          back make error, bind value, 'ASCII85 32-bit final tuple overflow'
 
       firm emit-count, subtract(remaining, 1)
 
@@ -1054,6 +1072,43 @@ task inflate-huffman-block
 
   back make okay, bind value, true
 
+task verify-zlib-adler32, mark private
+  take input, like bytes
+  take cursor, like stream-bit-cursor
+  take output, like list, like number
+  like boolean
+
+  firm unused-bytes, divide(cursor.bit-count, 8)
+  firm trailer-offset, subtract(cursor.position, unused-bytes)
+  firm total, bytes-length(input)
+
+  fork test, is-above(add(trailer-offset, 4), total)
+    hold back false
+
+  flex sum-a, 1
+  flex sum-b, 0
+  firm output-count, output.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, output-count)
+    hook step
+      save sum-a, modulo(add(sum-a, output.get(index)), 65521)
+      save sum-b, modulo(add(sum-b, sum-a), 65521)
+      save index, add(index, 1)
+
+  firm expected-0, bitwise-and(unsigned-shift-right(sum-b, 8), 255)
+  firm expected-1, bitwise-and(sum-b, 255)
+  firm expected-2, bitwise-and(unsigned-shift-right(sum-a, 8), 255)
+  firm expected-3, bitwise-and(sum-a, 255)
+
+  back
+    and
+      is-equal(byte-at-or(input, trailer-offset, -1), expected-0)
+      is-equal(byte-at-or(input, add(trailer-offset, 1), -1), expected-1)
+      is-equal(byte-at-or(input, add(trailer-offset, 2), -1), expected-2)
+      is-equal(byte-at-or(input, add(trailer-offset, 3), -1), expected-3)
+
 task flate-decode, mark roam
   take input, like bytes
   like result
@@ -1070,13 +1125,17 @@ task flate-decode, mark roam
   firm flags-byte, byte-at-or(input, 1, 0)
   firm method, bitwise-and(compression-method-flag, 15)
   firm check-word, add(multiply(compression-method-flag, 256), flags-byte)
+
   flex start-offset, 2
+  flex has-zlib-header, false
 
   fork test
     and
       is-equal(method, 8)
       is-equal(modulo(check-word, 31), 0)
     hold
+      save has-zlib-header, true
+
       fork test, is-unequal(bitwise-and(flags-byte, 32), 0)
         hold
           save start-offset, 6
@@ -1110,6 +1169,15 @@ task flate-decode, mark roam
           firm block-length
             add byte-at-or(input, cursor.position, 0)
               multiply(byte-at-or(input, add(cursor.position, 1), 0), 256)
+          firm complement-length
+            add byte-at-or(input, add(cursor.position, 2), 0)
+              multiply(byte-at-or(input, add(cursor.position, 3), 0), 256)
+
+          fork test, is-unequal(add(block-length, complement-length), 65535)
+            hold
+              back
+                make error, bind value, 'corrupt stored DEFLATE block length complement'
+
           save cursor.position, add(cursor.position, 4)
 
           fork test, is-above(add(cursor.position, block-length), total)
@@ -1253,6 +1321,18 @@ task flate-decode, mark roam
               true
         miss
           back make error, bind value, 'reserved DEFLATE block type 3'
+
+  fork test, has-zlib-header
+    hold
+      firm checksum-ok
+        verify-zlib-adler32
+          bind input, input
+          bind cursor, cursor
+          bind output, output
+
+      fork test, not(checksum-ok)
+        hold
+          back make error, bind value, 'corrupt zlib Adler-32 checksum'
 
   back make okay, bind value, from-byte-list(output)
 
@@ -1444,6 +1524,104 @@ task filter-png-byte, mark private
 
       back bitwise-and(subtract(value, paeth), 255)
 
+task pixel-neighbor-or-zero, mark private
+  take row, like list, like number
+  take index, like number
+  like number
+
+  fork test, is-minimum(index, 0)
+    hold back row.get(index)
+
+  back 0
+
+task decode-png-scanline, mark private
+  take input, like bytes
+  take row-start, like number
+  take row-bytes, like number
+  take total, like number
+  take bytes-per-pixel, like number
+  take previous-row, like list, like number
+  take output, like list, like number
+  like result
+    like list, like number
+    like text
+
+  firm filter-type, byte-at-or(input, row-start, 0)
+
+  flex current-row, make list
+  flex column-index, 0
+
+  walk test
+    hook test
+      and
+        is-below(column-index, row-bytes)
+        is-below(add(add(row-start, 1), column-index), total)
+    hook step
+      firm raw-octet, byte-at-or(input, add(add(row-start, 1), column-index), 0)
+      firm left-index, subtract(column-index, bytes-per-pixel)
+      firm decoded-result
+        unfilter-png-byte
+          bind filter-type, filter-type
+          bind raw-octet, raw-octet
+          bind left-octet, pixel-neighbor-or-zero(current-row, left-index)
+          bind above-octet, previous-row.get(column-index)
+          bind upper-left-octet, pixel-neighbor-or-zero(previous-row, left-index)
+      sift decoded-result
+        case error
+          link value, name reason
+          back make error, bind value, reason
+        case okay
+          link value, name decoded
+          current-row.push(decoded)
+          output.push(decoded)
+      save column-index, add(column-index, 1)
+
+  back make okay, bind value, current-row
+
+task encode-png-scanline, mark private
+  take input, like bytes
+  take row-start, like number
+  take row-bytes, like number
+  take total, like number
+  take bytes-per-pixel, like number
+  take filter-type, like number
+  take previous-row, like list, like number
+  take output, like list, like number
+  like list, like number
+
+  output.push(filter-type)
+
+  flex current-row, make list
+  flex column-index, 0
+
+  walk test
+    hook test
+      and
+        is-below(column-index, row-bytes)
+        is-below(add(row-start, column-index), total)
+    hook step
+      firm value, byte-at-or(input, add(row-start, column-index), 0)
+      flex left-octet, 0
+      flex upper-left-octet, 0
+      firm above-octet, previous-row.get(column-index)
+      fork test, is-minimum(column-index, bytes-per-pixel)
+        hold
+          save left-octet, current-row.get(subtract(column-index, bytes-per-pixel))
+          save upper-left-octet
+            previous-row.get(subtract(column-index, bytes-per-pixel))
+      firm encoded
+        filter-png-byte
+          bind filter-type, filter-type
+          bind value, value
+          bind left-octet, left-octet
+          bind above-octet, above-octet
+          bind upper-left-octet, upper-left-octet
+      current-row.push(value)
+      output.push(encoded)
+      save column-index, add(column-index, 1)
+
+  back current-row
+
 task apply-predictor-decode, mark roam
   take input, like bytes
   take predictor, like number
@@ -1518,42 +1696,22 @@ task apply-predictor-decode, mark roam
       walk test
         hook test, is-below(row-start, total)
         hook step
-          firm filter-type, byte-at-or(input, row-start, 0)
-          flex current-row, make list
-          flex column-index, 0
-          walk test
-            hook test
-              and
-                is-below(column-index, row-bytes)
-                is-below(add(add(row-start, 1), column-index), total)
-            hook step
-              firm raw-octet, byte-at-or(input, add(add(row-start, 1), column-index), 0)
-              flex left-octet, 0
-              flex upper-left-octet, 0
-              firm above-octet, get(previous-row, column-index)
-              fork test, is-minimum(column-index, bytes-per-pixel)
-                hold
-                  save left-octet
-                    get(current-row, subtract(column-index, bytes-per-pixel))
-                  save upper-left-octet
-                    get(previous-row, subtract(column-index, bytes-per-pixel))
-              firm decoded-result
-                unfilter-png-byte
-                  bind filter-type, filter-type
-                  bind raw-octet, raw-octet
-                  bind left-octet, left-octet
-                  bind above-octet, above-octet
-                  bind upper-left-octet, upper-left-octet
-              sift decoded-result
-                case error
-                  link value, name reason
-                  back make error, bind value, reason
-                case okay
-                  link value, name decoded
-                  current-row.push(decoded)
-                  output.push(decoded)
-              save column-index, add(column-index, 1)
-          save previous-row, current-row
+          firm row-result
+            decode-png-scanline
+              bind input, input
+              bind row-start, row-start
+              bind row-bytes, row-bytes
+              bind total, total
+              bind bytes-per-pixel, bytes-per-pixel
+              bind previous-row, previous-row
+              bind output, output
+          sift row-result
+            case error
+              link value, name reason
+              back make error, bind value, reason
+            case okay
+              link value, name next-row
+              save previous-row, next-row
           save row-start, add(row-start, stride)
 
       back make okay, bind value, from-byte-list(output)
@@ -1635,36 +1793,16 @@ task apply-predictor-encode, mark roam
       walk test
         hook test, is-below(row-start, total)
         hook step
-          push(output, filter-type)
-          flex current-row, make list
-          flex column-index, 0
-          walk test
-            hook test
-              and
-                is-below(column-index, row-bytes)
-                is-below(add(row-start, column-index), total)
-            hook step
-              firm value, byte-at-or(input, add(row-start, column-index), 0)
-              flex left-octet, 0
-              flex upper-left-octet, 0
-              firm above-octet, get(previous-row, column-index)
-              fork test, is-minimum(column-index, bytes-per-pixel)
-                hold
-                  save left-octet
-                    get(current-row, subtract(column-index, bytes-per-pixel))
-                  save upper-left-octet
-                    get(previous-row, subtract(column-index, bytes-per-pixel))
-              firm encoded
-                filter-png-byte
-                  bind filter-type, filter-type
-                  bind value, value
-                  bind left-octet, left-octet
-                  bind above-octet, above-octet
-                  bind upper-left-octet, upper-left-octet
-              current-row.push(value)
-              output.push(encoded)
-              save column-index, add(column-index, 1)
-          save previous-row, current-row
+          save previous-row
+            encode-png-scanline
+              bind input, input
+              bind row-start, row-start
+              bind row-bytes, row-bytes
+              bind total, total
+              bind bytes-per-pixel, bytes-per-pixel
+              bind filter-type, filter-type
+              bind previous-row, previous-row
+              bind output, output
           save row-start, add(row-start, row-bytes)
 
       back make okay, bind value, from-byte-list(output)

@@ -1,0 +1,1313 @@
+# Symmetric OpenType and TrueType (SFNT) binary serializer
+# powered by `@term/base/lace/bytes`.
+#
+# Serializes a complete `otf-font` record into valid, 4-byte
+# aligned SFNT bytes with exact per-table checksums and
+# `head.checksumAdjustment` patching so `write-otf` ->
+# `read-otf` round-trips byte-accurately across `.ttf` and
+# `.otf` containers.
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+
+load @term/base/boolean
+  find and
+  find not
+  find or
+
+load @term/base/bytes
+  find bytes
+  find from-byte-list
+
+load @term/base/lace/bytes
+  find byte-sink
+  find finish-octet-list
+  find make-byte-sink
+  find write-octet-list
+  find write-u16-be
+  find write-u32-be
+  find write-u64-be
+  find write-u8
+
+load @term/base/list
+  find get
+  find length
+  find list
+  find push
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find rune-at
+  find rune-code-at
+
+load @term/grammar/blob
+  find blob-encode-ascii-tag
+  find compute-sfnt-checksum
+
+load ./form
+  find cff-index
+  find font-cff
+  find font-cmap
+  find font-cmap-subtable
+  find font-gdef
+  find font-glyph
+  find font-glyph-component
+  find font-glyph-point
+  find font-head
+  find font-hhea
+  find font-hmtx
+  find font-kern
+  find font-layout-table
+  find font-loca
+  find font-maxp
+  find font-name-table
+  find font-os2
+  find font-post
+  find layout-tag-record
+  find otf-font
+
+# ---- Signed & Fixed-Width Helpers over `byte-sink` ----
+
+task write-i16-be, mark private
+  take sink, like byte-sink
+  take value, like number
+
+  flex unsigned-value, value
+
+  fork test, is-below(unsigned-value, 0)
+    hold
+      save unsigned-value, add(unsigned-value, 65536)
+
+  write-u16-be(sink, bitwise-and(unsigned-value, 65535))
+
+task write-i32-be, mark private
+  take sink, like byte-sink
+  take value, like number
+
+  flex unsigned-value, value
+
+  fork test, is-below(unsigned-value, 0)
+    hold
+      save unsigned-value, add(unsigned-value, 4294967296)
+
+  write-u32-be(sink, unsigned-value)
+
+task write-i64-be, mark private
+  take sink, like byte-sink
+  take value, like number
+
+  flex high, 0
+  flex low, value
+
+  fork test, is-below(low, 0)
+    hold
+      save high, 0xffffffff
+      save low, add(low, 4294967296)
+    miss
+      save high, divide(low, 4294967296)
+      save low, modulo(low, 4294967296)
+
+  write-u32-be(sink, high)
+  write-u32-be(sink, low)
+
+task write-tag, mark private
+  take sink, like byte-sink
+  take tag, like text
+
+  write-octet-list(sink, blob-encode-ascii-tag(tag))
+
+task encode-utf16be
+  mark private
+  mark roam
+  take value, like text
+  like list, like number
+
+  flex octets, like list, like number
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-unequal(rune-at(value, index), '')
+    hook hold
+      firm code-point, rune-code-at(rune-at(value, index), 0)
+
+      fork test, is-below(code-point, 0x10000)
+        hold
+          push(octets, bitwise-and(divide(code-point, 256), 255))
+          push(octets, bitwise-and(code-point, 255))
+        miss
+          firm adjusted, subtract(code-point, 0x10000)
+          firm high-surrogate, add(0xd800, divide(adjusted, 1024))
+          firm low-surrogate, add(0xdc00, modulo(adjusted, 1024))
+
+          push(octets, bitwise-and(divide(high-surrogate, 256), 255))
+          push(octets, bitwise-and(high-surrogate, 255))
+          push(octets, bitwise-and(divide(low-surrogate, 256), 255))
+          push(octets, bitwise-and(low-surrogate, 255))
+
+      save index, add(index, 1)
+
+  back octets
+
+task encode-latin1
+  mark private
+  mark roam
+  take value, like text
+  like list, like number
+
+  flex octets, like list, like number
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-unequal(rune-at(value, index), '')
+    hook hold
+      firm code-point, rune-code-at(rune-at(value, index), 0)
+
+      push(octets, bitwise-and(code-point, 255))
+
+      save index, add(index, 1)
+
+  back octets
+
+# ---- Individual Table Serializers ----
+
+task serialize-head, mark private
+  take table, like font-head
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  write-u16-be(sink, table.major-version)
+  write-u16-be(sink, table.minor-version)
+  write-i32-be(sink, table.font-revision-raw)
+  write-u32-be(sink, 0)
+  write-u32-be(sink, table.magic-number)
+  write-u16-be(sink, table.flags)
+  write-u16-be(sink, table.units-per-em)
+  write-i64-be(sink, table.created)
+  write-i64-be(sink, table.modified)
+  write-i16-be(sink, table.x-minimum)
+  write-i16-be(sink, table.y-minimum)
+  write-i16-be(sink, table.x-maximum)
+  write-i16-be(sink, table.y-maximum)
+  write-u16-be(sink, table.mac-style)
+  write-u16-be(sink, table.lowest-recommended-ppem)
+  write-i16-be(sink, table.font-direction-hint)
+  write-i16-be(sink, table.index-to-location-format)
+  write-i16-be(sink, table.glyph-data-format)
+
+  back finish-octet-list(sink)
+
+task serialize-hhea, mark private
+  take table, like font-hhea
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  write-u16-be(sink, table.major-version)
+  write-u16-be(sink, table.minor-version)
+  write-i16-be(sink, table.ascender)
+  write-i16-be(sink, table.descender)
+  write-i16-be(sink, table.line-gap)
+  write-u16-be(sink, table.advance-width-maximum)
+  write-i16-be(sink, table.minimum-left-side-bearing)
+  write-i16-be(sink, table.minimum-right-side-bearing)
+  write-i16-be(sink, table.x-maximum-extent)
+  write-i16-be(sink, table.caret-slope-rise)
+  write-i16-be(sink, table.caret-slope-run)
+  write-i16-be(sink, table.caret-offset)
+  write-u16-be(sink, 0)
+  write-u16-be(sink, 0)
+  write-u16-be(sink, 0)
+  write-u16-be(sink, 0)
+  write-i16-be(sink, table.metric-data-format)
+  write-u16-be(sink, table.horizontal-metric-count)
+
+  back finish-octet-list(sink)
+
+task unwrap-or-zero, mark private
+  take given, like maybe, like number
+  like number
+
+  sift given
+    case some
+      link value
+      back value
+    case none
+      back 0
+
+task serialize-maxp, mark private
+  take table, like font-maxp
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  write-u32-be(sink, table.version)
+  write-u16-be(sink, table.glyph-count)
+
+  fork test, is-equal(table.version, 0x00010000)
+    hold
+      write-u16-be(sink, unwrap-or-zero(table.maximum-points))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-contours))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-composite-points))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-composite-contours))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-zones))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-twilight-points))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-storage))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-function-definitions))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-instruction-definitions))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-stack-elements))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-instruction-size))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-component-elements))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-component-depth))
+
+  back finish-octet-list(sink)
+
+task serialize-hmtx, mark private
+  take table, like font-hmtx
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  walk table.metrics
+    take metric
+    write-u16-be(sink, metric.advance-width)
+    write-i16-be(sink, metric.left-side-bearing)
+
+  walk table.left-side-bearings
+    take bearing
+    write-i16-be(sink, bearing)
+
+  back finish-octet-list(sink)
+
+task serialize-os2, mark private
+  take table, like font-os2
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  write-u16-be(sink, table.version)
+  write-i16-be(sink, table.average-character-width)
+  write-u16-be(sink, table.weight-class)
+  write-u16-be(sink, table.width-class)
+  write-u16-be(sink, table.embedding-flags)
+  write-i16-be(sink, table.subscript-x-size)
+  write-i16-be(sink, table.subscript-y-size)
+  write-i16-be(sink, table.subscript-x-offset)
+  write-i16-be(sink, table.subscript-y-offset)
+  write-i16-be(sink, table.superscript-x-size)
+  write-i16-be(sink, table.superscript-y-size)
+  write-i16-be(sink, table.superscript-x-offset)
+  write-i16-be(sink, table.superscript-y-offset)
+  write-i16-be(sink, table.strikeout-size)
+  write-i16-be(sink, table.strikeout-position)
+  write-i16-be(sink, table.family-class)
+
+  flex panose-index, 0
+
+  walk test
+    hook test, is-below(panose-index, 10)
+    hook hold
+      fork test, is-below(panose-index, length(table.panose))
+        hold
+          write-u8(sink, get(table.panose, panose-index))
+        miss
+          write-u8(sink, 0)
+
+      save panose-index, add(panose-index, 1)
+
+  write-u32-be(sink, table.unicode-range-1)
+  write-u32-be(sink, table.unicode-range-2)
+  write-u32-be(sink, table.unicode-range-3)
+  write-u32-be(sink, table.unicode-range-4)
+  write-tag(sink, table.vendor-tag)
+  write-u16-be(sink, table.selection-flags)
+  write-u16-be(sink, table.first-character-index)
+  write-u16-be(sink, table.last-character-index)
+  write-i16-be(sink, table.typo-ascender)
+  write-i16-be(sink, table.typo-descender)
+  write-i16-be(sink, table.typo-line-gap)
+  write-u16-be(sink, table.windows-ascent)
+  write-u16-be(sink, table.windows-descent)
+
+  fork test, is-minimum(table.version, 1)
+    hold
+      write-u32-be(sink, unwrap-or-zero(table.code-page-range-1))
+      write-u32-be(sink, unwrap-or-zero(table.code-page-range-2))
+
+  fork test, is-minimum(table.version, 2)
+    hold
+      write-i16-be(sink, unwrap-or-zero(table.x-height))
+      write-i16-be(sink, unwrap-or-zero(table.cap-height))
+      write-u16-be(sink, unwrap-or-zero(table.default-character))
+      write-u16-be(sink, unwrap-or-zero(table.break-character))
+      write-u16-be(sink, unwrap-or-zero(table.maximum-context))
+
+  fork test, is-minimum(table.version, 5)
+    hold
+      write-u16-be(sink, unwrap-or-zero(table.lower-optical-point-size))
+      write-u16-be(sink, unwrap-or-zero(table.upper-optical-point-size))
+
+  back finish-octet-list(sink)
+
+task serialize-name
+  mark private
+  mark roam
+  take table, like font-name-table
+  like list, like number
+
+  firm record-count, length(table.records)
+  firm tag-count, length(table.language-tags)
+  flex header-size, add(6, multiply(record-count, 12))
+
+  fork test, is-equal(table.format, 1)
+    hold
+      save header-size, add(header-size, add(2, multiply(tag-count, 4)))
+
+  firm storage, make-byte-sink()
+  firm sink, make-byte-sink()
+
+  write-u16-be(sink, table.format)
+  write-u16-be(sink, record-count)
+  write-u16-be(sink, header-size)
+
+  walk table.records
+    take record
+    flex encoded, like list, like number
+      make list
+
+    fork test
+      hook test
+        or
+          is-equal(record.platform-id, 0)
+          is-equal(record.platform-id, 3)
+          and(is-equal(record.platform-id, 2), is-equal(record.encoding-id, 1))
+      hold
+        save encoded, encode-utf16be(record.value)
+      miss
+        save encoded, encode-latin1(record.value)
+
+    firm string-offset, storage.offset
+    firm string-length, length(encoded)
+
+    write-octet-list(storage, encoded)
+    write-u16-be(sink, record.platform-id)
+    write-u16-be(sink, record.encoding-id)
+    write-u16-be(sink, record.language-id)
+    write-u16-be(sink, record.name-id)
+    write-u16-be(sink, string-length)
+    write-u16-be(sink, string-offset)
+
+  fork test, is-equal(table.format, 1)
+    hold
+      write-u16-be(sink, tag-count)
+
+      walk table.language-tags
+        take language-tag
+        firm encoded, encode-utf16be(language-tag)
+        firm tag-offset, storage.offset
+
+        write-octet-list(storage, encoded)
+        write-u16-be(sink, length(encoded))
+        write-u16-be(sink, tag-offset)
+
+  write-octet-list(sink, finish-octet-list(storage))
+  back finish-octet-list(sink)
+
+task serialize-post
+  mark private
+  mark roam
+  take table, like font-post
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  write-u32-be(sink, table.version)
+  write-i32-be(sink, 0)
+  write-i16-be(sink, table.underline-position)
+  write-i16-be(sink, table.underline-thickness)
+  write-u32-be(sink, table.is-fixed-pitch)
+  write-u32-be(sink, table.minimum-memory-type42)
+  write-u32-be(sink, table.maximum-memory-type42)
+  write-u32-be(sink, table.minimum-memory-type1)
+  write-u32-be(sink, table.maximum-memory-type1)
+
+  fork test, is-equal(table.version, 0x00020000)
+    hold
+      write-u16-be(sink, length(table.glyph-name-indices))
+
+      walk table.glyph-name-indices
+        take name-index
+        write-u16-be(sink, name-index)
+
+      walk table.glyph-names
+        take glyph-name
+        firm encoded, encode-latin1(glyph-name)
+
+        write-u8(sink, length(encoded))
+        write-octet-list(sink, encoded)
+
+  back finish-octet-list(sink)
+
+task serialize-cmap-subtable, mark private
+  take subtable, like font-cmap-subtable
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  sift subtable
+    case cmap-format-0
+      link language
+      link glyph-ids
+      write-u16-be(sink, 0)
+      write-u16-be(sink, 262)
+      write-u16-be(sink, language)
+
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, 256)
+        hook hold
+          fork test, is-below(index, length(glyph-ids))
+            hold
+              write-u8(sink, get(glyph-ids, index))
+            miss
+              write-u8(sink, 0)
+
+          save index, add(index, 1)
+
+    case cmap-format-4
+      link language
+      link segments
+      link glyph-id-array
+      firm segment-count, length(segments)
+      firm segment-count-x2, multiply(segment-count, 2)
+      firm subtable-length
+        add(add(16, multiply(segment-count, 8)), multiply(length(glyph-id-array), 2))
+
+      write-u16-be(sink, 4)
+      write-u16-be(sink, subtable-length)
+      write-u16-be(sink, language)
+      write-u16-be(sink, segment-count-x2)
+      write-u16-be(sink, 2)
+      write-u16-be(sink, 0)
+      write-u16-be(sink, 0)
+
+      walk segments
+        take segment
+        write-u16-be(sink, segment.end-code)
+
+      write-u16-be(sink, 0)
+
+      walk segments
+        take segment
+        write-u16-be(sink, segment.start-code)
+
+      walk segments
+        take segment
+        write-i16-be(sink, segment.id-delta)
+
+      walk segments
+        take segment
+        write-u16-be(sink, segment.id-range-offset)
+
+      walk glyph-id-array
+        take glyph-id
+        write-u16-be(sink, glyph-id)
+
+    case cmap-format-6
+      link language
+      link first-code
+      link glyph-ids
+      firm entry-count, length(glyph-ids)
+      firm subtable-length, add(10, multiply(entry-count, 2))
+
+      write-u16-be(sink, 6)
+      write-u16-be(sink, subtable-length)
+      write-u16-be(sink, language)
+      write-u16-be(sink, first-code)
+      write-u16-be(sink, entry-count)
+
+      walk glyph-ids
+        take glyph-id
+        write-u16-be(sink, glyph-id)
+
+    case cmap-format-12
+      link language
+      link groups
+      firm group-count, length(groups)
+      firm subtable-length, add(16, multiply(group-count, 12))
+
+      write-u16-be(sink, 12)
+      write-u16-be(sink, 0)
+      write-u32-be(sink, subtable-length)
+      write-u32-be(sink, language)
+      write-u32-be(sink, group-count)
+
+      walk groups
+        take group
+        write-u32-be(sink, group.start-character-code)
+        write-u32-be(sink, group.end-character-code)
+        write-u32-be(sink, group.start-glyph-id)
+
+    case cmap-format-unsupported
+      link format
+      write-u16-be(sink, format)
+
+  back finish-octet-list(sink)
+
+task serialize-cmap, mark private
+  take table, like font-cmap
+  like list, like number
+
+  firm record-count, length(table.records)
+  flex serialized-subtables, like list, like list, like number
+    make list
+
+  walk table.records
+    take record
+    push(serialized-subtables, serialize-cmap-subtable(record.subtable))
+
+  firm sink, make-byte-sink()
+
+  write-u16-be(sink, table.version)
+  write-u16-be(sink, record-count)
+
+  flex current-offset, add(4, multiply(record-count, 8))
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, record-count)
+    hook hold
+      firm record, get(table.records, index)
+      firm subtable-bytes, get(serialized-subtables, index)
+
+      write-u16-be(sink, record.platform-id)
+      write-u16-be(sink, record.encoding-id)
+      write-u32-be(sink, current-offset)
+
+      save current-offset, add(current-offset, length(subtable-bytes))
+      save index, add(index, 1)
+
+  walk serialized-subtables
+    take subtable-bytes
+    write-octet-list(sink, subtable-bytes)
+
+  back finish-octet-list(sink)
+
+# Serialize one TrueType glyph with RLE flag compression for
+# simple glyphs and full F2Dot14 component transform encoding
+# for composite glyphs.
+task serialize-glyph, mark private
+  take glyph, like font-glyph
+  like list, like number
+
+  sift glyph
+    case glyph-empty
+      back make list
+
+    case glyph-simple
+      link x-minimum
+      link y-minimum
+      link x-maximum
+      link y-maximum
+      link contours
+      link instructions
+      firm sink, make-byte-sink()
+
+      write-i16-be(sink, length(contours))
+      write-i16-be(sink, x-minimum)
+      write-i16-be(sink, y-minimum)
+      write-i16-be(sink, x-maximum)
+      write-i16-be(sink, y-maximum)
+
+      flex flat-points, like list, like font-glyph-point
+        make list
+      flex running-end, -1
+
+      walk contours
+        take contour
+
+        walk contour
+          take point
+          push(flat-points, point)
+
+          save running-end, add(running-end, 1)
+
+        write-u16-be(sink, running-end)
+
+      write-u16-be(sink, length(instructions))
+      write-octet-list(sink, instructions)
+
+      # Emit flags with run-length repeat encoding when
+      # consecutive points share identical flag values.
+      flex raw-flags, like list, like number
+        make list
+
+      walk flat-points
+        take point
+
+        fork test, point.on-curve
+          hold
+            push(raw-flags, 0x01)
+          miss
+            push(raw-flags, 0x00)
+
+      firm total-points, length(raw-flags)
+      flex flag-index, 0
+
+      walk test
+        hook test, is-below(flag-index, total-points)
+        hook hold
+          firm flag-value, get(raw-flags, flag-index)
+          flex repeat-count, 0
+          flex lookahead, add(flag-index, 1)
+
+          walk test
+            hook test
+              and
+                is-below(lookahead, total-points)
+                is-below(repeat-count, 255)
+                is-equal(get(raw-flags, lookahead), flag-value)
+            hook hold
+              save repeat-count, add(repeat-count, 1)
+              save lookahead, add(lookahead, 1)
+
+          fork test, is-above(repeat-count, 0)
+            hold
+              write-u8(sink, bitwise-or(flag-value, 0x08))
+              write-u8(sink, repeat-count)
+
+              save flag-index, add(flag-index, add(repeat-count, 1))
+            miss
+              write-u8(sink, flag-value)
+
+              save flag-index, add(flag-index, 1)
+
+      flex previous-x, 0
+
+      walk flat-points
+        take point
+        write-i16-be(sink, subtract(point.x, previous-x))
+
+        save previous-x, point.x
+
+      flex previous-y, 0
+
+      walk flat-points
+        take point
+        write-i16-be(sink, subtract(point.y, previous-y))
+
+        save previous-y, point.y
+
+      back finish-octet-list(sink)
+
+    case glyph-composite
+      link x-minimum
+      link y-minimum
+      link x-maximum
+      link y-maximum
+      link components
+      link instructions
+      firm sink, make-byte-sink()
+
+      write-i16-be(sink, -1)
+      write-i16-be(sink, x-minimum)
+      write-i16-be(sink, y-minimum)
+      write-i16-be(sink, x-maximum)
+      write-i16-be(sink, y-maximum)
+
+      firm component-count, length(components)
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, component-count)
+        hook hold
+          firm component, get(components, index)
+          firm is-last, is-equal(add(index, 1), component-count)
+          flex flags, 0
+
+          fork test, component.arguments-are-words
+            hold
+              save flags, bitwise-or(flags, 0x0001)
+
+          fork test, component.arguments-are-xy-values
+            hold
+              save flags, bitwise-or(flags, 0x0002)
+
+          fork test, component.round-xy-to-grid
+            hold
+              save flags, bitwise-or(flags, 0x0004)
+
+          fork test, not(is-last)
+            hold
+              save flags, bitwise-or(flags, 0x0020)
+
+          firm has-off-diagonal
+            or
+              is-unequal(component.scale-xy-raw, 0)
+              is-unequal(component.scale-yx-raw, 0)
+          firm has-non-identity
+            or
+              is-unequal(component.scale-xx-raw, 16384)
+              is-unequal(component.scale-yy-raw, 16384)
+          flex transform-mode, 0
+
+          fork test, has-off-diagonal
+            hold
+              save transform-mode, 3
+              save flags, bitwise-or(flags, 0x0080)
+            miss
+              fork test, has-non-identity
+                hold
+                  fork test, is-equal(component.scale-xx-raw, component.scale-yy-raw)
+                    hold
+                      save transform-mode, 1
+                      save flags, bitwise-or(flags, 0x0008)
+                    miss
+                      save transform-mode, 2
+                      save flags, bitwise-or(flags, 0x0040)
+
+          fork test, and(is-last, is-above(length(instructions), 0))
+            hold
+              save flags, bitwise-or(flags, 0x0100)
+
+          write-u16-be(sink, flags)
+          write-u16-be(sink, component.glyph-index)
+
+          fork test, component.arguments-are-words
+            hold
+              write-i16-be(sink, component.argument-1)
+              write-i16-be(sink, component.argument-2)
+            miss
+              write-u8(sink, bitwise-and(component.argument-1, 255))
+              write-u8(sink, bitwise-and(component.argument-2, 255))
+
+          fork test, is-equal(transform-mode, 1)
+            hold
+              write-i16-be(sink, component.scale-xx-raw)
+
+          fork test, is-equal(transform-mode, 2)
+            hold
+              write-i16-be(sink, component.scale-xx-raw)
+              write-i16-be(sink, component.scale-yy-raw)
+
+          fork test, is-equal(transform-mode, 3)
+            hold
+              write-i16-be(sink, component.scale-xx-raw)
+              write-i16-be(sink, component.scale-xy-raw)
+              write-i16-be(sink, component.scale-yx-raw)
+              write-i16-be(sink, component.scale-yy-raw)
+
+          save index, add(index, 1)
+
+      fork test, is-above(length(instructions), 0)
+        hold
+          write-u16-be(sink, length(instructions))
+          write-octet-list(sink, instructions)
+
+      back finish-octet-list(sink)
+
+form serialized-glyf-and-loca, mark hide
+  link glyf-octets, like list, like number
+  link loca-octets, like list, like number
+
+task serialize-glyf-and-loca, mark private
+  take glyphs, like list, like font-glyph
+  take index-to-location-format, like number
+  like serialized-glyf-and-loca
+
+  firm glyf-sink, make-byte-sink()
+  flex offsets, like list, like number
+    make list
+
+  push(offsets, 0)
+
+  walk glyphs
+    take glyph
+    firm encoded, serialize-glyph(glyph)
+
+    write-octet-list(glyf-sink, encoded)
+
+    # Pad each glyph to a 2-byte boundary so short loca
+    # (`offset / 2`) stays exact.
+    fork test, is-equal(modulo(glyf-sink.offset, 2), 1)
+      hold
+        write-u8(glyf-sink, 0)
+
+    push(offsets, glyf-sink.offset)
+
+  firm loca-sink, make-byte-sink()
+
+  walk offsets
+    take offset
+
+    fork test, is-equal(index-to-location-format, 0)
+      hold
+        write-u16-be(loca-sink, divide(offset, 2))
+      miss
+        write-u32-be(loca-sink, offset)
+
+  back
+    make serialized-glyf-and-loca
+      bind glyf-octets, finish-octet-list(glyf-sink)
+      bind loca-octets, finish-octet-list(loca-sink)
+
+task serialize-kern, mark private
+  take table, like font-kern
+  like list, like number
+
+  firm sink, make-byte-sink()
+  firm pair-count, length(table.pairs)
+  firm subtable-length, add(14, multiply(pair-count, 6))
+
+  write-u16-be(sink, table.version)
+  write-u16-be(sink, 1)
+  write-u16-be(sink, 0)
+  write-u16-be(sink, subtable-length)
+  write-u16-be(sink, 1)
+  write-u16-be(sink, pair-count)
+  write-u16-be(sink, 0)
+  write-u16-be(sink, 0)
+  write-u16-be(sink, 0)
+
+  walk table.pairs
+    take pair
+    write-u16-be(sink, pair.left-glyph)
+    write-u16-be(sink, pair.right-glyph)
+    write-i16-be(sink, pair.value)
+
+  back finish-octet-list(sink)
+
+task serialize-gdef, mark private
+  take table, like font-gdef
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  write-u16-be(sink, table.major-version)
+  write-u16-be(sink, table.minor-version)
+  write-u16-be(sink, table.glyph-class-definition-offset)
+  write-u16-be(sink, table.attach-list-offset)
+  write-u16-be(sink, table.ligature-caret-list-offset)
+  write-u16-be(sink, table.mark-attach-class-definition-offset)
+
+  fork test
+    and
+      is-equal(table.major-version, 1)
+      is-minimum(table.minor-version, 2)
+    hold
+      write-u16-be(sink, unwrap-or-zero(table.mark-glyph-sets-offset))
+
+  fork test
+    and
+      is-equal(table.major-version, 1)
+      is-minimum(table.minor-version, 3)
+    hold
+      write-u32-be(sink, unwrap-or-zero(table.item-variation-store-offset))
+
+  back finish-octet-list(sink)
+
+task serialize-tag-list, mark private
+  take records, like list, like layout-tag-record
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  write-u16-be(sink, length(records))
+
+  walk records
+    take record
+    write-tag(sink, record.tag)
+    write-u16-be(sink, record.offset)
+
+  back finish-octet-list(sink)
+
+task serialize-layout-table, mark private
+  take table, like font-layout-table
+  like list, like number
+
+  firm script-bytes, serialize-tag-list(table.script-list.scripts)
+  firm feature-bytes, serialize-tag-list(table.feature-list.features)
+  firm lookup-sink, make-byte-sink()
+  firm lookup-count, length(table.lookup-list.headers)
+
+  write-u16-be(lookup-sink, lookup-count)
+
+  flex lookup-header-offset, add(2, multiply(lookup-count, 2))
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, lookup-count)
+    hook hold
+      write-u16-be(lookup-sink, lookup-header-offset)
+
+      save lookup-header-offset, add(lookup-header-offset, 6)
+      save index, add(index, 1)
+
+  walk table.lookup-list.headers
+    take header
+    write-u16-be(lookup-sink, header.lookup-type)
+    write-u16-be(lookup-sink, header.lookup-flag)
+    write-u16-be(lookup-sink, header.subtable-count)
+
+  firm lookup-bytes, finish-octet-list(lookup-sink)
+  flex header-size, 10
+
+  fork test
+    and
+      is-equal(table.major-version, 1)
+      is-minimum(table.minor-version, 1)
+    hold
+      save header-size, 14
+
+  firm script-offset, header-size
+  firm feature-offset, add(script-offset, length(script-bytes))
+  firm lookup-offset, add(feature-offset, length(feature-bytes))
+  firm sink, make-byte-sink()
+
+  write-u16-be(sink, table.major-version)
+  write-u16-be(sink, table.minor-version)
+  write-u16-be(sink, script-offset)
+  write-u16-be(sink, feature-offset)
+  write-u16-be(sink, lookup-offset)
+
+  fork test, is-equal(header-size, 14)
+    hold
+      write-u32-be(sink, unwrap-or-zero(table.feature-variations-offset))
+
+  write-octet-list(sink, script-bytes)
+  write-octet-list(sink, feature-bytes)
+  write-octet-list(sink, lookup-bytes)
+
+  back finish-octet-list(sink)
+
+task serialize-cff-index, mark private
+  take index-table, like cff-index
+  like list, like number
+
+  firm sink, make-byte-sink()
+  firm entry-count, length(index-table.entries)
+
+  write-u16-be(sink, entry-count)
+
+  fork test, is-equal(entry-count, 0)
+    hold back finish-octet-list(sink)
+
+  write-u8(sink, 4)
+
+  flex offset, 1
+
+  write-u32-be(sink, offset)
+
+  walk index-table.entries
+    take entry
+    save offset, add(offset, length(entry))
+
+    write-u32-be(sink, offset)
+
+  walk index-table.entries
+    take entry
+    write-octet-list(sink, entry)
+
+  back finish-octet-list(sink)
+
+task serialize-cff, mark private
+  take table, like font-cff
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  write-u8(sink, table.major)
+  write-u8(sink, table.minor)
+  write-u8(sink, 4)
+  write-u8(sink, table.offset-size)
+  write-octet-list(sink, serialize-cff-index(table.name-index))
+  write-octet-list(sink, serialize-cff-index(table.top-dictionary-index))
+  write-octet-list(sink, serialize-cff-index(table.string-index))
+  write-octet-list(sink, serialize-cff-index(table.global-subroutine-index))
+
+  back finish-octet-list(sink)
+
+# ---- SFNT Container Assembly ----
+
+form sfnt-pending-table, mark hide
+  link tag, like text
+  link octets, like list, like number
+
+task write-otf, mark roam
+  take font, like otf-font
+  like list, like number
+
+  flex pending, like list, like sfnt-pending-table
+    make list
+  flex location-format, 0
+
+  sift font.head
+    case some
+      link table
+      save location-format, table.index-to-location-format
+
+      push pending
+        make sfnt-pending-table
+          bind tag, 'head'
+          bind octets, serialize-head(table)
+
+    case none
+      save location-format, location-format
+
+  sift font.hhea
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'hhea'
+          bind octets, serialize-hhea(table)
+
+    case none
+      save location-format, location-format
+
+  sift font.maxp
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'maxp'
+          bind octets, serialize-maxp(table)
+
+    case none
+      save location-format, location-format
+
+  sift font.hmtx
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'hmtx'
+          bind octets, serialize-hmtx(table)
+
+    case none
+      save location-format, location-format
+
+  sift font.os2
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'OS/2'
+          bind octets, serialize-os2(table)
+
+    case none
+      save location-format, location-format
+
+  sift font.name
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'name'
+          bind octets, serialize-name(table)
+
+    case none
+      save location-format, location-format
+
+  sift font.post
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'post'
+          bind octets, serialize-post(table)
+
+    case none
+      save location-format, location-format
+
+  sift font.cmap
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'cmap'
+          bind octets, serialize-cmap(table)
+
+    case none
+      save location-format, location-format
+
+  fork test, is-above(length(font.glyphs), 0)
+    hold
+      firm packed, serialize-glyf-and-loca(font.glyphs, location-format)
+
+      push pending
+        make sfnt-pending-table
+          bind tag, 'loca'
+          bind octets, packed.loca-octets
+      push pending
+        make sfnt-pending-table
+          bind tag, 'glyf'
+          bind octets, packed.glyf-octets
+
+  sift font.kern
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'kern'
+          bind octets, serialize-kern(table)
+
+    case none
+      save location-format, location-format
+
+  sift font.gdef
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'GDEF'
+          bind octets, serialize-gdef(table)
+
+    case none
+      save location-format, location-format
+
+  sift font.gsub
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'GSUB'
+          bind octets, serialize-layout-table(table)
+
+    case none
+      save location-format, location-format
+
+  sift font.gpos
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'GPOS'
+          bind octets, serialize-layout-table(table)
+
+    case none
+      save location-format, location-format
+
+  sift font.cff
+    case some
+      link table
+      push pending
+        make sfnt-pending-table
+          bind tag, 'CFF '
+          bind octets, serialize-cff(table)
+
+    case none
+      save location-format, location-format
+
+  firm table-count, length(pending)
+
+  flex power-of-two, 1
+  flex entry-selector, 0
+
+  walk test
+    hook test, is-maximum(multiply(power-of-two, 2), table-count)
+    hook hold
+      save power-of-two, multiply(power-of-two, 2)
+      save entry-selector, add(entry-selector, 1)
+
+  firm search-range, multiply(power-of-two, 16)
+  firm range-shift, subtract(multiply(table-count, 16), search-range)
+  firm sink, make-byte-sink()
+
+  write-u32-be(sink, font.directory.scalar-version)
+  write-u16-be(sink, table-count)
+  write-u16-be(sink, search-range)
+  write-u16-be(sink, entry-selector)
+  write-u16-be(sink, range-shift)
+
+  flex data-offset, add(12, multiply(table-count, 16))
+  flex head-offset, -1
+
+  walk pending
+    take entry
+    firm table-length, length(entry.octets)
+    firm checksum, compute-sfnt-checksum(entry.octets)
+
+    fork test, is-equal(entry.tag, 'head')
+      hold
+        save head-offset, data-offset
+
+    write-tag(sink, entry.tag)
+    write-u32-be(sink, checksum)
+    write-u32-be(sink, data-offset)
+    write-u32-be(sink, table-length)
+
+    firm padded-length, multiply(divide(add(table-length, 3), 4), 4)
+    save data-offset, add(data-offset, padded-length)
+
+  walk pending
+    take entry
+    write-octet-list(sink, entry.octets)
+
+    flex pad, modulo(subtract(4, modulo(length(entry.octets), 4)), 4)
+
+    walk test
+      hook test, is-above(pad, 0)
+      hook hold
+        write-u8(sink, 0)
+
+        save pad, subtract(pad, 1)
+
+  firm output, finish-octet-list(sink)
+
+  # Patch
+  # `head.checksumAdjustment = (0xB1B0AFBA - wholeFontChecksum) mod 2^32`.
+  fork test, is-minimum(head-offset, 0)
+    hold
+      firm whole-checksum, compute-sfnt-checksum(output)
+      firm raw-adjustment, subtract(0xb1b0afba, whole-checksum)
+      flex adjustment, modulo(raw-adjustment, 4294967296)
+
+      fork test, is-below(adjustment, 0)
+        hold
+          save adjustment, add(adjustment, 4294967296)
+
+      firm patch-offset, add(head-offset, 8)
+      flex patched, like list, like number
+        make list
+      firm total, length(output)
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, total)
+        hook hold
+          fork test, is-equal(index, patch-offset)
+            hold
+              push(patched, bitwise-and(divide(adjustment, 16777216), 255))
+            miss
+              fork test, is-equal(index, add(patch-offset, 1))
+                hold
+                  push(patched, bitwise-and(divide(adjustment, 65536), 255))
+                miss
+                  fork test, is-equal(index, add(patch-offset, 2))
+                    hold
+                      push(patched, bitwise-and(divide(adjustment, 256), 255))
+                    miss
+                      fork test, is-equal(index, add(patch-offset, 3))
+                        hold
+                          push(patched, bitwise-and(adjustment, 255))
+                        miss
+                          push(patched, get(output, index))
+
+          save index, add(index, 1)
+
+      back patched
+
+  back output
+
+task write-otf-bytes, mark roam
+  take font, like otf-font
+  like bytes
+
+  back from-byte-list(write-otf(font))

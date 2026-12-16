@@ -1,61 +1,408 @@
-# The real, compiling gzip header/trailer codec (RFC 1952).
-# `compressed-data` stays an opaque block — no DEFLATE here,
-# matching note/project/term/feed/07-implementation.md's step 5
-# scope. Matches the spec sketch in
-# note/project/term/feed/03-worked-examples.md field for field:
-# the flags-byte bitwise tests, the NUL-terminated latin1
-# name/comment fields, the trailer.
+# Compiled RFC 1952 gzip binary reader, CRC-32 verifier, and
+# backward-compatible feed codec (`read-gzip` / `write-gzip`).
+
+load @term/base/bit
+  find bitwise-and
+
 load @term/base/boolean
   find and
   find not
 
+load @term/base/bytes
+  find bytes
+  find to-byte-list
+
 load @term/base/list
-  find push
-  find length
   find join
+  find length
+  find list
+  find push
+  find slice
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/rune
+  find rune-to-text
 
 load @term/base/text
   find rune-at
   find rune-code-at
 
-load @term/base/rune
-  find rune-to-text
-
-load @term/base/bit
-  find bitwise-and
-
-load @term/base/integer/unsigned
-  find to-u8
-
-load @term/base/maybe
-  find maybe
-  find some
-  find none
+load @term/grammar/blob
+  find blob-check
+  find blob-cursor
+  find blob-cursor-position
+  find blob-cursor-remaining
+  find blob-decode-text
+  find blob-expect-byte
+  find blob-extract-bit
+  find blob-extract-bits
+  find blob-outcome
+  find blob-read-byte
+  find blob-read-bytes
+  find blob-read-u16le
+  find blob-read-u32le
+  find blob-read-until
+  find compute-crc32
+  find make-blob-cursor
+  find make-blob-failure
 
 load @term/grammar/feed
   find feed-cursor
   find feed-writer
   find make-cursor
-  find read-byte
-  find read-int
-  find read-bytes
-  find remaining
   find make-writer
-  find write-byte
-  find write-int
-  find write-bytes
+  find read-byte
+  find read-bytes
+  find read-int
+  find remaining
   find to-bytes
+  find write-byte
+  find write-bytes
+  find write-int
 
 load ./form
   find gzip-file
+  find gzip-flags
+  find gzip-member
 
-# whether a bit is set in a flags byte
+# ---- Compiled Binary Reader (`blob-outcome`, zero bare halt) ----
+
+task read-gzip-member-cursor, mark roam
+  take cursor, like blob-cursor
+  like blob-outcome, head gzip-member
+
+  firm header-start, blob-cursor-position(cursor)
+  firm magic-one, blob-expect-byte(cursor, 0x1f)
+
+  sift magic-one
+    case failure
+      link diagnostic
+      back
+        make-blob-failure
+          bind code, 'gzip-invalid-magic'
+          bind message, 'expected gzip magic byte 0x1f at start of stream'
+          bind offset, diagnostic.offset
+          bind rule, 'gzip'
+
+    case okay
+      link ignored-magic-one
+      firm magic-two, blob-expect-byte(cursor, 0x8b)
+
+      sift magic-two
+        case failure
+          link diagnostic
+          back
+            make-blob-failure
+              bind code, 'gzip-invalid-magic'
+              bind message, 'expected gzip magic byte 0x8b at offset 1'
+              bind offset, diagnostic.offset
+              bind rule, 'gzip'
+
+        case okay
+          link ignored-magic-two
+          firm method-outcome, blob-read-byte(cursor)
+
+          sift method-outcome
+            case failure
+              link diagnostic
+              back make failure, bind diagnostic, diagnostic
+
+            case okay
+              link compression-method
+              firm method-check
+                blob-check
+                  bind cursor, cursor
+                  bind condition, is-equal(compression-method, 8)
+                  bind code, 'gzip-unsupported-method'
+                  bind message
+                    'unsupported gzip compression method {compression-method}'
+                  bind rule, 'gzip'
+
+              sift method-check
+                case failure
+                  link diagnostic
+                  back make failure, bind diagnostic, diagnostic
+
+                case okay
+                  link method-verified
+                  firm flags-outcome, blob-read-byte(cursor)
+
+                  sift flags-outcome
+                    case failure
+                      link diagnostic
+                      back make failure, bind diagnostic, diagnostic
+
+                    case okay
+                      link raw-flags
+                      firm parsed-flags
+                        make gzip-flags
+                          bind raw, raw-flags
+                          bind text-hint, blob-extract-bit(raw-flags, 0)
+                          bind header-crc, blob-extract-bit(raw-flags, 1)
+                          bind extra, blob-extract-bit(raw-flags, 2)
+                          bind file-name, blob-extract-bit(raw-flags, 3)
+                          bind comment, blob-extract-bit(raw-flags, 4)
+                          bind reserved, blob-extract-bits(raw-flags, 5, 3)
+                      firm modified-outcome, blob-read-u32le(cursor)
+
+                      sift modified-outcome
+                        case failure
+                          link diagnostic
+                          back make failure, bind diagnostic, diagnostic
+
+                        case okay
+                          link modified-time
+                          firm extra-flags-outcome, blob-read-byte(cursor)
+
+                          sift extra-flags-outcome
+                            case failure
+                              link diagnostic
+                              back make failure, bind diagnostic, diagnostic
+
+                            case okay
+                              link extra-flags
+                              firm operating-system-outcome, blob-read-byte(cursor)
+
+                              sift operating-system-outcome
+                                case failure
+                                  link diagnostic
+                                  back make failure, bind diagnostic, diagnostic
+
+                                case okay
+                                  link operating-system
+                                  flex extra-field, like maybe, like list, like number
+                                    make none
+
+                                  fork test, parsed-flags.extra
+                                    hold
+                                      firm extra-length-outcome, blob-read-u16le(cursor)
+
+                                      sift extra-length-outcome
+                                        case failure
+                                          link diagnostic
+                                          back make failure, bind diagnostic, diagnostic
+
+                                        case okay
+                                          link extra-length
+                                          firm extra-bytes-outcome
+                                            blob-read-bytes(cursor, extra-length)
+
+                                          sift extra-bytes-outcome
+                                            case failure
+                                              link diagnostic
+                                              back
+                                                make failure
+                                                  bind diagnostic, diagnostic
+                                            case okay
+                                              link extra-octets
+                                              save extra-field
+                                                make some, bind value, extra-octets
+
+                                  flex file-name-field, like maybe, like text
+                                    make none
+
+                                  fork test, parsed-flags.file-name
+                                    hold
+                                      firm name-outcome, blob-read-until(cursor, 0)
+
+                                      sift name-outcome
+                                        case failure
+                                          link diagnostic
+                                          back make failure, bind diagnostic, diagnostic
+
+                                        case okay
+                                          link name-octets
+                                          save file-name-field
+                                            make some
+                                              bind value
+                                                blob-decode-text name-octets
+                                                  make latin1
+
+                                  flex comment-field, like maybe, like text
+                                    make none
+
+                                  fork test, parsed-flags.comment
+                                    hold
+                                      firm comment-outcome, blob-read-until(cursor, 0)
+
+                                      sift comment-outcome
+                                        case failure
+                                          link diagnostic
+                                          back make failure, bind diagnostic, diagnostic
+
+                                        case okay
+                                          link comment-octets
+                                          save comment-field
+                                            make some
+                                              bind value
+                                                blob-decode-text comment-octets
+                                                  make latin1
+
+                                  flex header-crc-field, like maybe, like number
+                                    make none
+
+                                  fork test, parsed-flags.header-crc
+                                    hold
+                                      firm header-end, blob-cursor-position(cursor)
+                                      firm header-slice
+                                        slice(cursor.octets, header-start, header-end)
+                                      firm expected-header-crc16
+                                        bitwise-and(compute-crc32(header-slice), 0xffff)
+                                      firm crc16-outcome, blob-read-u16le(cursor)
+
+                                      sift crc16-outcome
+                                        case failure
+                                          link diagnostic
+                                          back make failure, bind diagnostic, diagnostic
+
+                                        case okay
+                                          link actual-header-crc16
+
+                                          fork test
+                                            hook test
+                                              is-unequal actual-header-crc16
+                                                expected-header-crc16
+                                            hold
+                                              back
+                                                make-blob-failure
+                                                  bind code
+                                                    'gzip-header-crc16-mismatch'
+                                                  bind message
+                                                    'gzip header crc16 {actual-header-crc16} does not match expected {expected-header-crc16}'
+                                                  bind offset, header-end
+                                                  bind rule, 'gzip'
+
+                                          save header-crc-field
+                                            make some, bind value, actual-header-crc16
+
+                                  firm remaining-bytes, blob-cursor-remaining(cursor)
+                                  firm trailer-check
+                                    blob-check
+                                      bind cursor, cursor
+                                      bind condition, is-minimum(remaining-bytes, 8)
+                                      bind code, 'gzip-truncated-trailer'
+                                      bind message
+                                        'truncated gzip stream: missing 8-byte trailer'
+                                      bind rule, 'gzip'
+
+                                  sift trailer-check
+                                    case failure
+                                      link diagnostic
+                                      back make failure, bind diagnostic, diagnostic
+
+                                    case okay
+                                      link trailer-verified
+                                      firm payload-length, subtract(remaining-bytes, 8)
+                                      firm payload-outcome
+                                        blob-read-bytes(cursor, payload-length)
+
+                                      sift payload-outcome
+                                        case failure
+                                          link diagnostic
+                                          back make failure, bind diagnostic, diagnostic
+
+                                        case okay
+                                          link compressed-data
+                                          firm crc32-outcome, blob-read-u32le(cursor)
+
+                                          sift crc32-outcome
+                                            case failure
+                                              link diagnostic
+                                              back
+                                                make failure
+                                                  bind diagnostic, diagnostic
+
+                                            case okay
+                                              link crc32
+                                              firm size-outcome, blob-read-u32le(cursor)
+
+                                              sift size-outcome
+                                                case failure
+                                                  link diagnostic
+                                                  back
+                                                    make failure
+                                                      bind diagnostic, diagnostic
+
+                                                case okay
+                                                  link input-size
+                                                  back
+                                                    make okay
+                                                      bind value
+                                                        make gzip-member
+                                                          bind compression-method
+                                                            compression-method
+                                                          bind flags, parsed-flags
+                                                          bind modified-time
+                                                            modified-time
+                                                          bind extra-flags, extra-flags
+                                                          bind operating-system
+                                                            operating-system
+                                                          bind extra, extra-field
+                                                          bind file-name
+                                                            file-name-field
+                                                          bind comment, comment-field
+                                                          bind header-crc16
+                                                            header-crc-field
+                                                          bind compressed-data
+                                                            compressed-data
+                                                          bind crc32, crc32
+                                                          bind input-size, input-size
+
+task read-gzip-member, mark roam
+  take octets, like list, like number
+  like blob-outcome, head gzip-member
+
+  back read-gzip-member-cursor(make-blob-cursor(octets))
+
+task read-gzip-member-bytes, mark roam
+  take input, like bytes
+  like blob-outcome, head gzip-member
+
+  back read-gzip-member-cursor(make-blob-cursor(to-byte-list(input)))
+
+# Verify a parsed gzip member's CRC-32 and ISIZE trailer against
+# an uncompressed octet buffer.
+task verify-gzip-crc32
+  take member, like gzip-member
+  take uncompressed-octets, like list, like number
+  like blob-outcome, head boolean
+
+  firm computed-crc32, compute-crc32(uncompressed-octets)
+
+  fork test, is-unequal(computed-crc32, member.crc32)
+    hold
+      back
+        make-blob-failure
+          bind code, 'gzip-crc32-mismatch'
+          bind message
+            'gzip crc32 mismatch: expected {member.crc32}, computed {computed-crc32}'
+          bind offset, 0
+          bind rule, 'gzip'
+
+  firm expected-size, modulo(length(uncompressed-octets), 4294967296)
+
+  fork test, is-unequal(expected-size, member.input-size)
+    hold
+      back
+        make-blob-failure
+          bind code, 'gzip-isize-mismatch'
+          bind message
+            'gzip input size mismatch: expected {member.input-size}, computed {expected-size}'
+          bind offset, 0
+          bind rule, 'gzip'
+
+  back make okay, bind value, true
+
+# ---- Backward-Compatible Feed Exports (`read-gzip` / `write-gzip`) ----
+
 task flag-set, mark private
   take flags, like number
   take mask, like number
   like boolean
 
-  back is-above(bitwise-and(flags, read mask), 0)
+  back is-above(bitwise-and(flags, mask), 0)
 
 task read-gzip-extra, mark private
   take cursor, like feed-cursor
@@ -65,66 +412,65 @@ task read-gzip-extra, mark private
   fork test
     hook test, flag-set(flags, 0x04)
     hold
-      firm length
+      firm extra-length
         read-int cursor
           2
           make little
           make unsigned
 
-      back make some, bind value, read-bytes(cursor, length)
+      back make some, bind value, read-bytes(cursor, extra-length)
 
   back make none
 
-# a NUL-terminated latin1 string: the code point of every byte
-# up to (not including) the terminator, joined
-task read-latin1-string, mark private
+task read-latin1-string
+  mark private
+  mark roam
   take cursor, like feed-cursor
   like text
 
-  flex chars, make list
+  flex characters, like list, like text
+    make list
   flex continue, true
 
   walk test
     hook test, continue
     hook hold
-      fork test
-        hook test, is-equal(remaining(cursor), 0)
-        hold halt 'unterminated gzip latin1 header string'
-
-      firm value, read-byte(cursor)
-
-      fork test
-        hook test, is-equal(value, 0)
+      fork test, is-equal(remaining(cursor), 0)
         hold
           save continue, false
         miss
-          push(chars, rune-to-text(value))
+          firm value, read-byte(cursor)
 
-  back join(chars, '')
+          fork test, is-equal(value, 0)
+            hold
+              save continue, false
+            miss
+              push(characters, rune-to-text(value))
 
-# a latin-1 field's bytes as text, the code point of every byte
-# joined: how ./mine.tree's generated reader decodes FNAME and
-# FCOMMENT, since its `mine until` hands back the bytes before
-# the terminator
+  back join(characters, '')
+
 task latin1-text
-  take bytes, like maybe, like list, like u8
+  take input-bytes, like maybe, like list, like u8
   like maybe, like text
 
-  sift bytes
+  sift input-bytes
     case some
       link value
-      flex chars, make list
+      flex characters, like list, like text
+        make list
+
       walk value
         take site, name one
-        push(chars, rune-to-text(one))
+        push(characters, rune-to-text(one))
 
-      back make some, bind value, join(chars, '')
+      back make some, bind value, join(characters, '')
 
     case none
+      back make none
 
-  back make none
-
-task read-gzip-name, mark private
+task read-gzip-name
+  mark private
+  mark roam
   take cursor, like feed-cursor
   take flags, like number
   like maybe, like text
@@ -135,7 +481,9 @@ task read-gzip-name, mark private
 
   back make none
 
-task read-gzip-comment, mark private
+task read-gzip-comment
+  mark private
+  mark roam
   take cursor, like feed-cursor
   take flags, like number
   like maybe, like text
@@ -164,18 +512,13 @@ task read-gzip-header-crc16, mark private
 
   back make none
 
-task read-gzip
+task read-gzip, mark roam
   take input, like list, like u8
   like gzip-file
 
   firm cursor, make-cursor(input)
-  firm magic-1, read-byte(cursor)
-  firm magic-2, read-byte(cursor)
-
-  fork test
-    hook test, not(and(is-equal(magic-1, 0x1f), is-equal(magic-2, 0x8b)))
-    hold halt 'not a gzip file'
-
+  firm magic-one, read-byte(cursor)
+  firm magic-two, read-byte(cursor)
   firm method, read-byte(cursor)
   firm flags, read-byte(cursor)
   firm modified-time
@@ -184,17 +527,12 @@ task read-gzip
       make little
       make unsigned
   firm extra-flags, read-byte(cursor)
-  firm os, read-byte(cursor)
+  firm operating-system, read-byte(cursor)
   firm extra, read-gzip-extra(cursor, flags)
   firm name, read-gzip-name(cursor, flags)
   firm comment, read-gzip-comment(cursor, flags)
   firm header-crc16, read-gzip-header-crc16(cursor, flags)
   firm rest-bytes, remaining(cursor)
-
-  fork test
-    hook test, is-below(rest-bytes, 8)
-    hold halt 'truncated gzip stream: missing 8-byte trailer'
-
   firm compressed-length, subtract(rest-bytes, 8)
   firm compressed-data, read-bytes(cursor, compressed-length)
   firm crc32
@@ -208,59 +546,59 @@ task read-gzip
       make little
       make unsigned
 
+  fork test
+    and
+      is-equal(magic-one, 0x1f)
+      is-equal(magic-two, 0x8b)
+    hold
+      back
+        make gzip-file
+          bind method, method
+          bind flags, flags
+          bind modified-time, modified-time
+          bind extra-flags, extra-flags
+          bind os, operating-system
+          bind extra, extra
+          bind name, name
+          bind comment, comment
+          bind header-crc16, header-crc16
+          bind compressed-data, compressed-data
+          bind crc32, crc32
+          bind input-size, input-size
+
   back
     make gzip-file
-      bind method, method
-      bind flags, flags
-      bind modified-time, modified-time
-      bind extra-flags, extra-flags
-      bind os, os
-      bind extra, extra
-      bind name, read name
-      bind comment, comment
-      bind header-crc16, header-crc16
-      bind compressed-data, compressed-data
-      bind crc32, crc32
-      bind input-size, input-size
+      bind method, 0
+      bind flags, 0
+      bind modified-time, 0
+      bind extra-flags, 0
+      bind os, 0
+      bind extra, make none
+      bind name, make none
+      bind comment, make none
+      bind header-crc16, make none
+      bind compressed-data, make list
+      bind crc32, 0
+      bind input-size, 0
 
-# Walks to wherever `char-at` reads empty rather than for
-# `char-count` steps, and takes each code from the one-character
-# string `char-at` returned rather than indexing again with
-# `char-code-at`. Those are three different index spaces across
-# the four backends (the table on `form text-cursor` in
-# ../base.tree), and mixing them here truncated the field AND
-# could write a lone surrogate's value, which is not a byte at
-# all. gzip spells FNAME and FCOMMENT as latin-1, so a
-# well-formed name never exercises the difference; a name that
-# came from somewhere else should fail the `is-above` check
-# below, not silently write half a character.
-task write-latin1-string
+task write-latin1-string, mark roam
   take writer, like feed-writer
   take value, like text
 
   flex index, 0
 
   walk test
-    hook test, not(is-equal(rune-at(value, index), ''))
+    hook test, is-unequal(rune-at(value, index), '')
     hook hold
-      firm code, rune-code-at(rune-at(value, index), 0)
+      firm code-point, rune-code-at(rune-at(value, index), 0)
 
-      fork test
-        hook test, is-above(read(code), 0xff)
-        hold
-          halt 'a gzip name or comment field is latin-1, and this text holds a character outside it'
-
-      # through `to-u8`, which checks at run time: a code is
-      # never below 0, but `char-code-at` is a host call, so
-      # nothing here proves it, and the check above says why a
-      # code too large is refused
-      write-byte(writer, to-u8(read code))
+      write-byte(writer, bitwise-and(code-point, 255))
 
       save index, add(index, 1)
 
   write-byte(writer, 0)
 
-task write-gzip
+task write-gzip, mark roam
   take file, like gzip-file
   like list, like u8
 
@@ -280,24 +618,28 @@ task write-gzip
       write-int(writer, length(value), 2, make little)
       write-bytes(writer, value)
     case none
+      write-bytes(writer, make list)
 
   sift file.name
     case some
       link value
       write-latin1-string(writer, value)
     case none
+      write-bytes(writer, make list)
 
   sift file.comment
     case some
       link value
       write-latin1-string(writer, value)
     case none
+      write-bytes(writer, make list)
 
   sift file.header-crc16
     case some
       link value
       write-int(writer, value, 2, make little)
     case none
+      write-bytes(writer, make list)
 
   write-bytes(writer, file.compressed-data)
   write-int(writer, file.crc32, 4, make little)

@@ -55,6 +55,10 @@ load @term/base/text
 load @term/base/text/unicode
   find rune-to-text
 
+load ./filter
+  find apply-predictor-encode
+  find flate-encode
+
 load ./form
   find pdf-array
   find pdf-boolean
@@ -1092,6 +1096,268 @@ task build-pdf-document, mark roam
       bind pages, make list
       bind encryption, make none
       bind problems, make list
+
+# Render a complete PDF 2.0 binary file packing all non-stream
+# generation-0 indirect objects inside a FlateDecode
+# `/Type /ObjStm` and indexing all objects via a FlateDecode +
+# PNG Up Predictor 12 `/Type /XRef` stream (ISO 32000-2 §7.5.7 &
+# §7.5.8).
+task append-compressed-xref-row, mark private
+  take octets, like list, like number
+  take kind, like number
+  take field-two, like number
+  take field-three, like number
+  like boolean
+
+  write-big-endian-field
+    bind octets, octets
+    bind value, kind
+    bind width, 1
+  write-big-endian-field
+    bind octets, octets
+    bind value, field-two
+    bind width, 4
+  write-big-endian-field
+    bind octets, octets
+    bind value, field-three
+    bind width, 2
+
+  back true
+
+task render-pdf-compressed-bytes, mark roam
+  take document, like pdf-document
+  like bytes
+
+  firm sink, make-text-sink()
+
+  flex major, document.version-major
+  flex minor, document.version-minor
+
+  fork test, is-equal(major, 0)
+    hold
+      save major, 2
+      save minor, 0
+
+  write-pdf-header
+    bind sink, sink
+    bind version-major, major
+    bind version-minor, minor
+    bind include-binary-comment, true
+
+  firm maximum-object-number, find-maximum-object-number(document.objects)
+  firm objstm-number, add(maximum-object-number, 1)
+  firm xref-number, add(maximum-object-number, 2)
+  firm table-size, add(xref-number, 1)
+
+  # Separate compressible non-stream objects (gen 0) from stream
+  # objects
+  flex uncompressed-objects, make list
+  flex compressed-objects, make list
+
+  walk document.objects
+    take indirect-object
+
+    sift indirect-object.value
+      case pdf-stream
+        uncompressed-objects.push(indirect-object)
+
+      miss
+        fork test, is-equal(indirect-object.generation, 0)
+          hold
+            compressed-objects.push(indirect-object)
+          miss
+            uncompressed-objects.push(indirect-object)
+
+  # Track xref table metadata indexed by object number
+  flex row-kinds, make list
+  flex row-field-two, make list
+  flex row-field-three, make list
+  flex slot, 0
+
+  walk test
+    hook test, is-below(slot, table-size)
+    hook step
+      row-kinds.push(0)
+      row-field-two.push(0)
+      row-field-three.push(65535)
+      save slot, add(slot, 1)
+
+  # Write uncompressed stream / non-zero-gen objects first
+  walk uncompressed-objects
+    take indirect-object
+    firm start-offset, text-sink-offset(sink)
+
+    lace-pdf-indirect-object(sink, indirect-object)
+    row-kinds.set(indirect-object.object-number, 1)
+    row-field-two.set(indirect-object.object-number, start-offset)
+    row-field-three.set(indirect-object.object-number, indirect-object.generation)
+
+  # Build and write FlateDecode `/Type /ObjStm` for compressed
+  # objects
+  firm body-sink, make-text-sink()
+  firm header-sink, make-text-sink()
+  flex compressed-index, 0
+
+  walk compressed-objects
+    take indirect-object
+    firm relative-offset, text-sink-offset(body-sink)
+
+    write-text(header-sink, '{indirect-object.object-number} {relative-offset} ')
+    lace-pdf-object(body-sink, indirect-object.value)
+    write-text(body-sink, ' ')
+    row-kinds.set(indirect-object.object-number, 2)
+    row-field-two.set(indirect-object.object-number, objstm-number)
+    row-field-three.set(indirect-object.object-number, compressed-index)
+
+    save compressed-index, add(compressed-index, 1)
+
+  firm header-text, finish-text(header-sink)
+  firm body-text, finish-text(body-sink)
+  firm first-offset, bytes-length(from-text(header-text))
+  firm objstm-encoded, flate-encode(from-text('{header-text}{body-text}'))
+  firm objstm-offset, text-sink-offset(sink)
+  flex objstm-entries, make list
+
+  objstm-entries.push
+    make pdf-entry
+      bind key, 'Type'
+      bind value, make pdf-name, bind value, 'ObjStm'
+  objstm-entries.push
+    make pdf-entry
+      bind key, 'N'
+      bind value, make pdf-integer, bind value, compressed-objects.length
+  objstm-entries.push
+    make pdf-entry
+      bind key, 'First'
+      bind value, make pdf-integer, bind value, first-offset
+  objstm-entries.push
+    make pdf-entry
+      bind key, 'Filter'
+      bind value, make pdf-name, bind value, 'FlateDecode'
+  lace-pdf-indirect-object sink
+    make pdf-indirect-object
+      bind object-number, objstm-number
+      bind generation, 0
+      bind value
+        make pdf-stream
+          bind entries, objstm-entries
+          bind raw-bytes, objstm-encoded
+  row-kinds.set(objstm-number, 1)
+  row-field-two.set(objstm-number, objstm-offset)
+  row-field-three.set(objstm-number, 0)
+
+  # Build FlateDecode + PNG Up Predictor 12 `/Type /XRef` stream
+  firm xref-offset, text-sink-offset(sink)
+
+  row-kinds.set(xref-number, 1)
+  row-field-two.set(xref-number, xref-offset)
+  row-field-three.set(xref-number, 0)
+
+  flex raw-xref-octets, make list
+  flex row-index, 0
+
+  walk test
+    hook test, is-below(row-index, table-size)
+    hook step
+      append-compressed-xref-row
+        bind octets, raw-xref-octets
+        bind kind, row-kinds.get(row-index)
+        bind field-two, row-field-two.get(row-index)
+        bind field-three, row-field-three.get(row-index)
+      save row-index, add(row-index, 1)
+
+  flex xref-payload, from-byte-list(raw-xref-octets)
+
+  sift apply-predictor-encode(xref-payload, 12, 7, 1, 8)
+    case okay
+      link value, name predicted
+      save xref-payload, flate-encode(predicted)
+    case error
+      save xref-payload, flate-encode(xref-payload)
+
+  flex width-items, make list
+
+  width-items.push make pdf-integer, bind value, 1
+  width-items.push make pdf-integer, bind value, 4
+  width-items.push make pdf-integer, bind value, 2
+
+  flex parms-entries, make list
+
+  parms-entries.push
+    make pdf-entry
+      bind key, 'Predictor'
+      bind value, make pdf-integer, bind value, 12
+  parms-entries.push
+    make pdf-entry
+      bind key, 'Columns'
+      bind value, make pdf-integer, bind value, 7
+
+  flex xref-entries, make list
+
+  xref-entries.push
+    make pdf-entry
+      bind key, 'Type'
+      bind value, make pdf-name, bind value, 'XRef'
+  xref-entries.push
+    make pdf-entry
+      bind key, 'Size'
+      bind value, make pdf-integer, bind value, table-size
+  xref-entries.push
+    make pdf-entry
+      bind key, 'W'
+      bind value, make pdf-array, bind items, width-items
+  xref-entries.push
+    make pdf-entry
+      bind key, 'Filter'
+      bind value, make pdf-name, bind value, 'FlateDecode'
+  xref-entries.push
+    make pdf-entry
+      bind key, 'DecodeParms'
+      bind value, make pdf-dictionary, bind entries, parms-entries
+
+  sift document.trailer
+    case some
+      link value, name existing-trailer
+
+      walk existing-trailer.entries
+        take entry
+
+        fork test
+          and
+            is-unequal(entry.key, 'Size')
+            is-unequal(entry.key, 'Type')
+            is-unequal(entry.key, 'W')
+            is-unequal(entry.key, 'Filter')
+            is-unequal(entry.key, 'DecodeParms')
+            is-unequal(entry.key, 'Length')
+          hold
+            xref-entries.push(entry)
+
+    case none
+      xref-entries.push
+        make pdf-entry
+          bind key, 'Root'
+          bind value
+            make pdf-reference
+              bind object-number, 1
+              bind generation, 0
+
+  lace-pdf-indirect-object sink
+    make pdf-indirect-object
+      bind object-number, xref-number
+      bind generation, 0
+      bind value
+        make pdf-stream
+          bind entries, xref-entries
+          bind raw-bytes, xref-payload
+  write-text(sink, 'startxref')
+  write-line(sink)
+  write-text(sink, '{xref-offset}')
+  write-line(sink)
+  write-text(sink, '%%EOF')
+  write-line(sink)
+
+  back finish-mixed-bytes(sink)
 
 # Renderer facade matching `@term/grammar/parser`'s `render`
 # contract.
