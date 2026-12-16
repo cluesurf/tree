@@ -1,0 +1,526 @@
+# Public declarative HTTP/1.0 (RFC 1945) and HTTP/1.1 (RFC 9110
+# and RFC 9112) parser facade running `./grammar.term` through
+# `@term/grammar/engine`, shaping matched trees via
+# `./shape.term` (compiled from `./mint.term`), decoding chunked
+# transfer-coding payloads declaratively, and pinpointing
+# furthest-failure offsets via the declarative valid-prefix
+# grammar.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/lace/sink
+  find utf8-byte-length
+
+load @term/base/list
+  find get
+  find length, name list-length
+  find list
+  find push
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find error
+  find okay
+  find result
+
+load @term/base/text
+  find contains
+  find lower
+
+load @term/grammar/diagnostic
+  find make-parse-diagnostic
+  find make-parse-failure
+  find make-parse-okay
+  find make-source-span
+  find parse-diagnostic
+  find parse-outcome
+
+load @term/grammar/engine
+  find grammar-engine
+  find run-grammar-engine
+
+load ./form
+  find find-all-headers
+  find http-chunk
+  find http-chunked-body
+  find http-document
+  find http-header
+  find http-message
+  find http-problem
+  find http-request
+  find http-response
+
+load ./grammar
+  find make-http-chunked-grammar-engine
+  find make-http-grammar-engine
+  find make-http-prefix-grammar-engine
+  find make-http-request-grammar-engine
+  find make-http-response-grammar-engine
+
+load ./shape
+  find mint-chunked-body
+  find mint-http-message
+  find mint-http-request
+  find mint-http-response
+
+firm http-engine-cache
+  like hash
+    like text
+    like grammar-engine
+  make hash
+
+# Return the cached declarative Packrat PEG engine for HTTP/1.x
+# messages (requests and responses).
+task http-grammar-engine
+  like grammar-engine
+
+  fork test, http-engine-cache.has('message')
+    hold back http-engine-cache.get('message')
+
+  firm engine, make-http-grammar-engine()
+
+  http-engine-cache.set('message', engine)
+  back engine
+
+# Return the cached declarative Packrat PEG engine for HTTP/1.x
+# requests.
+task http-request-grammar-engine
+  like grammar-engine
+
+  fork test, http-engine-cache.has('request')
+    hold back http-engine-cache.get('request')
+
+  firm engine, make-http-request-grammar-engine()
+
+  http-engine-cache.set('request', engine)
+  back engine
+
+# Return the cached declarative Packrat PEG engine for HTTP/1.x
+# responses.
+task http-response-grammar-engine
+  like grammar-engine
+
+  fork test, http-engine-cache.has('response')
+    hold back http-engine-cache.get('response')
+
+  firm engine, make-http-response-grammar-engine()
+
+  http-engine-cache.set('response', engine)
+  back engine
+
+# Return the cached declarative Packrat PEG engine for RFC 9112
+# chunked transfer-coding bodies.
+task http-chunked-grammar-engine
+  like grammar-engine
+
+  fork test, http-engine-cache.has('chunked')
+    hold back http-engine-cache.get('chunked')
+
+  firm engine, make-http-chunked-grammar-engine()
+
+  http-engine-cache.set('chunked', engine)
+  back engine
+
+# Return the cached declarative Packrat PEG valid-prefix engine
+# used to compute exact furthest-failure offsets on syntax
+# errors.
+task http-prefix-grammar-engine
+  like grammar-engine
+
+  fork test, http-engine-cache.has('prefix')
+    hold back http-engine-cache.get('prefix')
+
+  firm engine, make-http-prefix-grammar-engine()
+
+  http-engine-cache.set('prefix', engine)
+  back engine
+
+# Detect whether headers declare RFC 9112
+# `Transfer-Encoding: chunked`.
+task has-chunked-transfer-encoding, mark private
+  take headers, like list, like http-header
+  like boolean
+
+  firm values, find-all-headers(headers, 'transfer-encoding')
+
+  walk values
+    take value
+
+    fork test, contains(lower(value), 'chunked')
+      hold back true
+
+  back false
+
+# Validate that every parsed chunk's payload byte length matches
+# its declared hexadecimal chunk size.
+task validate-chunk-sizes, mark private
+  take chunks, like list, like http-chunk
+  like list, like parse-diagnostic
+
+  flex diagnostics, make list
+  flex chunk-index, 0
+
+  walk chunks
+    take chunk
+    firm actual-bytes, utf8-byte-length(chunk.data)
+    fork test, is-unequal(actual-bytes, chunk.size)
+      hold
+        firm span, make-source-span(0, 0, 1, 1)
+        firm severity, make severity-error
+        firm no-hint, like maybe, like text
+          make none
+        firm message-text
+          'chunk {chunk-index} expected {chunk.size} bytes, got {actual-bytes}'
+
+        push diagnostics
+          make parse-diagnostic
+            bind code, 'chunk-size-mismatch'
+            bind message, message-text
+            bind span, span
+            bind severity, severity
+            bind hint, no-hint
+
+    save chunk-index, add(chunk-index, 1)
+
+  back diagnostics
+
+# Compute the exact furthest-failure offset using the
+# declarative `http-valid-prefix` Packrat PEG engine (zero
+# manual scanning).
+task refine-failure-diagnostics, mark private
+  take source, like text
+  take fallback, like list, like parse-diagnostic
+  like list, like parse-diagnostic
+
+  firm prefix-engine, http-prefix-grammar-engine()
+  firm prefix-outcome, run-grammar-engine(prefix-engine, source)
+
+  sift prefix-outcome.value
+    case some
+      link value, name prefix-match
+      firm offset, prefix-match.end-offset
+      firm span, make-source-span(offset, offset, 1, add(offset, 1))
+      firm severity, make severity-error
+      firm no-hint, like maybe, like text
+        make none
+      flex diagnostics, make list
+
+      push diagnostics
+        make parse-diagnostic
+          bind code, 'incomplete-http-message'
+          bind message, 'incomplete HTTP message near offset {offset}'
+          bind span, span
+          bind severity, severity
+          bind hint, no-hint
+
+      back diagnostics
+
+    case none
+      fork test, is-above(list-length(prefix-outcome.diagnostics), 0)
+        hold
+          firm first-diagnostic, get(prefix-outcome.diagnostics, 0)
+          firm offset, first-diagnostic.span.start-offset
+
+          fork test, is-above(offset, 0)
+            hold
+              firm span, make-source-span(offset, offset, 1, add(offset, 1))
+              firm severity, make severity-error
+              firm no-hint, like maybe, like text
+                make none
+              flex diagnostics, make list
+
+              push diagnostics
+                make parse-diagnostic
+                  bind code, 'http-syntax-error'
+                  bind message, 'invalid HTTP syntax at offset {offset}'
+                  bind span, span
+                  bind severity, severity
+                  bind hint, no-hint
+
+              back diagnostics
+
+  back fallback
+
+# Parse an RFC 9112 `chunked-body` into a typed
+# `http-chunked-body`, verifying every chunk's byte length
+# against its hexadecimal header.
+task parse-http-chunked-body
+  take source, like text
+  like parse-outcome, like http-chunked-body
+
+  firm engine, http-chunked-grammar-engine()
+  firm outcome, run-grammar-engine(engine, source)
+
+  sift outcome.value
+    case some
+      link value, name root-match
+
+      fork test, is-equal(list-length(outcome.diagnostics), 0)
+        hold
+          firm chunked, mint-chunked-body(root-match)
+          firm size-diagnostics, validate-chunk-sizes(chunked.chunks)
+
+          fork test, is-equal(list-length(size-diagnostics), 0)
+            hold back make-parse-okay(chunked)
+
+          back make-parse-failure(size-diagnostics)
+
+      back make-parse-failure(outcome.diagnostics)
+
+    case none
+      back make-parse-failure(outcome.diagnostics)
+
+task decode-chunked-request, mark private
+  take request, like http-request
+  like parse-outcome, like http-request
+
+  fork test, not(has-chunked-transfer-encoding(request.headers))
+    hold back make-parse-okay(request)
+
+  firm chunked-outcome, parse-http-chunked-body(request.body)
+
+  sift chunked-outcome.value
+    case some
+      link value, name chunked
+      back
+        make-parse-okay
+          make http-request
+            bind method, request.method
+            bind target, request.target
+            bind version, request.version
+            bind headers, request.headers
+            bind body, chunked.body
+            bind chunked, true
+            bind chunks, chunked.chunks
+            bind last-chunk-extensions, chunked.last-extensions
+            bind trailers, chunked.trailers
+
+    case none
+      back make-parse-failure(chunked-outcome.diagnostics)
+
+task decode-chunked-response, mark private
+  take response, like http-response
+  like parse-outcome, like http-response
+
+  fork test, not(has-chunked-transfer-encoding(response.headers))
+    hold back make-parse-okay(response)
+
+  firm chunked-outcome, parse-http-chunked-body(response.body)
+
+  sift chunked-outcome.value
+    case some
+      link value, name chunked
+      back
+        make-parse-okay
+          make http-response
+            bind version, response.version
+            bind status-code, response.status-code
+            bind reason-phrase, response.reason-phrase
+            bind headers, response.headers
+            bind body, chunked.body
+            bind chunked, true
+            bind chunks, chunked.chunks
+            bind last-chunk-extensions, chunked.last-extensions
+            bind trailers, chunked.trailers
+
+    case none
+      back make-parse-failure(chunked-outcome.diagnostics)
+
+# Parse an HTTP/1.0 or HTTP/1.1 request into a structured
+# `parse-outcome` over `http-request`.
+task parse-http-request
+  take source, like text
+  like parse-outcome, like http-request
+
+  firm engine, http-request-grammar-engine()
+  firm outcome, run-grammar-engine(engine, source)
+
+  sift outcome.value
+    case some
+      link value, name root-match
+
+      fork test, is-equal(list-length(outcome.diagnostics), 0)
+        hold
+          back decode-chunked-request(mint-http-request(root-match))
+
+      back make-parse-failure(refine-failure-diagnostics(source, outcome.diagnostics))
+
+    case none
+      back make-parse-failure(refine-failure-diagnostics(source, outcome.diagnostics))
+
+# Parse an HTTP/1.0 or HTTP/1.1 response into a structured
+# `parse-outcome` over `http-response`.
+task parse-http-response
+  take source, like text
+  like parse-outcome, like http-response
+
+  firm engine, http-response-grammar-engine()
+  firm outcome, run-grammar-engine(engine, source)
+
+  sift outcome.value
+    case some
+      link value, name root-match
+
+      fork test, is-equal(list-length(outcome.diagnostics), 0)
+        hold
+          back decode-chunked-response(mint-http-response(root-match))
+
+      back make-parse-failure(refine-failure-diagnostics(source, outcome.diagnostics))
+
+    case none
+      back make-parse-failure(refine-failure-diagnostics(source, outcome.diagnostics))
+
+# Parse any HTTP/1.0 or HTTP/1.1 message (request or response)
+# into a structured `parse-outcome` over `http-message`.
+task parse-http-outcome
+  take source, like text
+  like parse-outcome, like http-message
+
+  firm engine, http-grammar-engine()
+  firm outcome, run-grammar-engine(engine, source)
+
+  sift outcome.value
+    case some
+      link value, name root-match
+
+      fork test, is-equal(list-length(outcome.diagnostics), 0)
+        hold
+          firm message, mint-http-message(root-match)
+
+          sift message
+            case http-request-message
+              link request
+              firm decoded, decode-chunked-request(request)
+
+              sift decoded.value
+                case some
+                  link value, name full-request
+                  back
+                    make-parse-okay
+                      make http-request-message, bind request, full-request
+                case none
+                  back make-parse-failure(decoded.diagnostics)
+
+            case http-response-message
+              link response
+              firm decoded, decode-chunked-response(response)
+
+              sift decoded.value
+                case some
+                  link value, name full-response
+                  back
+                    make-parse-okay
+                      make http-response-message, bind response, full-response
+                case none
+                  back make-parse-failure(decoded.diagnostics)
+
+      back make-parse-failure(refine-failure-diagnostics(source, outcome.diagnostics))
+
+    case none
+      back make-parse-failure(refine-failure-diagnostics(source, outcome.diagnostics))
+
+task make-http-failure, mark private
+  take source, like text
+  take diagnostics, like list, like parse-diagnostic
+  like http-document
+
+  flex problems, make list
+
+  walk diagnostics
+    take diagnostic
+    push problems
+      make http-problem
+        bind offset, diagnostic.span.start-offset
+        bind message, diagnostic.message
+        bind hint, 'check HTTP/1.x syntax near offset {diagnostic.span.start-offset}'
+
+  fork test, is-equal(list-length(problems), 0)
+    hold
+      push problems
+        make http-problem
+          bind offset, 0
+          bind message, 'invalid HTTP/1.x message'
+          bind hint, 'expected a valid HTTP/1.0 or HTTP/1.1 request or response'
+
+  back
+    make http-document
+      bind ok, false
+      bind source, source
+      bind message, make none
+      bind problems, problems
+
+# Parse an HTTP/1.0 or HTTP/1.1 message into an `http-document`
+# carrying `ok`, `message`, and structured `problems`.
+task parse-http
+  take source, like text
+  like http-document
+
+  firm outcome, parse-http-outcome(source)
+
+  sift outcome.value
+    case some
+      link value, name message
+
+      fork test, is-equal(list-length(outcome.diagnostics), 0)
+        hold
+          back
+            make http-document
+              bind ok, true
+              bind source, source
+              bind message, make some, bind value, message
+              bind problems, make list
+
+      back make-http-failure(source, outcome.diagnostics)
+
+    case none
+      back make-http-failure(source, outcome.diagnostics)
+
+# Strict HTTP parse returning
+# `result(http-message, list http-problem)`.
+task parse-http-strict
+  take source, like text
+  like result
+    like http-message
+    like list, like http-problem
+
+  firm document, parse-http(source)
+
+  sift document.message
+    case some
+      link value, name message
+
+      fork test, document.ok
+        hold back make okay, bind value, message
+
+      back make error, bind value, document.problems
+    case none
+      back make error, bind value, document.problems
+
+# Parser facade matching `@term/grammar/parser`'s `parse` and
+# `parse-strict` contract.
+form http-grammar
+  task parse
+    take self
+    take source, like text
+    like parse-outcome, like http-message
+
+    back parse-http-outcome(source)
+
+  task parse-strict
+    take self
+    take source, like text
+    like result
+      like http-message
+      like list, like parse-diagnostic
+
+    firm outcome, parse-http-outcome(source)
+    back outcome.require()
+
+task make-http-grammar
+  like http-grammar
+
+  back make http-grammar
