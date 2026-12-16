@@ -73,6 +73,7 @@ load @term/base/result
   find result
 
 load @term/base/text
+  find ends-with
   find index-of
   find lower
   find rune-code-at
@@ -99,6 +100,7 @@ load ./inference
 
 load ./native/llama
   find build-serve-arguments
+  find probe-model-file-bytes
   find probe-native-runtime
   find quantize-summary
   find serve-options
@@ -156,6 +158,83 @@ form eval-summary
   link cross-entropy-loss, like float
   link perplexity, like float
   link next-token-accuracy, like float
+
+# Validated on-disk checkpoint metadata inspected before
+# falling back to the compact in-memory Transformer.
+form model-file-metadata
+  link path, like text
+  link size-bytes, like number
+  link format, like text
+  link exists, like boolean
+
+# Structured OpenAI-compatible HTTP server binding configuration.
+form server-binding-configuration
+  link host, like text
+  link port, like number
+  link bind-address, like text
+  link endpoint-url, like text
+  link model-path, like text
+  link model-bytes, like number
+  link model-format, like text
+  link native-available, like boolean
+  link acceleration-backend, like text
+
+# Validate a user-supplied `--model` path on disk and extract
+# format and byte-size metadata. Returns an in-memory default
+# descriptor when `model-path` is empty, or a typed
+# `intelligence-fault` when a specified file does not exist.
+task inspect-model-path
+  take model-path, like text
+  like result
+    like model-file-metadata
+    like intelligence-fault
+
+  firm cleaned, trim(model-path)
+
+  fork test, is-equal(cleaned, '')
+    hold
+      back
+        make okay
+          bind value
+            make model-file-metadata
+              bind path, ''
+              bind size-bytes, 0
+              bind format, 'in-memory-default'
+              bind exists, false
+
+  firm file-bytes, probe-model-file-bytes(cleaned)
+
+  fork test, is-maximum(file-bytes, 0)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'model file not found or empty on disk: {cleaned}'
+
+  firm lowered, lower(cleaned)
+  flex detected-format, 'binary'
+
+  fork test
+    hook test, ends-with(lowered, '.gguf')
+    hold
+      save detected-format, 'gguf'
+    hook test, ends-with(lowered, '.safetensors')
+    hold
+      save detected-format, 'safetensors'
+    hook test, ends-with(lowered, '.json')
+    hold
+      save detected-format, 'json'
+
+  back
+    make okay
+      bind value
+        make model-file-metadata
+          bind path, cleaned
+          bind size-bytes, file-bytes
+          bind format, detected-format
+          bind exists, true
 
 # Build a compact deterministic executable Transformer for local
 # CLI evaluation, quantization, and chat commands.
@@ -1056,6 +1135,65 @@ task describe-llm-usage
 
   back lines.join('\n')
 
+# Build a structured `server-binding-configuration` from a
+# validated `parsed-llm-command` and host runtime profile.
+task build-server-binding-configuration
+  take command, like parsed-llm-command
+  take metadata, like model-file-metadata
+  like server-binding-configuration
+
+  firm profile, probe-native-runtime()
+  firm effective-model
+    fork test, is-equal(trim(command.model-path), '')
+      hold
+        'tree-tiny.gguf'
+      miss
+        trim(command.model-path)
+
+  back
+    make server-binding-configuration
+      bind host, command.host
+      bind port, command.port
+      bind bind-address, '{command.host}:{command.port}'
+      bind endpoint-url, 'http://{command.host}:{command.port}/v1'
+      bind model-path, effective-model
+      bind model-bytes, metadata.size-bytes
+      bind model-format, metadata.format
+      bind native-available, profile.available
+      bind acceleration-backend, profile.acceleration-backend
+
+# Serialize a `server-binding-configuration` and native launch
+# arguments into a structured JSON object.
+task encode-server-binding-json, mark private
+  take binding, like server-binding-configuration
+  take arguments, like list, like text
+  like text
+
+  firm arg-array, make-array()
+  flex index, 0
+  firm total, arguments.length
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      push-item(arg-array, from-text(get(arguments, index)))
+      save index, add(index, 1)
+
+  firm root, make-object()
+
+  set-field(root, 'host', from-text(binding.host))
+  set-field(root, 'port', from-number(to-decimal(binding.port)))
+  set-field(root, 'bind_address', from-text(binding.bind-address))
+  set-field(root, 'endpoint_url', from-text(binding.endpoint-url))
+  set-field(root, 'model_path', from-text(binding.model-path))
+  set-field(root, 'model_bytes', from-number(to-decimal(binding.model-bytes)))
+  set-field(root, 'model_format', from-text(binding.model-format))
+  set-field(root, 'native_available', from-boolean(binding.native-available))
+  set-field(root, 'acceleration_backend', from-text(binding.acceleration-backend))
+  set-field(root, 'arguments', arg-array)
+
+  back json-format(root)
+
 # Dispatch a `term llm` CLI invocation (`serve`, `chat`,
 # `quantize`, `eval`, `help`) and return structured output.
 task run-llm
@@ -1105,6 +1243,30 @@ task run-llm
           bind metrics, metrics
 
     case eval
+      firm metadata-result, inspect-model-path(command.model-path)
+
+      sift metadata-result
+        case error
+          metrics.set('verb', 'eval')
+          metrics.set('status', 'missing_model')
+          metrics.set('model_path', command.model-path)
+
+          back
+            make llm-command-output
+              bind exit-code, 1
+              bind headline, 'Model file validation failed'
+              bind body, metadata-result.value.detail
+              bind metrics, metrics
+        case okay
+          firm metadata, metadata-result.value
+
+          metrics.set('model_format', metadata.format)
+          metrics.set('model_bytes', '{metadata.size-bytes}')
+
+          fork test, metadata.exists
+            hold
+              metrics.set('model_path', metadata.path)
+
       firm model, build-default-model()
       flex sample-tokens, like list, like number
         make list
@@ -1133,6 +1295,30 @@ task run-llm
           bind metrics, metrics
 
     case quantize
+      firm metadata-result, inspect-model-path(command.model-path)
+
+      sift metadata-result
+        case error
+          metrics.set('verb', 'quantize')
+          metrics.set('status', 'missing_model')
+          metrics.set('model_path', command.model-path)
+
+          back
+            make llm-command-output
+              bind exit-code, 1
+              bind headline, 'Model file validation failed'
+              bind body, metadata-result.value.detail
+              bind metrics, metrics
+        case okay
+          firm metadata, metadata-result.value
+
+          metrics.set('model_format', metadata.format)
+          metrics.set('model_bytes', '{metadata.size-bytes}')
+
+          fork test, metadata.exists
+            hold
+              metrics.set('model_path', metadata.path)
+
       firm model, build-default-model()
       firm report, quantize-model-report(model, command.quantization-type)
 
@@ -1150,6 +1336,30 @@ task run-llm
           bind metrics, metrics
 
     case chat
+      firm metadata-result, inspect-model-path(command.model-path)
+
+      sift metadata-result
+        case error
+          metrics.set('verb', 'chat')
+          metrics.set('status', 'missing_model')
+          metrics.set('model_path', command.model-path)
+
+          back
+            make llm-command-output
+              bind exit-code, 1
+              bind headline, 'Model file validation failed'
+              bind body, metadata-result.value.detail
+              bind metrics, metrics
+        case okay
+          firm metadata, metadata-result.value
+
+          metrics.set('model_format', metadata.format)
+          metrics.set('model_bytes', '{metadata.size-bytes}')
+
+          fork test, metadata.exists
+            hold
+              metrics.set('model_path', metadata.path)
+
       firm model, build-default-model()
       firm prompt-text
         fork test, is-equal(trim(command.prompt), '')
@@ -1198,34 +1408,49 @@ task run-llm
           bind metrics, metrics
 
     case serve
-      firm profile, probe-native-runtime()
-      firm effective-model
-        fork test, is-equal(trim(command.model-path), '')
-          hold
-            'tree-tiny.gguf'
-          miss
-            command.model-path
-      firm serve-args
-        build-serve-arguments
-          make serve-options
-            bind model-path, effective-model
-            bind host, command.host
-            bind port, command.port
-            bind gpu-layers, 99
-            bind context-length, 8192
-            bind flash-attention, true
-            bind threads, 8
-            bind alias, 'tree-local'
+      firm metadata-result, inspect-model-path(command.model-path)
 
-      metrics.set('verb', 'serve')
-      metrics.set('host', command.host)
-      metrics.set('port', '{command.port}')
-      metrics.set('native_available', '{profile.available}')
-      metrics.set('acceleration_backend', profile.acceleration-backend)
+      sift metadata-result
+        case error
+          metrics.set('verb', 'serve')
+          metrics.set('status', 'missing_model')
+          metrics.set('model_path', command.model-path)
 
-      back
-        make llm-command-output
-          bind exit-code, 0
-          bind headline, 'OpenAI-compatible server plan ready'
-          bind body, serve-args.join(' ')
-          bind metrics, metrics
+          back
+            make llm-command-output
+              bind exit-code, 1
+              bind headline, 'Model file validation failed'
+              bind body, metadata-result.value.detail
+              bind metrics, metrics
+        case okay
+          firm metadata, metadata-result.value
+          firm binding, build-server-binding-configuration(command, metadata)
+          firm serve-args
+            build-serve-arguments
+              make serve-options
+                bind model-path, binding.model-path
+                bind host, binding.host
+                bind port, binding.port
+                bind gpu-layers, 99
+                bind context-length, 8192
+                bind flash-attention, true
+                bind threads, 8
+                bind alias, 'tree-local'
+
+          metrics.set('verb', 'serve')
+          metrics.set('host', binding.host)
+          metrics.set('port', '{binding.port}')
+          metrics.set('bind_address', binding.bind-address)
+          metrics.set('endpoint_url', binding.endpoint-url)
+          metrics.set('model_path', binding.model-path)
+          metrics.set('model_bytes', '{binding.model-bytes}')
+          metrics.set('model_format', binding.model-format)
+          metrics.set('native_available', '{binding.native-available}')
+          metrics.set('acceleration_backend', binding.acceleration-backend)
+
+          back
+            make llm-command-output
+              bind exit-code, 0
+              bind headline, 'OpenAI-compatible server binding ready'
+              bind body, encode-server-binding-json(binding, serve-args)
+              bind metrics, metrics
