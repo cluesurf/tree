@@ -1,0 +1,2301 @@
+# Generator for the 4-page publication-grade `showcase-2-0.pdf`
+# and AES-256 R=6 encrypted `showcase-2-0-encrypted.pdf` using
+# `@tree/grammar/text/pdf/2.0`'s zero-copy `lace` writer,
+# `@term/base/gzip` LZ77 DEFLATE, and `@term/base/cryptography`.
+
+load @term/base/boolean
+  find and
+
+load @term/base/bytes
+  find bytes
+  find concat, name bytes-concat
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+
+load @term/base/file
+  find write-bytes
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/maybe
+  find none
+  find some
+
+load ../../deck/grammar/code/text/pdf/2.0/crypto
+  find pdf-encryption-options
+
+load ../../deck/grammar/code/text/pdf/2.0/document
+  find decrypt-pdf-document
+
+load ../../deck/grammar/code/text/pdf/2.0/read
+  find parse-pdf-bytes
+
+load ../../deck/grammar/code/text/pdf/2.0/filter
+  find flate-encode
+
+load ../../deck/grammar/code/text/pdf/2.0/form
+  find literal-string
+  find pdf-array
+  find pdf-boolean
+  find pdf-dictionary
+  find pdf-document
+  find pdf-entry
+  find pdf-indirect-object
+  find pdf-integer
+  find pdf-name
+  find pdf-object
+  find pdf-real
+  find pdf-reference
+  find pdf-stream
+  find pdf-string
+  find pdf-trailer
+
+load ../../deck/grammar/code/text/pdf/2.0/render
+  find render-pdf-compressed-bytes
+  find render-pdf-encrypted-bytes
+
+load ../../deck/grammar/code/text/pdf/2.0/validate
+  find validate-pdf-document
+
+# ---- Compact PDF AST builder helpers ----
+
+task p-name, mark private
+  take value, like text
+  like pdf-object
+
+  back
+    make pdf-name
+      bind value, value
+
+task p-int, mark private
+  take value, like number
+  like pdf-object
+
+  back
+    make pdf-integer
+      bind value, value
+
+task p-real, mark private
+  take value, like float
+  like pdf-object
+
+  back
+    make pdf-real
+      bind value, value
+
+task p-bool, mark private
+  take value, like boolean
+  like pdf-object
+
+  back
+    make pdf-boolean
+      bind value, value
+
+task p-str, mark private
+  take value, like text
+  like pdf-object
+
+  back
+    make pdf-string
+      bind value, value
+      bind raw-bytes, from-text(value)
+      bind encoding, make literal-string
+
+task p-ref, mark private
+  take object-number, like number
+  like pdf-object
+
+  back
+    make pdf-reference
+      bind object-number, object-number
+      bind generation, 0
+
+task p-entry, mark private
+  take key, like text
+  take value, like pdf-object
+  like pdf-entry
+
+  back
+    make pdf-entry
+      bind key, key
+      bind value, value
+
+task p-dict, mark private
+  take entries, like list, like pdf-entry
+  like pdf-object
+
+  back
+    make pdf-dictionary
+      bind entries, entries
+
+task p-arr, mark private
+  take items, like list, like pdf-object
+  like pdf-object
+
+  back
+    make pdf-array
+      bind items, items
+
+task p-rect, mark private
+  take x1, like number
+  take y1, like number
+  take x2, like number
+  take y2, like number
+  like pdf-object
+
+  flex items, make list
+
+  items.push(p-int(x1))
+  items.push(p-int(y1))
+  items.push(p-int(x2))
+  items.push(p-int(y2))
+
+  back p-arr(items)
+
+task p-num-arr-4, mark private
+  take a, like float
+  take b, like float
+  take c, like float
+  take d, like float
+  like pdf-object
+
+  flex items, make list
+
+  items.push(p-real(a))
+  items.push(p-real(b))
+  items.push(p-real(c))
+  items.push(p-real(d))
+
+  back p-arr(items)
+
+task p-rgb-arr, mark private
+  take r, like float
+  take g, like float
+  take b, like float
+  like pdf-object
+
+  flex items, make list
+
+  items.push(p-real(r))
+  items.push(p-real(g))
+  items.push(p-real(b))
+
+  back p-arr(items)
+
+task p-obj, mark private
+  take object-number, like number
+  take value, like pdf-object
+  like pdf-indirect-object
+
+  back
+    make pdf-indirect-object
+      bind object-number, object-number
+      bind generation, 0
+      bind value, value
+
+task p-flate-stream, mark roam
+  take extra-entries, like list, like pdf-entry
+  take raw-bytes, like bytes
+  like pdf-object
+
+  firm compressed, flate-encode(raw-bytes)
+  flex entries, make list
+
+  walk extra-entries
+    take entry
+    entries.push(entry)
+
+  entries.push(p-entry('Filter', p-name('FlateDecode')))
+
+  back
+    make pdf-stream
+      bind entries, entries
+      bind raw-bytes, compressed
+
+task p-raw-stream, mark private
+  take extra-entries, like list, like pdf-entry
+  take raw-bytes, like bytes
+  like pdf-object
+
+  back
+    make pdf-stream
+      bind entries, extra-entries
+      bind raw-bytes, raw-bytes
+
+task join-lines, mark private
+  take lines, like list, like text
+  like text
+
+  back join(lines, '\n')
+
+# ---- Rounded rectangle helper (cubic Bezier corners, k = 0.5523) ----
+
+task add-rounded-rect, mark private
+  take lines, like list, like text
+  take x, like number
+  take y, like number
+  take w, like number
+  take h, like number
+  take r, like number
+  like boolean
+
+  firm x2, add(x, w)
+  firm y2, add(y, h)
+  firm xr1, add(x, r)
+  firm xr2, subtract(x2, r)
+  firm yr1, add(y, r)
+  firm yr2, subtract(y2, r)
+
+  lines.push('{xr1} {y} m')
+  lines.push('{xr2} {y} l')
+  lines.push('{x2} {y} {x2} {y} {x2} {yr1} c')
+  lines.push('{x2} {yr2} l')
+  lines.push('{x2} {y2} {x2} {y2} {xr2} {y2} c')
+  lines.push('{xr1} {y2} l')
+  lines.push('{x} {y2} {x} {y2} {x} {yr2} c')
+  lines.push('{x} {yr1} l')
+  lines.push('{x} {y} {x} {y} {xr1} {y} c')
+  lines.push('h')
+
+  back true
+
+# ---- Circle path helper (4 cubic Beziers) ----
+
+task add-circle, mark private
+  take lines, like list, like text
+  take cx, like number
+  take cy, like number
+  take radius, like number
+  like boolean
+
+  firm k, divide(multiply(radius, 552), 1000)
+  firm x-left, subtract(cx, radius)
+  firm x-right, add(cx, radius)
+  firm y-bottom, subtract(cy, radius)
+  firm y-top, add(cy, radius)
+  firm kx-left, subtract(cx, k)
+  firm kx-right, add(cx, k)
+  firm ky-bottom, subtract(cy, k)
+  firm ky-top, add(cy, k)
+
+  lines.push('{x-right} {cy} m')
+  lines.push('{x-right} {ky-top} {kx-right} {y-top} {cx} {y-top} c')
+  lines.push('{kx-left} {y-top} {x-left} {ky-top} {x-left} {cy} c')
+  lines.push('{x-left} {ky-bottom} {kx-left} {y-bottom} {cx} {y-bottom} c')
+  lines.push('{kx-right} {y-bottom} {x-right} {ky-bottom} {x-right} {cy} c')
+  lines.push('h')
+
+  back true
+
+# ---- 5-point self-intersecting star (demonstrates f vs f*!) ----
+
+task add-pentagram-star, mark private
+  take lines, like list, like text
+  take cx, like number
+  take cy, like number
+  take r, like number
+  like boolean
+
+  # Exact unit vertices for 5-point star in drawing order
+  # 0 -> 2 -> 4 -> 1 -> 3 -> close
+  firm p0x, cx
+  firm p0y, add(cy, r)
+  firm p2x, add(cx, divide(multiply(r, 588), 1000))
+  firm p2y, subtract(cy, divide(multiply(r, 809), 1000))
+  firm p4x, subtract(cx, divide(multiply(r, 951), 1000))
+  firm p4y, add(cy, divide(multiply(r, 309), 1000))
+  firm p1x, add(cx, divide(multiply(r, 951), 1000))
+  firm p1y, add(cy, divide(multiply(r, 309), 1000))
+  firm p3x, subtract(cx, divide(multiply(r, 588), 1000))
+  firm p3y, subtract(cy, divide(multiply(r, 809), 1000))
+
+  lines.push('{p0x} {p0y} m')
+  lines.push('{p2x} {p2y} l')
+  lines.push('{p4x} {p4y} l')
+  lines.push('{p1x} {p1y} l')
+  lines.push('{p3x} {p3y} l')
+  lines.push('h')
+
+  back true
+
+# ---- Procedural Image Generators ----
+
+task make-32x32-rgb-gradient-bytes, mark roam
+  like bytes
+
+  flex octets, make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, 32)
+    hook step
+      flex col, 0
+
+      walk test
+        hook test, is-below(col, 32)
+        hook step
+          # Smooth emerald -> blue -> violet radial mosaic
+          firm r, add(30, multiply(row, 6))
+          firm g, subtract(210, multiply(row, 4))
+          firm b, add(110, multiply(col, 4))
+          octets.push(r)
+          octets.push(g)
+          octets.push(b)
+          save col, add(col, 1)
+
+      save row, add(row, 1)
+
+  back from-byte-list(octets)
+
+task make-32x32-radial-smask-bytes, mark roam
+  like bytes
+
+  flex octets, make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, 32)
+    hook step
+      flex col, 0
+
+      walk test
+        hook test, is-below(col, 32)
+        hook step
+          firm dx, subtract(multiply(col, 2), 31)
+          firm dy, subtract(multiply(row, 2), 31)
+          firm dist-sq, add(multiply(dx, dx), multiply(dy, dy))
+          flex alpha, subtract(255, divide(multiply(dist-sq, 255), 1024))
+          fork test, is-below(alpha, 0)
+            hold
+              save alpha, 0
+          fork test, is-above(alpha, 255)
+            hold
+              save alpha, 255
+          octets.push(alpha)
+          save col, add(col, 1)
+
+      save row, add(row, 1)
+
+  back from-byte-list(octets)
+
+task make-16x16-inline-rgb-bytes, mark roam
+  like bytes
+
+  flex octets, make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, 16)
+    hook step
+      flex col, 0
+
+      walk test
+        hook test, is-below(col, 16)
+        hook step
+          firm band, modulo(add(divide(row, 4), divide(col, 4)), 4)
+
+          fork test, is-equal(band, 0)
+            hold
+              octets.push(16)
+              octets.push(185)
+              octets.push(129)
+            hook test, is-equal(band, 1)
+            hold
+              octets.push(59)
+              octets.push(130)
+              octets.push(246)
+            hook test, is-equal(band, 2)
+            hold
+              octets.push(139)
+              octets.push(92)
+              octets.push(246)
+            miss
+              octets.push(244)
+              octets.push(63)
+              octets.push(94)
+
+          save col, add(col, 1)
+
+      save row, add(row, 1)
+
+  back from-byte-list(octets)
+
+# ---- Page 1 Content Stream: Architecture, Paths, Strokes, Curves, Transforms ----
+
+task build-page-1-content, mark roam
+  like bytes
+
+  flex s, make list
+
+  # Subtle optional coordinate grid layer (/OC /GridLayer)
+  s.push('/OC /GridLayer BDC')
+  s.push('q 0.945 0.945 0.955 RG 0.4 w')
+  flex gx, 54
+
+  walk test
+    hook test, is-maximum(gx, 558)
+    hook step
+      s.push('{gx} 64 m {gx} 600 l S')
+      save gx, add(gx, 36)
+
+  flex gy, 72
+
+  walk test
+    hook test, is-maximum(gy, 594)
+    hook step
+      s.push('36 {gy} m 576 {gy} l S')
+      save gy, add(gy, 36)
+
+  s.push('Q EMC')
+
+  # Header card (dark zinc-900)
+  s.push('q 0.094 0.094 0.106 rg')
+  add-rounded-rect(s, 36, 694, 540, 62, 8)
+  s.push('f')
+  s.push('BT 1 1 1 rg /F2 19 Tf 52 729 Td (PDF 2.0 Graphic & Structural Specimen) Tj ET')
+  s.push('BT 0.75 0.76 0.80 rg /F1 8.8 Tf 52 710 Td (ISO 32000-2:2020  |  Compressed /ObjStm + /XRef  |  LZ77 FlateDecode  |  Arlington Validated) Tj ET')
+  # Emerald pill badge
+  s.push('0.020 0.588 0.412 rg')
+  add-rounded-rect(s, 474, 714, 88, 24, 12)
+  s.push('f')
+  s.push('BT 1 1 1 rg /F2 9 Tf 489 722 Td (PDF 2.0 SPEC) Tj ET Q')
+
+  # 3 Summary Stat Cards (y = 616..680)
+  # Card 1: Blue
+  s.push('q 0.976 0.980 0.988 rg')
+  add-rounded-rect(s, 36, 616, 172, 64, 6)
+  s.push('f 0.145 0.388 0.922 rg 42 676 160 3 re f')
+  s.push('BT 0.094 0.094 0.106 rg /F2 15 Tf 48 650 Td (73+ Operators) Tj ET')
+  s.push('BT 0.36 0.37 0.41 rg /F1 8.5 Tf 48 632 Td (Full ISO 32000-2 content stream) Tj ET Q')
+
+  # Card 2: Emerald
+  s.push('q 0.968 0.988 0.980 rg')
+  add-rounded-rect(s, 220, 616, 172, 64, 6)
+  s.push('f 0.020 0.588 0.412 rg 226 676 160 3 re f')
+  s.push('BT 0.094 0.094 0.106 rg /F2 15 Tf 232 650 Td (LZ77 + PNG-12) Tj ET')
+  s.push('BT 0.36 0.37 0.41 rg /F1 8.5 Tf 232 632 Td (Real DEFLATE & predictor codecs) Tj ET Q')
+
+  # Card 3: Violet
+  s.push('q 0.976 0.968 0.996 rg')
+  add-rounded-rect(s, 404, 616, 172, 64, 6)
+  s.push('f 0.486 0.227 0.929 rg 410 676 160 3 re f')
+  s.push('BT 0.094 0.094 0.106 rg /F2 15 Tf 416 650 Td (AES-256 R=6) Tj ET')
+  s.push('BT 0.36 0.37 0.41 rg /F1 8.5 Tf 416 632 Td (CBC, TS 32003 GCM & 32004 MAC) Tj ET Q')
+
+  # Section 1 Card: Path Painting & Winding Rules (y = 434..602)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 36, 434, 540, 168, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10.5 Tf 50 582 Td (1. Path Painting, Winding Rules & Subpath Operations  [f, f*, S, B, h]) Tj ET')
+
+  # Demo A: Nonzero Winding Fill (f) - solid star
+  s.push('0.145 0.388 0.922 rg')
+  add-pentagram-star(s, 108, 514, 42)
+  s.push('f')
+  s.push('BT 0.28 0.29 0.33 rg /F2 8.5 Tf 68 456 Td (Nonzero Fill  [f]) Tj ET')
+  s.push('BT 0.48 0.49 0.53 rg /F1 7.8 Tf 66 444 Td (Solid pentagon core) Tj ET')
+
+  # Demo B: Even-Odd Winding Fill (f*) - hollow star + concentric ring
+  s.push('0.486 0.227 0.929 rg')
+  add-pentagram-star(s, 236, 514, 42)
+  s.push('f*')
+  s.push('BT 0.28 0.29 0.33 rg /F2 8.5 Tf 194 456 Td (Even-Odd Fill  [f*]) Tj ET')
+  s.push('BT 0.48 0.49 0.53 rg /F1 7.8 Tf 194 444 Td (Hollow center cutout) Tj ET')
+
+  # Demo C: Even-Odd Ring Cutout + Open/Closed Stroke (S, h S)
+  s.push('0.020 0.588 0.412 rg')
+  add-circle(s, 372, 514, 38)
+  add-circle(s, 372, 514, 21)
+  s.push('f*')
+  s.push('0.094 0.094 0.106 RG 2 w 330 480 m 414 480 l S')
+  s.push('BT 0.28 0.29 0.33 rg /F2 8.5 Tf 326 456 Td (Ring Cutout & Stroke) Tj ET')
+  s.push('BT 0.48 0.49 0.53 rg /F1 7.8 Tf 330 444 Td (Nested subpaths + S) Tj ET')
+
+  # Demo D: Fill + Stroke (B)
+  s.push('1.000 0.910 0.922 rg 0.882 0.114 0.282 RG 2.8 w 1 j')
+  s.push('506 554 m 546 514 l 506 474 l 466 514 l h B')
+  s.push('BT 0.28 0.29 0.33 rg /F2 8.5 Tf 464 456 Td (Fill & Stroke  [B]) Tj ET')
+  s.push('BT 0.48 0.49 0.53 rg /F1 7.8 Tf 466 444 Td (Closed diamond + 2.8pt) Tj ET Q')
+
+  # Section 2 Left Card: Line Caps & Joins (x=36..300, y=248..420)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 36, 248, 264, 172, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10.5 Tf 50 401 Td (2. Line Caps [J] & Line Joins [j]) Tj ET')
+
+  # 3 Line Caps at y=378, 354, 330 (x=122..258)
+  s.push('0.145 0.388 0.922 RG 11 w')
+  s.push('0 J 122 378 m 258 378 l S')
+  s.push('1 J 122 354 m 258 354 l S')
+  s.push('2 J 122 330 m 258 330 l S')
+  # Rose reference guides at exact endpoints x=122 and x=258
+  s.push('0.882 0.114 0.282 RG 0.7 w [3 2] 0 d 122 320 m 122 388 l S 258 320 m 258 388 l S [] 0 d')
+  s.push('BT 0.32 0.33 0.37 rg /F3 8.2 Tf 50 375 Td (0 J Butt) Tj ET')
+  s.push('BT 0.32 0.33 0.37 rg /F3 8.2 Tf 50 351 Td (1 J Round) Tj ET')
+  s.push('BT 0.32 0.33 0.37 rg /F3 8.2 Tf 50 327 Td (2 J Square) Tj ET')
+
+  # 3 Line Joins at y=272..306
+  s.push('0.094 0.094 0.106 RG 8.5 w 0 J')
+  s.push('0 j 58 274 m 86 306 l 114 274 l S')
+  s.push('1 j 140 274 m 168 306 l 196 274 l S')
+  s.push('2 j 222 274 m 250 306 l 278 274 l S')
+  s.push('BT 0.32 0.33 0.37 rg /F3 8 Tf 64 257 Td (0 j Miter) Tj ET')
+  s.push('BT 0.32 0.33 0.37 rg /F3 8 Tf 146 257 Td (1 j Round) Tj ET')
+  s.push('BT 0.32 0.33 0.37 rg /F3 8 Tf 228 257 Td (2 j Bevel) Tj ET Q')
+
+  # Section 3 Right Card: Line Widths & Dash Patterns (x=312..576, y=248..420)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 312, 248, 264, 172, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10.5 Tf 326 401 Td (3. Line Widths [w] & Dash Patterns [d]) Tj ET')
+
+  s.push('0.094 0.094 0.106 RG 0.75 w [] 0 d 326 382 m 560 382 l S')
+  s.push('BT 0.42 0.43 0.47 rg /F3 7.6 Tf 326 371 Td (0.75 w  [] 0 d  (hairline solid)) Tj ET')
+
+  s.push('0.145 0.388 0.922 RG 2.2 w [10 4] 0 d 326 356 m 560 356 l S')
+  s.push('BT 0.42 0.43 0.47 rg /F3 7.6 Tf 326 345 Td (2.2 w  [10 4] 0 d  (dashed)) Tj ET')
+
+  s.push('0.020 0.588 0.412 RG 3.2 w 1 J [0.5 6] 0 d 326 330 m 560 330 l S 0 J')
+  s.push('BT 0.42 0.43 0.47 rg /F3 7.6 Tf 326 319 Td (3.2 w  1 J  [0.5 6] 0 d  (round dots)) Tj ET')
+
+  s.push('0.486 0.227 0.929 RG 2.4 w [12 4 2 4] 0 d 326 304 m 560 304 l S')
+  s.push('BT 0.42 0.43 0.47 rg /F3 7.6 Tf 326 293 Td (2.4 w  [12 4 2 4] 0 d  (dash-dot)) Tj ET')
+
+  s.push('0.882 0.114 0.282 RG 3.8 w [14 4 4 4 4 4] 0 d 326 276 m 560 276 l S [] 0 d')
+  s.push('BT 0.42 0.43 0.47 rg /F3 7.6 Tf 326 262 Td (3.8 w  [14 4 4 4 4 4] 0 d  (dash-dot-dot)) Tj ET Q')
+
+  # Section 4 & 5 wrapped in Optional Content Art Layer (/OC /ArtLayer)
+  s.push('/OC /ArtLayer BDC')
+
+  # Section 4 Left Card: Cubic Beziers c, v, y (x=36..300, y=68..236)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 36, 68, 264, 168, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10.5 Tf 50 217 Td (4. Cubic Beziers [c, v, y] & Handles) Tj ET')
+  # Control polygon dashed
+  s.push('0.70 0.72 0.76 RG 0.9 w [3 3] 0 d 58 106 m 94 196 l 218 196 l 278 112 l S [] 0 d')
+  # Main cubic Bezier (c)
+  s.push('0.145 0.388 0.922 RG 2.8 w 58 106 m 94 196 218 196 278 112 c S')
+  # Degenerate v curve (initial control point = current point)
+  s.push('0.020 0.588 0.412 RG 2.0 w 58 106 m 220 156 278 112 v S')
+  # Degenerate y curve (final control point = endpoint)
+  s.push('0.882 0.114 0.282 RG 1.8 w 58 106 m 120 148 278 112 y S')
+  # Control point dots
+  s.push('0.882 0.114 0.282 rg')
+  add-circle(s, 94, 196, 3)
+  s.push('f')
+  add-circle(s, 218, 196, 3)
+  s.push('f 0.094 0.094 0.106 rg')
+  add-circle(s, 58, 106, 3)
+  s.push('f')
+  add-circle(s, 278, 112, 3)
+  s.push('f')
+  s.push('BT 0.36 0.37 0.41 rg /F1 8 Tf 50 82 Td (Blue: c (2 handles)   Green: v   Rose: y) Tj ET Q')
+
+  # Section 5 Right Card: Affine Matrix Transforms (cm) (x=312..576, y=68..236)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 312, 68, 264, 168, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10.5 Tf 326 217 Td (5. Affine Transforms [q ... cm ... Q]) Tj ET')
+
+  # Rotated concentric squares around (396, 146)
+  s.push('q 1 0 0 1 396 146 cm 0.145 0.388 0.922 RG 1.3 w -34 -34 68 68 re S')
+  s.push('0.966 0.259 -0.259 0.966 0 0 cm 0.020 0.588 0.412 RG -34 -34 68 68 re S')
+  s.push('0.966 0.259 -0.259 0.966 0 0 cm 0.486 0.227 0.929 RG -34 -34 68 68 re S')
+  s.push('0.966 0.259 -0.259 0.966 0 0 cm 0.882 0.114 0.282 RG -34 -34 68 68 re S Q')
+
+  # Skewed + scaled parallelogram on right half of card
+  s.push('q 1 0 0.35 0.82 482 114 cm 0.937 0.965 1.000 rg 0.145 0.388 0.922 RG 1.8 w 0 0 46 56 re B Q')
+  s.push('BT 0.36 0.37 0.41 rg /F1 8 Tf 326 82 Td (15 deg incremental rotations     Skew [1 0 0.35 0.82]) Tj ET Q')
+  s.push('EMC')
+
+  # Footer
+  s.push('q 0.88 0.88 0.90 RG 0.6 w 36 52 m 576 52 l S')
+  s.push('BT 0.42 0.43 0.47 rg /F1 8.5 Tf 36 38 Td (ClueSurf Term PDF 2.0 Engine  |  ) Tj 0.145 0.388 0.922 rg (https://term.surf) Tj ET')
+  s.push('BT 0.42 0.43 0.47 rg /F2 8.5 Tf 528 38 Td (Page 1 of 4) Tj ET Q')
+
+  back from-text(join-lines(s))
+
+# ---- Page 2 Content Stream: Shadings, Patterns, Alpha, Clipping, Form, Images ----
+
+task build-page-2-content, mark roam
+  like bytes
+
+  flex s, make list
+
+  # Page header
+  s.push('BT 0.094 0.094 0.106 rg /F2 15 Tf 36 738 Td (2. Shadings, Patterns, Alpha, Clipping, XObjects & Images) Tj ET')
+  s.push('q 0.88 0.88 0.90 RG 0.8 w 36 726 m 576 726 l S Q')
+
+  # Row 1 Left: Axial & Radial Shadings (x=36..300, y=544..714)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 36, 544, 264, 170, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10 Tf 48 695 Td (Axial [Type 2] & Radial [Type 3] Shadings) Tj ET')
+
+  # Axial linear gradient box (x=48..162, y=574..680)
+  s.push('q')
+  add-rounded-rect(s, 48, 574, 114, 106, 8)
+  s.push('W n 114 0 0 106 48 574 cm /ShAxial sh Q')
+  s.push('BT 0.36 0.37 0.41 rg /F1 8 Tf 62 558 Td (Axial /ShadingType 2) Tj ET')
+
+  # Radial sphere gradient box (x=174..288, y=574..680)
+  s.push('q')
+  add-circle(s, 231, 627, 52)
+  s.push('W n 104 0 0 104 179 575 cm /ShRadial sh Q')
+  s.push('BT 0.36 0.37 0.41 rg /F1 8 Tf 186 558 Td (Radial /ShadingType 3) Tj ET Q')
+
+  # Row 1 Right: Tiling Patterns & Clipping (x=312..576, y=544..714)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 312, 544, 264, 170, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10 Tf 324 695 Td (Tiling Patterns [Type 1] & Star Clip [W* n]) Tj ET')
+
+  # Hatch pattern box
+  s.push('q /Pattern cs /PatHatch scn')
+  add-rounded-rect(s, 324, 574, 114, 106, 8)
+  s.push('f 0.145 0.388 0.922 RG 1.2 w')
+  add-rounded-rect(s, 324, 574, 114, 106, 8)
+  s.push('S Q')
+  s.push('BT 0.36 0.37 0.41 rg /F1 8 Tf 334 558 Td (Diagonal Hatch Pattern) Tj ET')
+
+  # Dot pattern background + Gradient clipped inside even-odd star (W* n)
+  s.push('q /Pattern cs /PatDots scn')
+  add-rounded-rect(s, 450, 574, 114, 106, 8)
+  s.push('f Q')
+  s.push('q')
+  add-pentagram-star(s, 507, 627, 46)
+  s.push('W* n 100 0 0 100 457 577 cm /ShAxial sh Q')
+  s.push('BT 0.36 0.37 0.41 rg /F1 8 Tf 462 558 Td (Dot Pattern + W* Star Clip) Tj ET Q')
+
+  # Row 2 Left: Transparency & Blend Modes Venn Diagram (x=36..300, y=356..532)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 36, 356, 264, 176, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10 Tf 48 513 Td (Transparency & Blend Modes [/ExtGState]) Tj ET')
+  s.push('q /GSAlpha gs')
+  s.push('0.145 0.388 0.922 rg 0.094 0.25 0.65 RG 1.2 w')
+  add-circle(s, 146, 452, 40)
+  s.push('B')
+  s.push('0.882 0.114 0.282 rg 0.62 0.08 0.18 RG 1.2 w')
+  add-circle(s, 190, 452, 40)
+  s.push('B')
+  s.push('0.020 0.588 0.412 rg 0.01 0.42 0.28 RG 1.2 w')
+  add-circle(s, 168, 418, 40)
+  s.push('B Q')
+  s.push('BT 0.36 0.37 0.41 rg /F1 8 Tf 48 368 Td (/ca 0.55  /CA 0.90  /BM /Multiply  (3-way Venn overlap)) Tj ET Q')
+
+  # Row 2 Right: Reusable Form XObject placed at 3 scales/rotations (x=312..576, y=356..532)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 312, 356, 264, 176, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10 Tf 324 513 Td (Form XObject [/Subtype /Form via cm + Do]) Tj ET')
+  # Instance 1: 1.35x, 0 deg
+  s.push('q 1.35 0 0 1.35 376 444 cm /FmEmblem Do Q')
+  # Instance 2: 0.95x, 22.5 deg
+  s.push('q 0.878 0.364 -0.364 0.878 466 444 cm /FmEmblem Do Q')
+  # Instance 3: 0.65x, 45 deg
+  s.push('q 0.460 0.460 -0.460 0.460 536 444 cm /FmEmblem Do Q')
+  s.push('BT 0.36 0.37 0.41 rg /F1 8 Tf 324 368 Td (1.35x @ 0 deg          0.95x @ 22.5 deg      0.65x @ 45 deg) Tj ET Q')
+
+  # Row 3 Left: Image XObject (+ /SMask) & Inline Image (x=36..300, y=172..344)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 36, 172, 264, 172, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10 Tf 48 325 Td (Image XObject + /SMask & Inline Image [/L]) Tj ET')
+
+  # Subtle checkerboard behind SMask image (x=54..150, y=208..304)
+  s.push('q 0.88 0.88 0.91 rg')
+  flex cr, 0
+
+  walk test
+    hook test, is-below(cr, 8)
+    hook step
+      flex cc, 0
+
+      walk test
+        hook test, is-below(cc, 8)
+        hook step
+          fork test, is-equal(modulo(add(cr, cc), 2), 0)
+            hold
+              firm bx, add(54, multiply(cc, 12))
+              firm by, add(208, multiply(cr, 12))
+              s.push('{bx} {by} 12 12 re f')
+          save cc, add(cc, 1)
+
+      save cr, add(cr, 1)
+
+  s.push('Q')
+  # Draw 32x32 Image XObject with radial SMask
+  s.push('q 96 0 0 96 54 208 cm /ImGrad Do Q')
+  s.push('BT 0.36 0.37 0.41 rg /F1 7.8 Tf 54 190 Td (/ImGrad + 8-bit /SMask) Tj ET')
+
+  # Split stream here to embed binary inline image (16x16 RGB = 768 bytes)
+  s.push('q 96 0 0 96 184 208 cm')
+  s.push('BI /W 16 /H 16 /CS /RGB /BPC 8 /L 768 ID ')
+
+  firm prefix-bytes, from-text(join-lines(s))
+  firm inline-pixels, make-16x16-inline-rgb-bytes()
+
+  flex tail, make list
+
+  tail.push('')
+  tail.push('EI Q')
+  tail.push('BT 0.36 0.37 0.41 rg /F1 7.8 Tf 184 190 Td (Inline BI..ID..EI /L 768) Tj ET Q')
+
+  # Row 3 Right: Color Spaces RGB / CMYK / Gray (x=312..576, y=172..344)
+  tail.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(tail, 312, 172, 264, 172, 6)
+  tail.push('B')
+  tail.push('BT 0.094 0.094 0.106 rg /F2 10 Tf 324 325 Td (Color Spaces: RGB [rg], CMYK [k], Gray [g]) Tj ET')
+
+  # DeviceRGB strip
+  tail.push('BT 0.36 0.37 0.41 rg /F3 7.8 Tf 324 306 Td (DeviceRGB [rg]) Tj ET')
+  tail.push('0.094 0.094 0.106 rg 324 282 44 18 re f')
+  tail.push('0.145 0.388 0.922 rg 373 282 44 18 re f')
+  tail.push('0.020 0.588 0.412 rg 422 282 44 18 re f')
+  tail.push('0.486 0.227 0.929 rg 471 282 44 18 re f')
+  tail.push('0.882 0.114 0.282 rg 520 282 44 18 re f')
+
+  # DeviceCMYK strip
+  tail.push('BT 0.36 0.37 0.41 rg /F3 7.8 Tf 324 264 Td (DeviceCMYK [k]) Tj ET')
+  tail.push('1 0 0 0 k 324 240 56 18 re f')
+  tail.push('0 1 0 0 k 386 240 56 18 re f')
+  tail.push('0 0 1 0 k 448 240 56 18 re f')
+  tail.push('0 0 0 1 k 510 240 54 18 re f')
+
+  # DeviceGray strip
+  tail.push('BT 0.36 0.37 0.41 rg /F3 7.8 Tf 324 222 Td (DeviceGray [g]) Tj ET')
+  tail.push('0.00 g 324 196 44 18 re f')
+  tail.push('0.25 g 373 196 44 18 re f')
+  tail.push('0.50 g 422 196 44 18 re f')
+  tail.push('0.75 g 471 196 44 18 re f')
+  tail.push('0.90 g 520 196 44 18 re f Q')
+
+  # Row 4 Full Width: Multi-Wave Cubic Bezier Precision Ribbon (y=68..158)
+  tail.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(tail, 36, 68, 540, 90, 6)
+  tail.push('B')
+  tail.push('BT 0.094 0.094 0.106 rg /F2 9.5 Tf 48 142 Td (Layered Translucent Cubic Bezier Waveforms) Tj ET')
+  tail.push('q /GSWave gs')
+  # Wave 1 (blue filled ribbon)
+  tail.push('0.145 0.388 0.922 rg 0.145 0.388 0.922 RG 1.6 w')
+  tail.push('48 80 m 48 106 l 138 142 228 74 318 112 c 408 146 498 78 564 110 c 564 80 l h B')
+  # Wave 2 (emerald filled ribbon)
+  tail.push('0.020 0.588 0.412 rg 0.020 0.588 0.412 RG 1.6 w')
+  tail.push('48 80 m 48 96 l 138 74 228 140 318 102 c 408 72 498 138 564 98 c 564 80 l h B')
+  # Wave 3 (violet stroked curve)
+  tail.push('0.486 0.227 0.929 RG 2.2 w')
+  tail.push('48 114 m 150 76 250 144 350 104 c 440 70 510 134 564 108 c S Q Q')
+
+  # Footer
+  tail.push('q 0.88 0.88 0.90 RG 0.6 w 36 52 m 576 52 l S')
+  tail.push('BT 0.42 0.43 0.47 rg /F1 8.5 Tf 36 38 Td (ClueSurf Term PDF 2.0 Engine  |  Shadings, Patterns, Alpha, SMask & Form XObjects) Tj ET')
+  tail.push('BT 0.42 0.43 0.47 rg /F2 8.5 Tf 528 38 Td (Page 2 of 4) Tj ET Q')
+
+  firm suffix-bytes, from-text(join-lines(tail))
+
+  back bytes-concat(bytes-concat(prefix-bytes, inline-pixels), suffix-bytes)
+
+# ---- Page 3 Content Stream: Typography, Text Modes & Spec Matrix ----
+
+task add-matrix-row, mark private
+  take lines, like list, like text
+  take row-index, like number
+  take y, like number
+  take clause, like text
+  take subsystem, like text
+  take standard, like text
+  take proof, like text
+  like boolean
+
+  fork test, is-equal(modulo(row-index, 2), 0)
+    hold
+      lines.push('0.972 0.974 0.980 rg 36 {y} 540 30 re f')
+
+  firm ty, add(y, 11)
+
+  lines.push('BT 0.145 0.388 0.922 rg /F3 8.5 Tf 46 {ty} Td ({clause}) Tj ET')
+  lines.push('BT 0.094 0.094 0.106 rg /F2 8.8 Tf 114 {ty} Td ({subsystem}) Tj ET')
+  lines.push('BT 0.28 0.29 0.33 rg /F1 8.6 Tf 224 {ty} Td ({standard}) Tj ET')
+  lines.push('BT 0.020 0.588 0.412 rg /F2 8.4 Tf 476 {ty} Td ({proof}) Tj ET')
+
+  back true
+
+task build-page-3-content, mark roam
+  like bytes
+
+  flex s, make list
+
+  # Header
+  s.push('BT 0.094 0.094 0.106 rg /F2 15 Tf 36 738 Td (3. Typography, Text Rendering Modes & PDF 2.0 Spec Matrix) Tj ET')
+  s.push('q 0.88 0.88 0.90 RG 0.8 w 36 726 m 576 726 l S Q')
+
+  # Left Card: Text Rendering Modes 0 Tr, 1 Tr, 2 Tr, 7 Tr + Shading (x=36..300, y=506..712)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 36, 506, 264, 206, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10 Tf 48 693 Td (Text Rendering Modes [0/1/2/7 Tr]) Tj ET')
+
+  # 0 Tr Fill
+  s.push('BT 0.094 0.094 0.106 rg /F2 20 Tf 48 660 Td 0 Tr (0 Tr  SOLID FILL) Tj ET')
+  # 1 Tr Hollow Stroke
+  s.push('q 0.145 0.388 0.922 RG 1.1 w BT /F2 20 Tf 48 624 Td 1 Tr (1 Tr  OUTLINE) Tj ET Q')
+  # 2 Tr Fill + Stroke
+  s.push('q 0.020 0.588 0.412 rg 0.094 0.094 0.106 RG 1.0 w BT /F2 20 Tf 48 588 Td 2 Tr (2 Tr  FILL+STROKE) Tj ET Q')
+  # 7 Tr Clipped Gradient Headline!
+  s.push('q BT /F2 22 Tf 48 546 Td 7 Tr (7 Tr  GRADIENT) Tj ET 232 0 0 32 48 540 cm /ShAxial sh Q')
+  s.push('BT 0.42 0.43 0.47 rg /F1 8 Tf 48 518 Td (7 Tr clips /ShAxial shading inside Helvetica-Bold glyphs) Tj ET Q')
+
+  # Right Card: Scale, Tracking Tc/Tw, Courier Code & Rotated Tm Badge (x=312..576, y=506..712)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 312, 506, 264, 206, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10 Tf 324 693 Td (Type Scale, Tc/Tw Spacing & Tm Rotation) Tj ET')
+
+  s.push('BT 0.094 0.094 0.106 rg /F2 15 Tf 324 666 Td (Display Bold 15pt) Tj ET')
+  s.push('BT 0.30 0.31 0.35 rg /F4 10.5 Tf 324 646 Td (Oblique subtitle specimen 10.5pt) Tj ET')
+  s.push('BT 0.145 0.388 0.922 rg /F1 9.5 Tf 2.2 Tc 5 Tw 324 626 Td (TRACKED  TEXT  [Tc Tw]) Tj 0 Tc 0 Tw ET')
+
+  # Courier code snippet box
+  s.push('0.935 0.940 0.952 rg')
+  add-rounded-rect(s, 324, 566, 240, 48, 4)
+  s.push('f')
+  s.push('BT 0.094 0.094 0.106 rg /F3 8.2 Tf 334 600 Td (lace pdf-stream) Tj 0 -12 Td (  write-text sink, "/Filter /FlateDecode") Tj 0 -12 Td (  write-raw-bytes sink, flate-encode(raw)) Tj ET')
+
+  # Rotated Tm badge (+10 deg) with generous clearance below code box
+  s.push('q 0.985 0.174 -0.174 0.985 438 514 cm 0.961 0.945 1.000 rg 0.486 0.227 0.929 RG 1.1 w')
+  add-rounded-rect(s, 0, 0, 114, 24, 12)
+  s.push('B BT 0.486 0.227 0.929 rg /F2 8.5 Tf 12 8 Td (ROTATED  Tm  +10) Tj ET Q Q')
+
+  # Section B: PDF 2.0 Specification & Arlington Matrix Table (y=72..490)
+  s.push('BT 0.094 0.094 0.106 rg /F2 11 Tf 36 478 Td (ISO 32000-2:2020 + ISO/TS 32001-32005 + Arlington Coverage Matrix) Tj ET')
+
+  # Table header bar (y=440..468)
+  s.push('q 0.094 0.094 0.106 rg 36 440 540 28 re f')
+  s.push('BT 1 1 1 rg /F2 8.8 Tf 46 450 Td (Clause) Tj ET')
+  s.push('BT 1 1 1 rg /F2 8.8 Tf 114 450 Td (Subsystem) Tj ET')
+  s.push('BT 1 1 1 rg /F2 8.8 Tf 224 450 Td (Implemented Specification Coverage) Tj ET')
+  s.push('BT 1 1 1 rg /F2 8.8 Tf 476 450 Td (Proof) Tj ET Q')
+
+  # 11 alternating rows (30pt each: y = 410 down to 110)
+  add-matrix-row(s, 0, 410, '7.2-7.3', 'Lexical & AST', '9 types, BOMs, #XX UTF-8 names, #00 reject', 'Packrat PEG')
+  add-matrix-row(s, 1, 380, '7.4', 'Stream Filters', 'ASCIIHex, ASCII85, RLE, LZW, LZ77 Flate', 'Adler-32')
+  add-matrix-row(s, 2, 350, '7.4.4.4', 'Predictors', 'TIFF 2 & PNG 10-15 (Sub/Up/Avg/Paeth)', '1-16 BPC')
+  add-matrix-row(s, 3, 320, '7.5', 'File Structure', 'Classic xref, /Prev, /XRef, /ObjStm, Annex F', '10 ISO PDFs')
+  add-matrix-row(s, 4, 290, '7.6', 'R=6 Encryption', 'V=5 R=6 AES-256-CBC (/AESV3), Alg 2.B & /Perms', 'qpdf + Preview')
+  add-matrix-row(s, 5, 260, 'TS 32003', 'AES-256-GCM', 'V=6 R=6 /AESV4 12-byte IV + 16-byte GCM tag', 'Fail-closed')
+  add-matrix-row(s, 6, 230, 'TS 32004', 'Document MAC', 'HMAC-SHA256 & HMAC-SHA512 constant-time verify', 'HMAC verify')
+  add-matrix-row(s, 7, 200, '7.9', 'Trees & Dates', 'Name & Number Trees, /Limits, D: date checks', 'Cycle-safe')
+  add-matrix-row(s, 8, 170, '8-9', 'Graphics & Text', '73 operators, Sh, Pat, ExtGState, SMask, Form', 'PNG visual QA')
+  add-matrix-row(s, 9, 140, '12', 'Interactive', 'AcroForm widgets, 28 Annots, Outlines, Layers', 'Live widgets')
+  add-matrix-row(s, 10, 110, '14 + ARL', 'Tagged & Valid', 'PDF 2.0 Namespaces, /AF, XMP, Arlington rules', '0 violations')
+
+  # Crisp bottom border of table
+  s.push('q 0.84 0.85 0.88 RG 0.8 w 36 110 m 576 110 l S Q')
+
+  # Footer
+  s.push('q 0.88 0.88 0.90 RG 0.6 w 36 52 m 576 52 l S')
+  s.push('BT 0.42 0.43 0.47 rg /F1 8.5 Tf 36 38 Td (ClueSurf Term PDF 2.0 Engine  |  Typography, Text Rendering Modes & Spec Matrix) Tj ET')
+  s.push('BT 0.42 0.43 0.47 rg /F2 8.5 Tf 528 38 Td (Page 3 of 4) Tj ET Q')
+
+  back from-text(join-lines(s))
+
+# ---- Page 4 Content Stream: Interactive AcroForm, Annotations & Metadata ----
+
+task build-page-4-content, mark roam
+  like bytes
+
+  flex s, make list
+
+  # Header
+  s.push('BT 0.094 0.094 0.106 rg /F2 15 Tf 36 738 Td (4. Interactive AcroForm Fields, PDF 2.0 Annotations & Structure) Tj ET')
+  s.push('q 0.88 0.88 0.90 RG 0.8 w 36 726 m 576 726 l S Q')
+
+  # Left Panel Background: Live AcroForm Fields (x=36..300, y=224..712)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 36, 224, 264, 488, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10.5 Tf 50 692 Td (Live AcroForm Widgets  [/AP /N streams]) Tj ET')
+
+  # Labels for each AcroForm field
+  s.push('BT 0.32 0.33 0.37 rg /F2 8.5 Tf 50 662 Td (Full Name  (/FT /Tx single-line)) Tj ET')
+  # Single-line field sits at [50 630 286 654]
+
+  s.push('BT 0.32 0.33 0.37 rg /F2 8.5 Tf 50 608 Td (Review Notes  (/FT /Tx multiline /Ff 4096)) Tj ET')
+  # Multiline field sits at [50 536 286 600]
+
+  s.push('BT 0.32 0.33 0.37 rg /F2 8.5 Tf 50 512 Td (Feature Toggles  (/FT /Btn checkboxes)) Tj ET')
+  # Checkbox 1 at [50 484 66 500], Checkbox 2 at [50 456 66 472]
+  s.push('BT 0.15 0.16 0.20 rg /F1 9 Tf 74 489 Td (Enable LZ77 + /ObjStm Compression  [Checked]) Tj ET')
+  s.push('BT 0.15 0.16 0.20 rg /F1 9 Tf 74 461 Td (Enable ISO/TS 32003 AES-256-GCM  [Unchecked]) Tj ET')
+
+  s.push('BT 0.32 0.33 0.37 rg /F2 8.5 Tf 50 430 Td (Target Standard  (/FT /Btn radio group)) Tj ET')
+  # Radio buttons at [50 402 66 418], [50 376 66 392], [50 350 66 366]
+  s.push('BT 0.15 0.16 0.20 rg /F1 9 Tf 74 407 Td (ISO 32000-2:2020 (PDF 2.0)  [Selected]) Tj ET')
+  s.push('BT 0.15 0.16 0.20 rg /F1 9 Tf 74 381 Td (ISO 19005-4 (PDF/A-4 Archival)) Tj ET')
+  s.push('BT 0.15 0.16 0.20 rg /F1 9 Tf 74 355 Td (ISO 14289-2 (PDF/UA-2 Accessible)) Tj ET')
+
+  s.push('BT 0.32 0.33 0.37 rg /F2 8.5 Tf 50 318 Td (Grammar Engine  (/FT /Ch dropdown combo)) Tj ET')
+  # Dropdown sits at [50 284 286 310]
+
+  s.push('BT 0.45 0.46 0.50 rg /F1 7.8 Tf 50 242 Td (Zero deprecated /NeedAppearances; all widgets carry /AP /N) Tj ET Q')
+
+  # Right Panel Background: Live PDF 2.0 Annotations (x=312..576, y=224..712)
+  s.push('q 0.984 0.984 0.988 rg 0.88 0.88 0.90 RG 0.8 w')
+  add-rounded-rect(s, 312, 224, 264, 488, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10.5 Tf 326 692 Td (Live PDF 2.0 Annotations  [/Annots]) Tj ET')
+
+  # Text markup targets (Highlight, Underline, StrikeOut)
+  s.push('BT 0.32 0.33 0.37 rg /F2 8.5 Tf 326 662 Td (Text Markup Annotations  [/QuadPoints]) Tj ET')
+  s.push('BT 0.094 0.094 0.106 rg /F1 9.5 Tf 326 638 Td (Highlighted ISO 32000-2 normative clause) Tj ET')
+  s.push('BT 0.094 0.094 0.106 rg /F1 9.5 Tf 326 614 Td (Underlined Arlington PDF Model key rule) Tj ET')
+  s.push('BT 0.094 0.094 0.106 rg /F1 9.5 Tf 326 590 Td (Struck-out deprecated PDF 1.7 /ProcSet key) Tj ET')
+
+  # Clickable links (painted buttons backed by live /Link annotations!)
+  s.push('BT 0.32 0.33 0.37 rg /F2 8.5 Tf 326 558 Td (Interactive Navigation  [/Link URI & /GoTo]) Tj ET')
+  s.push('0.937 0.965 1.000 rg 0.145 0.388 0.922 RG 1.0 w')
+  add-rounded-rect(s, 326, 524, 114, 24, 5)
+  s.push('B BT 0.145 0.388 0.922 rg /F2 8.5 Tf 340 533 Td (Jump to Page 1) Tj ET')
+
+  s.push('0.925 0.992 0.961 rg 0.020 0.588 0.412 RG 1.0 w')
+  add-rounded-rect(s, 448, 524, 114, 24, 5)
+  s.push('B BT 0.020 0.588 0.412 rg /F2 8.5 Tf 462 533 Td (Open term.surf) Tj ET')
+
+  # Sticky note & FileAttachment labels
+  s.push('BT 0.32 0.33 0.37 rg /F2 8.5 Tf 326 494 Td (Note, FileAttachment & FreeText Callout) Tj ET')
+  s.push('BT 0.38 0.39 0.43 rg /F1 8.2 Tf 356 470 Td (Sticky Note [/Text]) Tj ET')
+  s.push('BT 0.38 0.39 0.43 rg /F1 8.2 Tf 478 470 Td (manifest.json [/AF]) Tj ET')
+  # /Text icon at [326 462 348 484], /FileAttachment at [448 462 470 484]
+  # /FreeText callout at [326 404 562 450]
+
+  # Geometric & Stamp annotations region
+  s.push('BT 0.32 0.33 0.37 rg /F2 8.5 Tf 326 380 Td (Geometric [/Square, /Circle] & [/Stamp]) Tj ET')
+  # /Square at [326 322 396 368], /Circle at [408 322 456 368], /Stamp at [468 324 562 366]
+  s.push('BT 0.42 0.43 0.47 rg /F1 7.8 Tf 336 306 Td (/Square) Tj 74 0 Td (/Circle) Tj 72 0 Td (/Stamp) Tj ET')
+
+  s.push('BT 0.45 0.46 0.50 rg /F1 7.8 Tf 326 242 Td (All annotations carry valid PDF 2.0 /Subtype & /Rect) Tj ET Q')
+
+  # Bottom Document Structure Summary Banner (x=36..576, y=72..208)
+  s.push('q 0.968 0.976 0.992 rg 0.80 0.85 0.95 RG 0.9 w')
+  add-rounded-rect(s, 36, 72, 540, 136, 6)
+  s.push('B')
+  s.push('BT 0.094 0.094 0.106 rg /F2 10.5 Tf 50 188 Td (Active Document-Level PDF 2.0 Structures Inside This File) Tj ET')
+  s.push('BT 0.145 0.388 0.922 rg /F3 8.5 Tf 50 164 Td (/Outlines) Tj 0.25 0.26 0.30 rg /F1 8.5 Tf 106 0 Td (4-page clickable bookmark tree) Tj ET')
+  s.push('BT 0.145 0.388 0.922 rg /F3 8.5 Tf 50 144 Td (/OCProperties) Tj 0.25 0.26 0.30 rg /F1 8.5 Tf 106 0 Td (2 toggleable layers: GridLayer + ArtLayer) Tj ET')
+  s.push('BT 0.145 0.388 0.922 rg /F3 8.5 Tf 50 124 Td (/StructTreeRoot) Tj 0.25 0.26 0.30 rg /F1 8.5 Tf 106 0 Td (PDF 2.0 /Namespaces + /MarkInfo /Marked true) Tj ET')
+  s.push('BT 0.145 0.388 0.922 rg /F3 8.5 Tf 50 104 Td (/AF + /Metadata) Tj 0.25 0.26 0.30 rg /F1 8.5 Tf 106 0 Td (Embedded manifest.json + XMP XML packet) Tj ET')
+  s.push('BT 0.145 0.388 0.922 rg /F3 8.5 Tf 50 84 Td (/PageLabels) Tj 0.25 0.26 0.30 rg /F1 8.5 Tf 106 0 Td (Custom specimen labels + /ViewerPreferences) Tj ET Q')
+
+  # Footer
+  s.push('q 0.88 0.88 0.90 RG 0.6 w 36 52 m 576 52 l S')
+  s.push('BT 0.42 0.43 0.47 rg /F1 8.5 Tf 36 38 Td (ClueSurf Term PDF 2.0 Engine  |  Interactive AcroForm, Annotations & Tagged Structure) Tj ET')
+  s.push('BT 0.42 0.43 0.47 rg /F2 8.5 Tf 528 38 Td (Page 4 of 4) Tj ET Q')
+
+  back from-text(join-lines(s))
+
+# ---- Helper to build Form XObject appearance streams ----
+
+task make-appearance-stream, mark roam
+  take width, like number
+  take height, like number
+  take font-f1-ref, like pdf-object
+  take font-f2-ref, like pdf-object
+  take body-text, like text
+  like pdf-object
+
+  flex font-entries, make list
+
+  font-entries.push(p-entry('Helv', font-f1-ref))
+  font-entries.push(p-entry('HeBo', font-f2-ref))
+
+  flex res-entries, make list
+
+  res-entries.push(p-entry('Font', p-dict(font-entries)))
+
+  flex entries, make list
+
+  entries.push(p-entry('Type', p-name('XObject')))
+  entries.push(p-entry('Subtype', p-name('Form')))
+  entries.push(p-entry('BBox', p-rect(0, 0, width, height)))
+  entries.push(p-entry('Resources', p-dict(res-entries)))
+
+  back p-flate-stream(entries, from-text(body-text))
+
+# ---- Build Full 4-Page Showcase PDF 2.0 Document ----
+
+task build-showcase-document, mark roam
+  like pdf-document
+
+  # Object numbering plan:
+  # 1: Catalog
+  # 2: Pages root
+  # 3, 4, 5, 6: Page 1, Page 2, Page 3, Page 4
+  # 7, 8, 9, 10: Standard 14 Fonts (F1 Helvetica, F2 Helvetica-Bold, F3 Courier, F4 Helvetica-Oblique)
+  # 11, 12, 13, 14: Page 1..4 Content Streams (LZ77 FlateDecode)
+  # 15: ShAxial (/ShadingType 2)
+  # 16: ShRadial (/ShadingType 3)
+  # 17: PatHatch (/PatternType 1)
+  # 18: PatDots (/PatternType 1)
+  # 19: GSAlpha (/ExtGState Multiply 0.55)
+  # 20: GSWave (/ExtGState Normal 0.38)
+  # 21: FmEmblem (/Subtype /Form XObject)
+  # 22: ImSMask (32x32 DeviceGray radial alpha)
+  # 23: ImGrad (32x32 DeviceRGB + /SMask 22 0 R)
+  # 24: OCG GridLayer
+  # 25: OCG ArtLayer
+  # 26: Embedded File Stream (manifest.json)
+  # 27: FileSpec for manifest.json (/AF + /FileAttachment)
+  # 28: XMP /Metadata stream
+  # 29: PDF 2.0 Namespace (/Type /Namespace)
+  # 30: StructTreeRoot (/Type /StructTreeRoot)
+  # 31: Outlines root
+  # 32, 33, 34, 35: Outline items for Pages 1..4
+  # 36: Page 1 URI Link annotation
+  # 37..47: Appearance streams for Page 4 AcroForm widgets & Stamp
+  # 48: Text field full_name
+  # 49: Multiline text field review_notes
+  # 50: Checkbox 1 (checked)
+  # 51: Checkbox 2 (unchecked)
+  # 52: Radio button group parent
+  # 53, 54, 55: Radio button child widgets 1..3
+  # 56: Dropdown combo box
+  # 57..66: Page 4 Annotations (Highlight, Underline, StrikeOut, GoTo Link, URI Link, Text Note, FreeText, Square, Circle, Stamp, FileAttachment -> 57..67)
+  flex objects, make list
+
+  # ---- Fonts (7..10) ----
+  flex f1-e, make list
+
+  f1-e.push(p-entry('Type', p-name('Font')))
+  f1-e.push(p-entry('Subtype', p-name('Type1')))
+  f1-e.push(p-entry('BaseFont', p-name('Helvetica')))
+  f1-e.push(p-entry('Encoding', p-name('WinAnsiEncoding')))
+  objects.push(p-obj(7, p-dict(f1-e)))
+
+  flex f2-e, make list
+
+  f2-e.push(p-entry('Type', p-name('Font')))
+  f2-e.push(p-entry('Subtype', p-name('Type1')))
+  f2-e.push(p-entry('BaseFont', p-name('Helvetica-Bold')))
+  f2-e.push(p-entry('Encoding', p-name('WinAnsiEncoding')))
+  objects.push(p-obj(8, p-dict(f2-e)))
+
+  flex f3-e, make list
+
+  f3-e.push(p-entry('Type', p-name('Font')))
+  f3-e.push(p-entry('Subtype', p-name('Type1')))
+  f3-e.push(p-entry('BaseFont', p-name('Courier')))
+  f3-e.push(p-entry('Encoding', p-name('WinAnsiEncoding')))
+  objects.push(p-obj(9, p-dict(f3-e)))
+
+  flex f4-e, make list
+
+  f4-e.push(p-entry('Type', p-name('Font')))
+  f4-e.push(p-entry('Subtype', p-name('Type1')))
+  f4-e.push(p-entry('BaseFont', p-name('Helvetica-Oblique')))
+  f4-e.push(p-entry('Encoding', p-name('WinAnsiEncoding')))
+  objects.push(p-obj(10, p-dict(f4-e)))
+
+  # ---- Content Streams (11..14, LZ77 FlateDecode!) ----
+  objects.push(p-obj(11, p-flate-stream(make(list), build-page-1-content())))
+  objects.push(p-obj(12, p-flate-stream(make(list), build-page-2-content())))
+  objects.push(p-obj(13, p-flate-stream(make(list), build-page-3-content())))
+  objects.push(p-obj(14, p-flate-stream(make(list), build-page-4-content())))
+
+  # ---- Shadings (15: Axial, 16: Radial) ----
+  flex fn-axial, make list
+  flex dom-01, make list
+
+  dom-01.push(p-int(0))
+  dom-01.push(p-int(1))
+  fn-axial.push(p-entry('FunctionType', p-int(2)))
+  fn-axial.push(p-entry('Domain', p-arr(dom-01)))
+  fn-axial.push(p-entry('C0', p-rgb-arr(0.02, 0.588, 0.412)))
+  fn-axial.push(p-entry('C1', p-rgb-arr(0.145, 0.388, 0.922)))
+  fn-axial.push(p-entry('N', p-int(1)))
+
+  flex ext-tt, make list
+
+  ext-tt.push(p-bool(true))
+  ext-tt.push(p-bool(true))
+
+  flex sh-axial, make list
+
+  sh-axial.push(p-entry('ShadingType', p-int(2)))
+  sh-axial.push(p-entry('ColorSpace', p-name('DeviceRGB')))
+  sh-axial.push(p-entry('Coords', p-num-arr-4(0.0, 0.0, 1.0, 0.0)))
+  sh-axial.push(p-entry('Function', p-dict(fn-axial)))
+  sh-axial.push(p-entry('Extend', p-arr(ext-tt)))
+  objects.push(p-obj(15, p-dict(sh-axial)))
+
+  flex fn-radial, make list
+
+  fn-radial.push(p-entry('FunctionType', p-int(2)))
+  fn-radial.push(p-entry('Domain', p-arr(dom-01)))
+  fn-radial.push(p-entry('C0', p-rgb-arr(0.99, 0.97, 1.0)))
+  fn-radial.push(p-entry('C1', p-rgb-arr(0.32, 0.14, 0.72)))
+  fn-radial.push(p-entry('N', p-real(1.25)))
+
+  flex radial-coords, make list
+
+  radial-coords.push(p-real(0.34))
+  radial-coords.push(p-real(0.68))
+  radial-coords.push(p-real(0.04))
+  radial-coords.push(p-real(0.5))
+  radial-coords.push(p-real(0.5))
+  radial-coords.push(p-real(0.55))
+
+  flex sh-radial, make list
+
+  sh-radial.push(p-entry('ShadingType', p-int(3)))
+  sh-radial.push(p-entry('ColorSpace', p-name('DeviceRGB')))
+  sh-radial.push(p-entry('Coords', p-arr(radial-coords)))
+  sh-radial.push(p-entry('Function', p-dict(fn-radial)))
+  sh-radial.push(p-entry('Extend', p-arr(ext-tt)))
+  objects.push(p-obj(16, p-dict(sh-radial)))
+
+  # ---- Tiling Patterns (17: Hatch, 18: Dots) ----
+  flex pat1-e, make list
+
+  pat1-e.push(p-entry('Type', p-name('Pattern')))
+  pat1-e.push(p-entry('PatternType', p-int(1)))
+  pat1-e.push(p-entry('PaintType', p-int(1)))
+  pat1-e.push(p-entry('TilingType', p-int(1)))
+  pat1-e.push(p-entry('BBox', p-rect(0, 0, 10, 10)))
+  pat1-e.push(p-entry('XStep', p-int(10)))
+  pat1-e.push(p-entry('YStep', p-int(10)))
+  pat1-e.push(p-entry('Resources', p-dict(make list)))
+  objects.push
+    p-obj 17
+      p-flate-stream pat1-e
+        from-text('0.94 0.96 1.00 rg 0 0 10 10 re f 0.145 0.388 0.922 RG 0.85 w -2 2 m 2 -2 l 0 10 m 10 0 l 8 12 m 12 8 l S')
+
+  flex pat2-e, make list
+
+  pat2-e.push(p-entry('Type', p-name('Pattern')))
+  pat2-e.push(p-entry('PatternType', p-int(1)))
+  pat2-e.push(p-entry('PaintType', p-int(1)))
+  pat2-e.push(p-entry('TilingType', p-int(1)))
+  pat2-e.push(p-entry('BBox', p-rect(0, 0, 12, 12)))
+  pat2-e.push(p-entry('XStep', p-int(12)))
+  pat2-e.push(p-entry('YStep', p-int(12)))
+  pat2-e.push(p-entry('Resources', p-dict(make list)))
+
+  flex dot-lines, make list
+
+  dot-lines.push('0.96 0.99 0.98 rg 0 0 12 12 re f 0.020 0.588 0.412 rg')
+  add-circle(dot-lines, 6, 6, 2)
+  dot-lines.push('f')
+  objects.push(p-obj(18, p-flate-stream(pat2-e, from-text(join-lines(dot-lines)))))
+
+  # ---- ExtGState Transparency (19, 20) ----
+  flex gs1-e, make list
+
+  gs1-e.push(p-entry('Type', p-name('ExtGState')))
+  gs1-e.push(p-entry('ca', p-real(0.55)))
+  gs1-e.push(p-entry('CA', p-real(0.9)))
+  gs1-e.push(p-entry('BM', p-name('Multiply')))
+  gs1-e.push(p-entry('AIS', p-bool(false)))
+  objects.push(p-obj(19, p-dict(gs1-e)))
+
+  flex gs2-e, make list
+
+  gs2-e.push(p-entry('Type', p-name('ExtGState')))
+  gs2-e.push(p-entry('ca', p-real(0.35)))
+  gs2-e.push(p-entry('CA', p-real(0.85)))
+  gs2-e.push(p-entry('BM', p-name('Normal')))
+  gs2-e.push(p-entry('AIS', p-bool(false)))
+  objects.push(p-obj(20, p-dict(gs2-e)))
+
+  # ---- Reusable Form XObject (21: FmEmblem) ----
+  flex emblem-lines, make list
+
+  emblem-lines.push('0.937 0.965 1.000 rg 0.145 0.388 0.922 RG 1.8 w')
+  add-circle(emblem-lines, 0, 0, 26)
+  emblem-lines.push('B')
+  emblem-lines.push('0.020 0.588 0.412 rg 0.094 0.094 0.106 RG 1.2 w')
+  emblem-lines.push('0 20 m 20 0 l 0 -20 l -20 0 l h B')
+  emblem-lines.push('1 1 1 rg')
+  add-circle(emblem-lines, 0, 0, 6)
+  emblem-lines.push('f 0.486 0.227 0.929 RG 1.2 w -26 0 m -14 0 l 14 0 m 26 0 l 0 -26 m 0 -14 l 0 14 m 0 26 l S')
+
+  flex fm-e, make list
+
+  fm-e.push(p-entry('Type', p-name('XObject')))
+  fm-e.push(p-entry('Subtype', p-name('Form')))
+  fm-e.push(p-entry('BBox', p-rect(-30, -30, 30, 30)))
+  fm-e.push(p-entry('Resources', p-dict(make list)))
+  objects.push(p-obj(21, p-flate-stream(fm-e, from-text(join-lines(emblem-lines)))))
+
+  # ---- Image XObject + 8-bit SMask (22, 23) ----
+  flex smask-e, make list
+
+  smask-e.push(p-entry('Type', p-name('XObject')))
+  smask-e.push(p-entry('Subtype', p-name('Image')))
+  smask-e.push(p-entry('Width', p-int(32)))
+  smask-e.push(p-entry('Height', p-int(32)))
+  smask-e.push(p-entry('ColorSpace', p-name('DeviceGray')))
+  smask-e.push(p-entry('BitsPerComponent', p-int(8)))
+  objects.push(p-obj(22, p-flate-stream(smask-e, make-32x32-radial-smask-bytes())))
+
+  flex im-e, make list
+
+  im-e.push(p-entry('Type', p-name('XObject')))
+  im-e.push(p-entry('Subtype', p-name('Image')))
+  im-e.push(p-entry('Width', p-int(32)))
+  im-e.push(p-entry('Height', p-int(32)))
+  im-e.push(p-entry('ColorSpace', p-name('DeviceRGB')))
+  im-e.push(p-entry('BitsPerComponent', p-int(8)))
+  im-e.push(p-entry('SMask', p-ref(22)))
+  objects.push(p-obj(23, p-flate-stream(im-e, make-32x32-rgb-gradient-bytes())))
+
+  # ---- Optional Content Groups (24, 25) ----
+  flex ocg1-e, make list
+
+  ocg1-e.push(p-entry('Type', p-name('OCG')))
+  ocg1-e.push(p-entry('Name', p-str('Grid Layer')))
+  objects.push(p-obj(24, p-dict(ocg1-e)))
+
+  flex ocg2-e, make list
+
+  ocg2-e.push(p-entry('Type', p-name('OCG')))
+  ocg2-e.push(p-entry('Name', p-str('Vector Art Layer')))
+  objects.push(p-obj(25, p-dict(ocg2-e)))
+
+  # ---- Associated File manifest.json (26, 27) ----
+  firm manifest-json
+    '{"standard":"ISO 32000-2:2020","engine":"term-pdf-2.0","pages":4,"compression":"LZ77+PNG12"}'
+  flex ef-stream-e, make list
+
+  ef-stream-e.push(p-entry('Type', p-name('EmbeddedFile')))
+  ef-stream-e.push(p-entry('Subtype', p-name('application/json')))
+  objects.push(p-obj(26, p-flate-stream(ef-stream-e, from-text(manifest-json))))
+
+  flex ef-map, make list
+
+  ef-map.push(p-entry('F', p-ref(26)))
+  ef-map.push(p-entry('UF', p-ref(26)))
+
+  flex filespec-e, make list
+
+  filespec-e.push(p-entry('Type', p-name('Filespec')))
+  filespec-e.push(p-entry('F', p-str('manifest.json')))
+  filespec-e.push(p-entry('UF', p-str('manifest.json')))
+  filespec-e.push(p-entry('Desc', p-str('PDF 2.0 Specimen Manifest')))
+  filespec-e.push(p-entry('AFRelationship', p-name('Data')))
+  filespec-e.push(p-entry('EF', p-dict(ef-map)))
+  objects.push(p-obj(27, p-dict(filespec-e)))
+
+  # ---- XMP Metadata Stream (28) ----
+  firm xmp-xml
+    '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">PDF 2.0 Graphic &amp; Structural Specimen</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>'
+  flex xmp-e, make list
+
+  xmp-e.push(p-entry('Type', p-name('Metadata')))
+  xmp-e.push(p-entry('Subtype', p-name('XML')))
+  objects.push(p-obj(28, p-raw-stream(xmp-e, from-text(xmp-xml))))
+
+  # ---- PDF 2.0 Namespace & StructTreeRoot (29, 30) ----
+  flex ns-e, make list
+
+  ns-e.push(p-entry('Type', p-name('Namespace')))
+  ns-e.push(p-entry('NS', p-str('http://iso.org/pdf2/ssn')))
+  objects.push(p-obj(29, p-dict(ns-e)))
+
+  flex ns-arr, make list
+
+  ns-arr.push(p-ref(29))
+
+  flex struct-e, make list
+
+  struct-e.push(p-entry('Type', p-name('StructTreeRoot')))
+  struct-e.push(p-entry('Namespaces', p-arr(ns-arr)))
+  objects.push(p-obj(30, p-dict(struct-e)))
+
+  # ---- Outlines Bookmarks (31..35) ----
+  flex out-root-e, make list
+
+  out-root-e.push(p-entry('Type', p-name('Outlines')))
+  out-root-e.push(p-entry('First', p-ref(32)))
+  out-root-e.push(p-entry('Last', p-ref(35)))
+  out-root-e.push(p-entry('Count', p-int(4)))
+  objects.push(p-obj(31, p-dict(out-root-e)))
+
+  flex d1, make list
+
+  d1.push(p-ref(3))
+  d1.push(p-name('Fit'))
+
+  flex o1-e, make list
+
+  o1-e.push(p-entry('Title', p-str('1. Architecture & Vector Primitives')))
+  o1-e.push(p-entry('Parent', p-ref(31)))
+  o1-e.push(p-entry('Next', p-ref(33)))
+  o1-e.push(p-entry('Dest', p-arr(d1)))
+  objects.push(p-obj(32, p-dict(o1-e)))
+
+  flex d2, make list
+
+  d2.push(p-ref(4))
+  d2.push(p-name('Fit'))
+
+  flex o2-e, make list
+
+  o2-e.push(p-entry('Title', p-str('2. Shadings, Patterns, Alpha & Images')))
+  o2-e.push(p-entry('Parent', p-ref(31)))
+  o2-e.push(p-entry('Prev', p-ref(32)))
+  o2-e.push(p-entry('Next', p-ref(34)))
+  o2-e.push(p-entry('Dest', p-arr(d2)))
+  objects.push(p-obj(33, p-dict(o2-e)))
+
+  flex d3, make list
+
+  d3.push(p-ref(5))
+  d3.push(p-name('Fit'))
+
+  flex o3-e, make list
+
+  o3-e.push(p-entry('Title', p-str('3. Typography & PDF 2.0 Spec Matrix')))
+  o3-e.push(p-entry('Parent', p-ref(31)))
+  o3-e.push(p-entry('Prev', p-ref(33)))
+  o3-e.push(p-entry('Next', p-ref(35)))
+  o3-e.push(p-entry('Dest', p-arr(d3)))
+  objects.push(p-obj(34, p-dict(o3-e)))
+
+  flex d4, make list
+
+  d4.push(p-ref(6))
+  d4.push(p-name('Fit'))
+
+  flex o4-e, make list
+
+  o4-e.push(p-entry('Title', p-str('4. Interactive Forms & Annotations')))
+  o4-e.push(p-entry('Parent', p-ref(31)))
+  o4-e.push(p-entry('Prev', p-ref(34)))
+  o4-e.push(p-entry('Dest', p-arr(d4)))
+  objects.push(p-obj(35, p-dict(o4-e)))
+
+  # ---- Page 1 Footer Link Annotation (36) ----
+  flex p1-uri-act, make list
+
+  p1-uri-act.push(p-entry('Type', p-name('Action')))
+  p1-uri-act.push(p-entry('S', p-name('URI')))
+  p1-uri-act.push(p-entry('URI', p-str('https://term.surf')))
+
+  flex zero-border, make list
+
+  zero-border.push(p-int(0))
+  zero-border.push(p-int(0))
+  zero-border.push(p-int(0))
+
+  flex p1-link-e, make list
+
+  p1-link-e.push(p-entry('Type', p-name('Annot')))
+  p1-link-e.push(p-entry('Subtype', p-name('Link')))
+  p1-link-e.push(p-entry('Rect', p-rect(168, 34, 248, 48)))
+  p1-link-e.push(p-entry('Border', p-arr(zero-border)))
+  p1-link-e.push(p-entry('A', p-dict(p1-uri-act)))
+  p1-link-e.push(p-entry('P', p-ref(3)))
+  objects.push(p-obj(36, p-dict(p1-link-e)))
+
+  # ---- Appearance Streams for Page 4 Widgets & Stamp (37..47) ----
+  # 37: Single-line text field AP
+  objects.push
+    p-obj 37
+      make-appearance-stream 236, 24, p-ref(7), p-ref(8)
+        'q 1 1 1 rg 0.72 0.75 0.82 RG 1 w 0.5 0.5 235 23 re B /Tx BMC q BT /Helv 10 Tf 0.094 0.094 0.106 rg 8 8 Td (Ada Lovelace) Tj ET Q EMC Q'
+
+  # 38: Multiline text field AP
+  objects.push
+    p-obj 38
+      make-appearance-stream 236, 64, p-ref(7), p-ref(8)
+        'q 1 1 1 rg 0.72 0.75 0.82 RG 1 w 0.5 0.5 235 63 re B /Tx BMC q BT /Helv 9 Tf 0.094 0.094 0.106 rg 8 46 Td (Native Term PDF 2.0 lace writer with) Tj 0 -13 Td (compressed /ObjStm, LZ77 FlateDecode,) Tj 0 -13 Td (and live AcroForm appearance streams.) Tj ET Q EMC Q'
+
+  # 39: Checkbox Checked AP (/Yes)
+  objects.push
+    p-obj 39
+      make-appearance-stream 16, 16, p-ref(7), p-ref(8)
+        'q 0.020 0.588 0.412 rg 0.015 0.460 0.320 RG 1 w 0.5 0.5 15 15 re B 1 1 1 RG 2.0 w 1 J 1 j 3.5 8 m 6.8 4.5 l 12.8 11.5 l S Q'
+
+  # 40: Checkbox Unchecked AP (/Off)
+  objects.push
+    p-obj 40
+      make-appearance-stream 16, 16, p-ref(7), p-ref(8)
+        'q 1 1 1 rg 0.65 0.68 0.74 RG 1.2 w 0.6 0.6 14.8 14.8 re B Q'
+
+  # 41: Radio Selected AP (/On)
+  flex radio-on, make list
+
+  radio-on.push('q 1 1 1 rg 0.145 0.388 0.922 RG 1.4 w')
+  add-circle(radio-on, 8, 8, 7)
+  radio-on.push('B 0.145 0.388 0.922 rg')
+  add-circle(radio-on, 8, 8, 3)
+  radio-on.push('f Q')
+  objects.push(p-obj(41, make-appearance-stream(16, 16, p-ref(7), p-ref(8), join-lines(radio-on))))
+
+  # 42: Radio Unselected AP (/Off)
+  flex radio-off, make list
+
+  radio-off.push('q 1 1 1 rg 0.65 0.68 0.74 RG 1.2 w')
+  add-circle(radio-off, 8, 8, 7)
+  radio-off.push('B Q')
+  objects.push(p-obj(42, make-appearance-stream(16, 16, p-ref(7), p-ref(8), join-lines(radio-off))))
+
+  # 43: Dropdown Combo AP
+  objects.push
+    p-obj 43
+      make-appearance-stream 236, 26, p-ref(7), p-ref(8)
+        'q 1 1 1 rg 0.72 0.75 0.82 RG 1 w 0.5 0.5 235 25 re B 0.94 0.95 0.97 rg 212 1 23 24 re f 0.32 0.34 0.38 rg 219 15 m 228 15 l 223.5 10 l h f /Tx BMC q BT /Helv 10 Tf 0.094 0.094 0.106 rg 8 9 Td (PDF 2.0) Tj ET Q EMC Q'
+
+  # 44: Approved Stamp AP
+  objects.push
+    p-obj 44
+      make-appearance-stream 94, 42, p-ref(7), p-ref(8)
+        'q 0.925 0.992 0.961 rg 0.020 0.588 0.412 RG 2 w 2 2 90 38 re B 0.020 0.588 0.412 RG 0.7 w 5 5 84 32 re S BT 0.020 0.588 0.412 rg /HeBo 11 Tf 14 17 Td (APPROVED) Tj ET Q'
+
+  # 45: FreeText Callout AP
+  objects.push
+    p-obj 45
+      make-appearance-stream 236, 46, p-ref(7), p-ref(8)
+        'q 0.961 0.953 1.000 rg 0.486 0.227 0.929 RG 1.2 w 0.6 0.6 234.8 44.8 re B BT 0.32 0.14 0.64 rg /HeBo 8.5 Tf 10 28 Td (ISO 32000-2 FreeText Annotation) Tj /Helv 8.2 Tf 0 -13 Td (Interactive callout box with custom /AP /N) Tj ET Q'
+
+  # 46: Sticky Note Icon AP
+  objects.push
+    p-obj 46
+      make-appearance-stream 22, 22, p-ref(7), p-ref(8)
+        'q 1.0 0.92 0.45 rg 0.72 0.52 0.04 RG 1.2 w 2 3 18 16 re B 0.72 0.52 0.04 RG 1 w 5 14 m 17 14 l 5 10 m 17 10 l 5 6 m 13 6 l S Q'
+
+  # 47: FileAttachment Paperclip Icon AP
+  objects.push
+    p-obj 47
+      make-appearance-stream 22, 22, p-ref(7), p-ref(8)
+        'q 0.937 0.965 1.000 rg 0.145 0.388 0.922 RG 1.2 w 2 2 18 18 re B 0.145 0.388 0.922 RG 1.4 w 8 15 m 8 7 l 14 7 l 14 14 l 10 14 l 10 9 l S Q'
+
+  # ---- AcroForm Widgets (48..56) ----
+  flex ap-37, make list
+
+  ap-37.push(p-entry('N', p-ref(37)))
+
+  flex w-name, make list
+
+  w-name.push(p-entry('Type', p-name('Annot')))
+  w-name.push(p-entry('Subtype', p-name('Widget')))
+  w-name.push(p-entry('FT', p-name('Tx')))
+  w-name.push(p-entry('T', p-str('full_name')))
+  w-name.push(p-entry('V', p-str('Ada Lovelace')))
+  w-name.push(p-entry('DA', p-str('/Helv 10 Tf 0 g')))
+  w-name.push(p-entry('Rect', p-rect(50, 630, 286, 654)))
+  w-name.push(p-entry('F', p-int(4)))
+  w-name.push(p-entry('AP', p-dict(ap-37)))
+  w-name.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(48, p-dict(w-name)))
+
+  flex ap-38, make list
+
+  ap-38.push(p-entry('N', p-ref(38)))
+
+  flex w-notes, make list
+
+  w-notes.push(p-entry('Type', p-name('Annot')))
+  w-notes.push(p-entry('Subtype', p-name('Widget')))
+  w-notes.push(p-entry('FT', p-name('Tx')))
+  w-notes.push(p-entry('Ff', p-int(4096)))
+  w-notes.push(p-entry('T', p-str('review_notes')))
+  w-notes.push(p-entry('V', p-str('Native Term PDF 2.0 lace writer with live AcroForm widgets.')))
+  w-notes.push(p-entry('DA', p-str('/Helv 9 Tf 0 g')))
+  w-notes.push(p-entry('Rect', p-rect(50, 536, 286, 600)))
+  w-notes.push(p-entry('F', p-int(4)))
+  w-notes.push(p-entry('AP', p-dict(ap-38)))
+  w-notes.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(49, p-dict(w-notes)))
+
+  flex cb-n-states, make list
+
+  cb-n-states.push(p-entry('Yes', p-ref(39)))
+  cb-n-states.push(p-entry('Off', p-ref(40)))
+
+  flex cb-ap, make list
+
+  cb-ap.push(p-entry('N', p-dict(cb-n-states)))
+
+  flex w-cb1, make list
+
+  w-cb1.push(p-entry('Type', p-name('Annot')))
+  w-cb1.push(p-entry('Subtype', p-name('Widget')))
+  w-cb1.push(p-entry('FT', p-name('Btn')))
+  w-cb1.push(p-entry('T', p-str('enable_compression')))
+  w-cb1.push(p-entry('V', p-name('Yes')))
+  w-cb1.push(p-entry('AS', p-name('Yes')))
+  w-cb1.push(p-entry('Rect', p-rect(50, 484, 66, 500)))
+  w-cb1.push(p-entry('F', p-int(4)))
+  w-cb1.push(p-entry('AP', p-dict(cb-ap)))
+  w-cb1.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(50, p-dict(w-cb1)))
+
+  flex w-cb2, make list
+
+  w-cb2.push(p-entry('Type', p-name('Annot')))
+  w-cb2.push(p-entry('Subtype', p-name('Widget')))
+  w-cb2.push(p-entry('FT', p-name('Btn')))
+  w-cb2.push(p-entry('T', p-str('enable_aes_gcm')))
+  w-cb2.push(p-entry('V', p-name('Off')))
+  w-cb2.push(p-entry('AS', p-name('Off')))
+  w-cb2.push(p-entry('Rect', p-rect(50, 456, 66, 472)))
+  w-cb2.push(p-entry('F', p-int(4)))
+  w-cb2.push(p-entry('AP', p-dict(cb-ap)))
+  w-cb2.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(51, p-dict(w-cb2)))
+
+  # Radio group parent (52) + 3 child widgets (53..55)
+  flex radio-kids, make list
+
+  radio-kids.push(p-ref(53))
+  radio-kids.push(p-ref(54))
+  radio-kids.push(p-ref(55))
+
+  flex w-radio-parent, make list
+
+  w-radio-parent.push(p-entry('FT', p-name('Btn')))
+  w-radio-parent.push(p-entry('Ff', p-int(49152)))
+  w-radio-parent.push(p-entry('T', p-str('target_standard')))
+  w-radio-parent.push(p-entry('V', p-name('PDF20')))
+  w-radio-parent.push(p-entry('Kids', p-arr(radio-kids)))
+  objects.push(p-obj(52, p-dict(w-radio-parent)))
+
+  flex r1-states, make list
+
+  r1-states.push(p-entry('PDF20', p-ref(41)))
+  r1-states.push(p-entry('Off', p-ref(42)))
+
+  flex r1-ap, make list
+
+  r1-ap.push(p-entry('N', p-dict(r1-states)))
+
+  flex w-r1, make list
+
+  w-r1.push(p-entry('Type', p-name('Annot')))
+  w-r1.push(p-entry('Subtype', p-name('Widget')))
+  w-r1.push(p-entry('Parent', p-ref(52)))
+  w-r1.push(p-entry('AS', p-name('PDF20')))
+  w-r1.push(p-entry('Rect', p-rect(50, 402, 66, 418)))
+  w-r1.push(p-entry('F', p-int(4)))
+  w-r1.push(p-entry('AP', p-dict(r1-ap)))
+  w-r1.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(53, p-dict(w-r1)))
+
+  flex r2-states, make list
+
+  r2-states.push(p-entry('PDFA4', p-ref(41)))
+  r2-states.push(p-entry('Off', p-ref(42)))
+
+  flex r2-ap, make list
+
+  r2-ap.push(p-entry('N', p-dict(r2-states)))
+
+  flex w-r2, make list
+
+  w-r2.push(p-entry('Type', p-name('Annot')))
+  w-r2.push(p-entry('Subtype', p-name('Widget')))
+  w-r2.push(p-entry('Parent', p-ref(52)))
+  w-r2.push(p-entry('AS', p-name('Off')))
+  w-r2.push(p-entry('Rect', p-rect(50, 376, 66, 392)))
+  w-r2.push(p-entry('F', p-int(4)))
+  w-r2.push(p-entry('AP', p-dict(r2-ap)))
+  w-r2.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(54, p-dict(w-r2)))
+
+  flex r3-states, make list
+
+  r3-states.push(p-entry('PDFUA2', p-ref(41)))
+  r3-states.push(p-entry('Off', p-ref(42)))
+
+  flex r3-ap, make list
+
+  r3-ap.push(p-entry('N', p-dict(r3-states)))
+
+  flex w-r3, make list
+
+  w-r3.push(p-entry('Type', p-name('Annot')))
+  w-r3.push(p-entry('Subtype', p-name('Widget')))
+  w-r3.push(p-entry('Parent', p-ref(52)))
+  w-r3.push(p-entry('AS', p-name('Off')))
+  w-r3.push(p-entry('Rect', p-rect(50, 350, 66, 366)))
+  w-r3.push(p-entry('F', p-int(4)))
+  w-r3.push(p-entry('AP', p-dict(r3-ap)))
+  w-r3.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(55, p-dict(w-r3)))
+
+  # Dropdown Combo Box (56)
+  flex combo-opts, make list
+
+  combo-opts.push(p-str('PDF 2.0'))
+  combo-opts.push(p-str('OpenType 1.9'))
+  combo-opts.push(p-str('Term 4.0'))
+
+  flex ap-43, make list
+
+  ap-43.push(p-entry('N', p-ref(43)))
+
+  flex w-combo, make list
+
+  w-combo.push(p-entry('Type', p-name('Annot')))
+  w-combo.push(p-entry('Subtype', p-name('Widget')))
+  w-combo.push(p-entry('FT', p-name('Ch')))
+  w-combo.push(p-entry('Ff', p-int(131072)))
+  w-combo.push(p-entry('T', p-str('grammar_engine')))
+  w-combo.push(p-entry('Opt', p-arr(combo-opts)))
+  w-combo.push(p-entry('V', p-str('PDF 2.0')))
+  w-combo.push(p-entry('DA', p-str('/Helv 10 Tf 0 g')))
+  w-combo.push(p-entry('Rect', p-rect(50, 284, 286, 310)))
+  w-combo.push(p-entry('F', p-int(4)))
+  w-combo.push(p-entry('AP', p-dict(ap-43)))
+  w-combo.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(56, p-dict(w-combo)))
+
+  # ---- Page 4 Annotations (57..67) ----
+  # 57: Highlight
+  flex qp-hl, make list
+
+  qp-hl.push(p-int(326))
+  qp-hl.push(p-int(649))
+  qp-hl.push(p-int(528))
+  qp-hl.push(p-int(649))
+  qp-hl.push(p-int(326))
+  qp-hl.push(p-int(635))
+  qp-hl.push(p-int(528))
+  qp-hl.push(p-int(635))
+
+  flex a-hl, make list
+
+  a-hl.push(p-entry('Type', p-name('Annot')))
+  a-hl.push(p-entry('Subtype', p-name('Highlight')))
+  a-hl.push(p-entry('Rect', p-rect(326, 635, 528, 649)))
+  a-hl.push(p-entry('QuadPoints', p-arr(qp-hl)))
+  a-hl.push(p-entry('C', p-rgb-arr(1.0, 0.92, 0.25)))
+  a-hl.push(p-entry('F', p-int(4)))
+  a-hl.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(57, p-dict(a-hl)))
+
+  # 58: Underline
+  flex qp-ul, make list
+
+  qp-ul.push(p-int(326))
+  qp-ul.push(p-int(625))
+  qp-ul.push(p-int(520))
+  qp-ul.push(p-int(625))
+  qp-ul.push(p-int(326))
+  qp-ul.push(p-int(611))
+  qp-ul.push(p-int(520))
+  qp-ul.push(p-int(611))
+
+  flex a-ul, make list
+
+  a-ul.push(p-entry('Type', p-name('Annot')))
+  a-ul.push(p-entry('Subtype', p-name('Underline')))
+  a-ul.push(p-entry('Rect', p-rect(326, 611, 520, 625)))
+  a-ul.push(p-entry('QuadPoints', p-arr(qp-ul)))
+  a-ul.push(p-entry('C', p-rgb-arr(0.145, 0.388, 0.922)))
+  a-ul.push(p-entry('F', p-int(4)))
+  a-ul.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(58, p-dict(a-ul)))
+
+  # 59: StrikeOut
+  flex qp-so, make list
+
+  qp-so.push(p-int(326))
+  qp-so.push(p-int(598))
+  qp-so.push(p-int(526))
+  qp-so.push(p-int(598))
+  qp-so.push(p-int(326))
+  qp-so.push(p-int(586))
+  qp-so.push(p-int(526))
+  qp-so.push(p-int(586))
+
+  flex a-so, make list
+
+  a-so.push(p-entry('Type', p-name('Annot')))
+  a-so.push(p-entry('Subtype', p-name('StrikeOut')))
+  a-so.push(p-entry('Rect', p-rect(326, 586, 526, 598)))
+  a-so.push(p-entry('QuadPoints', p-arr(qp-so)))
+  a-so.push(p-entry('C', p-rgb-arr(0.882, 0.114, 0.282)))
+  a-so.push(p-entry('F', p-int(4)))
+  a-so.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(59, p-dict(a-so)))
+
+  # 60: Internal GoTo Link (Jump to Page 1)
+  flex goto-act, make list
+
+  goto-act.push(p-entry('Type', p-name('Action')))
+  goto-act.push(p-entry('S', p-name('GoTo')))
+  goto-act.push(p-entry('D', p-arr(d1)))
+
+  flex a-goto, make list
+
+  a-goto.push(p-entry('Type', p-name('Annot')))
+  a-goto.push(p-entry('Subtype', p-name('Link')))
+  a-goto.push(p-entry('Rect', p-rect(326, 524, 440, 548)))
+  a-goto.push(p-entry('Border', p-arr(zero-border)))
+  a-goto.push(p-entry('A', p-dict(goto-act)))
+  a-goto.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(60, p-dict(a-goto)))
+
+  # 61: External URI Link
+  flex a-uri, make list
+
+  a-uri.push(p-entry('Type', p-name('Annot')))
+  a-uri.push(p-entry('Subtype', p-name('Link')))
+  a-uri.push(p-entry('Rect', p-rect(448, 524, 562, 548)))
+  a-uri.push(p-entry('Border', p-arr(zero-border)))
+  a-uri.push(p-entry('A', p-dict(p1-uri-act)))
+  a-uri.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(61, p-dict(a-uri)))
+
+  # 62: Sticky Note (/Text)
+  flex ap-46, make list
+
+  ap-46.push(p-entry('N', p-ref(46)))
+
+  flex a-text, make list
+
+  a-text.push(p-entry('Type', p-name('Annot')))
+  a-text.push(p-entry('Subtype', p-name('Text')))
+  a-text.push(p-entry('Name', p-name('Comment')))
+  a-text.push(p-entry('Contents', p-str('Verified live PDF 2.0 comment annotation.')))
+  a-text.push(p-entry('Rect', p-rect(326, 462, 348, 484)))
+  a-text.push(p-entry('C', p-rgb-arr(1.0, 0.88, 0.25)))
+  a-text.push(p-entry('F', p-int(4)))
+  a-text.push(p-entry('AP', p-dict(ap-46)))
+  a-text.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(62, p-dict(a-text)))
+
+  # 63: FileAttachment
+  flex ap-47, make list
+
+  ap-47.push(p-entry('N', p-ref(47)))
+
+  flex a-file, make list
+
+  a-file.push(p-entry('Type', p-name('Annot')))
+  a-file.push(p-entry('Subtype', p-name('FileAttachment')))
+  a-file.push(p-entry('Name', p-name('Paperclip')))
+  a-file.push(p-entry('FS', p-ref(27)))
+  a-file.push(p-entry('Contents', p-str('Attached PDF 2.0 manifest.json')))
+  a-file.push(p-entry('Rect', p-rect(448, 462, 470, 484)))
+  a-file.push(p-entry('F', p-int(4)))
+  a-file.push(p-entry('AP', p-dict(ap-47)))
+  a-file.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(63, p-dict(a-file)))
+
+  # 64: FreeText Callout
+  flex ap-45, make list
+
+  ap-45.push(p-entry('N', p-ref(45)))
+
+  flex a-ft, make list
+
+  a-ft.push(p-entry('Type', p-name('Annot')))
+  a-ft.push(p-entry('Subtype', p-name('FreeText')))
+  a-ft.push(p-entry('DA', p-str('/Helv 9 Tf 0.32 0.14 0.64 rg')))
+  a-ft.push(p-entry('Contents', p-str('ISO 32000-2 FreeText Annotation')))
+  a-ft.push(p-entry('Rect', p-rect(326, 404, 562, 450)))
+  a-ft.push(p-entry('F', p-int(4)))
+  a-ft.push(p-entry('AP', p-dict(ap-45)))
+  a-ft.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(64, p-dict(a-ft)))
+
+  # 65: Square geometric annotation
+  flex bs-e, make list
+
+  bs-e.push(p-entry('W', p-real(1.8)))
+
+  flex a-sq, make list
+
+  a-sq.push(p-entry('Type', p-name('Annot')))
+  a-sq.push(p-entry('Subtype', p-name('Square')))
+  a-sq.push(p-entry('Rect', p-rect(326, 324, 392, 366)))
+  a-sq.push(p-entry('C', p-rgb-arr(0.145, 0.388, 0.922)))
+  a-sq.push(p-entry('IC', p-rgb-arr(0.937, 0.965, 1.0)))
+  a-sq.push(p-entry('BS', p-dict(bs-e)))
+  a-sq.push(p-entry('F', p-int(4)))
+  a-sq.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(65, p-dict(a-sq)))
+
+  # 66: Circle geometric annotation
+  flex a-circ, make list
+
+  a-circ.push(p-entry('Type', p-name('Annot')))
+  a-circ.push(p-entry('Subtype', p-name('Circle')))
+  a-circ.push(p-entry('Rect', p-rect(406, 324, 448, 366)))
+  a-circ.push(p-entry('C', p-rgb-arr(0.02, 0.588, 0.412)))
+  a-circ.push(p-entry('IC', p-rgb-arr(0.925, 0.992, 0.961)))
+  a-circ.push(p-entry('BS', p-dict(bs-e)))
+  a-circ.push(p-entry('F', p-int(4)))
+  a-circ.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(66, p-dict(a-circ)))
+
+  # 67: Approved Stamp annotation
+  flex ap-44, make list
+
+  ap-44.push(p-entry('N', p-ref(44)))
+
+  flex a-stamp, make list
+
+  a-stamp.push(p-entry('Type', p-name('Annot')))
+  a-stamp.push(p-entry('Subtype', p-name('Stamp')))
+  a-stamp.push(p-entry('Name', p-name('Approved')))
+  a-stamp.push(p-entry('Rect', p-rect(468, 324, 562, 366)))
+  a-stamp.push(p-entry('F', p-int(4)))
+  a-stamp.push(p-entry('AP', p-dict(ap-44)))
+  a-stamp.push(p-entry('P', p-ref(6)))
+  objects.push(p-obj(67, p-dict(a-stamp)))
+
+  # ---- Shared Resource Dictionaries ----
+  flex all-fonts, make list
+
+  all-fonts.push(p-entry('F1', p-ref(7)))
+  all-fonts.push(p-entry('F2', p-ref(8)))
+  all-fonts.push(p-entry('F3', p-ref(9)))
+  all-fonts.push(p-entry('F4', p-ref(10)))
+
+  flex p1-props, make list
+
+  p1-props.push(p-entry('GridLayer', p-ref(24)))
+  p1-props.push(p-entry('ArtLayer', p-ref(25)))
+
+  flex p1-res, make list
+
+  p1-res.push(p-entry('Font', p-dict(all-fonts)))
+  p1-res.push(p-entry('Properties', p-dict(p1-props)))
+
+  flex p2-shadings, make list
+
+  p2-shadings.push(p-entry('ShAxial', p-ref(15)))
+  p2-shadings.push(p-entry('ShRadial', p-ref(16)))
+
+  flex p2-patterns, make list
+
+  p2-patterns.push(p-entry('PatHatch', p-ref(17)))
+  p2-patterns.push(p-entry('PatDots', p-ref(18)))
+
+  flex p2-extgs, make list
+
+  p2-extgs.push(p-entry('GSAlpha', p-ref(19)))
+  p2-extgs.push(p-entry('GSWave', p-ref(20)))
+
+  flex p2-xobjs, make list
+
+  p2-xobjs.push(p-entry('FmEmblem', p-ref(21)))
+  p2-xobjs.push(p-entry('ImGrad', p-ref(23)))
+
+  flex p2-res, make list
+
+  p2-res.push(p-entry('Font', p-dict(all-fonts)))
+  p2-res.push(p-entry('Shading', p-dict(p2-shadings)))
+  p2-res.push(p-entry('Pattern', p-dict(p2-patterns)))
+  p2-res.push(p-entry('ExtGState', p-dict(p2-extgs)))
+  p2-res.push(p-entry('XObject', p-dict(p2-xobjs)))
+
+  flex p3-res, make list
+
+  p3-res.push(p-entry('Font', p-dict(all-fonts)))
+  p3-res.push(p-entry('Shading', p-dict(p2-shadings)))
+
+  flex p4-res, make list
+
+  p4-res.push(p-entry('Font', p-dict(all-fonts)))
+
+  # ---- Pages (3..6) ----
+  flex p1-annots, make list
+
+  p1-annots.push(p-ref(36))
+
+  flex page1-e, make list
+
+  page1-e.push(p-entry('Type', p-name('Page')))
+  page1-e.push(p-entry('Parent', p-ref(2)))
+  page1-e.push(p-entry('Resources', p-dict(p1-res)))
+  page1-e.push(p-entry('Contents', p-ref(11)))
+  page1-e.push(p-entry('Annots', p-arr(p1-annots)))
+  objects.push(p-obj(3, p-dict(page1-e)))
+
+  flex page2-e, make list
+
+  page2-e.push(p-entry('Type', p-name('Page')))
+  page2-e.push(p-entry('Parent', p-ref(2)))
+  page2-e.push(p-entry('Resources', p-dict(p2-res)))
+  page2-e.push(p-entry('Contents', p-ref(12)))
+  objects.push(p-obj(4, p-dict(page2-e)))
+
+  flex page3-e, make list
+
+  page3-e.push(p-entry('Type', p-name('Page')))
+  page3-e.push(p-entry('Parent', p-ref(2)))
+  page3-e.push(p-entry('Resources', p-dict(p3-res)))
+  page3-e.push(p-entry('Contents', p-ref(13)))
+  objects.push(p-obj(5, p-dict(page3-e)))
+
+  flex p4-annots, make list
+
+  p4-annots.push(p-ref(48))
+  p4-annots.push(p-ref(49))
+  p4-annots.push(p-ref(50))
+  p4-annots.push(p-ref(51))
+  p4-annots.push(p-ref(53))
+  p4-annots.push(p-ref(54))
+  p4-annots.push(p-ref(55))
+  p4-annots.push(p-ref(56))
+  p4-annots.push(p-ref(57))
+  p4-annots.push(p-ref(58))
+  p4-annots.push(p-ref(59))
+  p4-annots.push(p-ref(60))
+  p4-annots.push(p-ref(61))
+  p4-annots.push(p-ref(62))
+  p4-annots.push(p-ref(63))
+  p4-annots.push(p-ref(64))
+  p4-annots.push(p-ref(65))
+  p4-annots.push(p-ref(66))
+  p4-annots.push(p-ref(67))
+
+  flex page4-e, make list
+
+  page4-e.push(p-entry('Type', p-name('Page')))
+  page4-e.push(p-entry('Parent', p-ref(2)))
+  page4-e.push(p-entry('Resources', p-dict(p4-res)))
+  page4-e.push(p-entry('Contents', p-ref(14)))
+  page4-e.push(p-entry('Annots', p-arr(p4-annots)))
+  objects.push(p-obj(6, p-dict(page4-e)))
+
+  # ---- Pages Root (2) with inheritable MediaBox [0 0 612 792] ----
+  flex page-kids, make list
+
+  page-kids.push(p-ref(3))
+  page-kids.push(p-ref(4))
+  page-kids.push(p-ref(5))
+  page-kids.push(p-ref(6))
+
+  flex pages-e, make list
+
+  pages-e.push(p-entry('Type', p-name('Pages')))
+  pages-e.push(p-entry('Kids', p-arr(page-kids)))
+  pages-e.push(p-entry('Count', p-int(4)))
+  pages-e.push(p-entry('MediaBox', p-rect(0, 0, 612, 792)))
+  objects.push(p-obj(2, p-dict(pages-e)))
+
+  # ---- Catalog (1) ----
+  flex ocg-list, make list
+
+  ocg-list.push(p-ref(24))
+  ocg-list.push(p-ref(25))
+
+  flex ocg-d-e, make list
+
+  ocg-d-e.push(p-entry('Name', p-str('Default')))
+  ocg-d-e.push(p-entry('BaseState', p-name('ON')))
+  ocg-d-e.push(p-entry('Order', p-arr(ocg-list)))
+
+  flex oc-props-e, make list
+
+  oc-props-e.push(p-entry('OCGs', p-arr(ocg-list)))
+  oc-props-e.push(p-entry('D', p-dict(ocg-d-e)))
+
+  flex acro-fields, make list
+
+  acro-fields.push(p-ref(48))
+  acro-fields.push(p-ref(49))
+  acro-fields.push(p-ref(50))
+  acro-fields.push(p-ref(51))
+  acro-fields.push(p-ref(52))
+  acro-fields.push(p-ref(56))
+
+  flex acro-fonts, make list
+
+  acro-fonts.push(p-entry('Helv', p-ref(7)))
+  acro-fonts.push(p-entry('HeBo', p-ref(8)))
+
+  flex acro-dr, make list
+
+  acro-dr.push(p-entry('Font', p-dict(acro-fonts)))
+
+  flex acro-e, make list
+
+  acro-e.push(p-entry('Fields', p-arr(acro-fields)))
+  acro-e.push(p-entry('DR', p-dict(acro-dr)))
+  acro-e.push(p-entry('DA', p-str('/Helv 10 Tf 0 g')))
+
+  flex mark-info-e, make list
+
+  mark-info-e.push(p-entry('Marked', p-bool(true)))
+
+  flex af-arr, make list
+
+  af-arr.push(p-ref(27))
+
+  flex pl-dict, make list
+
+  pl-dict.push(p-entry('Type', p-name('PageLabel')))
+  pl-dict.push(p-entry('S', p-name('D')))
+  pl-dict.push(p-entry('P', p-str('Specimen ')))
+
+  flex pl-nums, make list
+
+  pl-nums.push(p-int(0))
+  pl-nums.push(p-dict(pl-dict))
+
+  flex pl-tree, make list
+
+  pl-tree.push(p-entry('Nums', p-arr(pl-nums)))
+
+  flex vp-e, make list
+
+  vp-e.push(p-entry('DisplayDocTitle', p-bool(true)))
+
+  flex cat-e, make list
+
+  cat-e.push(p-entry('Type', p-name('Catalog')))
+  cat-e.push(p-entry('Version', p-name('2.0')))
+  cat-e.push(p-entry('Lang', p-str('en-US')))
+  cat-e.push(p-entry('Pages', p-ref(2)))
+  cat-e.push(p-entry('Outlines', p-ref(31)))
+  cat-e.push(p-entry('OCProperties', p-dict(oc-props-e)))
+  cat-e.push(p-entry('AcroForm', p-dict(acro-e)))
+  cat-e.push(p-entry('StructTreeRoot', p-ref(30)))
+  cat-e.push(p-entry('MarkInfo', p-dict(mark-info-e)))
+  cat-e.push(p-entry('AF', p-arr(af-arr)))
+  cat-e.push(p-entry('Metadata', p-ref(28)))
+  cat-e.push(p-entry('PageLabels', p-dict(pl-tree)))
+  cat-e.push(p-entry('ViewerPreferences', p-dict(vp-e)))
+  objects.push(p-obj(1, p-dict(cat-e)))
+
+  flex trailer-entries, make list
+
+  trailer-entries.push(p-entry('Root', p-ref(1)))
+
+  firm trailer
+    make pdf-trailer
+      bind size, 68
+      bind root, p-ref(1)
+      bind previous, make none
+      bind encrypt, make none
+      bind information, make none
+      bind identifier-first, make none
+      bind identifier-second, make none
+      bind entries, trailer-entries
+
+  back
+    make pdf-document
+      bind ok, true
+      bind version-major, 2
+      bind version-minor, 0
+      bind version-text, '2.0'
+      bind is-linearized, false
+      bind linearization, make none
+      bind xref-tables, make list
+      bind xref-entries, make list
+      bind trailer, make some, bind value, trailer
+      bind objects, objects
+      bind catalog, make none
+      bind pages, make list
+      bind encryption, make none
+      bind problems, make list
+
+# ---- Build Encrypted 1-Page Showcase PDF 2.0 Document ----
+
+task build-encrypted-showcase-document, mark roam
+  like pdf-document
+
+  flex s, make list
+
+  # Dark zinc header card
+  s.push('q 0.094 0.094 0.106 rg')
+  add-rounded-rect(s, 36, 686, 540, 70, 8)
+  s.push('f')
+  s.push('BT 1 1 1 rg /F2 20 Tf 52 725 Td (Encrypted PDF 2.0 Security Specimen) Tj ET')
+  s.push('BT 0.76 0.78 0.82 rg /F1 9.5 Tf 52 704 Td (ISO 32000-2:2020 Section 7.6.4  |  V=5  |  R=6  |  /AESV3 AES-256-CBC) Tj ET')
+  # Emerald badge
+  s.push('0.020 0.588 0.412 rg')
+  add-rounded-rect(s, 444, 709, 118, 26, 13)
+  s.push('f BT 1 1 1 rg /F2 9 Tf 458 718 Td (AES-256 UNLOCKED) Tj ET Q')
+
+  # Vector Security Shield Card (y=460..666)
+  s.push('q 0.968 0.988 0.980 rg 0.020 0.588 0.412 RG 1.2 w')
+  add-rounded-rect(s, 36, 460, 540, 206, 8)
+  s.push('B')
+  # Shield emblem on left
+  s.push('0.020 0.588 0.412 rg 0.015 0.440 0.300 RG 2 w')
+  s.push('124 624 m 172 606 l 172 554 l 172 518 148 496 124 486 c 100 496 76 518 76 554 c 76 606 l h B')
+  s.push('1 1 1 RG 5 w 1 J 1 j 104 556 m 118 540 l 146 574 l S')
+  # Text on right of shield
+  s.push('BT 0.094 0.094 0.106 rg /F2 16 Tf 204 612 Td (Password Authentication Succeeded) Tj ET')
+  s.push('BT 0.24 0.25 0.29 rg /F1 10.2 Tf 204 584 Td (This PDF 2.0 file was encrypted by Term via @term/base/cryptography) Tj 0 -16 Td (and unlocked via ISO 32000-2 Algorithm 2.B iterative SHA-256/384/512) Tj 0 -16 Td (+ AES-128-CBC and Algorithm 13 /Perms integrity verification.) Tj ET')
+  s.push('BT 0.020 0.588 0.412 rg /F3 9.2 Tf 204 510 Td (User Password: cluesurf    Owner Password: cluesurf-owner) Tj ET Q')
+
+  # Security Parameters Table (y=240..440)
+  s.push('q 0.094 0.094 0.106 rg 36 410 540 28 re f')
+  s.push('BT 1 1 1 rg /F2 9 Tf 48 420 Td (Parameter) Tj 150 0 Td (Value) Tj 160 0 Td (Specification Reference) Tj ET Q')
+
+  s.push('q 0.972 0.974 0.980 rg 36 380 540 30 re f 36 320 540 30 re f 36 260 540 30 re f Q')
+  s.push('BT 0.094 0.094 0.106 rg /F2 9 Tf 48 391 Td (/V and /R) Tj /F3 9 Tf 150 0 Td (/V 5  /R 6) Tj /F1 9 Tf 160 0 Td (ISO 32000-2 Table 20 & Table 21) Tj ET')
+  s.push('BT 0.094 0.094 0.106 rg /F2 9 Tf 48 361 Td (Crypt Filter) Tj /F3 9 Tf 150 0 Td (/CFM /AESV3  256-bit) Tj /F1 9 Tf 160 0 Td (AES-256-CBC + 16-byte random IV) Tj ET')
+  s.push('BT 0.094 0.094 0.106 rg /F2 9 Tf 48 331 Td (Key Hash) Tj /F3 9 Tf 150 0 Td (Algorithm 2.B) Tj /F1 9 Tf 160 0 Td (64+ rounds SHA-256/384/512 + AES-128) Tj ET')
+  s.push('BT 0.094 0.094 0.106 rg /F2 9 Tf 48 301 Td (Permissions) Tj /F3 9 Tf 150 0 Td (/P -4  /Perms 16B) Tj /F1 9 Tf 160 0 Td (AES-256-ECB adb integrity tag) Tj ET')
+  s.push('BT 0.094 0.094 0.106 rg /F2 9 Tf 48 271 Td (Compression) Tj /F3 9 Tf 150 0 Td (/Filter /FlateDecode) Tj /F1 9 Tf 160 0 Td (@term/base/gzip LZ77 + Adler-32) Tj ET')
+  s.push('q 0.84 0.85 0.88 RG 0.8 w 36 260 m 576 260 l S Q')
+
+  # Footer
+  s.push('q 0.88 0.88 0.90 RG 0.6 w 36 52 m 576 52 l S')
+  s.push('BT 0.42 0.43 0.47 rg /F1 8.5 Tf 36 38 Td (ClueSurf Term PDF 2.0 Engine  |  @term/base/cryptography R=6 AES-256-CBC) Tj ET')
+  s.push('BT 0.42 0.43 0.47 rg /F2 8.5 Tf 528 38 Td (Page 1 of 1) Tj ET Q')
+
+  flex objects, make list
+
+  # Fonts 5, 6, 7
+  flex f1-e, make list
+
+  f1-e.push(p-entry('Type', p-name('Font')))
+  f1-e.push(p-entry('Subtype', p-name('Type1')))
+  f1-e.push(p-entry('BaseFont', p-name('Helvetica')))
+  f1-e.push(p-entry('Encoding', p-name('WinAnsiEncoding')))
+  objects.push(p-obj(5, p-dict(f1-e)))
+
+  flex f2-e, make list
+
+  f2-e.push(p-entry('Type', p-name('Font')))
+  f2-e.push(p-entry('Subtype', p-name('Type1')))
+  f2-e.push(p-entry('BaseFont', p-name('Helvetica-Bold')))
+  f2-e.push(p-entry('Encoding', p-name('WinAnsiEncoding')))
+  objects.push(p-obj(6, p-dict(f2-e)))
+
+  flex f3-e, make list
+
+  f3-e.push(p-entry('Type', p-name('Font')))
+  f3-e.push(p-entry('Subtype', p-name('Type1')))
+  f3-e.push(p-entry('BaseFont', p-name('Courier')))
+  f3-e.push(p-entry('Encoding', p-name('WinAnsiEncoding')))
+  objects.push(p-obj(7, p-dict(f3-e)))
+
+  # Content stream 4 (LZ77 FlateDecode)
+  objects.push(p-obj(4, p-flate-stream(make(list), from-text(join-lines(s)))))
+
+  # Page 3
+  flex fonts-e, make list
+
+  fonts-e.push(p-entry('F1', p-ref(5)))
+  fonts-e.push(p-entry('F2', p-ref(6)))
+  fonts-e.push(p-entry('F3', p-ref(7)))
+
+  flex res-e, make list
+
+  res-e.push(p-entry('Font', p-dict(fonts-e)))
+
+  flex page-e, make list
+
+  page-e.push(p-entry('Type', p-name('Page')))
+  page-e.push(p-entry('Parent', p-ref(2)))
+  page-e.push(p-entry('MediaBox', p-rect(0, 0, 612, 792)))
+  page-e.push(p-entry('Resources', p-dict(res-e)))
+  page-e.push(p-entry('Contents', p-ref(4)))
+  objects.push(p-obj(3, p-dict(page-e)))
+
+  # Pages 2
+  flex kids, make list
+
+  kids.push(p-ref(3))
+
+  flex pages-e, make list
+
+  pages-e.push(p-entry('Type', p-name('Pages')))
+  pages-e.push(p-entry('Kids', p-arr(kids)))
+  pages-e.push(p-entry('Count', p-int(1)))
+  objects.push(p-obj(2, p-dict(pages-e)))
+
+  # Catalog 1
+  flex cat-e, make list
+
+  cat-e.push(p-entry('Type', p-name('Catalog')))
+  cat-e.push(p-entry('Version', p-name('2.0')))
+  cat-e.push(p-entry('Lang', p-str('en-US')))
+  cat-e.push(p-entry('Pages', p-ref(2)))
+  objects.push(p-obj(1, p-dict(cat-e)))
+
+  flex trailer-e, make list
+
+  trailer-e.push(p-entry('Root', p-ref(1)))
+
+  firm trailer
+    make pdf-trailer
+      bind size, 8
+      bind root, p-ref(1)
+      bind previous, make none
+      bind encrypt, make none
+      bind information, make none
+      bind identifier-first, make none
+      bind identifier-second, make none
+      bind entries, trailer-e
+
+  back
+    make pdf-document
+      bind ok, true
+      bind version-major, 2
+      bind version-minor, 0
+      bind version-text, '2.0'
+      bind is-linearized, false
+      bind linearization, make none
+      bind xref-tables, make list
+      bind xref-entries, make list
+      bind trailer, make some, bind value, trailer
+      bind objects, objects
+      bind catalog, make none
+      bind pages, make list
+      bind encryption, make none
+      bind problems, make list
+
+test 'generate and verify showcase-2-0.pdf and showcase-2-0-encrypted.pdf'
+  firm showcase-doc, build-showcase-document()
+  firm showcase-bytes, render-pdf-compressed-bytes(showcase-doc)
+
+  write-bytes('test/fixture/pdf/showcase-2-0.pdf', showcase-bytes, wait true)
+
+  firm parsed-showcase, parse-pdf-bytes(showcase-bytes)
+  firm report-showcase, validate-pdf-document(parsed-showcase, '2.0')
+
+  want hold, parsed-showcase.ok
+  want hold, is-equal(parsed-showcase.pages.length, 4)
+  want hold, report-showcase.valid
+  want hold, is-equal(report-showcase.error-count, 0)
+
+  firm encrypted-source, build-encrypted-showcase-document()
+  firm enc-options
+    make pdf-encryption-options
+      bind user-password, 'cluesurf'
+      bind owner-password, 'cluesurf-owner'
+      bind permissions, -4
+      bind encrypt-metadata, true
+      bind use-aes-gcm, false
+  firm encrypted-result
+    render-pdf-encrypted-bytes(encrypted-source, enc-options, wait true)
+
+  sift encrypted-result
+    case error
+      want hold, false
+    case okay
+      link value, name encrypted-bytes
+      write-bytes('test/fixture/pdf/showcase-2-0-encrypted.pdf', encrypted-bytes, wait true)
+
+      firm parsed-encrypted, parse-pdf-bytes(encrypted-bytes)
+
+      want hold, parsed-encrypted.ok
+
+      firm decrypted-result
+        decrypt-pdf-document(parsed-encrypted, 'cluesurf', wait true)
+
+      sift decrypted-result
+        case error
+          want hold, false
+        case okay
+          link value, name decrypted-doc
+          want hold, is-equal(decrypted-doc.pages.length, 1)
+

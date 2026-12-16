@@ -1,12 +1,16 @@
-# Deterministic priority route matcher for `@tree/web/route`.
+# Deterministic Routington-style segment trie route matcher for `@tree/web/route`.
 #
-# Resolves an incoming request path against a `route-manifest` with
-# strict priority ordering:
-#
-# - Exact static segments take highest priority.
-# - Named parameter segments (`:name`) rank next and capture values.
-# - Catch-all wildcards (`**`) rank last and capture `wildcard-tail`.
-# - Any `?query` suffix on the request path is stripped before matching.
+# Resolves an incoming request path against a `route-manifest`:
+# - O(1) static-route hash fast path for exact static routes.
+# - O(depth) segment trie traversal with clean backtracking and strict
+#   per-segment precedence:
+#   1. Exact static segment (`static-children`)
+#   2. Constrained parameter (`:id(digits)`, `:id(uuid)`, `:id(hex)`,
+#      `:id(alpha)`, `:id(alnum)`, or safe linear-time `:id(pattern)`)
+#   3. Unconstrained parameter (`:id`)
+#   4. Single-segment wildcard (`*`)
+#   5. Catch-all tail (`**`), preferring the deepest matching ancestor
+# - Any `?query` or `#fragment` suffix is stripped before matching.
 mark stable
 
 load @term/base/hash
@@ -19,14 +23,22 @@ load @term/base/maybe
   find maybe
 
 load @term/base/text
+  find ends-with
   find index-of
+  find rune-code-at
+  find rune-count
   find split
   find starts-with
   find substring
 
+load ../../../call/code/filter
+  find matches-wildcard-pattern
+
 load ./manifest
   find route-entry
   find route-manifest
+  find route-param-constraint
+  find route-trie-node
 
 # Resolved route match with captured path parameters and wildcard tail.
 form route-match
@@ -36,6 +48,11 @@ form route-match
       like text
       like text
   link wildcard-tail, like text
+
+# Single captured parameter frame pushed during trie traversal.
+form captured-param, mark hide
+  link name, like text
+  link value, like text
 
 # Strip any `?query` or `#fragment` suffix from a raw request path.
 task strip-query-suffix, mark private
@@ -59,7 +76,7 @@ task strip-query-suffix, mark private
 
   back cleaned
 
-# Split a normalized slash-delimited path into non-empty segments.
+# Split a slash-delimited path into non-empty segments.
 task split-path-segments, mark private
   take path, like text
   like list, like text
@@ -71,83 +88,48 @@ task split-path-segments, mark private
   walk list, raw-parts
     take part
 
-    fork test
-      hook test, is-unequal(part, '')
+    fork test, is-unequal(part, '')
       hold
         segments.push(part)
 
   back segments
 
-# Rank a single pattern segment: 3 for static, 2 for `:param`, 1 for `**`.
-task segment-priority, mark private
-  take segment, like text
-  like number
+# Normalize a stripped request path to canonical `/a/b` form (or `/`)
+# with zero allocations when already normalized.
+task normalize-request-path, mark private
+  take clean-path, like text
+  like text
 
   fork test
-    hook test, is-equal(segment, '**')
-    hold back 1
+    hook test
+      or
+        is-equal(clean-path, '')
+        is-equal(clean-path, '/')
+    hold back '/'
 
-  fork test
-    hook test, starts-with(segment, ':')
-    hold back 2
+  firm already-canonical
+    and
+      starts-with(clean-path, '/')
+      not(ends-with(clean-path, '/'))
+      is-below(index-of(clean-path, '//'), 0)
 
-  back 3
+  fork test, already-canonical
+    hold back clean-path
 
-# Return whether `segments` terminates in a `**` catch-all wildcard.
-task has-wildcard-segment, mark private
-  take segments, like list, like text
-  like boolean
+  firm segments, split-path-segments(clean-path)
 
-  fork test
-    hook test, is-equal(segments.length, 0)
-    hold back false
+  fork test, is-equal(segments.length, 0)
+    hold back '/'
 
-  firm last-index, subtract(segments.length, 1)
-  back is-equal(segments.get(last-index), '**')
+  flex parts, like list, like text
+    make list
 
-# Return true when `candidate` strictly outranks `current` on the same path.
-task outranks-pattern, mark private
-  take candidate, like list, like text
-  take current, like list, like text
-  like boolean
+  walk list, segments
+    take segment
 
-  flex limit, candidate.length
+    parts.push('/{segment}')
 
-  fork test
-    hook test, is-below(current.length, limit)
-    hold
-      save limit, current.length
-
-  flex index, 0
-
-  walk test
-    hook test, is-below(index, limit)
-    hold
-      firm candidate-rank, segment-priority(candidate.get(index))
-      firm current-rank, segment-priority(current.get(index))
-
-      fork test
-        hook test, is-above(candidate-rank, current-rank)
-        hold back true
-
-      fork test
-        hook test, is-below(candidate-rank, current-rank)
-        hold back false
-
-      save index, add(index, 1)
-
-  firm candidate-wild, has-wildcard-segment(candidate)
-  firm current-wild, has-wildcard-segment(current)
-
-  fork test
-    hook test, and(not(candidate-wild), current-wild)
-    hold back true
-
-  fork test
-    hook test, and(candidate-wild, not(current-wild))
-    hold back false
-
-  back is-above(candidate.length, current.length)
+  back parts.join('')
 
 # Join `segments` starting at `start-index` with `/`.
 task join-tail-segments, mark private
@@ -155,50 +137,203 @@ task join-tail-segments, mark private
   take start-index, like number
   like text
 
-  flex output, ''
+  fork test, not(is-below(start-index, segments.length))
+    hold back ''
+
+  flex parts, like list, like text
+    make list
   flex index, start-index
 
   walk test
     hook test, is-below(index, segments.length)
     hold
-      fork test
-        hook test, is-above(index, start-index)
-        hold
-          save output, '{output}/'
-
-      save output, '{output}{segments.get(index)}'
+      parts.push(segments.get(index))
       save index, add(index, 1)
 
-  back output
+  back parts.join('/')
 
-# Try matching one route entry against pre-split request segments.
-task try-match-entry, mark private
-  take entry, like route-entry
-  take pattern-segments, like list, like text
-  take path-segments, like list, like text
-  like maybe, head route-match
+# Return whether `code` is an ASCII digit (`0`-`9`).
+task is-digit-code, mark private
+  take code, like number
+  like boolean
 
-  firm is-wildcard, has-wildcard-segment(pattern-segments)
-  flex prefix-length, pattern-segments.length
+  back and(is-minimum(code, 48), is-maximum(code, 57))
 
-  fork test
-    hook test, is-wildcard
+# Return whether `code` is an ASCII letter (`A`-`Z`, `a`-`z`).
+task is-alpha-code, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(code, 65), is-maximum(code, 90))
+      and(is-minimum(code, 97), is-maximum(code, 122))
+
+# Return whether `code` is an ASCII hexadecimal digit (`0`-`9`, `A`-`F`, `a`-`f`).
+task is-hex-code, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-digit-code(code)
+      and(is-minimum(code, 65), is-maximum(code, 70))
+      and(is-minimum(code, 97), is-maximum(code, 102))
+
+# Check whether `segment` is non-empty and consists only of ASCII digits.
+task is-digits-segment, mark private
+  take segment, like text
+  like boolean
+
+  firm total, rune-count(segment)
+
+  fork test, is-equal(total, 0)
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
     hold
-      save prefix-length, subtract(pattern-segments.length, 1)
+      fork test, not(is-digit-code(rune-code-at(segment, index)))
+        hold back false
+      save index, add(index, 1)
 
-  fork test
-    hook test
-      and
-        not(is-wildcard)
-        is-unequal(path-segments.length, prefix-length)
-    hold back make none
+  back true
 
-  fork test
-    hook test
-      and
-        is-wildcard
-        is-below(path-segments.length, prefix-length)
-    hold back make none
+# Check whether `segment` is non-empty and consists only of ASCII hex digits.
+task is-hex-segment, mark private
+  take segment, like text
+  like boolean
+
+  firm total, rune-count(segment)
+
+  fork test, is-equal(total, 0)
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hold
+      fork test, not(is-hex-code(rune-code-at(segment, index)))
+        hold back false
+      save index, add(index, 1)
+
+  back true
+
+# Check whether `segment` is non-empty and consists only of ASCII letters.
+task is-alpha-segment, mark private
+  take segment, like text
+  like boolean
+
+  firm total, rune-count(segment)
+
+  fork test, is-equal(total, 0)
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hold
+      fork test, not(is-alpha-code(rune-code-at(segment, index)))
+        hold back false
+      save index, add(index, 1)
+
+  back true
+
+# Check whether `segment` is non-empty and consists only of ASCII alphanumerics.
+task is-alnum-segment, mark private
+  take segment, like text
+  like boolean
+
+  firm total, rune-count(segment)
+
+  fork test, is-equal(total, 0)
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hold
+      firm code, rune-code-at(segment, index)
+
+      fork test, not(or(is-alpha-code(code), is-digit-code(code)))
+        hold back false
+      save index, add(index, 1)
+
+  back true
+
+# Check whether `segment` matches canonical 8-4-4-4-12 UUID format (36 chars).
+task is-uuid-segment, mark private
+  take segment, like text
+  like boolean
+
+  fork test, is-unequal(rune-count(segment), 36)
+    hold back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 36)
+    hold
+      firm code, rune-code-at(segment, index)
+      firm is-hyphen-pos
+        or
+          is-equal(index, 8)
+          is-equal(index, 13)
+          is-equal(index, 18)
+          is-equal(index, 23)
+
+      fork test, and(is-hyphen-pos, is-unequal(code, 45))
+        hold back false
+      fork test, and(not(is-hyphen-pos), not(is-hex-code(code)))
+        hold back false
+
+      save index, add(index, 1)
+
+  back true
+
+# Return whether `constraint` is a constrained parameter predicate.
+task is-constrained-param, mark private
+  take constraint, like route-param-constraint
+  like boolean
+
+  sift constraint
+    case constraint-none
+      back false
+    miss back true
+
+# Validate a captured segment against a parameter constraint.
+task matches-param-constraint, mark private
+  take segment, like text
+  take constraint, like route-param-constraint
+  like boolean
+
+  sift constraint
+    case constraint-none
+      back true
+    case constraint-digits
+      back is-digits-segment(segment)
+    case constraint-uuid
+      back is-uuid-segment(segment)
+    case constraint-hex
+      back is-hex-segment(segment)
+    case constraint-alpha
+      back is-alpha-segment(segment)
+    case constraint-alnum
+      back is-alnum-segment(segment)
+    case constraint-wildcard
+      back matches-wildcard-pattern(segment, constraint.pattern)
+
+# Build a `route-match` from a matched entry, captured parameter stack, and tail.
+task build-route-match, mark private
+  take entry, like route-entry
+  take captured, like list, like captured-param
+  take tail, like text
+  like route-match
 
   flex params
     like hash
@@ -206,83 +341,191 @@ task try-match-entry, mark private
       like text
     make hash
 
-  flex index, 0
+  walk list, captured
+    take frame
 
-  walk test
-    hook test, is-below(index, prefix-length)
-    hold
-      firm pattern-part, pattern-segments.get(index)
-      firm path-part, path-segments.get(index)
-
-      firm is-param, starts-with(pattern-part, ':')
-
-      fork test
-        hook test
-          and
-            not(is-param)
-            is-unequal(pattern-part, path-part)
-        hold back make none
-
-      fork test
-        hook test, is-param
-        hold
-          firm param-name, substring(pattern-part, 1)
-          params.set(param-name, path-part)
-
-      save index, add(index, 1)
-
-  flex tail, ''
-
-  fork test
-    hook test, is-wildcard
-    hold
-      save tail, join-tail-segments(path-segments, prefix-length)
+    params.set(frame.name, frame.value)
 
   back
-    make some
-      bind value
-        make route-match
-          bind route, entry
-          bind params, params
-          bind wildcard-tail, tail
+    make route-match
+      bind route, entry
+      bind params, params
+      bind wildcard-tail, tail
 
-# Match `path` against `manifest` using deterministic static > `:param` > `**` priority.
+# Recursively match `path-segments` starting at `depth` in the Routington trie.
+task match-trie-node, mark private
+  take node, like route-trie-node
+  take path-segments, like list, like text
+  take depth, like number
+  take captured, like list, like captured-param
+  like maybe, head route-match
+
+  fork test, is-equal(depth, path-segments.length)
+    hold
+      sift node.terminal-route
+        case some
+          back
+            make some
+              bind value
+                build-route-match
+                  bind entry, node.terminal-route.value
+                  bind captured, captured
+                  bind tail, ''
+        case none
+          void
+
+      sift node.catch-all-route
+        case some
+          back
+            make some
+              bind value
+                build-route-match
+                  bind entry, node.catch-all-route.value
+                  bind captured, captured
+                  bind tail, ''
+        case none
+          back make none
+
+  firm segment, path-segments.get(depth)
+  firm next-depth, add(depth, 1)
+
+  # 1. Exact static segment (O(1) hash lookup).
+  fork test, node.static-children.has(segment)
+    hold
+      firm static-child, node.static-children.get(segment)
+      firm static-result
+        match-trie-node
+          bind node, static-child
+          bind path-segments, path-segments
+          bind depth, next-depth
+          bind captured, captured
+
+      sift static-result
+        case some
+          back static-result
+        case none
+          void
+
+  # 2. Constrained `:param(constraint)` branches.
+  walk list, node.param-children
+    take branch
+
+    fork test
+      hook test
+        and
+          is-constrained-param(branch.constraint)
+          matches-param-constraint(segment, branch.constraint)
+      hold
+        captured.push
+          make captured-param
+            bind name, branch.name
+            bind value, segment
+
+        firm constrained-result
+          match-trie-node
+            bind node, branch.child
+            bind path-segments, path-segments
+            bind depth, next-depth
+            bind captured, captured
+
+        sift constrained-result
+          case some
+            back constrained-result
+          case none
+            captured.pop()
+
+  # 3. Unconstrained `:param` branches.
+  walk list, node.param-children
+    take branch
+
+    fork test, not(is-constrained-param(branch.constraint))
+      hold
+        captured.push
+          make captured-param
+            bind name, branch.name
+            bind value, segment
+
+        firm param-result
+          match-trie-node
+            bind node, branch.child
+            bind path-segments, path-segments
+            bind depth, next-depth
+            bind captured, captured
+
+        sift param-result
+          case some
+            back param-result
+          case none
+            captured.pop()
+
+  # 4. Single-segment `*` wildcard branch.
+  sift node.wildcard-child
+    case some
+      firm wildcard-result
+        match-trie-node
+          bind node, node.wildcard-child.value
+          bind path-segments, path-segments
+          bind depth, next-depth
+          bind captured, captured
+
+      sift wildcard-result
+        case some
+          back wildcard-result
+        case none
+          void
+    case none
+      void
+
+  # 5. Deepest matching `**` catch-all tail on this ancestor node.
+  sift node.catch-all-route
+    case some
+      firm tail, join-tail-segments(path-segments, depth)
+
+      back
+        make some
+          bind value
+            build-route-match
+              bind entry, node.catch-all-route.value
+              bind captured, captured
+              bind tail, tail
+    case none
+      back make none
+
+# Match `path` against `manifest` using O(1) static route lookup and O(depth)
+# Routington segment trie traversal with strict precedence and backtracking.
 task match-route
   take manifest, like route-manifest
   take path, like text
   like maybe, head route-match
 
   firm clean-path, strip-query-suffix(path)
+  firm normalized-path, normalize-request-path(clean-path)
+
+  # Fast path: O(1) exact static route lookup.
+  fork test, manifest.static-routes.has(normalized-path)
+    hold
+      firm static-entry, manifest.static-routes.get(normalized-path)
+      flex empty-params
+        like hash
+          like text
+          like text
+        make hash
+
+      back
+        make some
+          bind value
+            make route-match
+              bind route, static-entry
+              bind params, empty-params
+              bind wildcard-tail, ''
+
   firm path-segments, split-path-segments(clean-path)
-
-  flex best-match, like maybe, head route-match
-    make none
-  flex best-segments, like list, like text
+  flex captured, like list, like captured-param
     make list
-  flex has-best, false
 
-  walk list, manifest.routes
-    take entry
-
-    firm pattern-segments, split-path-segments(entry.pattern)
-    firm candidate
-      try-match-entry
-        bind entry, entry
-        bind pattern-segments, pattern-segments
-        bind path-segments, path-segments
-
-    sift candidate
-      case some
-        fork test
-          hook test
-            or
-              not(has-best)
-              outranks-pattern(pattern-segments, best-segments)
-          hold
-            save best-match, candidate
-            save best-segments, pattern-segments
-            save has-best, true
-      case none
-        void
-
-  back best-match
+  back
+    match-trie-node
+      bind node, manifest.root
+      bind path-segments, path-segments
+      bind depth, 0
+      bind captured, captured

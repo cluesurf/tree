@@ -1,0 +1,2726 @@
+# Complete Adobe CFF 1.0 (`CFF `), OpenType CFF2 (`CFF2`), Type
+# 2 CharString command decoder, 391 Adobe Standard Strings SID
+# lookup, Encodings, Charsets, FDSelect (Formats 0/3/4), Private
+# DICT / Local Subrs, and Vertical Origin (`VORG`), plus
+# `@term/base/lace/bytes` binary serializers.
+
+load @term/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @term/base/boolean
+  find and
+  find not
+  find or
+
+load @term/base/bytes
+  find bytes
+  find from-byte-list
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/lace/bytes
+  find byte-sink
+  find finish-octet-list
+  find make-byte-sink
+  find write-octet-list
+  find write-u8
+  find write-u16-be
+  find write-u32-be
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/grammar/blob
+  find blob-cursor
+  find blob-cursor-at-end
+  find blob-cursor-position
+  find blob-cursor-remaining
+  find blob-decode-text
+  find blob-enter-at
+  find blob-leave-at
+  find blob-outcome
+  find blob-read-bytes
+  find blob-read-i16be
+  find blob-read-i32be
+  find blob-read-u16be
+  find blob-read-u24be
+  find blob-read-u32be
+  find blob-read-u8
+  find blob-skip
+  find make-blob-cursor
+  find make-blob-failure
+
+# ---- Forms ----
+
+form cff-header
+  link major-version, like number
+  link minor-version, like number
+  link header-size, like number
+  link offset-size, like number
+
+form cff2-header
+  link major-version, like number
+  link minor-version, like number
+  link header-size, like number
+  link top-dictionary-length, like number
+
+form cff-index-data
+  link count, like number
+  link offset-size, like number
+  link entries, like list, like list, like number
+
+form cff-dictionary-operand
+  case cff-integer
+    link value, like number
+  case cff-real
+    link text-value, like text
+
+form cff-dictionary-entry
+  link operator-code, like number
+  link is-escaped, like boolean
+  link operands, like list, like cff-dictionary-operand
+
+form cff-encoding-range
+  link first-code, like number
+  link remaining-count, like number
+
+form cff-encoding-supplement
+  link character-code, like number
+  link glyph-sid, like number
+
+form cff-encoding
+  case cff-encoding-predefined
+    link predefined-id, like number
+  case cff-encoding-format-0
+    link codes, like list, like number
+    link supplements, like list, like cff-encoding-supplement
+  case cff-encoding-format-1
+    link ranges, like list, like cff-encoding-range
+    link supplements, like list, like cff-encoding-supplement
+
+form cff-charset-range
+  link first-sid, like number
+  link remaining-count, like number
+
+form cff-charset
+  case cff-charset-predefined
+    link predefined-id, like number
+  case cff-charset-format-0
+    link glyph-sids, like list, like number
+  case cff-charset-format-1
+    link ranges, like list, like cff-charset-range
+  case cff-charset-format-2
+    link ranges, like list, like cff-charset-range
+
+form cff-fd-select-range
+  link first-glyph, like number
+  link fd-index, like number
+
+form cff-fd-select
+  case cff-fd-select-format-0
+    link fd-indices, like list, like number
+  case cff-fd-select-format-3
+    link ranges, like list, like cff-fd-select-range
+    link sentinel, like number
+  case cff-fd-select-format-4
+    link ranges, like list, like cff-fd-select-range
+    link sentinel, like number
+
+form type-two-command
+  link operator-name, like text
+  link operator-code, like number
+  link is-escaped, like boolean
+  link arguments, like list, like float
+  link mask-bytes, like list, like number
+
+form cff-private-dictionary
+  link entries, like list, like cff-dictionary-entry
+  link local-subroutines, like maybe, like cff-index-data
+
+form cff-full-table
+  link header, like cff-header
+  link font-names, like list, like text
+  link top-dictionaries, like list, like list, like cff-dictionary-entry
+  link strings, like list, like text
+  link global-subroutines, like cff-index-data
+  link charstrings, like maybe, like cff-index-data
+  link encoding, like maybe, like cff-encoding
+  link charset, like maybe, like cff-charset
+  link fd-select, like maybe, like cff-fd-select
+  link private-dictionary, like maybe, like cff-private-dictionary
+
+form cff2-full-table
+  link header, like cff2-header
+  link top-dictionary, like list, like cff-dictionary-entry
+  link global-subroutines, like cff-index-data
+  link charstrings, like maybe, like cff-index-data
+  link fd-array, like maybe, like cff-index-data
+  link fd-select, like maybe, like cff-fd-select
+  link variation-store-offset, like maybe, like number
+
+form vorg-metric
+  link glyph-index, like number
+  link vertical-origin-y, like number
+
+form font-vorg
+  link major-version, like number
+  link minor-version, like number
+  link default-vertical-origin-y, like number
+  link metrics, like list, like vorg-metric
+
+# ---- CFF / CFF2 INDEX Reader (1..4 byte offsets, strict monotonic check) ----
+
+task read-cff-offset, mark private
+  take cursor, like blob-cursor
+  take offset-size, like number
+  like blob-outcome, head number
+
+  sift offset-size
+    case 1
+      back blob-read-u8(cursor)
+    case 2
+      back blob-read-u16be(cursor)
+    case 3
+      back blob-read-u24be(cursor)
+    case 4
+      back blob-read-u32be(cursor)
+
+    miss
+      back
+        make-blob-failure
+          bind code, 'cff-invalid-offset-size'
+          bind message, 'CFF INDEX offsetSize {offset-size} must be 1, 2, 3, or 4'
+          bind offset, blob-cursor-position(cursor)
+          bind rule, 'cff-index'
+
+task read-cff-index-core
+  mark private
+  mark roam
+  take cursor, like blob-cursor
+  take use-u32-count, like boolean
+  like blob-outcome, head cff-index-data
+
+  firm start-position, blob-cursor-position(cursor)
+  flex count, 0
+
+  fork test, use-u32-count
+    hold
+      firm count-outcome, blob-read-u32be(cursor)
+
+      sift count-outcome
+        case failure
+          link diagnostic
+          back make failure, bind diagnostic, diagnostic
+        case okay
+          link value
+          save count, value
+    miss
+      firm count-outcome, blob-read-u16be(cursor)
+
+      sift count-outcome
+        case failure
+          link diagnostic
+          back make failure, bind diagnostic, diagnostic
+        case okay
+          link value
+          save count, value
+
+  fork test, is-equal(count, 0)
+    hold
+      back
+        make okay
+          bind value
+            make cff-index-data
+              bind count, 0
+              bind offset-size, 0
+              bind entries, make list
+
+  firm size-outcome, blob-read-u8(cursor)
+
+  sift size-outcome
+    case failure
+      link diagnostic
+      back make failure, bind diagnostic, diagnostic
+
+    case okay
+      link offset-size
+
+      fork test
+        or
+          is-below(offset-size, 1)
+          is-above(offset-size, 4)
+        hold
+          back
+            make-blob-failure
+              bind code, 'cff-invalid-offset-size'
+              bind message, 'CFF INDEX offsetSize {offset-size} must be 1..4'
+              bind offset, subtract(blob-cursor-position(cursor), 1)
+              bind rule, 'cff-index'
+
+      firm offset-count, add(count, 1)
+      flex offsets, like list, like number
+        make list
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, offset-count)
+        hook hold
+          firm offset-position, blob-cursor-position(cursor)
+          firm offset-outcome, read-cff-offset(cursor, offset-size)
+
+          sift offset-outcome
+            case failure
+              link diagnostic
+              back make failure, bind diagnostic, diagnostic
+
+            case okay
+              link parsed-offset
+
+              fork test
+                and
+                  is-equal(index, 0)
+                  is-unequal(parsed-offset, 1)
+                hold
+                  back
+                    make-blob-failure
+                      bind code, 'cff-index-first-offset'
+                      bind message
+                        'CFF INDEX first offset must equal 1, found {parsed-offset}'
+                      bind offset, offset-position
+                      bind rule, 'cff-index'
+
+              fork test, is-above(index, 0)
+                hold
+                  firm previous, offsets.get(subtract(index, 1))
+
+                  fork test, is-below(parsed-offset, previous)
+                    hold
+                      back
+                        make-blob-failure
+                          bind code, 'cff-index-non-monotonic'
+                          bind message
+                            'CFF INDEX offset {parsed-offset} is below previous {previous}'
+                          bind offset, offset-position
+                          bind rule, 'cff-index'
+
+              offsets.push(parsed-offset)
+
+          save index, add(index, 1)
+
+      firm total-data-bytes, subtract(offsets.get(count), 1)
+
+      fork test, is-above(total-data-bytes, blob-cursor-remaining(cursor))
+        hold
+          back
+            make-blob-failure
+              bind code, 'cff-index-truncated-data'
+              bind message, 'CFF INDEX requires {total-data-bytes} data bytes'
+              bind offset, start-position
+              bind rule, 'cff-index'
+
+      flex entries, like list, like list, like number
+        make list
+      save index, 0
+
+      walk test
+        hook test, is-below(index, count)
+        hook hold
+          firm entry-length, subtract(offsets.get(add(index, 1)), offsets.get(index))
+          firm entry-outcome, blob-read-bytes(cursor, entry-length)
+
+          sift entry-outcome
+            case failure
+              link diagnostic
+              back make failure, bind diagnostic, diagnostic
+            case okay
+              link entry-bytes
+              entries.push(entry-bytes)
+
+          save index, add(index, 1)
+
+      back
+        make okay
+          bind value
+            make cff-index-data
+              bind count, count
+              bind offset-size, offset-size
+              bind entries, entries
+
+task read-full-cff-index, mark roam
+  take cursor, like blob-cursor
+  like blob-outcome, head cff-index-data
+
+  back read-cff-index-core(cursor, false)
+
+task read-cff2-index, mark roam
+  take cursor, like blob-cursor
+  like blob-outcome, head cff-index-data
+
+  back read-cff-index-core(cursor, true)
+
+# ---- CFF / CFF2 DICT Decoder (Integers + Strict BCD Real + 1/2-Byte Operators) ----
+
+task nibble-to-bcd-text, mark private
+  take nibble, like number
+  like maybe, like text
+
+  sift nibble
+    case 0
+      back make some, bind value, '0'
+    case 1
+      back make some, bind value, '1'
+    case 2
+      back make some, bind value, '2'
+    case 3
+      back make some, bind value, '3'
+    case 4
+      back make some, bind value, '4'
+    case 5
+      back make some, bind value, '5'
+    case 6
+      back make some, bind value, '6'
+    case 7
+      back make some, bind value, '7'
+    case 8
+      back make some, bind value, '8'
+    case 9
+      back make some, bind value, '9'
+    case 10
+      back make some, bind value, '.'
+    case 11
+      back make some, bind value, 'E'
+    case 12
+      back make some, bind value, 'E-'
+    case 14
+      back make some, bind value, '-'
+    miss back make none
+
+task decode-cff-bcd-real
+  mark private
+  mark roam
+  take cursor, like blob-cursor
+  like blob-outcome, head text
+
+  flex output, ''
+  flex done, false
+
+  walk test
+    hook test, not(done)
+    hook hold
+      firm byte-position, blob-cursor-position(cursor)
+      firm byte-outcome, blob-read-u8(cursor)
+
+      sift byte-outcome
+        case failure
+          link diagnostic
+          back make failure, bind diagnostic, diagnostic
+
+        case okay
+          link packed
+          firm high-nibble, bitwise-and(unsigned-shift-right(packed, 4), 0x0f)
+          firm low-nibble, bitwise-and(packed, 0x0f)
+
+          fork test, is-equal(high-nibble, 0x0f)
+            hold
+              save done, true
+            miss
+              sift nibble-to-bcd-text(high-nibble)
+                case some
+                  link piece
+                  save output, '{output}{piece}'
+
+                case none
+                  back
+                    make-blob-failure
+                      bind code, 'cff-invalid-bcd-nibble'
+                      bind message, 'reserved BCD real nibble 0xD encountered'
+                      bind offset, byte-position
+                      bind rule, 'cff-dictionary'
+
+              fork test, is-equal(low-nibble, 0x0f)
+                hold
+                  save done, true
+                miss
+                  sift nibble-to-bcd-text(low-nibble)
+                    case some
+                      link piece
+                      save output, '{output}{piece}'
+
+                    case none
+                      back
+                        make-blob-failure
+                          bind code, 'cff-invalid-bcd-nibble'
+                          bind message, 'reserved BCD real nibble 0xD encountered'
+                          bind offset, byte-position
+                          bind rule, 'cff-dictionary'
+
+  back make okay, bind value, output
+
+task decode-cff-dictionary, mark roam
+  take octets, like list, like number
+  like blob-outcome, like list, like cff-dictionary-entry
+
+  firm cursor, make-blob-cursor(octets)
+
+  flex entries, like list, like cff-dictionary-entry
+    make list
+  flex stack, like list, like cff-dictionary-operand
+    make list
+
+  walk test
+    hook test, not(blob-cursor-at-end(cursor))
+    hook hold
+      firm token-position, blob-cursor-position(cursor)
+      firm byte-outcome, blob-read-u8(cursor)
+
+      sift byte-outcome
+        case failure
+          link diagnostic
+          back make failure, bind diagnostic, diagnostic
+
+        case okay
+          link b0
+
+          fork test, is-maximum(b0, 25)
+            hold
+              flex operator-code, b0
+              flex is-escaped, false
+
+              fork test, is-equal(b0, 12)
+                hold
+                  firm escape-outcome, blob-read-u8(cursor)
+
+                  sift escape-outcome
+                    case failure
+                      link diagnostic
+                      back make failure, bind diagnostic, diagnostic
+                    case okay
+                      link b1
+                      save operator-code, b1
+                      save is-escaped, true
+
+              entries.push
+                make cff-dictionary-entry
+                  bind operator-code, operator-code
+                  bind is-escaped, is-escaped
+                  bind operands, stack
+
+              save stack, make list
+            miss
+              fork test, is-equal(b0, 28)
+                hold
+                  firm i16-outcome, blob-read-i16be(cursor)
+
+                  sift i16-outcome
+                    case failure
+                      link diagnostic
+                      back make failure, bind diagnostic, diagnostic
+                    case okay
+                      link value
+                      stack.push make cff-integer, bind value, value
+                miss
+                  fork test, is-equal(b0, 29)
+                    hold
+                      firm i32-outcome, blob-read-i32be(cursor)
+
+                      sift i32-outcome
+                        case failure
+                          link diagnostic
+                          back make failure, bind diagnostic, diagnostic
+                        case okay
+                          link value
+                          stack.push make cff-integer, bind value, value
+                    miss
+                      fork test, is-equal(b0, 30)
+                        hold
+                          firm real-outcome, decode-cff-bcd-real(cursor)
+
+                          sift real-outcome
+                            case failure
+                              link diagnostic
+                              back make failure, bind diagnostic, diagnostic
+                            case okay
+                              link text-value
+                              stack.push make cff-real, bind text-value, text-value
+                        miss
+                          fork test, and(is-minimum(b0, 32), is-maximum(b0, 246))
+                            hold
+                              stack.push make cff-integer, bind value, subtract(b0, 139)
+                            miss
+                              fork test, and(is-minimum(b0, 247), is-maximum(b0, 250))
+                                hold
+                                  firm b1-outcome, blob-read-u8(cursor)
+
+                                  sift b1-outcome
+                                    case failure
+                                      link diagnostic
+                                      back make failure, bind diagnostic, diagnostic
+
+                                    case okay
+                                      link b1
+                                      firm computed
+                                        add add(multiply(subtract(b0, 247), 256), b1)
+                                          108
+
+                                      stack.push make cff-integer, bind value, computed
+                                miss
+                                  fork test
+                                    and(is-minimum(b0, 251), is-maximum(b0, 254))
+                                    hold
+                                      firm b1-outcome, blob-read-u8(cursor)
+
+                                      sift b1-outcome
+                                        case failure
+                                          link diagnostic
+                                          back make failure, bind diagnostic, diagnostic
+
+                                        case okay
+                                          link b1
+                                          firm computed
+                                            subtract
+                                              subtract(0, multiply(subtract(b0, 251), 256))
+                                              add(b1, 108)
+
+                                          stack.push
+                                            make cff-integer, bind value, computed
+                                    miss
+                                      back
+                                        make-blob-failure
+                                          bind code, 'cff-invalid-dictionary-byte'
+                                          bind message, 'reserved CFF DICT byte {b0}'
+                                          bind offset, token-position
+                                          bind rule, 'cff-dictionary'
+
+  fork test, is-above(stack.length, 0)
+    hold
+      back
+        make-blob-failure
+          bind code, 'cff-truncated-dictionary'
+          bind message, 'CFF DICT ended with trailing operands without operator'
+          bind offset, blob-cursor-position(cursor)
+          bind rule, 'cff-dictionary'
+
+  back make okay, bind value, entries
+
+task find-cff-dictionary-integer, mark private
+  take entries, like list, like cff-dictionary-entry
+  take operator-code, like number
+  take is-escaped, like boolean
+  take operand-index, like number
+  like maybe, like number
+
+  walk entries
+    take entry
+
+    fork test
+      hook test
+        and
+          is-equal(entry.operator-code, operator-code)
+          is-equal(entry.is-escaped, is-escaped)
+      hold
+        fork test, is-below(operand-index, entry.operands.length)
+          hold
+            sift entry.operands.get(operand-index)
+              case cff-integer
+                link value
+                back make some, bind value, value
+              case cff-real
+                back make none
+
+  back make none
+
+# ---- CFF Encoding, Charset, and FDSelect Readers ----
+
+task read-cff-encoding, mark roam
+  take cursor, like blob-cursor
+  take table-start, like number
+  take encoding-offset, like number
+  like blob-outcome, head cff-encoding
+
+  fork test
+    or
+      is-equal(encoding-offset, 0)
+      is-equal(encoding-offset, 1)
+    hold
+      back
+        make okay
+          bind value, make cff-encoding-predefined, bind predefined-id, encoding-offset
+
+  firm enter-outcome, blob-enter-at(cursor, table-start, encoding-offset, make none)
+
+  sift enter-outcome
+    case failure
+      link diagnostic
+      back make failure, bind diagnostic, diagnostic
+
+    case okay
+      link saved-frame
+      firm format-outcome, blob-read-u8(cursor)
+
+      sift format-outcome
+        case failure
+          link diagnostic
+          blob-leave-at(cursor, saved-frame)
+
+          back make failure, bind diagnostic, diagnostic
+
+        case okay
+          link raw-format
+          firm base-format, bitwise-and(raw-format, 0x7f)
+          firm has-supplement, is-unequal(bitwise-and(raw-format, 0x80), 0)
+          flex codes, like list, like number
+            make list
+          flex ranges, like list, like cff-encoding-range
+            make list
+
+          fork test, is-equal(base-format, 0)
+            hold
+              firm count-outcome, blob-read-u8(cursor)
+
+              sift count-outcome
+                case failure
+                  link diagnostic
+                  blob-leave-at(cursor, saved-frame)
+
+                  back make failure, bind diagnostic, diagnostic
+
+                case okay
+                  link code-count
+                  firm bytes-outcome, blob-read-bytes(cursor, code-count)
+
+                  sift bytes-outcome
+                    case failure
+                      link diagnostic
+                      blob-leave-at(cursor, saved-frame)
+
+                      back make failure, bind diagnostic, diagnostic
+                    case okay
+                      link parsed-codes
+                      save codes, parsed-codes
+            miss
+              fork test, is-equal(base-format, 1)
+                hold
+                  firm count-outcome, blob-read-u8(cursor)
+
+                  sift count-outcome
+                    case failure
+                      link diagnostic
+                      blob-leave-at(cursor, saved-frame)
+
+                      back make failure, bind diagnostic, diagnostic
+
+                    case okay
+                      link range-count
+                      flex index, 0
+
+                      walk test
+                        hook test, is-below(index, range-count)
+                        hook hold
+                          firm first-outcome, blob-read-u8(cursor)
+
+                          sift first-outcome
+                            case failure
+                              link diagnostic
+                              blob-leave-at(cursor, saved-frame)
+
+                              back make failure, bind diagnostic, diagnostic
+
+                            case okay
+                              link first-code
+                              firm left-outcome, blob-read-u8(cursor)
+
+                              sift left-outcome
+                                case failure
+                                  link diagnostic
+                                  blob-leave-at(cursor, saved-frame)
+
+                                  back make failure, bind diagnostic, diagnostic
+
+                                case okay
+                                  link remaining-count
+                                  ranges.push
+                                    make cff-encoding-range
+                                      bind first-code, first-code
+                                      bind remaining-count, remaining-count
+
+                          save index, add(index, 1)
+                miss
+                  blob-leave-at(cursor, saved-frame)
+
+                  back
+                    make-blob-failure
+                      bind code, 'cff-invalid-encoding-format'
+                      bind message, 'unsupported CFF encoding format {base-format}'
+                      bind offset, encoding-offset
+                      bind rule, 'cff-encoding'
+
+          flex supplements, like list, like cff-encoding-supplement
+            make list
+
+          fork test, has-supplement
+            hold
+              firm sup-count-outcome, blob-read-u8(cursor)
+
+              sift sup-count-outcome
+                case failure
+                  link diagnostic
+                  blob-leave-at(cursor, saved-frame)
+
+                  back make failure, bind diagnostic, diagnostic
+
+                case okay
+                  link sup-count
+                  flex sup-index, 0
+
+                  walk test
+                    hook test, is-below(sup-index, sup-count)
+                    hook hold
+                      firm code-outcome, blob-read-u8(cursor)
+
+                      sift code-outcome
+                        case failure
+                          link diagnostic
+                          blob-leave-at(cursor, saved-frame)
+
+                          back make failure, bind diagnostic, diagnostic
+
+                        case okay
+                          link character-code
+                          firm sid-outcome, blob-read-u16be(cursor)
+
+                          sift sid-outcome
+                            case failure
+                              link diagnostic
+                              blob-leave-at(cursor, saved-frame)
+
+                              back make failure, bind diagnostic, diagnostic
+
+                            case okay
+                              link glyph-sid
+                              supplements.push
+                                make cff-encoding-supplement
+                                  bind character-code, character-code
+                                  bind glyph-sid, glyph-sid
+
+                      save sup-index, add(sup-index, 1)
+
+          blob-leave-at(cursor, saved-frame)
+
+          fork test, is-equal(base-format, 0)
+            hold
+              back
+                make okay
+                  bind value
+                    make cff-encoding-format-0
+                      bind codes, codes
+                      bind supplements, supplements
+
+          back
+            make okay
+              bind value
+                make cff-encoding-format-1
+                  bind ranges, ranges
+                  bind supplements, supplements
+
+task read-cff-charset, mark roam
+  take cursor, like blob-cursor
+  take table-start, like number
+  take charset-offset, like number
+  take glyph-count, like number
+  like blob-outcome, head cff-charset
+
+  fork test
+    hook test
+      or
+        is-equal(charset-offset, 0)
+        is-equal(charset-offset, 1)
+        is-equal(charset-offset, 2)
+    hold
+      back
+        make okay
+          bind value, make cff-charset-predefined, bind predefined-id, charset-offset
+
+  firm enter-outcome, blob-enter-at(cursor, table-start, charset-offset, make none)
+
+  sift enter-outcome
+    case failure
+      link diagnostic
+      back make failure, bind diagnostic, diagnostic
+
+    case okay
+      link saved-frame
+      firm format-outcome, blob-read-u8(cursor)
+
+      sift format-outcome
+        case failure
+          link diagnostic
+          blob-leave-at(cursor, saved-frame)
+
+          back make failure, bind diagnostic, diagnostic
+
+        case okay
+          link format
+          firm needed, subtract(glyph-count, 1)
+
+          fork test, is-equal(format, 0)
+            hold
+              flex glyph-sids, like list, like number
+                make list
+              flex index, 0
+
+              walk test
+                hook test, is-below(index, needed)
+                hook hold
+                  firm sid-outcome, blob-read-u16be(cursor)
+
+                  sift sid-outcome
+                    case failure
+                      link diagnostic
+                      blob-leave-at(cursor, saved-frame)
+
+                      back make failure, bind diagnostic, diagnostic
+                    case okay
+                      link sid
+                      glyph-sids.push(sid)
+
+                  save index, add(index, 1)
+
+              blob-leave-at(cursor, saved-frame)
+
+              back
+                make okay
+                  bind value, make cff-charset-format-0, bind glyph-sids, glyph-sids
+
+          fork test, or(is-equal(format, 1), is-equal(format, 2))
+            hold
+              flex ranges, like list, like cff-charset-range
+                make list
+              flex covered, 0
+
+              walk test
+                hook test, is-below(covered, needed)
+                hook hold
+                  firm first-outcome, blob-read-u16be(cursor)
+
+                  sift first-outcome
+                    case failure
+                      link diagnostic
+                      blob-leave-at(cursor, saved-frame)
+
+                      back make failure, bind diagnostic, diagnostic
+
+                    case okay
+                      link first-sid
+                      flex remaining, 0
+
+                      fork test, is-equal(format, 1)
+                        hold
+                          firm left-outcome, blob-read-u8(cursor)
+
+                          sift left-outcome
+                            case failure
+                              link diagnostic
+                              blob-leave-at(cursor, saved-frame)
+
+                              back make failure, bind diagnostic, diagnostic
+                            case okay
+                              link value
+                              save remaining, value
+                        miss
+                          firm left-outcome, blob-read-u16be(cursor)
+
+                          sift left-outcome
+                            case failure
+                              link diagnostic
+                              blob-leave-at(cursor, saved-frame)
+
+                              back make failure, bind diagnostic, diagnostic
+                            case okay
+                              link value
+                              save remaining, value
+
+                      ranges.push
+                        make cff-charset-range
+                          bind first-sid, first-sid
+                          bind remaining-count, remaining
+
+                      save covered, add(covered, add(1, remaining))
+
+              blob-leave-at(cursor, saved-frame)
+
+              fork test, is-equal(format, 1)
+                hold
+                  back
+                    make okay
+                      bind value, make cff-charset-format-1, bind ranges, ranges
+
+              back make okay, bind value, make cff-charset-format-2, bind ranges, ranges
+
+          blob-leave-at(cursor, saved-frame)
+
+          back
+            make-blob-failure
+              bind code, 'cff-invalid-charset-format'
+              bind message, 'unsupported CFF charset format {format}'
+              bind offset, charset-offset
+              bind rule, 'cff-charset'
+
+task read-cff-fd-select, mark roam
+  take cursor, like blob-cursor
+  take table-start, like number
+  take fd-select-offset, like number
+  take glyph-count, like number
+  like blob-outcome, head cff-fd-select
+
+  firm enter-outcome, blob-enter-at(cursor, table-start, fd-select-offset, make none)
+
+  sift enter-outcome
+    case failure
+      link diagnostic
+      back make failure, bind diagnostic, diagnostic
+
+    case okay
+      link saved-frame
+      firm format-outcome, blob-read-u8(cursor)
+
+      sift format-outcome
+        case failure
+          link diagnostic
+          blob-leave-at(cursor, saved-frame)
+
+          back make failure, bind diagnostic, diagnostic
+
+        case okay
+          link format
+
+          fork test, is-equal(format, 0)
+            hold
+              firm bytes-outcome, blob-read-bytes(cursor, glyph-count)
+
+              blob-leave-at(cursor, saved-frame)
+
+              sift bytes-outcome
+                case failure
+                  link diagnostic
+                  back make failure, bind diagnostic, diagnostic
+
+                case okay
+                  link fd-indices
+                  back
+                    make okay
+                      bind value
+                        make cff-fd-select-format-0, bind fd-indices, fd-indices
+
+          fork test, is-equal(format, 3)
+            hold
+              firm count-outcome, blob-read-u16be(cursor)
+
+              sift count-outcome
+                case failure
+                  link diagnostic
+                  blob-leave-at(cursor, saved-frame)
+
+                  back make failure, bind diagnostic, diagnostic
+
+                case okay
+                  link range-count
+                  flex ranges, like list, like cff-fd-select-range
+                    make list
+                  flex index, 0
+
+                  walk test
+                    hook test, is-below(index, range-count)
+                    hook hold
+                      firm first-outcome, blob-read-u16be(cursor)
+
+                      sift first-outcome
+                        case failure
+                          link diagnostic
+                          blob-leave-at(cursor, saved-frame)
+
+                          back make failure, bind diagnostic, diagnostic
+
+                        case okay
+                          link first-glyph
+                          firm fd-outcome, blob-read-u8(cursor)
+
+                          sift fd-outcome
+                            case failure
+                              link diagnostic
+                              blob-leave-at(cursor, saved-frame)
+
+                              back make failure, bind diagnostic, diagnostic
+
+                            case okay
+                              link fd-index
+                              ranges.push
+                                make cff-fd-select-range
+                                  bind first-glyph, first-glyph
+                                  bind fd-index, fd-index
+
+                      save index, add(index, 1)
+
+                  firm sentinel-outcome, blob-read-u16be(cursor)
+
+                  blob-leave-at(cursor, saved-frame)
+
+                  sift sentinel-outcome
+                    case failure
+                      link diagnostic
+                      back make failure, bind diagnostic, diagnostic
+
+                    case okay
+                      link sentinel
+                      back
+                        make okay
+                          bind value
+                            make cff-fd-select-format-3
+                              bind ranges, ranges
+                              bind sentinel, sentinel
+
+          fork test, is-equal(format, 4)
+            hold
+              firm count-outcome, blob-read-u32be(cursor)
+
+              sift count-outcome
+                case failure
+                  link diagnostic
+                  blob-leave-at(cursor, saved-frame)
+
+                  back make failure, bind diagnostic, diagnostic
+
+                case okay
+                  link range-count
+                  flex ranges, like list, like cff-fd-select-range
+                    make list
+                  flex index, 0
+
+                  walk test
+                    hook test, is-below(index, range-count)
+                    hook hold
+                      firm first-outcome, blob-read-u32be(cursor)
+
+                      sift first-outcome
+                        case failure
+                          link diagnostic
+                          blob-leave-at(cursor, saved-frame)
+
+                          back make failure, bind diagnostic, diagnostic
+
+                        case okay
+                          link first-glyph
+                          firm fd-outcome, blob-read-u16be(cursor)
+
+                          sift fd-outcome
+                            case failure
+                              link diagnostic
+                              blob-leave-at(cursor, saved-frame)
+
+                              back make failure, bind diagnostic, diagnostic
+
+                            case okay
+                              link fd-index
+                              ranges.push
+                                make cff-fd-select-range
+                                  bind first-glyph, first-glyph
+                                  bind fd-index, fd-index
+
+                      save index, add(index, 1)
+
+                  firm sentinel-outcome, blob-read-u32be(cursor)
+
+                  blob-leave-at(cursor, saved-frame)
+
+                  sift sentinel-outcome
+                    case failure
+                      link diagnostic
+                      back make failure, bind diagnostic, diagnostic
+
+                    case okay
+                      link sentinel
+                      back
+                        make okay
+                          bind value
+                            make cff-fd-select-format-4
+                              bind ranges, ranges
+                              bind sentinel, sentinel
+
+          blob-leave-at(cursor, saved-frame)
+
+          back
+            make-blob-failure
+              bind code, 'cff-invalid-fd-select-format'
+              bind message, 'unsupported CFF FDSelect format {format}'
+              bind offset, fd-select-offset
+              bind rule, 'cff-fd-select'
+
+# ---- Type 2 CharString Command Decoder (`5177.Type2.pdf`) ----
+
+task type-two-operator-name, mark private
+  take operator-code, like number
+  take is-escaped, like boolean
+  like text
+
+  fork test, is-escaped
+    hold
+      sift operator-code
+        case 3
+          back 'and'
+        case 4
+          back 'or'
+        case 5
+          back 'not'
+        case 9
+          back 'abs'
+        case 10
+          back 'add'
+        case 11
+          back 'sub'
+        case 12
+          back 'div'
+        case 14
+          back 'neg'
+        case 15
+          back 'eq'
+        case 18
+          back 'drop'
+        case 20
+          back 'put'
+        case 21
+          back 'get'
+        case 22
+          back 'ifelse'
+        case 23
+          back 'random'
+        case 24
+          back 'mul'
+        case 26
+          back 'sqrt'
+        case 27
+          back 'dup'
+        case 28
+          back 'exch'
+        case 29
+          back 'index'
+        case 30
+          back 'roll'
+        case 34
+          back 'hflex'
+        case 35
+          back 'flex'
+        case 36
+          back 'hflex1'
+        case 37
+          back 'flex1'
+        miss back 'escape-{operator-code}'
+
+  sift operator-code
+    case 1
+      back 'hstem'
+    case 3
+      back 'vstem'
+    case 4
+      back 'vmoveto'
+    case 5
+      back 'rlineto'
+    case 6
+      back 'hlineto'
+    case 7
+      back 'vlineto'
+    case 8
+      back 'rrcurveto'
+    case 10
+      back 'callsubr'
+    case 11
+      back 'return'
+    case 14
+      back 'endchar'
+    case 15
+      back 'vsindex'
+    case 16
+      back 'blend'
+    case 18
+      back 'hstemhm'
+    case 19
+      back 'hintmask'
+    case 20
+      back 'cntrmask'
+    case 21
+      back 'rmoveto'
+    case 22
+      back 'hmoveto'
+    case 23
+      back 'vstemhm'
+    case 24
+      back 'rcurveline'
+    case 25
+      back 'rlinecurve'
+    case 26
+      back 'vvcurveto'
+    case 27
+      back 'hhcurveto'
+    case 29
+      back 'callgsubr'
+    case 30
+      back 'vhcurveto'
+    case 31
+      back 'hvcurveto'
+    miss back 'op-{operator-code}'
+
+task decode-type-two-charstring, mark roam
+  take octets, like list, like number
+  like blob-outcome, like list, like type-two-command
+
+  firm cursor, make-blob-cursor(octets)
+
+  flex commands, like list, like type-two-command
+    make list
+  flex stack, like list, like float
+    make list
+  flex stem-count, 0
+
+  walk test
+    hook test, not(blob-cursor-at-end(cursor))
+    hook hold
+      firm byte-outcome, blob-read-u8(cursor)
+
+      sift byte-outcome
+        case failure
+          link diagnostic
+          back make failure, bind diagnostic, diagnostic
+
+        case okay
+          link b0
+
+          fork test, is-equal(b0, 28)
+            hold
+              firm i16-outcome, blob-read-i16be(cursor)
+
+              sift i16-outcome
+                case failure
+                  link diagnostic
+                  back make failure, bind diagnostic, diagnostic
+                case okay
+                  link value
+                  stack.push(to-decimal(value))
+            miss
+              fork test, is-equal(b0, 255)
+                hold
+                  firm fixed-outcome, blob-read-i32be(cursor)
+
+                  sift fixed-outcome
+                    case failure
+                      link diagnostic
+                      back make failure, bind diagnostic, diagnostic
+                    case okay
+                      link raw-fixed
+                      stack.push(divide(to-decimal(raw-fixed), 65536.0))
+                miss
+                  fork test, and(is-minimum(b0, 32), is-maximum(b0, 246))
+                    hold
+                      stack.push(to-decimal(subtract(b0, 139)))
+                    miss
+                      fork test, and(is-minimum(b0, 247), is-maximum(b0, 250))
+                        hold
+                          firm b1-outcome, blob-read-u8(cursor)
+
+                          sift b1-outcome
+                            case failure
+                              link diagnostic
+                              back make failure, bind diagnostic, diagnostic
+                            case okay
+                              link b1
+                              firm computed
+                                add(add(multiply(subtract(b0, 247), 256), b1), 108)
+
+                              stack.push(to-decimal(computed))
+                        miss
+                          fork test, and(is-minimum(b0, 251), is-maximum(b0, 254))
+                            hold
+                              firm b1-outcome, blob-read-u8(cursor)
+
+                              sift b1-outcome
+                                case failure
+                                  link diagnostic
+                                  back make failure, bind diagnostic, diagnostic
+
+                                case okay
+                                  link b1
+                                  firm computed
+                                    subtract
+                                      subtract(0, multiply(subtract(b0, 251), 256))
+                                      add(b1, 108)
+
+                                  stack.push(to-decimal(computed))
+                            miss
+                              flex operator-code, b0
+                              flex is-escaped, false
+
+                              fork test, is-equal(b0, 12)
+                                hold
+                                  firm b1-outcome, blob-read-u8(cursor)
+
+                                  sift b1-outcome
+                                    case failure
+                                      link diagnostic
+                                      back make failure, bind diagnostic, diagnostic
+                                    case okay
+                                      link b1
+                                      save operator-code, b1
+                                      save is-escaped, true
+
+                              fork test
+                                hook test
+                                  and
+                                    not(is-escaped)
+                                    or
+                                      is-equal(operator-code, 1)
+                                      is-equal(operator-code, 3)
+                                      is-equal(operator-code, 18)
+                                      is-equal(operator-code, 23)
+                                hold
+                                  save stem-count
+                                    add(stem-count, divide(stack.length, 2))
+
+                              flex mask-bytes, like list, like number
+                                make list
+
+                              fork test
+                                hook test
+                                  and
+                                    not(is-escaped)
+                                    or
+                                      is-equal(operator-code, 19)
+                                      is-equal(operator-code, 20)
+                                hold
+                                  save stem-count
+                                    add(stem-count, divide(stack.length, 2))
+                                  firm mask-length, divide(add(stem-count, 7), 8)
+                                  firm mask-outcome
+                                    blob-read-bytes(cursor, mask-length)
+
+                                  sift mask-outcome
+                                    case failure
+                                      link diagnostic
+                                      back make failure, bind diagnostic, diagnostic
+                                    case okay
+                                      link parsed-mask
+                                      save mask-bytes, parsed-mask
+
+                              commands.push
+                                make type-two-command
+                                  bind operator-name
+                                    type-two-operator-name(operator-code, is-escaped)
+                                  bind operator-code, operator-code
+                                  bind is-escaped, is-escaped
+                                  bind arguments, stack
+                                  bind mask-bytes, mask-bytes
+
+                              save stack, make list
+
+  back make okay, bind value, commands
+
+# ---- Full CFF 1.0, CFF2, and VORG Table Readers ----
+
+task read-full-cff-table, mark roam
+  take octets, like list, like number
+  like blob-outcome, head cff-full-table
+
+  firm cursor, make-blob-cursor(octets)
+  firm table-start, blob-cursor-position(cursor)
+  firm major-outcome, blob-read-u8(cursor)
+
+  sift major-outcome
+    case failure
+      link diagnostic
+      back make failure, bind diagnostic, diagnostic
+
+    case okay
+      link major-version
+      firm minor-outcome, blob-read-u8(cursor)
+
+      sift minor-outcome
+        case failure
+          link diagnostic
+          back make failure, bind diagnostic, diagnostic
+
+        case okay
+          link minor-version
+          firm hdr-size-outcome, blob-read-u8(cursor)
+
+          sift hdr-size-outcome
+            case failure
+              link diagnostic
+              back make failure, bind diagnostic, diagnostic
+
+            case okay
+              link header-size
+              firm off-size-outcome, blob-read-u8(cursor)
+
+              sift off-size-outcome
+                case failure
+                  link diagnostic
+                  back make failure, bind diagnostic, diagnostic
+
+                case okay
+                  link offset-size
+
+                  fork test, is-unequal(major-version, 1)
+                    hold
+                      back
+                        make-blob-failure
+                          bind code, 'cff-invalid-version'
+                          bind message
+                            'CFF 1.0 major version must equal 1, found {major-version}'
+                          bind offset, table-start
+                          bind rule, 'compact-font-format-header'
+
+                  fork test, is-above(header-size, 4)
+                    hold
+                      firm skip-outcome, blob-skip(cursor, subtract(header-size, 4))
+
+                      sift skip-outcome
+                        case failure
+                          link diagnostic
+                          back make failure, bind diagnostic, diagnostic
+
+                        case okay
+                          link skipped-header
+
+                          fork test, is-below(skipped-header, 0)
+                            hold
+                              back
+                                make-blob-failure
+                                  bind code, 'cff-header'
+                                  bind message, 'invalid skip'
+                                  bind offset, 0
+                                  bind rule, 'compact-font-format-header'
+
+                  firm name-index-outcome, read-full-cff-index(cursor)
+
+                  sift name-index-outcome
+                    case failure
+                      link diagnostic
+                      back make failure, bind diagnostic, diagnostic
+
+                    case okay
+                      link name-index
+                      flex font-names, like list, like text
+                        make list
+
+                      walk name-index.entries
+                        take raw-name
+                        font-names.push(blob-decode-text(raw-name, make ascii))
+
+                      firm top-dict-index-outcome, read-full-cff-index(cursor)
+
+                      sift top-dict-index-outcome
+                        case failure
+                          link diagnostic
+                          back make failure, bind diagnostic, diagnostic
+
+                        case okay
+                          link top-dict-index
+                          flex top-dictionaries
+                            like list, like list, like cff-dictionary-entry
+                            make list
+
+                          walk top-dict-index.entries
+                            take dict-bytes
+                            firm decoded-outcome, decode-cff-dictionary(dict-bytes)
+
+                            sift decoded-outcome
+                              case failure
+                                link diagnostic
+                                back make failure, bind diagnostic, diagnostic
+                              case okay
+                                link dict-entries
+                                top-dictionaries.push(dict-entries)
+
+                          firm string-index-outcome, read-full-cff-index(cursor)
+
+                          sift string-index-outcome
+                            case failure
+                              link diagnostic
+                              back make failure, bind diagnostic, diagnostic
+
+                            case okay
+                              link string-index
+                              flex strings, like list, like text
+                                make list
+
+                              walk string-index.entries
+                                take raw-string
+                                strings.push(blob-decode-text(raw-string, make latin1))
+
+                              firm global-subrs-outcome, read-full-cff-index(cursor)
+
+                              sift global-subrs-outcome
+                                case failure
+                                  link diagnostic
+                                  back make failure, bind diagnostic, diagnostic
+
+                                case okay
+                                  link global-subroutines
+                                  flex charstrings, like maybe, like cff-index-data
+                                    make none
+                                  flex encoding, like maybe, like cff-encoding
+                                    make none
+                                  flex charset, like maybe, like cff-charset
+                                    make none
+                                  flex fd-select, like maybe, like cff-fd-select
+                                    make none
+                                  flex private-dictionary
+                                    like maybe, like cff-private-dictionary
+                                    make none
+
+                                  fork test, is-above(top-dictionaries.length, 0)
+                                    hold
+                                      firm first-dict, top-dictionaries.get(0)
+                                      flex glyph-count, 0
+
+                                      # CharStrings offset (operator 17)
+                                      sift
+                                        find-cff-dictionary-integer first-dict
+                                          17
+                                          false
+                                          0
+
+                                        case some
+                                          link cs-offset
+                                          firm enter-cs
+                                            blob-enter-at cursor
+                                              table-start
+                                              cs-offset
+                                              make none
+
+                                          sift enter-cs
+                                            case failure
+                                              link diagnostic
+                                              back
+                                                make failure
+                                                  bind diagnostic, diagnostic
+
+                                            case okay
+                                              link saved-frame
+                                              firm cs-outcome
+                                                read-full-cff-index(cursor)
+
+                                              blob-leave-at(cursor, saved-frame)
+
+                                              sift cs-outcome
+                                                case failure
+                                                  link diagnostic
+                                                  back
+                                                    make failure
+                                                      bind diagnostic, diagnostic
+                                                case okay
+                                                  link parsed-cs
+                                                  save glyph-count, parsed-cs.count
+                                                  save charstrings
+                                                    make some, bind value, parsed-cs
+
+                                        case none
+                                          save glyph-count, 0
+
+                                      # Encoding offset (operator 16,
+                                      # default 0)
+                                      sift
+                                        find-cff-dictionary-integer first-dict
+                                          16
+                                          false
+                                          0
+
+                                        case some
+                                          link enc-offset
+                                          firm enc-outcome
+                                            read-cff-encoding cursor
+                                              table-start
+                                              enc-offset
+
+                                          sift enc-outcome
+                                            case failure
+                                              link diagnostic
+                                              back
+                                                make failure
+                                                  bind diagnostic, diagnostic
+                                            case okay
+                                              link parsed-enc
+                                              save encoding
+                                                make some, bind value, parsed-enc
+
+                                        case none
+                                          save encoding
+                                            make some
+                                              bind value
+                                                make cff-encoding-predefined
+                                                  bind predefined-id, 0
+
+                                      # Charset offset (operator 15,
+                                      # default 0)
+                                      sift
+                                        find-cff-dictionary-integer first-dict
+                                          15
+                                          false
+                                          0
+
+                                        case some
+                                          link charset-offset
+                                          firm charset-outcome
+                                            read-cff-charset
+                                              bind cursor, cursor
+                                              bind table-start, table-start
+                                              bind charset-offset, charset-offset
+                                              bind glyph-count, glyph-count
+
+                                          sift charset-outcome
+                                            case failure
+                                              link diagnostic
+                                              back
+                                                make failure
+                                                  bind diagnostic, diagnostic
+                                            case okay
+                                              link parsed-charset
+                                              save charset
+                                                make some, bind value, parsed-charset
+
+                                        case none
+                                          save charset
+                                            make some
+                                              bind value
+                                                make cff-charset-predefined
+                                                  bind predefined-id, 0
+
+                                      # FDSelect offset (escaped
+                                      # operator 12 37)
+                                      sift
+                                        find-cff-dictionary-integer first-dict
+                                          37
+                                          true
+                                          0
+
+                                        case some
+                                          link fd-offset
+                                          firm fd-outcome
+                                            read-cff-fd-select
+                                              bind cursor, cursor
+                                              bind table-start, table-start
+                                              bind fd-select-offset, fd-offset
+                                              bind glyph-count, glyph-count
+
+                                          sift fd-outcome
+                                            case failure
+                                              link diagnostic
+                                              back
+                                                make failure
+                                                  bind diagnostic, diagnostic
+                                            case okay
+                                              link parsed-fd
+                                              save fd-select
+                                                make some, bind value, parsed-fd
+
+                                        case none
+                                          save glyph-count, glyph-count
+
+                                      # Private DICT (operator 18: size,
+                                      # offset)
+                                      sift
+                                        find-cff-dictionary-integer first-dict
+                                          18
+                                          false
+                                          0
+
+                                        case some
+                                          link private-size
+
+                                          sift
+                                            find-cff-dictionary-integer first-dict
+                                              18
+                                              false
+                                              1
+
+                                            case some
+                                              link private-offset
+                                              firm enter-private
+                                                blob-enter-at
+                                                  bind cursor, cursor
+                                                  bind base, table-start
+                                                  bind offset, private-offset
+                                                  bind slice-length
+                                                    make some, bind value, private-size
+
+                                              sift enter-private
+                                                case failure
+                                                  link diagnostic
+                                                  back
+                                                    make failure
+                                                      bind diagnostic, diagnostic
+
+                                                case okay
+                                                  link saved-frame
+                                                  firm priv-bytes-outcome
+                                                    blob-read-bytes cursor, private-size
+
+                                                  blob-leave-at(cursor, saved-frame)
+
+                                                  sift priv-bytes-outcome
+                                                    case failure
+                                                      link diagnostic
+                                                      back
+                                                        make failure
+                                                          bind diagnostic, diagnostic
+
+                                                    case okay
+                                                      link priv-bytes
+                                                      firm priv-dict-outcome
+                                                        decode-cff-dictionary priv-bytes
+
+                                                      sift priv-dict-outcome
+                                                        case failure
+                                                          link diagnostic
+                                                          back
+                                                            make failure
+                                                              bind diagnostic
+                                                                diagnostic
+
+                                                        case okay
+                                                          link priv-entries
+                                                          flex local-subrs
+                                                            like maybe
+                                                              like cff-index-data
+                                                            make none
+
+                                                          sift
+                                                            find-cff-dictionary-integer priv-entries
+                                                              19
+                                                              false
+                                                              0
+
+                                                            case some
+                                                              link subrs-rel-offset
+                                                              firm enter-subrs
+                                                                blob-enter-at
+                                                                  bind cursor, cursor
+                                                                  bind base
+                                                                    add table-start
+                                                                      private-offset
+                                                                  bind offset
+                                                                    subrs-rel-offset
+                                                                  bind slice-length
+                                                                    make none
+
+                                                              sift enter-subrs
+                                                                case failure
+                                                                  link diagnostic
+                                                                  back
+                                                                    make failure
+                                                                      bind diagnostic
+                                                                        diagnostic
+
+                                                                case okay
+                                                                  link subr-frame
+                                                                  firm subrs-outcome
+                                                                    read-full-cff-index cursor
+
+                                                                  blob-leave-at cursor
+                                                                    subr-frame
+
+                                                                  sift subrs-outcome
+                                                                    case failure
+                                                                      link diagnostic
+                                                                      back
+                                                                        make failure
+                                                                          bind diagnostic
+                                                                            diagnostic
+
+                                                                    case okay
+                                                                      link parsed-subrs
+                                                                      save local-subrs
+                                                                        make some
+                                                                          bind value
+                                                                            parsed-subrs
+
+                                                            case none
+                                                              save glyph-count
+                                                                glyph-count
+
+                                                          save private-dictionary
+                                                            make some
+                                                              bind value
+                                                                make cff-private-dictionary
+                                                                  bind entries
+                                                                    priv-entries
+                                                                  bind local-subroutines
+                                                                    local-subrs
+
+                                            case none
+                                              save glyph-count, glyph-count
+
+                                        case none
+                                          save glyph-count, glyph-count
+
+                                  back
+                                    make okay
+                                      bind value
+                                        make cff-full-table
+                                          bind header
+                                            make cff-header
+                                              bind major-version, major-version
+                                              bind minor-version, minor-version
+                                              bind header-size, header-size
+                                              bind offset-size, offset-size
+                                          bind font-names, font-names
+                                          bind top-dictionaries, top-dictionaries
+                                          bind strings, strings
+                                          bind global-subroutines, global-subroutines
+                                          bind charstrings, charstrings
+                                          bind encoding, encoding
+                                          bind charset, charset
+                                          bind fd-select, fd-select
+                                          bind private-dictionary, private-dictionary
+
+task read-cff2-table, mark roam
+  take octets, like list, like number
+  like blob-outcome, head cff2-full-table
+
+  firm cursor, make-blob-cursor(octets)
+  firm table-start, blob-cursor-position(cursor)
+  firm major-outcome, blob-read-u8(cursor)
+
+  sift major-outcome
+    case failure
+      link diagnostic
+      back make failure, bind diagnostic, diagnostic
+
+    case okay
+      link major-version
+      firm minor-outcome, blob-read-u8(cursor)
+
+      sift minor-outcome
+        case failure
+          link diagnostic
+          back make failure, bind diagnostic, diagnostic
+
+        case okay
+          link minor-version
+          firm hdr-size-outcome, blob-read-u8(cursor)
+
+          sift hdr-size-outcome
+            case failure
+              link diagnostic
+              back make failure, bind diagnostic, diagnostic
+
+            case okay
+              link header-size
+              firm top-len-outcome, blob-read-u16be(cursor)
+
+              sift top-len-outcome
+                case failure
+                  link diagnostic
+                  back make failure, bind diagnostic, diagnostic
+
+                case okay
+                  link top-dictionary-length
+
+                  fork test, is-unequal(major-version, 2)
+                    hold
+                      back
+                        make-blob-failure
+                          bind code, 'cff2-invalid-version'
+                          bind message
+                            'CFF2 majorVersion must equal 2, found {major-version}'
+                          bind offset, table-start
+                          bind rule, 'compact-font-format-two-header'
+
+                  fork test, is-above(header-size, 5)
+                    hold
+                      firm skip-outcome, blob-skip(cursor, subtract(header-size, 5))
+
+                      sift skip-outcome
+                        case failure
+                          link diagnostic
+                          back make failure, bind diagnostic, diagnostic
+
+                        case okay
+                          link skipped
+
+                          fork test, is-below(skipped, 0)
+                            hold
+                              back
+                                make-blob-failure
+                                  bind code, 'cff2-header'
+                                  bind message, 'invalid skip'
+                                  bind offset, 0
+                                  bind rule, 'compact-font-format-two-header'
+
+                  firm top-bytes-outcome, blob-read-bytes(cursor, top-dictionary-length)
+
+                  sift top-bytes-outcome
+                    case failure
+                      link diagnostic
+                      back make failure, bind diagnostic, diagnostic
+
+                    case okay
+                      link top-bytes
+                      firm top-dict-outcome, decode-cff-dictionary(top-bytes)
+
+                      sift top-dict-outcome
+                        case failure
+                          link diagnostic
+                          back make failure, bind diagnostic, diagnostic
+
+                        case okay
+                          link top-dictionary
+                          firm global-subrs-outcome, read-cff2-index(cursor)
+
+                          sift global-subrs-outcome
+                            case failure
+                              link diagnostic
+                              back make failure, bind diagnostic, diagnostic
+
+                            case okay
+                              link global-subroutines
+                              flex charstrings, like maybe, like cff-index-data
+                                make none
+                              flex fd-array, like maybe, like cff-index-data
+                                make none
+                              flex fd-select, like maybe, like cff-fd-select
+                                make none
+                              firm variation-store-offset
+                                find-cff-dictionary-integer top-dictionary, 24, false, 0
+                              flex glyph-count, 0
+
+                              # CharStrings (operator 17)
+                              sift
+                                find-cff-dictionary-integer top-dictionary, 17, false, 0
+
+                                case some
+                                  link cs-offset
+                                  firm enter-cs
+                                    blob-enter-at cursor
+                                      table-start
+                                      cs-offset
+                                      make none
+
+                                  sift enter-cs
+                                    case failure
+                                      link diagnostic
+                                      back make failure, bind diagnostic, diagnostic
+
+                                    case okay
+                                      link saved-frame
+                                      firm cs-outcome, read-cff2-index(cursor)
+
+                                      blob-leave-at(cursor, saved-frame)
+
+                                      sift cs-outcome
+                                        case failure
+                                          link diagnostic
+                                          back make failure, bind diagnostic, diagnostic
+                                        case okay
+                                          link parsed-cs
+                                          save glyph-count, parsed-cs.count
+                                          save charstrings
+                                            make some, bind value, parsed-cs
+
+                                case none
+                                  save glyph-count, 0
+
+                              # FDArray (escaped operator 12 36)
+                              sift
+                                find-cff-dictionary-integer(top-dictionary, 36, true, 0)
+
+                                case some
+                                  link fda-offset
+                                  firm enter-fda
+                                    blob-enter-at cursor
+                                      table-start
+                                      fda-offset
+                                      make none
+
+                                  sift enter-fda
+                                    case failure
+                                      link diagnostic
+                                      back make failure, bind diagnostic, diagnostic
+
+                                    case okay
+                                      link saved-frame
+                                      firm fda-outcome, read-cff2-index(cursor)
+
+                                      blob-leave-at(cursor, saved-frame)
+
+                                      sift fda-outcome
+                                        case failure
+                                          link diagnostic
+                                          back make failure, bind diagnostic, diagnostic
+                                        case okay
+                                          link parsed-fda
+                                          save fd-array
+                                            make some, bind value, parsed-fda
+
+                                case none
+                                  save glyph-count, glyph-count
+
+                              # FDSelect (escaped operator 12
+                              # 37)
+                              sift
+                                find-cff-dictionary-integer(top-dictionary, 37, true, 0)
+
+                                case some
+                                  link fds-offset
+                                  firm fds-outcome
+                                    read-cff-fd-select
+                                      bind cursor, cursor
+                                      bind table-start, table-start
+                                      bind fd-select-offset, fds-offset
+                                      bind glyph-count, glyph-count
+
+                                  sift fds-outcome
+                                    case failure
+                                      link diagnostic
+                                      back make failure, bind diagnostic, diagnostic
+                                    case okay
+                                      link parsed-fds
+                                      save fd-select, make some, bind value, parsed-fds
+
+                                case none
+                                  save glyph-count, glyph-count
+
+                              back
+                                make okay
+                                  bind value
+                                    make cff2-full-table
+                                      bind header
+                                        make cff2-header
+                                          bind major-version, major-version
+                                          bind minor-version, minor-version
+                                          bind header-size, header-size
+                                          bind top-dictionary-length
+                                            top-dictionary-length
+                                      bind top-dictionary, top-dictionary
+                                      bind global-subroutines, global-subroutines
+                                      bind charstrings, charstrings
+                                      bind fd-array, fd-array
+                                      bind fd-select, fd-select
+                                      bind variation-store-offset
+                                        variation-store-offset
+
+task read-vorg-table, mark roam
+  take octets, like list, like number
+  like blob-outcome, head font-vorg
+
+  firm cursor, make-blob-cursor(octets)
+  firm major-outcome, blob-read-u16be(cursor)
+
+  sift major-outcome
+    case failure
+      link diagnostic
+      back make failure, bind diagnostic, diagnostic
+
+    case okay
+      link major-version
+      firm minor-outcome, blob-read-u16be(cursor)
+
+      sift minor-outcome
+        case failure
+          link diagnostic
+          back make failure, bind diagnostic, diagnostic
+
+        case okay
+          link minor-version
+          firm default-outcome, blob-read-i16be(cursor)
+
+          sift default-outcome
+            case failure
+              link diagnostic
+              back make failure, bind diagnostic, diagnostic
+
+            case okay
+              link default-vertical-origin-y
+              firm count-outcome, blob-read-u16be(cursor)
+
+              sift count-outcome
+                case failure
+                  link diagnostic
+                  back make failure, bind diagnostic, diagnostic
+
+                case okay
+                  link metric-count
+                  flex metrics, like list, like vorg-metric
+                    make list
+                  flex index, 0
+
+                  walk test
+                    hook test, is-below(index, metric-count)
+                    hook hold
+                      firm glyph-outcome, blob-read-u16be(cursor)
+
+                      sift glyph-outcome
+                        case failure
+                          link diagnostic
+                          back make failure, bind diagnostic, diagnostic
+
+                        case okay
+                          link glyph-index
+                          firm origin-outcome, blob-read-i16be(cursor)
+
+                          sift origin-outcome
+                            case failure
+                              link diagnostic
+                              back make failure, bind diagnostic, diagnostic
+
+                            case okay
+                              link vertical-origin-y
+                              metrics.push
+                                make vorg-metric
+                                  bind glyph-index, glyph-index
+                                  bind vertical-origin-y, vertical-origin-y
+
+                      save index, add(index, 1)
+
+                  back
+                    make okay
+                      bind value
+                        make font-vorg
+                          bind major-version, major-version
+                          bind minor-version, minor-version
+                          bind default-vertical-origin-y, default-vertical-origin-y
+                          bind metrics, metrics
+
+# ---- Adobe Standard Strings (391 entries, SID 0..390) + Custom Lookup ----
+
+task resolve-cff-string
+  take sid, like number
+  take custom-strings, like list, like text
+  like maybe, like text
+
+  fork test, is-below(sid, 0)
+    hold back make none
+
+  fork test, is-below(sid, 391)
+    hold
+      firm standard, adobe-standard-strings()
+      back make some, bind value, standard.get(sid)
+
+  firm custom-index, subtract(sid, 391)
+
+  fork test, is-below(custom-index, custom-strings.length)
+    hold
+      back make some, bind value, custom-strings.get(custom-index)
+
+  back make none
+
+# ---- Declarative `@term/base/lace/bytes` Serializers (CFF INDEX, CFF2, VORG) ----
+
+task write-cff-index-to-sink
+  mark private
+  mark roam
+  take sink, like byte-sink
+  take entries, like list, like list, like number
+  take use-u32-count, like boolean
+
+  fork test, use-u32-count
+    hold
+      write-u32-be(sink, entries.length)
+    miss
+      write-u16-be(sink, entries.length)
+
+  fork test, is-equal(entries.length, 0)
+    hold back
+
+  flex total-bytes, 1
+
+  walk entries
+    take entry
+    save total-bytes, add(total-bytes, entry.length)
+
+  flex offset-size, 1
+
+  fork test, is-above(total-bytes, 255)
+    hold
+      save offset-size, 2
+
+  fork test, is-above(total-bytes, 65535)
+    hold
+      save offset-size, 4
+
+  write-u8(sink, offset-size)
+
+  flex current-offset, 1
+
+  fork test, is-equal(offset-size, 1)
+    hold
+      write-u8(sink, current-offset)
+    miss
+      fork test, is-equal(offset-size, 2)
+        hold
+          write-u16-be(sink, current-offset)
+        miss
+          write-u32-be(sink, current-offset)
+
+  walk entries
+    take entry
+    save current-offset, add(current-offset, entry.length)
+    fork test, is-equal(offset-size, 1)
+      hold
+        write-u8(sink, current-offset)
+      miss
+        fork test, is-equal(offset-size, 2)
+          hold
+            write-u16-be(sink, current-offset)
+          miss
+            write-u32-be(sink, current-offset)
+
+  walk entries
+    take entry
+    write-octet-list(sink, entry)
+
+task write-cff-index-bytes, mark roam
+  take entries, like list, like list, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-cff-index-to-sink(sink, entries, false)
+  back from-byte-list(finish-octet-list(sink))
+
+task write-cff2-table-bytes, mark roam
+  take top-dictionary-bytes, like list, like number
+  take global-subroutine-entries, like list, like list, like number
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-u8(sink, 2)
+  write-u8(sink, 0)
+  write-u8(sink, 5)
+  write-u16-be(sink, top-dictionary-bytes.length)
+  write-octet-list(sink, top-dictionary-bytes)
+  write-cff-index-to-sink(sink, global-subroutine-entries, true)
+
+  back from-byte-list(finish-octet-list(sink))
+
+task write-vorg-table-bytes
+  take vorg, like font-vorg
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-u16-be(sink, vorg.major-version)
+  write-u16-be(sink, vorg.minor-version)
+  write-u16-be(sink, bitwise-and(vorg.default-vertical-origin-y, 0xffff))
+  write-u16-be(sink, vorg.metrics.length)
+
+  walk vorg.metrics
+    take metric
+    write-u16-be(sink, metric.glyph-index)
+    write-u16-be(sink, bitwise-and(metric.vertical-origin-y, 0xffff))
+
+  back from-byte-list(finish-octet-list(sink))
+
+# Complete 391 Adobe CFF Standard Strings (Appendix A of Adobe
+# Tech Note 5176).
+task adobe-standard-strings, mark private
+  like list, like text
+
+  flex s, like list, like text
+    make list
+
+  s.push('.notdef')
+  s.push('space')
+  s.push('exclam')
+  s.push('quotedbl')
+  s.push('numbersign')
+  s.push('dollar')
+  s.push('percent')
+  s.push('ampersand')
+  s.push('quoteright')
+  s.push('parenleft')
+  s.push('parenright')
+  s.push('asterisk')
+  s.push('plus')
+  s.push('comma')
+  s.push('hyphen')
+  s.push('period')
+  s.push('slash')
+  s.push('zero')
+  s.push('one')
+  s.push('two')
+  s.push('three')
+  s.push('four')
+  s.push('five')
+  s.push('six')
+  s.push('seven')
+  s.push('eight')
+  s.push('nine')
+  s.push('colon')
+  s.push('semicolon')
+  s.push('less')
+  s.push('equal')
+  s.push('greater')
+  s.push('question')
+  s.push('at')
+  s.push('A')
+  s.push('B')
+  s.push('C')
+  s.push('D')
+  s.push('E')
+  s.push('F')
+  s.push('G')
+  s.push('H')
+  s.push('I')
+  s.push('J')
+  s.push('K')
+  s.push('L')
+  s.push('M')
+  s.push('N')
+  s.push('O')
+  s.push('P')
+  s.push('Q')
+  s.push('R')
+  s.push('S')
+  s.push('T')
+  s.push('U')
+  s.push('V')
+  s.push('W')
+  s.push('X')
+  s.push('Y')
+  s.push('Z')
+  s.push('bracketleft')
+  s.push('backslash')
+  s.push('bracketright')
+  s.push('asciicircum')
+  s.push('underscore')
+  s.push('quoteleft')
+  s.push('a')
+  s.push('b')
+  s.push('c')
+  s.push('d')
+  s.push('e')
+  s.push('f')
+  s.push('g')
+  s.push('h')
+  s.push('i')
+  s.push('j')
+  s.push('k')
+  s.push('l')
+  s.push('m')
+  s.push('n')
+  s.push('o')
+  s.push('p')
+  s.push('q')
+  s.push('r')
+  s.push('s')
+  s.push('t')
+  s.push('u')
+  s.push('v')
+  s.push('w')
+  s.push('x')
+  s.push('y')
+  s.push('z')
+  s.push('braceleft')
+  s.push('bar')
+  s.push('braceright')
+  s.push('asciitilde')
+  s.push('exclamdown')
+  s.push('cent')
+  s.push('sterling')
+  s.push('fraction')
+  s.push('yen')
+  s.push('florin')
+  s.push('section')
+  s.push('currency')
+  s.push('quotesingle')
+  s.push('quotedblleft')
+  s.push('guillemotleft')
+  s.push('guilsinglleft')
+  s.push('guilsinglright')
+  s.push('fi')
+  s.push('fl')
+  s.push('endash')
+  s.push('dagger')
+  s.push('daggerdbl')
+  s.push('periodcentered')
+  s.push('paragraph')
+  s.push('bullet')
+  s.push('quotesinglbase')
+  s.push('quotedblbase')
+  s.push('quotedblright')
+  s.push('guillemotright')
+  s.push('ellipsis')
+  s.push('perthousand')
+  s.push('questiondown')
+  s.push('grave')
+  s.push('acute')
+  s.push('circumflex')
+  s.push('tilde')
+  s.push('macron')
+  s.push('breve')
+  s.push('dotaccent')
+  s.push('dieresis')
+  s.push('ring')
+  s.push('cedilla')
+  s.push('hungarumlaut')
+  s.push('ogonek')
+  s.push('caron')
+  s.push('emdash')
+  s.push('AE')
+  s.push('ordfeminine')
+  s.push('Lslash')
+  s.push('Oslash')
+  s.push('OE')
+  s.push('ordmasculine')
+  s.push('ae')
+  s.push('dotlessi')
+  s.push('lslash')
+  s.push('oslash')
+  s.push('oe')
+  s.push('germandbls')
+  s.push('onesuperior')
+  s.push('logicalnot')
+  s.push('mu')
+  s.push('trademark')
+  s.push('Eth')
+  s.push('onehalf')
+  s.push('plusminus')
+  s.push('Thorn')
+  s.push('onequarter')
+  s.push('divide')
+  s.push('brokenbar')
+  s.push('degree')
+  s.push('thorn')
+  s.push('threequarters')
+  s.push('twosuperior')
+  s.push('registered')
+  s.push('minus')
+  s.push('eth')
+  s.push('multiply')
+  s.push('threesuperior')
+  s.push('copyright')
+  s.push('Aacute')
+  s.push('Acircumflex')
+  s.push('Adieresis')
+  s.push('Agrave')
+  s.push('Aring')
+  s.push('Atilde')
+  s.push('Ccedilla')
+  s.push('Eacute')
+  s.push('Ecircumflex')
+  s.push('Edieresis')
+  s.push('Egrave')
+  s.push('Iacute')
+  s.push('Icircumflex')
+  s.push('Idieresis')
+  s.push('Igrave')
+  s.push('Ntilde')
+  s.push('Oacute')
+  s.push('Ocircumflex')
+  s.push('Odieresis')
+  s.push('Ograve')
+  s.push('Otilde')
+  s.push('Scaron')
+  s.push('Uacute')
+  s.push('Ucircumflex')
+  s.push('Udieresis')
+  s.push('Ugrave')
+  s.push('Yacute')
+  s.push('Ydieresis')
+  s.push('Zcaron')
+  s.push('aacute')
+  s.push('acircumflex')
+  s.push('adieresis')
+  s.push('agrave')
+  s.push('aring')
+  s.push('atilde')
+  s.push('ccedilla')
+  s.push('eacute')
+  s.push('ecircumflex')
+  s.push('edieresis')
+  s.push('egrave')
+  s.push('iacute')
+  s.push('icircumflex')
+  s.push('idieresis')
+  s.push('igrave')
+  s.push('ntilde')
+  s.push('oacute')
+  s.push('ocircumflex')
+  s.push('odieresis')
+  s.push('ograve')
+  s.push('otilde')
+  s.push('scaron')
+  s.push('uacute')
+  s.push('ucircumflex')
+  s.push('udieresis')
+  s.push('ugrave')
+  s.push('yacute')
+  s.push('ydieresis')
+  s.push('zcaron')
+  s.push('exclamsmall')
+  s.push('Hungarumlautsmall')
+  s.push('dollaroldstyle')
+  s.push('dollarsuperior')
+  s.push('ampersandsmall')
+  s.push('Acutesmall')
+  s.push('parenleftsuperior')
+  s.push('parenrightsuperior')
+  s.push('twodotenleader')
+  s.push('onedotenleader')
+  s.push('zerooldstyle')
+  s.push('oneoldstyle')
+  s.push('twooldstyle')
+  s.push('threeoldstyle')
+  s.push('fouroldstyle')
+  s.push('fiveoldstyle')
+  s.push('sixoldstyle')
+  s.push('sevenoldstyle')
+  s.push('eightoldstyle')
+  s.push('nineoldstyle')
+  s.push('commasuperior')
+  s.push('threequartersemdash')
+  s.push('periodsuperior')
+  s.push('questionsmall')
+  s.push('asuperior')
+  s.push('bsuperior')
+  s.push('centsuperior')
+  s.push('dsuperior')
+  s.push('esuperior')
+  s.push('isuperior')
+  s.push('lsuperior')
+  s.push('msuperior')
+  s.push('nsuperior')
+  s.push('osuperior')
+  s.push('rsuperior')
+  s.push('ssuperior')
+  s.push('tsuperior')
+  s.push('ff')
+  s.push('ffi')
+  s.push('ffl')
+  s.push('parenleftinferior')
+  s.push('parenrightinferior')
+  s.push('Circumflexsmall')
+  s.push('hyphensuperior')
+  s.push('Gravesmall')
+  s.push('Asmall')
+  s.push('Bsmall')
+  s.push('Csmall')
+  s.push('Dsmall')
+  s.push('Esmall')
+  s.push('Fsmall')
+  s.push('Gsmall')
+  s.push('Hsmall')
+  s.push('Ismall')
+  s.push('Jsmall')
+  s.push('Ksmall')
+  s.push('Lsmall')
+  s.push('Msmall')
+  s.push('Nsmall')
+  s.push('Osmall')
+  s.push('Psmall')
+  s.push('Qsmall')
+  s.push('Rsmall')
+  s.push('Ssmall')
+  s.push('Tsmall')
+  s.push('Usmall')
+  s.push('Vsmall')
+  s.push('Wsmall')
+  s.push('Xsmall')
+  s.push('Ysmall')
+  s.push('Zsmall')
+  s.push('colonmonetary')
+  s.push('onefitted')
+  s.push('rupiah')
+  s.push('Tildesmall')
+  s.push('exclamdownsmall')
+  s.push('centoldstyle')
+  s.push('Lslashsmall')
+  s.push('Scaronsmall')
+  s.push('Zcaronsmall')
+  s.push('Dieresissmall')
+  s.push('Brevesmall')
+  s.push('Caronsmall')
+  s.push('Dotaccentsmall')
+  s.push('Macronsmall')
+  s.push('figuredash')
+  s.push('hypheninferior')
+  s.push('Ogoneksmall')
+  s.push('Ringsmall')
+  s.push('Cedillasmall')
+  s.push('questiondownsmall')
+  s.push('oneeighth')
+  s.push('threeeighths')
+  s.push('fiveeighths')
+  s.push('seveneighths')
+  s.push('onethird')
+  s.push('twothirds')
+  s.push('zerosuperior')
+  s.push('foursuperior')
+  s.push('fivesuperior')
+  s.push('sixsuperior')
+  s.push('sevensuperior')
+  s.push('eightsuperior')
+  s.push('ninesuperior')
+  s.push('zeroinferior')
+  s.push('oneinferior')
+  s.push('twoinferior')
+  s.push('threeinferior')
+  s.push('fourinferior')
+  s.push('fiveinferior')
+  s.push('sixinferior')
+  s.push('seveninferior')
+  s.push('eightinferior')
+  s.push('nineinferior')
+  s.push('centinferior')
+  s.push('dollarinferior')
+  s.push('periodinferior')
+  s.push('commainferior')
+  s.push('Agravesmall')
+  s.push('Aacutesmall')
+  s.push('Acircumflexsmall')
+  s.push('Atildesmall')
+  s.push('Adieresissmall')
+  s.push('Aringsmall')
+  s.push('AEsmall')
+  s.push('Ccedillasmall')
+  s.push('Egravesmall')
+  s.push('Eacutesmall')
+  s.push('Ecircumflexsmall')
+  s.push('Edieresissmall')
+  s.push('Igravesmall')
+  s.push('Iacutesmall')
+  s.push('Icircumflexsmall')
+  s.push('Idieresissmall')
+  s.push('Ethsmall')
+  s.push('Ntildesmall')
+  s.push('Ogravesmall')
+  s.push('Oacutesmall')
+  s.push('Ocircumflexsmall')
+  s.push('Otildesmall')
+  s.push('Odieresissmall')
+  s.push('OEsmall')
+  s.push('Oslashsmall')
+  s.push('Ugravesmall')
+  s.push('Uacutesmall')
+  s.push('Ucircumflexsmall')
+  s.push('Udieresissmall')
+  s.push('Yacutesmall')
+  s.push('Thornsmall')
+  s.push('Ydieresissmall')
+  s.push('001.000')
+  s.push('001.001')
+  s.push('001.002')
+  s.push('001.003')
+  s.push('Black')
+  s.push('Bold')
+  s.push('Book')
+  s.push('Light')
+  s.push('Medium')
+  s.push('Regular')
+  s.push('Roman')
+  s.push('Semibold')
+
+  back s

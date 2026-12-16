@@ -2,14 +2,26 @@
 #
 # Declares the five page-cache classes (`cache-static`, `cache-data`,
 # `cache-private`, `cache-link`, `cache-live`), immutable route entries,
-# and a mutable `route-manifest` registry.
+# a Routington-style segment trie (`route-trie-node`), and a mutable
+# `route-manifest` registry with O(1) static route lookup.
 mark stable
+
+load @term/base/hash
+  find hash
 
 load @term/base/list
   find list
 
 load @term/base/maybe
   find maybe
+
+load @term/base/text
+  find ends-with
+  find index-of
+  find rune-count
+  find split
+  find starts-with
+  find substring
 
 # Caching and indexing policy class for a single web route.
 form route-cache-class
@@ -35,18 +47,303 @@ form route-entry
   link has-error-boundary, like boolean
     fall false
 
+# Segment constraint for `:name(constraint)` parameter patterns.
+form route-param-constraint
+  case constraint-none
+  case constraint-digits
+  case constraint-uuid
+  case constraint-hex
+  case constraint-alpha
+  case constraint-alnum
+  case constraint-wildcard
+    link pattern, like text
+
+# Single named parameter branch (`:name` or `:name(constraint)`) on a trie node.
+form route-param-branch, mark shared
+  link name, like text
+  link constraint, like route-param-constraint
+  link child, like route-trie-node
+
+# Routington-style segment trie node supporting static, constrained
+# parameter, unconstrained parameter, single-segment `*`, and `**` routes.
+form route-trie-node, mark shared
+  link static-children
+    like hash
+      like text
+      like route-trie-node
+  link param-children, like list, like route-param-branch
+  link wildcard-child, like maybe, like route-trie-node
+  link catch-all-route, like maybe, like route-entry
+  link terminal-route, like maybe, like route-entry
+
+# Create an empty segment trie node.
+task make-route-trie-node
+  like route-trie-node
+
+  flex static-children
+    like hash
+      like text
+      like route-trie-node
+    make hash
+  flex param-children, like list, like route-param-branch
+    make list
+
+  back
+    make route-trie-node
+      bind static-children, static-children
+      bind param-children, param-children
+      bind wildcard-child, make none
+      bind catch-all-route, make none
+      bind terminal-route, make none
+
+# Split a slash-delimited pattern or path into non-empty segments.
+task split-route-segments, mark private
+  take path, like text
+  like list, like text
+
+  firm raw-parts, split(path, '/')
+  flex segments, like list, like text
+    make list
+
+  walk list, raw-parts
+    take part
+
+    fork test, is-unequal(part, '')
+      hold
+        segments.push(part)
+
+  back segments
+
+# Normalize a static route pattern into canonical `/a/b` form (or `/`).
+task normalize-static-pattern, mark private
+  take segments, like list, like text
+  like text
+
+  fork test, is-equal(segments.length, 0)
+    hold back '/'
+
+  flex parts, like list, like text
+    make list
+
+  walk list, segments
+    take segment
+
+    parts.push('/{segment}')
+
+  back parts.join('')
+
+# Parse a parameter constraint string into a `route-param-constraint`.
+task parse-param-constraint, mark private
+  take label, like text
+  like route-param-constraint
+
+  sift label
+    case 'digits'
+      back make constraint-digits
+    case 'uuid'
+      back make constraint-uuid
+    case 'hex'
+      back make constraint-hex
+    case 'alpha'
+      back make constraint-alpha
+    case 'alnum'
+      back make constraint-alnum
+    miss back make constraint-wildcard, bind pattern, label
+
+# Compare two `route-param-constraint` values for structural equality.
+task constraints-equal, mark private
+  take left, like route-param-constraint
+  take right, like route-param-constraint
+  like boolean
+
+  sift left
+    case constraint-none
+      sift right
+        case constraint-none
+          back true
+        miss back false
+
+    case constraint-digits
+      sift right
+        case constraint-digits
+          back true
+        miss back false
+
+    case constraint-uuid
+      sift right
+        case constraint-uuid
+          back true
+        miss back false
+
+    case constraint-hex
+      sift right
+        case constraint-hex
+          back true
+        miss back false
+
+    case constraint-alpha
+      sift right
+        case constraint-alpha
+          back true
+        miss back false
+
+    case constraint-alnum
+      sift right
+        case constraint-alnum
+          back true
+        miss back false
+
+    case constraint-wildcard
+      sift right
+        case constraint-wildcard
+          back is-equal(left.pattern, right.pattern)
+        miss back false
+
+# Find or create a parameter branch matching `(param-name, constraint)`.
+task ensure-param-child, mark private
+  take node, like route-trie-node
+  take param-name, like text
+  take constraint, like route-param-constraint
+  like route-trie-node
+
+  walk list, node.param-children
+    take branch
+
+    fork test
+      hook test
+        and
+          is-equal(branch.name, param-name)
+          constraints-equal(branch.constraint, constraint)
+      hold back branch.child
+
+  firm child, make-route-trie-node()
+
+  node.param-children.push
+    make route-param-branch
+      bind name, param-name
+      bind constraint, constraint
+      bind child, child
+
+  back child
+
+# Advance one segment during trie insertion and return the next node.
+task descend-trie-segment, mark private
+  take current, like route-trie-node
+  take segment, like text
+  like route-trie-node
+
+  fork test, is-equal(segment, '*')
+    hold
+      sift current.wildcard-child
+        case some
+          back current.wildcard-child.value
+        case none
+          firm next-wildcard, make-route-trie-node()
+          save current.wildcard-child, make some, bind value, next-wildcard
+          back next-wildcard
+
+  fork test, starts-with(segment, ':')
+    hold
+      firm open-paren, index-of(segment, '(')
+      firm segment-length, rune-count(segment)
+      flex param-name, substring(segment, 1, segment-length)
+      flex constraint, like route-param-constraint
+        make constraint-none
+
+      fork test
+        hook test
+          and
+            is-above(open-paren, 1)
+            ends-with(segment, ')')
+        hold
+          save param-name, substring(segment, 1, open-paren)
+          firm constraint-text
+            substring(segment, add(open-paren, 1), subtract(segment-length, 1))
+          fork test, is-above(rune-count(constraint-text), 0)
+            hold
+              save constraint, parse-param-constraint(constraint-text)
+
+      back
+        ensure-param-child
+          bind node, current
+          bind param-name, param-name
+          bind constraint, constraint
+
+  fork test, current.static-children.has(segment)
+    hold back current.static-children.get(segment)
+
+  firm next-static, make-route-trie-node()
+  current.static-children.set(segment, next-static)
+  back next-static
+
+# Insert one route entry into the segment trie rooted at `base-node`.
+task insert-route-into-trie, mark private
+  take base-node, like route-trie-node
+  take segments, like list, like text
+  take entry, like route-entry
+  like void
+
+  flex current, base-node
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, segments.length)
+    hold
+      firm segment, segments.get(index)
+
+      fork test, is-equal(segment, '**')
+        hold
+          sift current.catch-all-route
+            case none
+              save current.catch-all-route, make some, bind value, entry
+            case some
+              void
+          back
+
+      save current, descend-trie-segment(current, segment)
+      save index, add(index, 1)
+
+  sift current.terminal-route
+    case none
+      save current.terminal-route, make some, bind value, entry
+    case some
+      void
+
 # Mutable manifest of all routes served from one web origin.
 form route-manifest, mark shared
   link origin, like text
   link routes, like list, like route-entry
+  link static-routes
+    like hash
+      like text
+      like route-entry
+  link root, like route-trie-node
 
-  # Append a route entry to the manifest.
+  # Append a route entry to the manifest, indexing static routes in O(1)
+  # and compiling every route into the Routington segment trie.
   task add-route
     take self
     take entry, like route-entry
     like void
 
     self.routes.push(entry)
+    firm segments, split-route-segments(entry.pattern)
+
+    insert-route-into-trie
+      bind base-node, self.root
+      bind segments, segments
+      bind entry, entry
+
+    firm has-param, not(is-below(index-of(entry.pattern, ':'), 0))
+    firm has-star, not(is-below(index-of(entry.pattern, '*'), 0))
+
+    fork test, and(not(has-param), not(has-star))
+      hold
+        firm normalized, normalize-static-pattern(segments)
+
+        fork test, not(self.static-routes.has(normalized))
+          hold
+            self.static-routes.set(normalized, entry)
 
   # Look up the first route matching `pattern` verbatim.
   task find-by-pattern
@@ -77,8 +374,16 @@ task make-route-manifest
 
   flex routes, like list, like route-entry
     make list
+  flex static-routes
+    like hash
+      like text
+      like route-entry
+    make hash
+  firm trie-root, make-route-trie-node()
 
   back
     make route-manifest
       bind origin, origin
       bind routes, routes
+      bind static-routes, static-routes
+      bind root, trie-root
