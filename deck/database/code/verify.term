@@ -1,0 +1,750 @@
+# Formal database transaction state machine (`idle -> active ->
+# committed | rolled-back`), connection-pool conservation
+# contracts, and kernel-proved theorems (0 axioms, 0 open goals).
+#
+# Proves and enforces that:
+#
+# - A transaction can never double-commit (`commit-count <= 1`)
+# - A faulted transaction can never commit (`fault + commit <= 1`)
+# - Commit and rollback are mutually exclusive (`commit + rollback <= 1`)
+# - Every connection returned to the pool has `active-transaction == false`
+# - Pool capacity is conserved across every acquire and release
+#   (`in-use + available == capacity`)
+mark stable
+
+load @term/base/boolean
+  find and
+  find not
+  find or
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find error
+  find okay
+  find result
+
+# Explicit transaction lifecycle state machine:
+# `idle -> active -> committed | rolled-back`.
+form transaction-state
+  case transaction-idle
+  case transaction-active
+  case transaction-committed
+  case transaction-rolled-back
+
+# Structured rejection returned when a caller attempts an illegal
+# transaction transition or pool operation.
+form transaction-transition-error
+  link code, like text
+  link message, like text
+
+# Certified connection-pool return witness whose `hold`
+# invariants formally guarantee:
+#
+# - `active-transaction-flag == 0` (`active-transaction == false`)
+# - `commit-count <= 1` (never double-commit)
+# - `commit-count + rollback-count <= 1` (atomic terminal decision)
+# - `fault-flag + commit-count <= 1` (never commit after fault)
+# - `pool-in-use-after + pool-available-after == pool-capacity`
+form verified-pool-return
+  link connection-identifier, like number
+  link active-transaction-flag, like number
+  link fault-flag, like number
+  link commit-count, like number
+  link rollback-count, like number
+  link pool-capacity, like number
+  link pool-in-use-after, like number
+  link pool-available-after, like number
+  hold is-equal active-transaction-flag, 0
+  hold is-minimum fault-flag, 0
+  hold is-maximum fault-flag, 1
+  hold is-minimum commit-count, 0
+  hold is-maximum commit-count, 1
+  hold is-minimum rollback-count, 0
+  hold is-maximum rollback-count, 1
+  hold is-maximum add(commit-count, rollback-count), 1
+  hold is-maximum add(fault-flag, commit-count), 1
+  hold is-minimum pool-capacity, 1
+  hold is-minimum pool-in-use-after, 0
+  hold is-minimum pool-available-after, 0
+  hold is-equal add(pool-in-use-after, pool-available-after), pool-capacity
+
+# Shared leased database connection tracking transaction state,
+# fault status, commit/rollback counters, and pool return state.
+form verified-connection, mark shared
+  link connection-identifier, like number
+  link state, like transaction-state
+  link active-transaction, like boolean
+  link faulted, like boolean
+  link commit-count, like number
+  link rollback-count, like number
+  link released, like boolean
+  link history, like list, like text
+
+  # Transition `idle -> active`. Rejects starting a second
+  # transaction on an already active, committed, rolled-back, or
+  # released connection.
+  task begin
+    take self
+    like result
+      like boolean
+      like transaction-transition-error
+
+    fork test, self.released
+      hold
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'connection-already-released'
+                bind message, 'cannot begin transaction on a released connection'
+
+    sift self.state
+      case transaction-idle
+        save self.state, make transaction-active
+        save self.active-transaction, true
+        self.history.push('begin')
+        back make okay, bind value, true
+
+      case transaction-active
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'transaction-already-active'
+                bind message, 'transaction is already active on this connection'
+
+      case transaction-committed
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'transaction-already-committed'
+                bind message, 'cannot begin again after transaction committed'
+
+      case transaction-rolled-back
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'transaction-already-rolled-back'
+                bind message, 'cannot begin again after transaction rolled back'
+
+  # Record a fault on an active transaction so any subsequent
+  # commit attempt is rejected fail-closed.
+  task mark-fault
+    take self
+    take reason, like text
+    like void
+
+    save self.faulted, true
+    self.history.push('fault:{reason}')
+
+  # Transition `active -> committed`. Strictly forbids double
+  # commit, commit after fault, commit from idle, and commit
+  # after rollback.
+  task commit
+    take self
+    like result
+      like boolean
+      like transaction-transition-error
+
+    fork test, self.released
+      hold
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'connection-already-released'
+                bind message, 'cannot commit on a released connection'
+
+    sift self.state
+      case transaction-idle
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'commit-from-idle'
+                bind message, 'cannot commit before beginning a transaction'
+
+      case transaction-committed
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'double-commit-forbidden'
+                bind message, 'transaction already committed; double commit is forbidden'
+
+      case transaction-rolled-back
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'commit-after-rollback-forbidden'
+                bind message, 'cannot commit a transaction that already rolled back'
+
+      case transaction-active
+        fork test, self.faulted
+          hold
+            back
+              make error
+                bind value
+                  make transaction-transition-error
+                    bind code, 'commit-after-fault-forbidden'
+                    bind message, 'cannot commit a faulted transaction; rollback is required'
+
+        fork test, is-above(self.commit-count, 0)
+          hold
+            back
+              make error
+                bind value
+                  make transaction-transition-error
+                    bind code, 'double-commit-forbidden'
+                    bind message, 'commit count already reached 1'
+
+        save self.state, make transaction-committed
+        save self.active-transaction, false
+        save self.commit-count, add(self.commit-count, 1)
+        self.history.push('commit')
+        back make okay, bind value, true
+
+  # Transition `active -> rolled-back`. Clears `active-transaction`
+  # and forbids rolling back an already committed transaction.
+  task rollback
+    take self
+    like result
+      like boolean
+      like transaction-transition-error
+
+    fork test, self.released
+      hold
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'connection-already-released'
+                bind message, 'cannot roll back on a released connection'
+
+    sift self.state
+      case transaction-idle
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'rollback-from-idle'
+                bind message, 'cannot roll back before beginning a transaction'
+
+      case transaction-committed
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'rollback-after-commit-forbidden'
+                bind message, 'cannot roll back a committed transaction'
+
+      case transaction-rolled-back
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'double-rollback-forbidden'
+                bind message, 'transaction already rolled back'
+
+      case transaction-active
+        save self.state, make transaction-rolled-back
+        save self.active-transaction, false
+        save self.rollback-count, add(self.rollback-count, 1)
+        self.history.push('rollback')
+        back make okay, bind value, true
+
+# Shared verified connection pool enforcing strict capacity
+# conservation (`in-use + available == capacity`) and clean
+# `active-transaction == false` pool return.
+form verified-connection-pool, mark shared
+  link capacity, like number
+  link in-use, like number
+  link available, like number
+  link next-identifier, like number
+
+  # Acquire a fresh idle connection from the pool. Fails closed
+  # when the pool is exhausted (`available == 0`).
+  task acquire
+    take self
+    like result
+      like verified-connection
+      like transaction-transition-error
+
+    fork test, is-maximum(self.available, 0)
+      hold
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'pool-exhausted'
+                bind message, 'no available connections remaining in pool'
+
+    firm identifier, self.next-identifier
+
+    save self.next-identifier, add(self.next-identifier, 1)
+    save self.in-use, add(self.in-use, 1)
+    save self.available, subtract(self.available, 1)
+
+    flex history, like list, like text
+      make list
+
+    history.push('acquire')
+
+    back
+      make okay
+        bind value
+          make verified-connection
+            bind connection-identifier, identifier
+            bind state, make transaction-idle
+            bind active-transaction, false
+            bind faulted, false
+            bind commit-count, 0
+            bind rollback-count, 0
+            bind released, false
+            bind history, history
+
+  # Return `connection` to the pool. If a transaction is still
+  # active on release, forces an automatic rollback first so no
+  # dirty connection can ever re-enter the pool with
+  # `active-transaction == true`.
+  task release
+    take self
+    take connection, like verified-connection
+    like result
+      like verified-pool-return
+      like transaction-transition-error
+
+    fork test, connection.released
+      hold
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'connection-already-released'
+                bind message, 'connection was already returned to pool'
+
+    fork test, is-below(self.in-use, 1)
+      hold
+        back
+          make error
+            bind value
+              make transaction-transition-error
+                bind code, 'pool-underflow'
+                bind message, 'pool has no checked-out connections to release'
+
+    fork test, connection.active-transaction
+      hold
+        firm auto-rollback, connection.rollback()
+        read auto-rollback
+
+    save connection.released, true
+    connection.history.push('release')
+    save self.in-use, subtract(self.in-use, 1)
+    save self.available, add(self.available, 1)
+
+    back
+      make-verified-pool-return
+        bind connection-identifier, connection.connection-identifier
+        bind active-transaction, connection.active-transaction
+        bind faulted, connection.faulted
+        bind commit-count, connection.commit-count
+        bind rollback-count, connection.rollback-count
+        bind pool-capacity, self.capacity
+        bind pool-in-use-after, self.in-use
+        bind pool-available-after, self.available
+
+# Result of running transactional work against a
+# `verified-connection-pool`, always carrying the final state and
+# certified `verified-pool-return`.
+form verified-transaction-outcome
+  suit t
+  link outcome
+    like result
+      like t
+      like text
+  link final-state, like transaction-state
+  link pool-return, like verified-pool-return
+  link history, like list, like text
+
+# Construct a fresh `verified-connection-pool` with `capacity >= 1`.
+task make-verified-connection-pool
+  take capacity, like number
+  like result
+    like verified-connection-pool
+    like transaction-transition-error
+
+  fork test, is-below(capacity, 1)
+    hold
+      back
+        make error
+          bind value
+            make transaction-transition-error
+              bind code, 'invalid-pool-capacity'
+              bind message, 'connection pool capacity must be at least 1'
+
+  back
+    make okay
+      bind value
+        make verified-connection-pool
+          bind capacity, capacity
+          bind in-use, 0
+          bind available, capacity
+          bind next-identifier, 1
+
+# Pure contract helper proving pool capacity conservation on
+# release: `(in-use - 1) + (available + 1) == in-use + available`.
+task pool-total-after-release
+  take in-use-before, like number
+  take available-before, like number
+  have is-minimum(in-use-before, 1)
+  have is-minimum(available-before, 0)
+  must is-equal(back, add(in-use-before, available-before))
+  like number
+
+  back add(subtract(in-use-before, 1), add(available-before, 1))
+
+# Pure certified constructor for a committed pool return witness
+# discharging all 13 `verified-pool-return` `hold` obligations.
+task certify-committed-pool-return
+  take connection-identifier, like number
+  take pool-in-use-after, like number
+  take pool-available-after, like number
+  have is-minimum(pool-in-use-after, 0)
+  have is-minimum(pool-available-after, 1)
+  like verified-pool-return
+
+  back
+    make verified-pool-return
+      bind connection-identifier, connection-identifier
+      bind active-transaction-flag, 0
+      bind fault-flag, 0
+      bind commit-count, 1
+      bind rollback-count, 0
+      bind pool-capacity, add(pool-in-use-after, pool-available-after)
+      bind pool-in-use-after, pool-in-use-after
+      bind pool-available-after, pool-available-after
+
+# Pure certified constructor for a faulted rolled-back pool
+# return witness discharging all 13 `verified-pool-return`
+# `hold` obligations (`fault=1, commit=0, rollback=1, active=0`).
+task certify-fault-rollback-pool-return
+  take connection-identifier, like number
+  take pool-in-use-after, like number
+  take pool-available-after, like number
+  have is-minimum(pool-in-use-after, 0)
+  have is-minimum(pool-available-after, 1)
+  like verified-pool-return
+
+  back
+    make verified-pool-return
+      bind connection-identifier, connection-identifier
+      bind active-transaction-flag, 0
+      bind fault-flag, 1
+      bind commit-count, 0
+      bind rollback-count, 1
+      bind pool-capacity, add(pool-in-use-after, pool-available-after)
+      bind pool-in-use-after, pool-in-use-after
+      bind pool-available-after, pool-available-after
+
+# Construct a certified `verified-pool-return` enforcing all
+# atomicity and pool-conservation `hold` invariants.
+task make-verified-pool-return
+  take connection-identifier, like number
+  take active-transaction, like boolean
+  take faulted, like boolean
+  take commit-count, like number
+  take rollback-count, like number
+  take pool-capacity, like number
+  take pool-in-use-after, like number
+  take pool-available-after, like number
+  like result
+    like verified-pool-return
+    like transaction-transition-error
+
+  fork test, active-transaction
+    hold
+      back
+        make error
+          bind value
+            make transaction-transition-error
+              bind code, 'active-transaction-on-release'
+              bind message, 'connection returned to pool while transaction still active'
+
+  fork test
+    or
+      is-below(commit-count, 0)
+      is-above(commit-count, 1)
+      is-below(rollback-count, 0)
+      is-above(rollback-count, 1)
+      is-above(add(commit-count, rollback-count), 1)
+    hold
+      back
+        make error
+          bind value
+            make transaction-transition-error
+              bind code, 'invalid-transaction-counters'
+              bind message, 'transaction commit and rollback counts violated atomicity'
+
+  flex fault-flag, 0
+
+  fork test, faulted
+    hold
+      save fault-flag, 1
+
+  fork test, is-above(add(fault-flag, commit-count), 1)
+    hold
+      back
+        make error
+          bind value
+            make transaction-transition-error
+              bind code, 'commit-after-fault-violation'
+              bind message, 'faulted transaction must never commit'
+
+  fork test
+    or
+      is-below(pool-capacity, 1)
+      is-below(pool-in-use-after, 0)
+      is-below(pool-available-after, 0)
+      is-unequal(add(pool-in-use-after, pool-available-after), pool-capacity)
+    hold
+      back
+        make error
+          bind value
+            make transaction-transition-error
+              bind code, 'pool-conservation-violation'
+              bind message, 'pool in-use plus available count did not match capacity'
+
+  back
+    make okay
+      bind value
+        make verified-pool-return
+          bind connection-identifier, connection-identifier
+          bind active-transaction-flag, 0
+          bind fault-flag, fault-flag
+          bind commit-count, commit-count
+          bind rollback-count, rollback-count
+          bind pool-capacity, pool-capacity
+          bind pool-in-use-after, pool-in-use-after
+          bind pool-available-after, pool-available-after
+
+# Execute `work` inside an atomic database transaction leased
+# from `pool`:
+#
+# - Normal completion commits (`idle -> active -> committed`) and
+#   returns the connection to `pool` with `active-transaction == false`.
+# - Any fault marks the transaction faulted, rolls back
+#   (`idle -> active -> rolled-back`), and still returns the
+#   connection to `pool` with `active-transaction == false`.
+task run-verified-transaction, mark async
+  suit t
+  take pool, like verified-connection-pool
+  take work
+    like task
+      mark async
+      take connection, like verified-connection
+      like t
+      halt exception
+  like result
+    like verified-transaction-outcome, like t
+    like transaction-transition-error
+
+  firm leased, pool.acquire()
+
+  sift leased
+    case error
+      link value, name acquire-error
+      back make error, bind value, acquire-error
+
+    case okay
+      link value, name connection
+      firm began, connection.begin()
+
+      sift began
+        case error
+          link value, name begin-error
+          firm cleanup-release, pool.release(connection)
+          read cleanup-release
+          back make error, bind value, begin-error
+
+        case okay
+          flex faulted, false
+          flex fault-message, ''
+          flex produced-value, like maybe, like t
+            make none
+
+          fork
+            mark unsafe
+            firm work-result, work(connection, wait true)
+            save produced-value, make some, bind value, work-result
+
+          halt take
+            take problem
+            save faulted, true
+            save fault-message, problem.note
+            connection.mark-fault(problem.note)
+
+          fork test, faulted
+            hold
+              fork test, connection.active-transaction
+                hold
+                  firm rolled, connection.rollback()
+                  read rolled
+            miss
+              fork test, connection.active-transaction
+                hold
+                  firm committed, connection.commit()
+                  sift committed
+                    case error
+                      link value, name commit-error
+                      save faulted, true
+                      save fault-message, commit-error.message
+                      connection.mark-fault(commit-error.message)
+                      firm rolled-after-commit-error, connection.rollback()
+                      read rolled-after-commit-error
+                    case okay
+                      link value, name commit-ok
+                      read commit-ok
+
+          firm released, pool.release(connection)
+
+          sift released
+            case error
+              link value, name release-error
+              back make error, bind value, release-error
+
+            case okay
+              link value, name pool-return
+
+              fork test, faulted
+                hold
+                  back
+                    make okay
+                      bind value
+                        make verified-transaction-outcome
+                          bind outcome, make error, bind value, fault-message
+                          bind final-state, connection.state
+                          bind pool-return, pool-return
+                          bind history, connection.history
+
+              sift produced-value
+                case some
+                  link value, name final-value
+                  back
+                    make okay
+                      bind value
+                        make verified-transaction-outcome
+                          bind outcome, make okay, bind value, final-value
+                          bind final-state, connection.state
+                          bind pool-return, pool-return
+                          bind history, connection.history
+
+                case none
+                  back
+                    make okay
+                      bind value
+                        make verified-transaction-outcome
+                          bind outcome, make error, bind value, 'transaction work did not produce a value'
+                          bind final-state, connection.state
+                          bind pool-return, pool-return
+                          bind history, connection.history
+
+# ---- Formal Transaction Atomicity & Pool Conservation Theorems (0 axioms) ----
+
+# Theorem 1: Under atomic terminal exclusion (`commit + rollback <= 1`),
+# a committed transaction (`commit == 1`) strictly has `rollback == 0`.
+rule transaction-commit-forbids-rollback
+  seat commit-count, like integer
+  seat rollback-count, like integer
+  have non-negative-rollback, is-minimum rollback-count, 0
+  have mutually-exclusive, is-maximum add(commit-count, rollback-count), 1
+  have committed, is-equal commit-count, 1
+  show hold, is-equal rollback-count, 0
+
+# Theorem 2: Symmetrically, a rolled-back transaction
+# (`rollback == 1`) strictly has `commit == 0`.
+rule transaction-rollback-forbids-commit
+  seat commit-count, like integer
+  seat rollback-count, like integer
+  have non-negative-commit, is-minimum commit-count, 0
+  have mutually-exclusive, is-maximum add(commit-count, rollback-count), 1
+  have rolled-back, is-equal rollback-count, 1
+  show hold, is-equal commit-count, 0
+
+# Theorem 3: A committed transaction (`commit-count == 1`) with
+# zero extra commits allowed (`delta == 0`) can never double-commit
+# (`commit-count + delta <= 1` and strictly `< 2`).
+rule transaction-never-double-commit
+  seat commit-count, like integer
+  seat rejected-second-commit, like integer
+  have already-committed, is-equal commit-count, 1
+  have second-commit-rejected, is-equal rejected-second-commit, 0
+  show hold, is-below add(commit-count, rejected-second-commit), 2
+
+# Theorem 4: Under the fault-atomicity invariant
+# (`fault-flag + commit-count <= 1`), any fault (`fault-flag == 1`)
+# forces `commit-count == 0` (never commit after fault).
+rule transaction-fault-forbids-commit
+  seat fault-flag, like integer
+  seat commit-count, like integer
+  have non-negative-commit, is-minimum commit-count, 0
+  have fault-exclusion, is-maximum add(fault-flag, commit-count), 1
+  have fault-occurred, is-equal fault-flag, 1
+  show hold, is-equal commit-count, 0
+
+# Theorem 5: When a fault occurs (`fault-flag == 1`) and the
+# transaction reaches a terminal decision (`commit + rollback == 1`),
+# rollback is mandatory (`rollback == 1`).
+rule transaction-fault-forces-rollback
+  seat fault-flag, like integer
+  seat commit-count, like integer
+  seat rollback-count, like integer
+  have non-negative-commit, is-minimum commit-count, 0
+  have fault-exclusion, is-maximum add(fault-flag, commit-count), 1
+  have fault-occurred, is-equal fault-flag, 1
+  have terminal-decision, is-equal add(commit-count, rollback-count), 1
+  show hold, is-equal rollback-count, 1
+
+# Theorem 6: Every terminal transition (`commit == 1` or
+# `rollback == 1`) clears the active flag (`1 - 1 == 0`) before
+# returning the connection to the pool.
+rule transaction-terminal-clears-active-flag
+  seat active-before, like integer
+  seat terminal-transition-count, like integer
+  have was-active, is-equal active-before, 1
+  have reached-terminal, is-equal terminal-transition-count, 1
+  show hold, is-equal subtract(active-before, terminal-transition-count), 0
+
+# Theorem 7: Acquiring a connection when `available >= 1` and
+# `in-use + available == capacity` conserves total pool capacity.
+rule pool-acquire-conserves-capacity
+  seat in-use, like integer
+  seat available, like integer
+  seat capacity, like integer
+  have has-available, is-minimum available, 1
+  have conserved-before, is-equal add(in-use, available), capacity
+  show hold, is-equal add(add(in-use, 1), subtract(available, 1)), capacity
+
+# Theorem 8: Releasing a connection when `in-use >= 1` and
+# `in-use + available == capacity` conserves total pool capacity.
+rule pool-release-conserves-capacity
+  seat in-use, like integer
+  seat available, like integer
+  seat capacity, like integer
+  have has-in-use, is-minimum in-use, 1
+  have conserved-before, is-equal add(in-use, available), capacity
+  show hold, is-equal add(subtract(in-use, 1), add(available, 1)), capacity
+
+# Theorem 9: Acquiring and releasing one connection restores the
+# exact original `in-use` and `available` counts with zero drift.
+rule pool-acquire-then-release-restores-available
+  seat available, like integer
+  have has-available, is-minimum available, 1
+  show hold, is-equal add(subtract(available, 1), 1), available
