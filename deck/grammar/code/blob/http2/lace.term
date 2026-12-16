@@ -1,32 +1,271 @@
+# Symmetric RFC 9113 HTTP/2 binary framing serializer powered by
+# `@term/base/lace/bytes`. Writes the 24-byte client connection
+# preface, 9-byte big-endian frame headers with exact computed
+# payload lengths and 31-bit stream identifiers, and all 10
+# standard RFC 9113 frame types directly into a shared `byte-sink`.
+mark stable
 
-hatch request
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find unsigned-shift-right
 
-hatch response
-  field response, class response
+load @term/base/bytes
+  find bytes
 
-  hatch prose, :HTTP/2:
-  hatch prose, block space ridge
-  hatch prose, reach response, status
-  hatch block, class header list
-    field header, reach response, header
-  hatch block, class body
-    field header, reach response, body
+load @term/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find finish-octet-list
+  find make-byte-sink
+  find write-octet-list
+  find write-u16-be
+  find write-u32-be
+  find write-u8
+  find write-utf8
 
-hatch header list
-  field header, group yes
+load @term/base/list
+  find list
 
-  hatch wheel
-    field chain, reach header
-    hatch block, class header
-      field header, reach block
+load @term/base/maybe
+  find maybe
 
-hatch header
-  field header, class header
+load ./form
+  find http2-connection
+  find http2-frame
+  find http2-frame-header
+  find http2-frame-payload
+  find http2-priority-spec
+  find http2-setting
 
-  hatch prose
-    reach http header chart
-      reach header, name
-  hatch trace, :\::
-  hatch block
-    reach http header chart
-      reach header, value
+# Write a 24-bit big-endian unsigned integer into `sink`.
+task write-u24-be, mark private
+  take sink, like byte-sink
+  take value, like number
+  like byte-sink
+
+  write-u8(sink, unsigned-shift-right(value, 16))
+  write-u8(sink, unsigned-shift-right(value, 8))
+  write-u8(sink, value)
+  back sink
+
+# Write a 1-bit flag + 31-bit unsigned integer into `sink`.
+task write-stream-identifier-31, mark private
+  take sink, like byte-sink
+  take high-bit, like boolean
+  take identifier, like number
+  like byte-sink
+
+  firm masked, bitwise-and(identifier, 0x7fffffff)
+
+  sift high-bit
+    case true
+      back write-u32-be(sink, bitwise-or(masked, 0x80000000))
+    case false
+      back write-u32-be(sink, masked)
+
+# Write `count` zero padding bytes into `sink`.
+task write-zero-padding, mark private
+  take sink, like byte-sink
+  take count, like number
+  like byte-sink
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook step
+      write-u8(sink, 0)
+      save index, add(index, 1)
+
+  back sink
+
+# Write the 24-byte RFC 9113 Section 3.4 HTTP/2 client connection preface.
+task write-http2-client-preface-into
+  take sink, like byte-sink
+  like byte-sink
+
+  write-utf8(sink, 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n')
+  back sink
+
+# Write an HTTP/2 5-byte priority dependency specification into `sink`.
+task write-http2-priority-spec-into
+  take sink, like byte-sink
+  take priority, like http2-priority-spec
+  like byte-sink
+
+  write-stream-identifier-31(sink, priority.exclusive, priority.stream-dependency)
+  write-u8(sink, priority.weight)
+  back sink
+
+# Serialize one `http2-frame-payload` into its exact payload octets.
+task serialize-http2-payload, mark private
+  take payload, like http2-frame-payload
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  sift payload
+    case http2-data-payload
+      link data
+      link padding-length
+
+      sift is-above(padding-length, 0)
+        case true
+          write-u8(sink, padding-length)
+          write-octet-list(sink, data)
+          write-zero-padding(sink, padding-length)
+        case false
+          write-octet-list(sink, data)
+
+    case http2-headers-payload
+      link priority
+      link field-block-fragment
+      link padding-length
+
+      sift is-above(padding-length, 0)
+        case true
+          write-u8(sink, padding-length)
+        case false
+          write-utf8(sink, '')
+
+      sift priority
+        case some
+          link value, name priority-spec
+          write-http2-priority-spec-into(sink, priority-spec)
+        case none
+          write-utf8(sink, '')
+
+      write-octet-list(sink, field-block-fragment)
+
+      sift is-above(padding-length, 0)
+        case true
+          write-zero-padding(sink, padding-length)
+        case false
+          write-utf8(sink, '')
+
+    case http2-priority-payload
+      link priority
+      write-http2-priority-spec-into(sink, priority)
+
+    case http2-reset-stream-payload
+      link error-code
+      write-u32-be(sink, error-code)
+
+    case http2-settings-payload
+      link entries
+
+      walk entries
+        take entry
+        write-u16-be(sink, entry.identifier)
+        write-u32-be(sink, entry.value)
+
+    case http2-push-promise-payload
+      link promised-stream-identifier
+      link field-block-fragment
+      link padding-length
+
+      sift is-above(padding-length, 0)
+        case true
+          write-u8(sink, padding-length)
+        case false
+          write-utf8(sink, '')
+
+      write-stream-identifier-31(sink, false, promised-stream-identifier)
+      write-octet-list(sink, field-block-fragment)
+
+      sift is-above(padding-length, 0)
+        case true
+          write-zero-padding(sink, padding-length)
+        case false
+          write-utf8(sink, '')
+
+    case http2-ping-payload
+      link opaque-data
+      write-octet-list(sink, opaque-data)
+
+    case http2-goaway-payload
+      link last-stream-identifier
+      link error-code
+      link debug-data
+      write-stream-identifier-31(sink, false, last-stream-identifier)
+      write-u32-be(sink, error-code)
+      write-octet-list(sink, debug-data)
+
+    case http2-window-update-payload
+      link window-size-increment
+      write-stream-identifier-31(sink, false, window-size-increment)
+
+    case http2-continuation-payload
+      link field-block-fragment
+      write-octet-list(sink, field-block-fragment)
+
+    case http2-extension-payload
+      link raw-payload
+      write-octet-list(sink, raw-payload)
+
+  back finish-octet-list(sink)
+
+# Write one complete 9-byte header + payload HTTP/2 frame into `sink`.
+task write-http2-frame-into
+  take sink, like byte-sink
+  take frame, like http2-frame
+  like byte-sink
+
+  firm payload-octets, serialize-http2-payload(frame.payload)
+
+  write-u24-be(sink, payload-octets.length)
+  write-u8(sink, frame.header.frame-type)
+  write-u8(sink, frame.header.flags)
+  write-stream-identifier-31(sink, frame.header.reserved, frame.header.stream-identifier)
+  write-octet-list(sink, payload-octets)
+
+  back sink
+
+# Serialize an entire `http2-connection` stream into `sink`.
+task write-http2-connection-into
+  take sink, like byte-sink
+  take connection, like http2-connection
+  like byte-sink
+
+  sift connection.has-client-preface
+    case true
+      write-http2-client-preface-into(sink)
+    case false
+      write-utf8(sink, '')
+
+  walk connection.frames
+    take frame
+    write-http2-frame-into(sink, frame)
+
+  back sink
+
+# Serialize a single `http2-frame` into native `bytes`.
+task write-http2-frame-bytes
+  take frame, like http2-frame
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-http2-frame-into(sink, frame)
+  back finish-bytes(sink)
+
+# Serialize an `http2-connection` stream into native `bytes`.
+task write-http2-connection-bytes
+  take connection, like http2-connection
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-http2-connection-into(sink, connection)
+  back finish-bytes(sink)
+
+# Serialize an `http2-connection` stream into a list of byte octets.
+task write-http2-connection-octets
+  take connection, like http2-connection
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  write-http2-connection-into(sink, connection)
+  back finish-octet-list(sink)

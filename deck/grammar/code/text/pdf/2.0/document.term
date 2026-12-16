@@ -68,6 +68,7 @@ load ./filter
   find decode-stream-pipeline
 
 load ./form
+  find default-pdf-want
   find pdf-acroform
   find pdf-action
   find pdf-annotation
@@ -105,12 +106,14 @@ load ./form
   find pdf-resources
   find pdf-rich-media-annotation
   find pdf-role-mapping
+  find pdf-selective-result
   find pdf-stream
   find pdf-string
   find pdf-structure-tree
   find pdf-three-dimensional-stream
   find pdf-trailer
   find pdf-viewer-preferences
+  find pdf-want
   find pdf-xref-entry
   find pdf-xref-entry-kind
   find pdf-xref-subsection
@@ -5159,3 +5162,801 @@ task decrypt-pdf-document
           bind pages, pages
           bind encryption, document.encryption
           bind problems, problems
+
+# ---- Selective (`pdf-want`) Demand-Driven PDF 2.0 Parser ----
+
+task resolve-selective-indirect
+  mark private
+  mark roam
+  take data, like bytes
+  take object-number, like number
+  take xref-map
+    like hash
+      like number
+      like pdf-xref-entry
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  take unpacked-streams
+    like hash
+      like number
+      like boolean
+  take encrypt-object-number, like number
+  take parsed-counter, like list, like number
+  take problems, like list, like pdf-problem
+  like maybe, like pdf-object
+
+  fork test, object-table.has(object-number)
+    hold
+      back make some, bind value, object-table.get(object-number)
+  fork test, not(xref-map.has(object-number))
+    hold back make none
+
+  firm entry, xref-map.get(object-number)
+
+  sift entry.kind
+    case xref-in-use
+      firm parsed-maybe
+        parse-indirect-object-at
+          bind data, data
+          bind start-offset, entry.offset
+          bind object-table, object-table
+          bind problems, problems
+
+      sift parsed-maybe
+        case some
+          link value, name indirect-obj
+          object-table.set(indirect-obj.object-number, indirect-obj.value)
+          parsed-counter.push(indirect-obj.object-number)
+
+          back make some, bind value, indirect-obj.value
+        case none
+          back make none
+
+    case xref-compressed
+      firm container-number, entry.object-stream-number
+
+      fork test, not(unpacked-streams.has(container-number))
+        hold
+          unpacked-streams.set(container-number, true)
+
+          firm container-maybe
+            resolve-selective-indirect
+              bind data, data
+              bind object-number, container-number
+              bind xref-map, xref-map
+              bind object-table, object-table
+              bind unpacked-streams, unpacked-streams
+              bind encrypt-object-number, encrypt-object-number
+              bind parsed-counter, parsed-counter
+              bind problems, problems
+
+          sift container-maybe
+            case some
+              link value, name container-obj
+
+              sift container-obj
+                case pdf-stream
+                  link entries, name container-entries
+                  link raw-bytes, name container-bytes
+                  firm active-chain
+                    like hash
+                      like number
+                      like boolean
+                    make hash
+
+                  active-chain.set(container-number, true)
+                  unpack-object-stream
+                    bind stream-entries, container-entries
+                    bind raw-bytes, container-bytes
+                    bind target-objects, object-table
+                    bind unpacked-streams, unpacked-streams
+                    bind active-chain, active-chain
+                    bind encrypt-object-number, encrypt-object-number
+                    bind problems, problems
+
+                miss true
+
+            case none
+              true
+
+      fork test, object-table.has(object-number)
+        hold
+          back make some, bind value, object-table.get(object-number)
+
+      back make none
+
+    case xref-free
+      back make none
+
+task resolve-selective-ref
+  mark private
+  mark roam
+  take data, like bytes
+  take value, like pdf-object
+  take xref-map
+    like hash
+      like number
+      like pdf-xref-entry
+  take object-table
+    like hash
+      like number
+      like pdf-object
+  take unpacked-streams
+    like hash
+      like number
+      like boolean
+  take encrypt-object-number, like number
+  take parsed-counter, like list, like number
+  take problems, like list, like pdf-problem
+  like maybe, like pdf-object
+
+  sift value
+    case pdf-reference
+      link object-number
+      back
+        resolve-selective-indirect
+          bind data, data
+          bind object-number, object-number
+          bind xref-map, xref-map
+          bind object-table, object-table
+          bind unpacked-streams, unpacked-streams
+          bind encrypt-object-number, encrypt-object-number
+          bind parsed-counter, parsed-counter
+          bind problems, problems
+
+    miss back make some, bind value, value
+
+# Selective PDF 2.0 parser driven by `pdf-want`. Reads `%PDF-`
+# header, `startxref`, and cross-reference tables/streams
+# through the single PDF Packrat PEG grammar, then resolves ONLY
+# the requested `/Catalog`, `/Pages /Count`, and optional
+# `/Metadata` objects without parsing or decoding page content
+# streams when `want.decode-page-streams` is `false`.
+task parse-pdf-bytes-selective, mark roam
+  take data, like bytes
+  take want, like pdf-want
+    fall default-pdf-want()
+  like pdf-selective-result
+
+  fork test, want.decode-page-streams
+    hold
+      firm full-doc, parse-pdf-document-bytes(data)
+      firm object-table, build-document-object-table(full-doc)
+      flex decoded-count, 0
+
+      walk full-doc.pages
+        take page
+
+        walk page.content-references
+          take content-ref
+          firm resolved, resolve-pdf-object(content-ref, object-table)
+
+          sift resolved
+            case pdf-stream
+              link entries
+              link raw-bytes
+              firm decoded, decode-pdf-stream-bytes(entries, raw-bytes)
+
+              sift decoded
+                case okay
+                  save decoded-count, add(decoded-count, 1)
+                case error
+                  true
+
+            miss true
+
+      flex metadata-bytes, like maybe, like bytes
+        make none
+
+      fork test, want.metadata
+        hold
+          sift full-doc.catalog
+            case some
+              link value, name full-catalog
+
+              sift full-catalog.metadata-reference
+                case some
+                  link value, name meta-ref
+
+                  sift resolve-pdf-object(meta-ref, object-table)
+                    case pdf-stream
+                      link raw-bytes, name meta-raw
+                      save metadata-bytes, make some, bind value, meta-raw
+                    miss true
+
+                case none
+                  true
+
+            case none
+              true
+
+      back
+        make pdf-selective-result
+          bind ok, full-doc.ok
+          bind version-major, full-doc.version-major
+          bind version-minor, full-doc.version-minor
+          bind version-text, full-doc.version-text
+          bind is-linearized, full-doc.is-linearized
+          bind page-count, full-doc.pages.length
+          bind catalog, full-doc.catalog
+          bind metadata-raw, metadata-bytes
+          bind decoded-stream-count, decoded-count
+          bind parsed-object-count, full-doc.objects.length
+          bind trailer, full-doc.trailer
+          bind document, make some, bind value, full-doc
+          bind problems, full-doc.problems
+
+  firm total, bytes-length(data)
+
+  flex problems, make list
+
+  # 1. Validate `%PDF-` header within first 1024 bytes
+  flex header-limit, 1024
+
+  fork test, is-above(header-limit, total)
+    hold
+      save header-limit, total
+
+  firm header-offset
+    find-ascii-bytes
+      bind data, data
+      bind pattern, '%PDF-'
+      bind start, 0
+      bind end, header-limit
+
+  fork test, is-below(header-offset, 0)
+    hold
+      problems.push
+        make pdf-problem
+          bind offset, 0
+          bind message, 'missing %PDF- file header'
+          bind hint
+            'PDF 2.0 files must start with %PDF-2.0 within the first 1024 bytes'
+
+      back
+        make pdf-selective-result
+          bind ok, false
+          bind version-major, 0
+          bind version-minor, 0
+          bind version-text, ''
+          bind is-linearized, false
+          bind page-count, 0
+          bind catalog, make none
+          bind metadata-raw, make none
+          bind decoded-stream-count, 0
+          bind parsed-object-count, 0
+          bind trailer, make none
+          bind document, make none
+          bind problems, problems
+
+  firm header-window
+    bytes-window-to-latin1
+      bind data, data
+      bind start, header-offset
+      bind end, header-limit
+  firm is-linearized, contains(header-window, '/Linearized')
+
+  flex version-major, 0
+  flex version-minor, 0
+  firm version-start, add(header-offset, 5)
+
+  fork test, is-below(add(version-start, 2), total)
+    hold
+      save version-major, subtract(byte-at-or(data, version-start, 48), 48)
+      save version-minor, subtract(byte-at-or(data, add(version-start, 2), 48), 48)
+
+  flex version-text, '{version-major}.{version-minor}'
+
+  # 2. Locate and parse final `startxref`
+  flex tail-start, subtract(total, 2048)
+
+  fork test, is-below(tail-start, 0)
+    hold
+      save tail-start, 0
+
+  firm startxref-offset
+    find-last-ascii-bytes
+      bind data, data
+      bind pattern, 'startxref'
+      bind start, tail-start
+      bind end, total
+
+  fork test, is-below(startxref-offset, 0)
+    hold
+      problems.push
+        make pdf-problem
+          bind offset, tail-start
+          bind message, 'missing startxref footer'
+          bind hint, 'expected startxref <offset> %%EOF near end of PDF file'
+
+      back
+        make pdf-selective-result
+          bind ok, false
+          bind version-major, version-major
+          bind version-minor, version-minor
+          bind version-text, version-text
+          bind is-linearized, is-linearized
+          bind page-count, 0
+          bind catalog, make none
+          bind metadata-raw, make none
+          bind decoded-stream-count, 0
+          bind parsed-object-count, 0
+          bind trailer, make none
+          bind document, make none
+          bind problems, problems
+
+  firm startxref-text
+    bytes-window-to-latin1
+      bind data, data
+      bind start, startxref-offset
+      bind end, total
+  firm startxref-outcome, run-grammar-engine(cached-startxref-engine(), startxref-text)
+  flex initial-xref-offset, subtract(0, 1)
+
+  sift startxref-outcome.value
+    case some
+      link value, name startxref-match
+      firm inner-startxref, find-first-named(startxref-match, 'pdf-startxref')
+
+      sift inner-startxref
+        case some
+          link value, name startxref-node
+          firm offset-maybe, find-first-named(startxref-node, 'unsigned-integer')
+
+          sift offset-maybe
+            case some
+              link value, name number-node
+              save initial-xref-offset, parse-pdf-integer-text(number-node.matched-text)
+            case none
+              true
+
+        case none
+          true
+
+    case none
+      true
+
+  fork test
+    or
+      is-below(initial-xref-offset, 0)
+      is-minimum(initial-xref-offset, total)
+    hold
+      problems.push
+        make pdf-problem
+          bind offset, startxref-offset
+          bind message, 'invalid startxref byte offset {initial-xref-offset}'
+          bind hint, 'startxref must point inside the PDF byte stream'
+
+      back
+        make pdf-selective-result
+          bind ok, false
+          bind version-major, version-major
+          bind version-minor, version-minor
+          bind version-text, version-text
+          bind is-linearized, is-linearized
+          bind page-count, 0
+          bind catalog, make none
+          bind metadata-raw, make none
+          bind decoded-stream-count, 0
+          bind parsed-object-count, 0
+          bind trailer, make none
+          bind document, make none
+          bind problems, problems
+
+  # 3. Walk cross-reference sections (`xref` and `/Type /XRef` streams)
+  flex active-trailer, like maybe, like pdf-trailer
+    make none
+  flex xref-map
+    like hash
+      like number
+      like pdf-xref-entry
+    make hash
+  flex visited-offsets
+    like hash
+      like number
+      like boolean
+    make hash
+  flex pending-offsets, make list
+  flex empty-object-table
+    like hash
+      like number
+      like pdf-object
+    make hash
+
+  pending-offsets.push(initial-xref-offset)
+
+  flex queue-index, 0
+
+  walk test
+    hook test
+      and
+        is-below(queue-index, pending-offsets.length)
+        is-below(queue-index, 64)
+    hook step
+      firm current-offset, pending-offsets.get(queue-index)
+      save queue-index, add(queue-index, 1)
+      fork test, visited-offsets.has(current-offset)
+        hold
+          record-problem
+            bind problems, problems
+            bind offset, current-offset
+            bind message
+              'cyclic cross-reference /Prev chain at offset {current-offset}'
+            bind hint, 'ISO 32000-2 §7.5.6 forbids cycles in /Prev pointers'
+        hook test
+          or
+            is-below(current-offset, 0)
+            is-minimum(current-offset, total)
+        hold
+          record-problem
+            bind problems, problems
+            bind offset, current-offset
+            bind message, 'out-of-range cross-reference offset {current-offset}'
+            bind hint, 'every /Prev or /XRefStm offset must point inside the PDF file'
+        miss
+          visited-offsets.set(current-offset, true)
+
+          firm aligned, skip-whitespace-bytes(data, current-offset)
+
+          fork test
+            ascii-matches-at
+              bind data, data
+              bind offset, aligned
+              bind pattern, 'xref'
+            hold
+              flex section-end
+                find-keyword-bytes
+                  bind data, data
+                  bind keyword, 'startxref'
+                  bind start, aligned
+                  bind end, total
+
+              fork test, is-below(section-end, 0)
+                hold
+                  save section-end, total
+                miss
+                  firm eof-end
+                    find-ascii-bytes
+                      bind data, data
+                      bind pattern, '%%EOF'
+                      bind start, section-end
+                      bind end, total
+
+                  fork test, is-minimum(eof-end, 0)
+                    hold
+                      save section-end, add(eof-end, 5)
+                    miss
+                      save section-end, total
+
+              firm section-text
+                bytes-window-to-latin1
+                  bind data, data
+                  bind start, aligned
+                  bind end, section-end
+              firm xref-outcome, run-grammar-engine(cached-xref-engine(), section-text)
+
+              sift xref-outcome.value
+                case some
+                  link value, name root-section-match
+                  firm section-maybe
+                    find-first-named(root-section-match, 'pdf-xref-section')
+
+                  sift section-maybe
+                    case some
+                      link value, name section-match
+                      firm table-maybe
+                        find-first-named(section-match, 'pdf-xref-table')
+
+                      sift table-maybe
+                        case some
+                          link value, name table-node
+                          firm parsed-table, shape-pdf-xref-table(table-node)
+
+                          walk parsed-table.entries
+                            take entry
+
+                            fork test, not(xref-map.has(entry.object-number))
+                              hold
+                                xref-map.set(entry.object-number, entry)
+
+                        case none
+                          true
+
+                      firm trailer-maybe, find-first-named(section-match, 'pdf-trailer')
+
+                      sift trailer-maybe
+                        case some
+                          link value, name trailer-node
+                          firm dict-maybe
+                            find-first-named(trailer-node, 'pdf-dictionary')
+
+                          sift dict-maybe
+                            case some
+                              link value, name dict-node
+                              firm shaped-dict, shape-pdf-object(dict-node)
+
+                              sift shaped-dict
+                                case pdf-dictionary
+                                  link entries, name trailer-entries
+                                  firm shaped-trailer
+                                    shape-pdf-trailer-from-entries(trailer-entries)
+
+                                  sift active-trailer
+                                    case none
+                                      save active-trailer
+                                        make some, bind value, shaped-trailer
+                                    case some
+                                      true
+
+                                  sift
+                                    dictionary-lookup-integer trailer-entries, 'XRefStm'
+                                    case some
+                                      link value, name hybrid-offset
+                                      pending-offsets.push(hybrid-offset)
+                                    case none
+                                      true
+
+                                  sift shaped-trailer.previous
+                                    case some
+                                      link value, name previous-offset
+                                      pending-offsets.push(previous-offset)
+                                    case none
+                                      true
+
+                                miss true
+
+                            case none
+                              true
+
+                        case none
+                          true
+
+                    case none
+                      true
+
+                case none
+                  problems.push
+                    make pdf-problem
+                      bind offset, aligned
+                      bind message, 'failed to parse classic xref at offset {aligned}'
+                      bind hint, 'check xref headers, entries, and trailer dictionary'
+            miss
+              firm stream-indirect
+                parse-indirect-object-at
+                  bind data, data
+                  bind start-offset, aligned
+                  bind object-table, empty-object-table
+                  bind problems, problems
+
+              sift stream-indirect
+                case some
+                  link value, name indirect-obj
+
+                  sift indirect-obj.value
+                    case pdf-stream
+                      link entries, name xref-entries-dict
+                      link raw-bytes, name xref-raw-bytes
+                      firm shaped-trailer
+                        shape-pdf-trailer-from-entries(xref-entries-dict)
+
+                      sift active-trailer
+                        case none
+                          save active-trailer, make some, bind value, shaped-trailer
+                        case some
+                          true
+
+                      firm parsed-stream-xref
+                        parse-xref-stream-entries(xref-entries-dict, xref-raw-bytes)
+
+                      sift parsed-stream-xref
+                        case okay
+                          link value, name stream-table
+
+                          walk stream-table.entries
+                            take entry
+
+                            fork test, not(xref-map.has(entry.object-number))
+                              hold
+                                xref-map.set(entry.object-number, entry)
+
+                        case error
+                          link value, name reason
+                          problems.push
+                            make pdf-problem
+                              bind offset, aligned
+                              bind message, 'failed to decode XRef stream: {reason}'
+                              bind hint, 'check /W, /Index, /Filter, and /DecodeParms'
+
+                      sift shaped-trailer.previous
+                        case some
+                          link value, name previous-offset
+                          pending-offsets.push(previous-offset)
+                        case none
+                          true
+
+                    miss
+                      problems.push
+                        make pdf-problem
+                          bind offset, aligned
+                          bind message, 'offset {aligned} is not an XRef stream'
+                          bind hint, 'startxref must target xref or /Type /XRef'
+
+                case none
+                  problems.push
+                    make pdf-problem
+                      bind offset, aligned
+                      bind message, 'failed to parse XRef stream at offset {aligned}'
+                      bind hint, 'verify startxref offset points to a stream object'
+
+  # 4. Demand-driven resolution of ONLY requested Catalog, Pages /Count, & Metadata
+  flex object-table
+    like hash
+      like number
+      like pdf-object
+    make hash
+  flex unpacked-streams
+    like hash
+      like number
+      like boolean
+    make hash
+  flex parsed-counter, like list, like number
+    make list
+  flex catalog-maybe, like maybe, like pdf-catalog
+    make none
+  flex metadata-bytes, like maybe, like bytes
+    make none
+  flex total-pages, 0
+  flex encrypt-object-number, 0
+
+  sift active-trailer
+    case some
+      link value, name final-trailer
+
+      sift final-trailer.encrypt
+        case some
+          link value, name encrypt-ref
+
+          sift encrypt-ref
+            case pdf-reference
+              link object-number
+              save encrypt-object-number, object-number
+            miss true
+
+        case none
+          true
+
+      fork test
+        or
+          want.catalog
+          want.page-count
+          want.metadata
+        hold
+          resolve-selective-ref
+            bind data, data
+            bind value, final-trailer.root
+            bind xref-map, xref-map
+            bind object-table, object-table
+            bind unpacked-streams, unpacked-streams
+            bind encrypt-object-number, encrypt-object-number
+            bind parsed-counter, parsed-counter
+            bind problems, problems
+
+          save catalog-maybe, extract-pdf-catalog(final-trailer.root, object-table)
+
+          sift catalog-maybe
+            case some
+              link value, name final-catalog
+
+              sift final-catalog.version
+                case some
+                  link value, name catalog-version
+                  save version-text, catalog-version
+                case none
+                  true
+
+              fork test, want.page-count
+                hold
+                  sift final-catalog.pages-reference
+                    case some
+                      link value, name pages-root-ref
+                      firm pages-node
+                        resolve-selective-ref
+                          bind data, data
+                          bind value, pages-root-ref
+                          bind xref-map, xref-map
+                          bind object-table, object-table
+                          bind unpacked-streams, unpacked-streams
+                          bind encrypt-object-number, encrypt-object-number
+                          bind parsed-counter, parsed-counter
+                          bind problems, problems
+
+                      sift pages-node
+                        case some
+                          link value, name pages-dict
+
+                          sift pages-dict
+                            case pdf-dictionary
+                              link entries, name pages-entries
+
+                              sift dictionary-lookup-integer(pages-entries, 'Count')
+                                case some
+                                  link value, name count-value
+                                  save total-pages, count-value
+
+                                case none
+                                  sift dictionary-lookup(pages-entries, 'Kids')
+                                    case some
+                                      link value, name kids-obj
+
+                                      sift kids-obj
+                                        case pdf-array
+                                          link items
+                                          save total-pages, items.length
+                                        miss true
+
+                                    case none
+                                      true
+
+                            miss true
+
+                        case none
+                          true
+
+                    case none
+                      true
+
+              fork test, want.metadata
+                hold
+                  sift final-catalog.metadata-reference
+                    case some
+                      link value, name meta-ref
+                      firm meta-node
+                        resolve-selective-ref
+                          bind data, data
+                          bind value, meta-ref
+                          bind xref-map, xref-map
+                          bind object-table, object-table
+                          bind unpacked-streams, unpacked-streams
+                          bind encrypt-object-number, encrypt-object-number
+                          bind parsed-counter, parsed-counter
+                          bind problems, problems
+
+                      sift meta-node
+                        case some
+                          link value, name meta-obj
+
+                          sift meta-obj
+                            case pdf-stream
+                              link raw-bytes, name meta-raw
+                              save metadata-bytes, make some, bind value, meta-raw
+                            miss true
+
+                        case none
+                          true
+
+                    case none
+                      true
+
+            case none
+              true
+
+    case none
+      true
+
+  back
+    make pdf-selective-result
+      bind ok, is-equal(problems.length, 0)
+      bind version-major, version-major
+      bind version-minor, version-minor
+      bind version-text, version-text
+      bind is-linearized, is-linearized
+      bind page-count, total-pages
+      bind catalog, catalog-maybe
+      bind metadata-raw, metadata-bytes
+      bind decoded-stream-count, 0
+      bind parsed-object-count, parsed-counter.length
+      bind trailer, active-trailer
+      bind document, make none
+      bind problems, problems

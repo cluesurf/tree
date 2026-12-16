@@ -7,6 +7,16 @@
 # grammar.
 mark stable
 
+load @term/base/boolean
+  find and
+  find not
+  find or
+
+load @term/base/bytes
+  find bytes
+  find from-byte-list
+  find from-text
+
 load @term/base/hash
   find hash
 
@@ -30,6 +40,8 @@ load @term/base/result
 load @term/base/text
   find contains
   find lower
+  find rune-code-at
+  find rune-count
 
 load @term/grammar/diagnostic
   find make-parse-diagnostic
@@ -42,6 +54,14 @@ load @term/grammar/diagnostic
 load @term/grammar/engine
   find grammar-engine
   find run-grammar-engine
+
+load ../1.1/form
+  find default-http-stream-limits
+  find default-http-want
+  find http-stream-error
+  find http-stream-event
+  find http-stream-limits
+  find http-want
 
 load ./form
   find find-all-headers
@@ -57,9 +77,15 @@ load ./form
 load ./grammar
   find make-http-chunked-grammar-engine
   find make-http-grammar-engine
+  find make-http-header-field-grammar-engine
   find make-http-prefix-grammar-engine
   find make-http-request-grammar-engine
+  find make-http-request-line-grammar-engine
   find make-http-response-grammar-engine
+  find make-http-status-line-grammar-engine
+
+load ./render
+  find render-http-request-target
 
 load ./shape
   find mint-chunked-body
@@ -524,3 +550,590 @@ task make-http-grammar
   like http-grammar
 
   back make http-grammar
+
+# ---- Single-Grammar Selective (`http-want`) & RFC 9112 Framing ----
+
+# Return the cached single-grammar `request-line` engine.
+task http-request-line-grammar-engine
+  like grammar-engine
+
+  fork test, http-engine-cache.has('request-line')
+    hold back http-engine-cache.get('request-line')
+
+  firm engine, make-http-request-line-grammar-engine()
+
+  http-engine-cache.set('request-line', engine)
+  back engine
+
+# Return the cached single-grammar `status-line` engine.
+task http-status-line-grammar-engine
+  like grammar-engine
+
+  fork test, http-engine-cache.has('status-line')
+    hold back http-engine-cache.get('status-line')
+
+  firm engine, make-http-status-line-grammar-engine()
+
+  http-engine-cache.set('status-line', engine)
+  back engine
+
+# Return the cached single-grammar `header-field` engine.
+task http-header-field-grammar-engine
+  like grammar-engine
+
+  fork test, http-engine-cache.has('header-field')
+    hold back http-engine-cache.get('header-field')
+
+  firm engine, make-http-header-field-grammar-engine()
+
+  http-engine-cache.set('header-field', engine)
+  back engine
+
+task parse-strict-decimal-length, mark private
+  take raw-text, like text
+  like number
+
+  firm total-runes, rune-count(raw-text)
+
+  fork test, is-equal(total-runes, 0)
+    hold back subtract(0, 1)
+
+  flex total, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total-runes)
+    hook step
+      firm code-point, rune-code-at(raw-text, index)
+      fork test
+        or
+          is-below(code-point, 48)
+          is-above(code-point, 57)
+        hold back subtract(0, 1)
+      fork test, is-above(total, 900719925474098)
+        hold back subtract(0, 2)
+      save total, add(multiply(total, 10), subtract(code-point, 48))
+      save index, add(index, 1)
+
+  back total
+
+task make-want-header-set, mark private
+  take want, like http-want
+  like hash
+    like text
+    like boolean
+
+  flex wanted
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk want.headers
+    take raw-name
+    wanted.set(lower(raw-name.trim()), true)
+
+  back wanted
+
+task wants-all-headers, mark private
+  take want, like http-want
+  like boolean
+
+  fork test, is-equal(want.headers.length, 0)
+    hold back true
+
+  walk want.headers
+    take raw-name
+
+    fork test, is-equal(raw-name.trim(), '*')
+      hold back true
+
+  back false
+
+task validate-http-framing-and-limits, mark private
+  take is-response, like boolean
+  take version-minor, like number
+  take start-line-bytes, like number
+  take headers, like list, like http-header
+  take body-text, like text
+  take chunked, like boolean
+  take limits, like http-stream-limits
+  like maybe, like http-stream-error
+
+  fork test, is-above(start-line-bytes, limits.max-line-bytes)
+    hold
+      back
+        make some
+          bind value
+            make http-stream-error
+              bind code, 'max-line-bytes-exceeded'
+              bind message, 'start line exceeded max-line-bytes limit'
+              bind offset, limits.max-line-bytes
+  fork test, is-above(headers.length, limits.max-header-count)
+    hold
+      back
+        make some
+          bind value
+            make http-stream-error
+              bind code, 'max-header-count-exceeded'
+              bind message, 'header count exceeded max-header-count limit'
+              bind offset, start-line-bytes
+
+  flex total-header-bytes, 0
+  flex saw-host, false
+  flex saw-content-length, false
+  flex declared-length, 0
+  flex saw-transfer-encoding, false
+
+  walk headers
+    take header
+    firm header-lower, lower(header.name)
+    firm line-bytes
+      add(add(utf8-byte-length(header.name), utf8-byte-length(header.value)), 4)
+
+    fork test, is-above(line-bytes, limits.max-line-bytes)
+      hold
+        back
+          make some
+            bind value
+              make http-stream-error
+                bind code, 'max-line-bytes-exceeded'
+                bind message, 'header line exceeded max-line-bytes limit'
+                bind offset, add(start-line-bytes, total-header-bytes)
+
+    save total-header-bytes, add(total-header-bytes, line-bytes)
+
+    fork test, is-above(total-header-bytes, limits.max-header-bytes)
+      hold
+        back
+          make some
+            bind value
+              make http-stream-error
+                bind code, 'max-header-bytes-exceeded'
+                bind message, 'total header bytes exceeded max-header-bytes limit'
+                bind offset, add(start-line-bytes, limits.max-header-bytes)
+
+    fork test, is-equal(header-lower, 'host')
+      hold
+        fork test
+          and
+            saw-host
+            not(is-response)
+            is-equal(version-minor, 1)
+          hold
+            back
+              make some
+                bind value
+                  make http-stream-error
+                    bind code, 'duplicate-host-header'
+                    bind message, 'duplicate Host header in HTTP/1.1 request'
+                    bind offset, add(start-line-bytes, total-header-bytes)
+        fork test
+          and
+            is-equal(header.value, '')
+            not(is-response)
+            is-equal(version-minor, 1)
+          hold
+            back
+              make some
+                bind value
+                  make http-stream-error
+                    bind code, 'empty-host-header'
+                    bind message, 'empty Host header in HTTP/1.1 request'
+                    bind offset, add(start-line-bytes, total-header-bytes)
+
+        save saw-host, true
+
+    fork test, is-equal(header-lower, 'content-length')
+      hold
+        fork test, saw-transfer-encoding
+          hold
+            back
+              make some
+                bind value
+                  make http-stream-error
+                    bind code, 'conflicting-content-length-and-transfer-encoding'
+                    bind message
+                      'RFC 9112 forbids both Content-Length and Transfer-Encoding'
+                    bind offset, add(start-line-bytes, total-header-bytes)
+
+        firm parsed-length, parse-strict-decimal-length(header.value)
+        firm length-offset, add(start-line-bytes, total-header-bytes)
+        firm length-problem
+          validate-content-length-value
+            bind parsed-length, parsed-length
+            bind saw-content-length, saw-content-length
+            bind declared-length, declared-length
+            bind max-body-bytes, limits.max-body-bytes
+            bind offset, length-offset
+
+        sift length-problem
+          case some
+            link value, name problem
+            back make some, bind value, problem
+          case none
+            save saw-content-length, true
+            save declared-length, parsed-length
+
+    fork test, is-equal(header-lower, 'transfer-encoding')
+      hold
+        fork test, saw-content-length
+          hold
+            back
+              make some
+                bind value
+                  make http-stream-error
+                    bind code, 'conflicting-content-length-and-transfer-encoding'
+                    bind message
+                      'RFC 9112 forbids both Content-Length and Transfer-Encoding'
+                    bind offset, add(start-line-bytes, total-header-bytes)
+        fork test, is-unequal(lower(header.value.trim()), 'chunked')
+          hold
+            back
+              make some
+                bind value
+                  make http-stream-error
+                    bind code, 'unsupported-transfer-encoding'
+                    bind message, 'unsupported Transfer-Encoding value'
+                    bind offset, add(start-line-bytes, total-header-bytes)
+
+        save saw-transfer-encoding, true
+
+  fork test
+    and
+      not(is-response)
+      is-equal(version-minor, 1)
+      not(saw-host)
+    hold
+      back
+        make some
+          bind value
+            make http-stream-error
+              bind code, 'missing-host-header'
+              bind message, 'HTTP/1.1 request requires a Host header (RFC 9112 §3.2)'
+              bind offset, add(start-line-bytes, total-header-bytes)
+
+  firm actual-body-bytes, utf8-byte-length(body-text)
+
+  fork test, is-above(actual-body-bytes, limits.max-body-bytes)
+    hold
+      back
+        make some
+          bind value
+            make http-stream-error
+              bind code, 'max-body-bytes-exceeded'
+              bind message, 'message body exceeded max-body-bytes limit'
+              bind offset, add(start-line-bytes, total-header-bytes)
+  fork test
+    and
+      saw-content-length
+      not(chunked)
+      is-unequal(actual-body-bytes, declared-length)
+    hold
+      back
+        make some
+          bind value
+            make http-stream-error
+              bind code, 'content-length-mismatch'
+              bind message, 'body byte length does not match Content-Length'
+              bind offset, add(start-line-bytes, total-header-bytes)
+
+  back make none
+
+task project-http-events, mark private
+  take is-response, like boolean
+  take method-text, like text
+  take target-text, like text
+  take version-major, like number
+  take version-minor, like number
+  take status-code, like number
+  take reason-phrase, like text
+  take headers, like list, like http-header
+  take body-text, like text
+  take chunked, like boolean
+  take chunks, like list, like http-chunk
+  take trailers, like list, like http-header
+  take total-bytes, like number
+  take want, like http-want
+  like list, like http-stream-event
+
+  flex events, like list, like http-stream-event
+    make list
+
+  fork test, want.start-line
+    hold
+      events.push
+        make start-line
+          bind is-response, is-response
+          bind method, method-text
+          bind target, target-text
+          bind version-major, version-major
+          bind version-minor, version-minor
+          bind status-code, status-code
+          bind reason-phrase, reason-phrase
+
+  firm emit-all, wants-all-headers(want)
+  firm wanted-map, make-want-header-set(want)
+  flex declared-length, like maybe, like number
+    make none
+
+  walk headers
+    take header
+    firm header-lower, lower(header.name)
+    fork test, is-equal(header-lower, 'content-length')
+      hold
+        firm parsed, parse-strict-decimal-length(header.value)
+
+        fork test, is-minimum(parsed, 0)
+          hold
+            save declared-length, make some, bind value, parsed
+
+    fork test, or(emit-all, wanted-map.has(header-lower))
+      hold
+        events.push
+          make header
+            bind name, header.name
+            bind name-lower, header-lower
+            bind value, header.value
+
+  events.push
+    make headers-complete
+      bind content-length, declared-length
+      bind chunked, chunked
+      bind header-count, headers.length
+
+  firm body-bytes, from-text(body-text)
+  firm total-body-bytes, utf8-byte-length(body-text)
+  flex buffered-body, from-byte-list(make list)
+
+  sift want.body
+    case body-skip
+      true
+    case body-buffer
+      save buffered-body, body-bytes
+
+    case body-stream
+      fork test, chunked
+        hold
+          walk chunks
+            take chunk-item
+            events.push make body-chunk, bind data, from-text(chunk-item.data)
+
+      fork test, and(not(chunked), is-above(total-body-bytes, 0))
+        hold
+          events.push make body-chunk, bind data, body-bytes
+
+  fork test, want.trailers
+    hold
+      walk trailers
+        take trailer-item
+        events.push
+          make trailer
+            bind name, trailer-item.name
+            bind name-lower, lower(trailer-item.name)
+            bind value, trailer-item.value
+
+  events.push
+    make complete
+      bind body, buffered-body
+      bind total-body-bytes, total-body-bytes
+      bind total-bytes-consumed, total-bytes
+
+  back events
+
+task first-diagnostic-error, mark private
+  take diagnostics, like list, like parse-diagnostic
+  like http-stream-error
+
+  fork test, is-above(diagnostics.length, 0)
+    hold
+      firm first-diag, diagnostics.get(0)
+
+      back
+        make http-stream-error
+          bind code, first-diag.code
+          bind message, first-diag.message
+          bind offset, first-diag.span.start-offset
+
+  back
+    make http-stream-error
+      bind code, 'http-syntax-error'
+      bind message, 'invalid HTTP/1.x wire syntax'
+      bind offset, 0
+
+# Parse an HTTP/1.0 or HTTP/1.1 request through the single
+# declarative Packrat PEG grammar (`mine.term` + `mint.term`),
+# enforce RFC 9110 / 9112 smuggling & DoS limits, and project
+# only the fields requested in `want`.
+task parse-http-request-selective, mark roam
+  take source, like text
+  take want, like http-want
+    fall default-http-want()
+  take limits, like http-stream-limits
+    fall default-http-stream-limits()
+  like result
+    like list, like http-stream-event
+    like http-stream-error
+
+  firm outcome, parse-http-request(source)
+
+  sift outcome.value
+    case none
+      back make error, bind value, first-diagnostic-error(outcome.diagnostics)
+
+    case some
+      link value, name request
+      firm target-text, render-http-request-target(request.target)
+      firm start-line-bytes
+        add(add(utf8-byte-length(request.method), utf8-byte-length(target-text)), 12)
+      firm framing-problem
+        validate-http-framing-and-limits
+          bind is-response, false
+          bind version-minor, request.version.minor
+          bind start-line-bytes, start-line-bytes
+          bind headers, request.headers
+          bind body-text, request.body
+          bind chunked, request.chunked
+          bind limits, limits
+
+      sift framing-problem
+        case some
+          link value, name problem
+          back make error, bind value, problem
+
+        case none
+          back
+            make okay
+              bind value
+                project-http-events
+                  bind is-response, false
+                  bind method-text, request.method
+                  bind target-text, target-text
+                  bind version-major, request.version.major
+                  bind version-minor, request.version.minor
+                  bind status-code, 0
+                  bind reason-phrase, ''
+                  bind headers, request.headers
+                  bind body-text, request.body
+                  bind chunked, request.chunked
+                  bind chunks, request.chunks
+                  bind trailers, request.trailers
+                  bind total-bytes, utf8-byte-length(source)
+                  bind want, want
+
+# Parse an HTTP/1.0 or HTTP/1.1 response through the single
+# declarative Packrat PEG grammar (`mine.term` + `mint.term`),
+# enforce RFC 9110 / 9112 smuggling & DoS limits, and project
+# only the fields requested in `want`.
+task parse-http-response-selective, mark roam
+  take source, like text
+  take want, like http-want
+    fall default-http-want()
+  take limits, like http-stream-limits
+    fall default-http-stream-limits()
+  like result
+    like list, like http-stream-event
+    like http-stream-error
+
+  firm outcome, parse-http-response(source)
+
+  sift outcome.value
+    case none
+      back make error, bind value, first-diagnostic-error(outcome.diagnostics)
+
+    case some
+      link value, name response
+      firm start-line-bytes, add(utf8-byte-length(response.reason-phrase), 15)
+      firm framing-problem
+        validate-http-framing-and-limits
+          bind is-response, true
+          bind version-minor, response.version.minor
+          bind start-line-bytes, start-line-bytes
+          bind headers, response.headers
+          bind body-text, response.body
+          bind chunked, response.chunked
+          bind limits, limits
+
+      sift framing-problem
+        case some
+          link value, name problem
+          back make error, bind value, problem
+
+        case none
+          back
+            make okay
+              bind value
+                project-http-events
+                  bind is-response, true
+                  bind method-text, ''
+                  bind target-text, ''
+                  bind version-major, response.version.major
+                  bind version-minor, response.version.minor
+                  bind status-code, response.status-code
+                  bind reason-phrase, response.reason-phrase
+                  bind headers, response.headers
+                  bind body-text, response.body
+                  bind chunked, response.chunked
+                  bind chunks, response.chunks
+                  bind trailers, response.trailers
+                  bind total-bytes, utf8-byte-length(source)
+                  bind want, want
+
+task make-some-stream-error, mark private
+  take code, like text
+  take message, like text
+  take offset, like size
+  like maybe, like http-stream-error
+
+  back
+    make some
+      bind value
+        make http-stream-error
+          bind code, code
+          bind message, message
+          bind offset, offset
+
+task validate-content-length-value, mark private
+  take parsed-length, like number
+  take saw-content-length, like boolean
+  take declared-length, like number
+  take max-body-bytes, like size
+  take offset, like size
+  like maybe, like http-stream-error
+
+  fork test, is-equal(parsed-length, subtract(0, 2))
+    hold
+      back
+        make-some-stream-error
+          bind code, 'content-length-overflow'
+          bind message, 'Content-Length integer overflow'
+          bind offset, offset
+  fork test, is-below(parsed-length, 0)
+    hold
+      back
+        make-some-stream-error
+          bind code, 'invalid-content-length'
+          bind message, 'invalid Content-Length header syntax'
+          bind offset, offset
+
+  firm mismatched
+    and
+      saw-content-length
+      is-unequal(parsed-length, declared-length)
+
+  fork test, mismatched
+    hold
+      back
+        make-some-stream-error
+          bind code, 'duplicate-mismatched-content-length'
+          bind message, 'conflicting duplicate Content-Length headers'
+          bind offset, offset
+  fork test, is-above(parsed-length, max-body-bytes)
+    hold
+      back
+        make-some-stream-error
+          bind code, 'max-body-bytes-exceeded'
+          bind message, 'Content-Length exceeds max-body-bytes limit'
+          bind offset, offset
+
+  back make none
