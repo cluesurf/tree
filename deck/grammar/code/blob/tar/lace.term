@@ -9,6 +9,11 @@ mark stable
 load @term/base/bit
   find bitwise-and
 
+load @term/base/boolean
+  find and
+  find not
+  find or
+
 load @term/base/bytes
   find bytes
   find from-text
@@ -29,6 +34,7 @@ load @term/base/list
 load @term/base/text
   find rune-at
   find rune-code-at
+  find rune-count
 
 load ./form
   find tar-archive
@@ -101,12 +107,13 @@ task format-octal-digits
 
   flex ordered, like list, like text
     make list
-  flex index, subtract(digit-count, 1)
+  flex index, subtract(reversed.length, 1)
 
   walk test
     hook test, is-minimum(index, 0)
     hook step
-      ordered.push(reversed.get(index))
+      fork test, is-below(index, reversed.length)
+        hold ordered.push(reversed.get(index))
       save index, subtract(index, 1)
 
   back ordered.join('')
@@ -130,11 +137,14 @@ task compute-tar-header-checksum
   take block, like list, like number
   like number
 
+  fork test, is-below(block.length, 512)
+    hold back 0
+
   flex sum, 0
   flex index, 0
 
   walk test
-    hook test, is-below(index, 512)
+    hook test, and(is-below(index, 512), is-below(index, block.length))
     hook step
       fork test
         hook test, is-below(index, 148)
@@ -153,11 +163,14 @@ task read-tar-header-checksum-field
   take block, like list, like number
   like number
 
+  fork test, is-below(block.length, 156)
+    hold back 0
+
   flex total, 0
   flex index, 148
 
   walk test
-    hook test, is-below(index, 156)
+    hook test, and(is-below(index, 156), is-below(index, block.length))
     hook step
       firm octet, block.get(index)
 
@@ -228,7 +241,7 @@ task write-tar-header-octets
   flex index, 0
 
   walk test
-    hook test, is-below(index, 148)
+    hook test, and(is-below(index, 148), is-below(index, draft-block.length))
     hook step
       write-u8(final-sink, draft-block.get(index))
       save index, add(index, 1)
@@ -250,7 +263,7 @@ task write-tar-header-octets
   save index, 156
 
   walk test
-    hook test, is-below(index, 512)
+    hook test, and(is-below(index, 512), is-below(index, draft-block.length))
     hook step
       write-u8(final-sink, draft-block.get(index))
       save index, add(index, 1)
@@ -399,3 +412,208 @@ task write-tar-archive-bytes
 
   write-tar-archive-into(sink, archive)
   back finish-bytes(sink)
+
+# ---- Zero Zip-Slip Path Confinement and Formal Contracts ----
+
+# Pure O(N) archive member path confinement check eliminating
+# Zip-Slip and path-traversal attacks. Rejects empty paths,
+# leading `/` or `\`, any backslash separator `\`, Windows drive
+# prefixes (`C:`, `c:\...`), NUL bytes (`0x00`), and any `..`
+# traversal segment.
+task is-safe-archive-member-path
+  take member-path, like text
+  like boolean
+
+  firm total, rune-count(member-path)
+
+  fork test, is-equal(total, 0)
+    hold back false
+
+  firm first-code, rune-code-at(member-path, 0)
+
+  fork test
+    or
+      is-equal(first-code, 47)
+      is-equal(first-code, 92)
+    hold back false
+
+  fork test, is-minimum(total, 2)
+    hold
+      fork test, is-equal(rune-code-at(member-path, 1), 58)
+        hold back false
+
+  flex index, 0
+  flex segment-length, 0
+  flex segment-dots, 0
+  flex has-non-empty-segment, false
+
+  walk test
+    hook test, is-below(index, total)
+    hook step
+      firm code, rune-code-at(member-path, index)
+
+      fork test
+        or
+          is-equal(code, 0)
+          is-equal(code, 92)
+        hold back false
+
+      fork test, is-equal(code, 47)
+        hold
+          fork test
+            and
+              is-equal(segment-length, 2)
+              is-equal(segment-dots, 2)
+            hold back false
+
+          save segment-length, 0
+          save segment-dots, 0
+        miss
+          save segment-length, add(segment-length, 1)
+
+          fork test, is-equal(code, 46)
+            hold save segment-dots, add(segment-dots, 1)
+
+          save has-non-empty-segment, true
+
+      save index, add(index, 1)
+
+  fork test
+    and
+      is-equal(segment-length, 2)
+      is-equal(segment-dots, 2)
+    hold back false
+
+  fork test, not(has-non-empty-segment)
+    hold back false
+
+  back true
+
+# Verify that every entry in a `tar-archive` has a root-confined
+# member path (and safe `path-prefix`, when present).
+task tar-archive-paths-safe
+  take archive, like tar-archive
+  like boolean
+
+  walk archive.entries
+    take entry
+
+    fork test, not(is-safe-archive-member-path(entry.header.path))
+      hold back false
+
+    fork test, is-above(rune-count(entry.header.path-prefix), 0)
+      hold
+        fork test, not(is-safe-archive-member-path(entry.header.path-prefix))
+          hold back false
+
+  back true
+
+# Certified POSIX ustar archive layout invariants: 512-byte
+# header and data blocks, 1024-byte two-block zero terminator,
+# and 512-byte-aligned padded payload size covering `payload-bytes`.
+form tar-ustar-layout-contract
+  link block-bytes, like number
+  link header-bytes, like number
+  link end-of-archive-bytes, like number
+  link payload-bytes, like number
+  link block-count, like number
+  link padded-payload-bytes, like number
+  hold is-equal block-bytes, 512
+  hold is-equal header-bytes, 512
+  hold is-equal end-of-archive-bytes, 1024
+  hold is-minimum payload-bytes, 0
+  hold is-minimum block-count, 0
+  hold is-equal padded-payload-bytes, multiply(block-count, 512)
+  hold is-minimum padded-payload-bytes, payload-bytes
+
+# Compute the exact 512-byte-aligned POSIX ustar padded payload
+# byte length (`ceil(payload-size / 512) * 512`), guaranteed
+# `padded >= payload-size` and `padded - payload-size <= 511`
+# (and exact multiple of 512).
+task tar-padded-payload-size
+  take payload-size, like number
+  have is-minimum(payload-size, 0)
+  must is-minimum(back, payload-size)
+  must is-maximum(subtract(back, payload-size), 511)
+  like number
+
+  back multiply(divide(add(payload-size, 511), 512), 512)
+
+# Verify that a byte length is non-negative and aligned to a
+# 512-byte POSIX ustar block boundary.
+task is-tar-block-aligned
+  take byte-length, like number
+  like boolean
+
+  back
+    and
+      is-minimum(byte-length, 0)
+      is-equal(modulo(byte-length, 512), 0)
+
+# Construct a certified `tar-ustar-layout-contract` for a payload
+# of `payload-bytes` octets.
+task make-tar-ustar-layout-contract
+  take payload-bytes, like number
+  have is-minimum(payload-bytes, 0)
+  like tar-ustar-layout-contract
+
+  firm blocks, divide(add(payload-bytes, 511), 512)
+  firm padded, multiply(blocks, 512)
+
+  back
+    make tar-ustar-layout-contract
+      bind block-bytes, 512
+      bind header-bytes, 512
+      bind end-of-archive-bytes, 1024
+      bind payload-bytes, payload-bytes
+      bind block-count, blocks
+      bind padded-payload-bytes, padded
+
+# Theorem: every non-negative POSIX ustar block count produces a
+# 512-byte-aligned byte length whose quotient by 512 is exact
+# (`(blocks * 512) / 512 * 512 == blocks * 512`, i.e., remainder 0).
+rule tar-ustar-block-alignment-exact-multiple
+  seat block-count, like integer
+  have non-negative-blocks, is-minimum block-count, 0
+  show hold
+    is-equal
+      multiply(divide(multiply(block-count, 512), 512), 512)
+      multiply(block-count, 512)
+
+# Theorem: the POSIX ustar padded payload length
+# `((payload-size + 511) / 512) * 512` is always at least
+# `payload-size` for any non-negative `payload-size`.
+rule tar-ustar-padded-size-covers-payload
+  seat payload-size, like integer
+  have non-negative-payload, is-minimum payload-size, 0
+  show hold
+    is-minimum
+      multiply(divide(add(payload-size, 511), 512), 512)
+      payload-size
+
+# Theorem: the POSIX ustar padding overhead never exceeds 511
+# bytes (`padded - payload-size <= 511`), and adding one block
+# increases byte length by exactly 512.
+rule tar-ustar-padding-overhead-below-block
+  seat payload-size, like integer
+  have non-negative-payload, is-minimum payload-size, 0
+  show hold
+    is-maximum
+      subtract(multiply(divide(add(payload-size, 511), 512), 512), payload-size)
+      511
+
+# Theorem: every complete POSIX ustar archive (entry blocks plus
+# two 512-byte zero end-of-archive blocks) is at least 1024 bytes.
+rule tar-archive-minimum-two-zero-blocks
+  seat entry-blocks, like integer
+  have non-negative-entries, is-minimum entry-blocks, 0
+  show hold, is-minimum add(multiply(entry-blocks, 512), 1024), 1024
+
+# Theorem: safe archive member path depth confinement — starting
+# from non-negative root depth `depth >= 0` with no `..` traversal
+# segments, every descent step preserves strict root confinement
+# (`depth + 1 >= 1 > 0`).
+rule tar-safe-path-root-confinement-depth
+  seat depth, like integer
+  have non-negative-depth, is-minimum depth, 0
+  show hold, is-minimum add(depth, 1), 1

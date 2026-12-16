@@ -1,0 +1,521 @@
+# Live verification suite for formally verified distributed
+# cluster lease safety, Tar & Zip zero Zip-Slip path confinement,
+# archive layout invariants, and security bounds across
+# `@tree/cluster`, `@tree/grammar`, and `@tree/security`.
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find rune-count
+
+load @term/base/text/unicode
+  find from-runes
+
+load @term/base/hash
+  find hash
+
+load ../../deck/cluster/code/lease
+  find acquire-lease
+  find can-reclaim-lease
+  find compute-lease-expiry
+  find current-fencing-generation
+  find is-lease-mutual-exclusion-conflict
+  find make-lease-fencing-contract
+  find make-lease-store
+  find next-fencing-generation
+  find release-lease
+  find renew-lease
+  find validate-fencing-token
+
+load ../../deck/grammar/code/blob/tar/form
+  find tar-archive
+  find tar-entry
+  find tar-header
+  find tar-pax-record
+
+load ../../deck/grammar/code/blob/tar/lace
+  find is-safe-archive-member-path
+  find is-tar-block-aligned
+  find make-tar-ustar-layout-contract
+  find tar-archive-paths-safe
+  find tar-padded-payload-size
+  find write-tar-archive-octets
+
+load ../../deck/grammar/code/blob/zip/form
+  find zip-archive
+  find zip-entry
+  find zip-extra-field
+
+load ../../deck/grammar/code/blob/zip/lace
+  find is-safe-zip-member-path
+  find make-zip-layout-contract
+  find write-zip-archive-octets
+  find zip-archive-paths-safe
+  find zip-central-header-bytes
+  find zip-eocd-bytes
+  find zip-local-header-bytes
+
+load ../../deck/security/code/audit
+  find make-security-audit-log
+  find next-audit-sequence
+  find verify-audit-chain
+
+load ../../deck/security/code/crypto
+  find constant-time-comparable-length
+  find constant-time-equal
+  find generate-secure-token
+  find is-constant-time-token-length-safe
+  find is-valid-secret-entropy-bytes
+  find make-security-token-entropy-contract
+  find token-hex-length
+
+load ../../deck/security/code/waf
+  find consume-token-bucket
+  find default-waf-policy
+  find inspect-http-request
+  find is-within-waf-request-bounds
+  find make-token-bucket-contract
+  find make-waf-bounds-contract
+  find refill-token-bucket
+  find waf-request-snapshot
+
+load @term/test
+  find test
+  find want
+
+# ---- 1. Distributed Lease Safety & Monotonic Fencing ----
+
+test 'cluster lease formal contracts enforce monotonic fencing, expiry bounds, reclaim soundness, and mutual exclusion'
+  firm contract, make-lease-fencing-contract(0, 1000, 30)
+
+  want hold, is-equal(contract.fencing-generation, 1)
+  want hold, is-equal(contract.acquired-at-seconds, 1000)
+  want hold, is-equal(contract.duration-seconds, 30)
+  want hold, is-equal(contract.expires-at-seconds, 1030)
+  want hold, is-above(contract.expires-at-seconds, contract.acquired-at-seconds)
+
+  # Monotonic generation advancement
+  firm gen1, next-fencing-generation(0)
+  firm gen2, next-fencing-generation(gen1)
+  firm gen3, next-fencing-generation(gen2)
+
+  want hold, is-equal(gen1, 1)
+  want hold, is-equal(gen2, 2)
+  want hold, is-equal(gen3, 3)
+  want hold, is-above(gen2, gen1)
+  want hold, is-above(gen3, gen2)
+
+  # Expiry monotonicity for positive TTL
+  want hold, is-equal(compute-lease-expiry(1000, 1), 1001)
+  want hold, is-equal(compute-lease-expiry(1000, 45), 1045)
+
+  # Expiry reclaim soundness: can-reclaim iff released or now >= expires
+  want miss, can-reclaim-lease(false, 1029, 1030)
+  want hold, can-reclaim-lease(false, 1030, 1030)
+  want hold, can-reclaim-lease(false, 1050, 1030)
+  want hold, can-reclaim-lease(true, 1010, 1030)
+
+  # Mutual exclusion conflict: active, unexpired, different holder
+  want hold, is-lease-mutual-exclusion-conflict(false, 'worker-a', 'worker-b', 1010, 1030)
+  want miss, is-lease-mutual-exclusion-conflict(false, 'worker-a', 'worker-a', 1010, 1030)
+  want miss, is-lease-mutual-exclusion-conflict(false, 'worker-a', 'worker-b', 1030, 1030)
+  want miss, is-lease-mutual-exclusion-conflict(true, 'worker-a', 'worker-b', 1010, 1030)
+
+  # Live fenced lease store lifecycle
+  firm store, make-lease-store()
+
+  want hold, is-equal(current-fencing-generation(store, 'shard-alpha'), 0)
+
+  flex first-gen, 0
+
+  sift acquire-lease(store, 'shard-alpha', 'worker-a', 30, 1000)
+    case lease-acquired
+      link lease
+      save first-gen, lease.fencing-generation
+      want hold, is-equal(lease.fencing-generation, 1)
+      want hold, is-equal(lease.expires-at-seconds, 1030)
+    case lease-busy
+      link current-holder
+      want hold, false
+
+  # Competing worker-b sees busy conflict before expiry
+  sift acquire-lease(store, 'shard-alpha', 'worker-b', 30, 1029)
+    case lease-busy
+      link current-holder
+      link current-generation
+      link expires-at-seconds
+      want hold, is-equal(current-holder, 'worker-a')
+      want hold, is-equal(current-generation, 1)
+      want hold, is-equal(expires-at-seconds, 1030)
+    case lease-acquired
+      link lease
+      want hold, false
+
+  # Active holder renews lease before expiry
+  sift renew-lease(store, 'shard-alpha', 'worker-a', first-gen, 25, 1025)
+    case lease-current
+      link lease
+      want hold, is-equal(lease.fencing-generation, 1)
+      want hold, is-equal(lease.expires-at-seconds, 1050)
+    case lease-stale
+      link reason
+      want hold, false
+
+  # Competing worker-b reclaims at exact expiry boundary (t = 1050)
+  flex second-gen, 0
+
+  sift acquire-lease(store, 'shard-alpha', 'worker-b', 40, 1050)
+    case lease-acquired
+      link lease
+      save second-gen, lease.fencing-generation
+      want hold, is-equal(lease.fencing-generation, 2)
+      want hold, is-above(lease.fencing-generation, first-gen)
+      want hold, is-equal(lease.holder-identifier, 'worker-b')
+      want hold, is-equal(lease.expires-at-seconds, 1090)
+    case lease-busy
+      link current-holder
+      want hold, false
+
+  # Stale worker-a (gen 1) is fenced out of validate, renew, and release
+  sift validate-fencing-token(store, 'shard-alpha', 'worker-a', first-gen, 1060)
+    case lease-stale
+      link expected-generation
+      link given-generation
+      link reason
+      want hold, is-equal(expected-generation, 2)
+      want hold, is-equal(given-generation, 1)
+      want hold, is-equal(reason, 'stale-fencing-generation')
+    case lease-current
+      link lease
+      want hold, false
+
+  sift renew-lease(store, 'shard-alpha', 'worker-a', first-gen, 30, 1060)
+    case lease-stale
+      link reason
+      want hold, is-equal(reason, 'stale-fencing-generation')
+    case lease-current
+      link lease
+      want hold, false
+
+  sift release-lease(store, 'shard-alpha', 'worker-a', first-gen, 1060)
+    case lease-stale
+      link reason
+      want hold, is-equal(reason, 'stale-fencing-generation')
+    case lease-current
+      link lease
+      want hold, false
+
+  # Current holder worker-b releases cleanly; worker-c acquires gen 3
+  sift release-lease(store, 'shard-alpha', 'worker-b', second-gen, 1065)
+    case lease-current
+      link lease
+      want hold, lease.released
+    case lease-stale
+      link reason
+      want hold, false
+
+  sift acquire-lease(store, 'shard-alpha', 'worker-c', 20, 1066)
+    case lease-acquired
+      link lease
+      want hold, is-equal(lease.fencing-generation, 3)
+      want hold, is-above(lease.fencing-generation, second-gen)
+    case lease-busy
+      link current-holder
+      want hold, false
+
+  want hold, is-equal(current-fencing-generation(store, 'shard-alpha'), 3)
+
+# ---- 2. Tar & Zip Zero Zip-Slip Path Confinement & Layout Contracts ----
+
+test 'tar and zip path confinement rejects all Zip-Slip vectors and accepts clean relative member paths'
+  # Build real NUL-byte attack strings using U+0000
+  flex nul-codes, make list
+
+  nul-codes.push(0)
+
+  firm nul-rune, from-runes(nul-codes)
+  firm nul-injected, 'safe.txt{nul-rune}../etc/passwd'
+
+  # All Zip-Slip attack vectors must be rejected for both Tar and Zip
+  want miss, is-safe-archive-member-path('../etc/passwd')
+  want miss, is-safe-archive-member-path('/etc/shadow')
+  want miss, is-safe-archive-member-path('a/../../b')
+  want miss, is-safe-archive-member-path('a/../b')
+  want miss, is-safe-archive-member-path('a/b/..')
+  want miss, is-safe-archive-member-path('..')
+  want miss, is-safe-archive-member-path('C:\\Windows')
+  want miss, is-safe-archive-member-path('C:/Windows/System32')
+  want miss, is-safe-archive-member-path('c:boot.ini')
+  want miss, is-safe-archive-member-path('\\etc\\shadow')
+  want miss, is-safe-archive-member-path('a\\..\\b')
+  want miss, is-safe-archive-member-path('dir\\file.txt')
+  want miss, is-safe-archive-member-path(nul-injected)
+  want miss, is-safe-archive-member-path(nul-rune)
+  want miss, is-safe-archive-member-path('')
+  want miss, is-safe-archive-member-path('/')
+
+  want miss, is-safe-zip-member-path('../etc/passwd')
+  want miss, is-safe-zip-member-path('/etc/shadow')
+  want miss, is-safe-zip-member-path('a/../../b')
+  want miss, is-safe-zip-member-path('C:\\Windows')
+  want miss, is-safe-zip-member-path(nul-injected)
+
+  # Clean root-confined relative paths must be accepted
+  want hold, is-safe-archive-member-path('README.md')
+  want hold, is-safe-archive-member-path('src/main.term')
+  want hold, is-safe-archive-member-path('a/b/file..txt')
+  want hold, is-safe-archive-member-path('assets/icons/')
+  want hold, is-safe-archive-member-path('./local/config.json')
+
+  want hold, is-safe-zip-member-path('README.md')
+  want hold, is-safe-zip-member-path('nested/dir/data..bin')
+  want hold, is-safe-zip-member-path('docs/')
+
+test 'tar ustar 512-byte alignment and zip LFH/CDH/EOCD minimum contracts hold on live archives'
+  # Tar POSIX ustar layout contract & padded payload sizing
+  firm tar-contract, make-tar-ustar-layout-contract(513)
+
+  want hold, is-equal(tar-contract.block-bytes, 512)
+  want hold, is-equal(tar-contract.header-bytes, 512)
+  want hold, is-equal(tar-contract.end-of-archive-bytes, 1024)
+  want hold, is-equal(tar-contract.block-count, 2)
+  want hold, is-equal(tar-contract.padded-payload-bytes, 1024)
+
+  want hold, is-equal(tar-padded-payload-size(0), 0)
+  want hold, is-equal(tar-padded-payload-size(1), 512)
+  want hold, is-equal(tar-padded-payload-size(512), 512)
+  want hold, is-equal(tar-padded-payload-size(513), 1024)
+  want hold, is-equal(tar-padded-payload-size(1500), 1536)
+  want hold, is-tar-block-aligned(0)
+  want hold, is-tar-block-aligned(512)
+  want hold, is-tar-block-aligned(1024)
+  want miss, is-tar-block-aligned(513)
+  want miss, is-tar-block-aligned(-512)
+
+  # Live Tar archive serialization & whole-archive path confinement
+  flex tar-payload, like list, like number
+    make list
+
+  tar-payload.push(104)
+  tar-payload.push(105)
+
+  flex safe-tar-entries, like list, like tar-entry
+    make list
+
+  safe-tar-entries.push
+    make tar-entry
+      bind header
+        make tar-header
+          bind path, 'notes/hello.txt'
+          bind size, 2
+      bind payload, tar-payload
+      bind pax-records, make list
+
+  firm safe-tar
+    make tar-archive
+      bind entries, safe-tar-entries
+
+  want hold, tar-archive-paths-safe(safe-tar)
+
+  firm tar-octets, write-tar-archive-octets(safe-tar)
+
+  want hold, is-tar-block-aligned(tar-octets.length)
+  want hold, is-minimum(tar-octets.length, 2048)
+
+  # Poisoned Tar archive with Zip-Slip path fails archive confinement
+  flex evil-tar-entries, like list, like tar-entry
+    make list
+
+  evil-tar-entries.push
+    make tar-entry
+      bind header
+        make tar-header
+          bind path, '../../etc/cron.d/pwn'
+          bind size, 2
+      bind payload, tar-payload
+      bind pax-records, make list
+
+  firm evil-tar
+    make tar-archive
+      bind entries, evil-tar-entries
+
+  want miss, tar-archive-paths-safe(evil-tar)
+
+  # Zip PKZIP layout contract & minimum record bounds
+  firm zip-contract, make-zip-layout-contract(1)
+
+  want hold, is-equal(zip-contract.local-file-header-minimum-bytes, 30)
+  want hold, is-equal(zip-contract.central-directory-header-minimum-bytes, 46)
+  want hold, is-equal(zip-contract.end-of-central-directory-minimum-bytes, 22)
+  want hold, is-equal(zip-contract.zip64-locator-bytes, 20)
+
+  want hold, is-equal(zip-local-header-bytes(0, 0), 30)
+  want hold, is-equal(zip-local-header-bytes(10, 4), 44)
+  want hold, is-equal(zip-central-header-bytes(0, 0, 0), 46)
+  want hold, is-equal(zip-central-header-bytes(10, 4, 6), 66)
+  want hold, is-equal(zip-eocd-bytes(0), 22)
+  want hold, is-equal(zip-eocd-bytes(12), 34)
+
+  # Live Zip archive serialization & path confinement
+  flex safe-zip-entries, like list, like zip-entry
+    make list
+
+  safe-zip-entries.push
+    make zip-entry
+      bind file-name, 'notes/hello.txt'
+      bind uncompressed-data, tar-payload
+      bind compressed-data, make list
+      bind extra-fields, make list
+
+  firm safe-zip
+    make zip-archive
+      bind entries, safe-zip-entries
+
+  want hold, zip-archive-paths-safe(safe-zip)
+
+  firm zip-octets, write-zip-archive-octets(safe-zip)
+
+  want hold, is-minimum(zip-octets.length, 98)
+
+  # Poisoned Zip archive fails archive confinement
+  flex evil-zip-entries, like list, like zip-entry
+    make list
+
+  evil-zip-entries.push
+    make zip-entry
+      bind file-name, 'a/../../etc/passwd'
+      bind uncompressed-data, tar-payload
+      bind compressed-data, make list
+      bind extra-fields, make list
+
+  firm evil-zip
+    make zip-archive
+      bind entries, evil-zip-entries
+
+  want miss, zip-archive-paths-safe(evil-zip)
+
+# ---- 3. Security Entropy, Constant-Time, Token-Bucket, WAF, and Audit Bounds ----
+
+test 'security contracts enforce 32-byte token entropy, constant-time length safety, token-bucket bounds, and audit sequence monotonicity'
+  # Cryptographic token entropy contract (>= 32 bytes / 256 bits)
+  firm entropy, make-security-token-entropy-contract(32)
+
+  want hold, is-equal(entropy.token-bytes, 32)
+  want hold, is-equal(entropy.hex-length, 64)
+  want hold, is-equal(entropy.salt-bytes, 16)
+  want hold, is-equal(entropy.pbkdf2-iterations, 210000)
+
+  want hold, is-valid-secret-entropy-bytes(32)
+  want hold, is-valid-secret-entropy-bytes(64)
+  want miss, is-valid-secret-entropy-bytes(31)
+  want miss, is-valid-secret-entropy-bytes(16)
+  want miss, is-valid-secret-entropy-bytes(0)
+  want hold, is-equal(token-hex-length(32), 64)
+  want hold, is-equal(token-hex-length(48), 96)
+
+  # Live CSPRNG token generation & constant-time comparison
+  firm token-a, generate-secure-token(32)
+  firm token-b, generate-secure-token(32)
+
+  want hold, is-equal(rune-count(token-a), 64)
+  want hold, is-equal(rune-count(token-b), 64)
+  want hold, constant-time-equal(token-a, token-a)
+  want miss, constant-time-equal(token-a, token-b)
+  want miss, constant-time-equal(token-a, 'short')
+
+  # Constant-time length safety helpers
+  want hold, is-equal(constant-time-comparable-length(32, 32), 32)
+  want hold, is-equal(constant-time-comparable-length(64, 32), 32)
+  want hold, is-equal(constant-time-comparable-length(12, 48), 12)
+  want hold, is-constant-time-token-length-safe(32, 32)
+  want hold, is-constant-time-token-length-safe(64, 64)
+  want miss, is-constant-time-token-length-safe(31, 31)
+  want miss, is-constant-time-token-length-safe(32, 33)
+  want miss, is-constant-time-token-length-safe(0, 0)
+
+  # Token-bucket rate-limit capacity, consume, and refill bounds
+  firm bucket, make-token-bucket-contract(100, 10, 100)
+
+  want hold, is-equal(bucket.capacity, 100)
+  want hold, is-equal(bucket.refill-per-second, 10)
+  want hold, is-equal(bucket.remaining-tokens, 100)
+
+  firm after-one, consume-token-bucket(100, 1)
+  firm after-burst, consume-token-bucket(after-one, 99)
+
+  want hold, is-equal(after-one, 99)
+  want hold, is-equal(after-burst, 0)
+
+  firm refilled-partial, refill-token-bucket(0, 25, 100)
+  firm refilled-capped, refill-token-bucket(90, 50, 100)
+
+  want hold, is-equal(refilled-partial, 25)
+  want hold, is-equal(refilled-capped, 100)
+
+  # WAF bounds contract and live HTTP request guard
+  firm waf-bounds, make-waf-bounds-contract(2048, 1048576)
+
+  want hold, is-equal(waf-bounds.maximum-url-length, 2048)
+  want hold, is-equal(waf-bounds.maximum-body-bytes, 1048576)
+  want hold, is-within-waf-request-bounds(128, 4096, 2048, 1048576)
+  want miss, is-within-waf-request-bounds(2049, 4096, 2048, 1048576)
+  want miss, is-within-waf-request-bounds(128, 1048577, 2048, 1048576)
+  want miss, is-within-waf-request-bounds(-1, 0, 2048, 1048576)
+
+  firm policy, default-waf-policy()
+  firm clean-request
+    make waf-request-snapshot
+      bind method, 'GET'
+      bind path, '/api/v1/items'
+      bind query-string, 'limit=20'
+      bind client-ip, '203.0.113.10'
+      bind body-byte-length, 0
+
+  sift inspect-http-request(clean-request, policy)
+    case allow
+      want hold, true
+    miss
+      want hold, false
+
+  firm traversal-request
+    make waf-request-snapshot
+      bind method, 'GET'
+      bind path, '/files/../../etc/passwd'
+      bind query-string, ''
+      bind client-ip, '203.0.113.10'
+      bind body-byte-length, 0
+
+  sift inspect-http-request(traversal-request, policy)
+    case block
+      link rule-identifier
+      link status-code
+      want hold, is-equal(rule-identifier, 'path-traversal')
+      want hold, is-equal(status-code, 400)
+    miss
+      want hold, false
+
+  # Audit sequence monotonicity & live tamper-evident chain
+  want hold, is-equal(next-audit-sequence(0), 1)
+  want hold, is-equal(next-audit-sequence(41), 42)
+
+  firm log, make-security-audit-log()
+  flex meta
+    like hash
+      like text
+      like text
+    make hash
+
+  meta.set('ip', '203.0.113.10')
+
+  firm ev0, log.append-event(1700000000, 'user-1', 'lease.acquire', 'shard-alpha', 'allow', meta)
+  firm ev1, log.append-event(1700000005, 'user-1', 'lease.renew', 'shard-alpha', 'allow', meta)
+
+  want hold, is-equal(ev0.sequence, 0)
+  want hold, is-equal(ev1.sequence, 1)
+  want hold, is-equal(ev1.previous-hash, ev0.event-hash)
+
+  firm verification, verify-audit-chain(log.all-events())
+
+  want hold, verification.valid
+  want hold, is-equal(verification.checked-count, 2)
