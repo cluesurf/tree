@@ -10,6 +10,7 @@
 
 load @term/base/bit
   find bitwise-and
+  find bitwise-exclusive-or
 
 load @term/base/boolean
   find and
@@ -51,10 +52,20 @@ load ../../deck/grammar/code/text/pdf/2.0/content
   find pdf-operator-keyword
   find render-pdf-content-stream
 
+load ../../deck/grammar/code/text/pdf/2.0/crypto
+  find decrypt-pdf-aes-gcm
+  find encrypt-pdf-aes-gcm
+  find pdf-encryption-options
+  find pdf-mac-sha-256
+  find pdf-mac-sha-512
+  find sign-pdf-mac
+  find verify-pdf-mac
+
 load ../../deck/grammar/code/text/pdf/2.0/document
   find build-document-object-table
   find collect-name-tree-entries
   find collect-number-tree-entries
+  find decrypt-pdf-document
   find extract-acroform
   find extract-action
   find extract-graphics-state-parameters
@@ -118,6 +129,7 @@ load ../../deck/grammar/code/text/pdf/2.0/render
   find render-pdf
   find render-pdf-bytes
   find render-pdf-compressed-bytes
+  find render-pdf-encrypted-bytes
   find render-pdf-xref-stream-bytes
 
 load ../../deck/grammar/code/text/pdf/2.0/shape
@@ -2761,6 +2773,294 @@ test 'lace compressed PDF 2.0 writer round-trips /ObjStm + PNG-12 /XRef stream'
       link value, name content-bytes
       want hold, contains(to-text(content-bytes), 'Compressed 2.0')
     case error
+      want hold, false
+
+# ---- 24. Genuine LZ77+Huffman DEFLATE Compression Ratio ----
+
+test 'flate-encode emits genuine LZ77 DEFLATE shrinking repetitive PDF streams'
+  flex lines, make list
+  flex repeat, 0
+
+  walk test
+    hook test, is-below(repeat, 24)
+    hook step
+      lines.push('q 0.145 0.388 0.922 rg 36 720 540 24 re f Q')
+      save repeat, add(repeat, 1)
+
+  firm raw-bytes, from-text(join(lines, '\n'))
+  firm encoded, flate-encode(raw-bytes)
+
+  # Genuine zlib header 0x78 0x9C and >3x compression ratio
+  want hold, is-equal(byte-at-or(encoded, 0, 0), 120)
+  want hold, is-equal(byte-at-or(encoded, 1, 0), 156)
+  want hold, is-below(multiply(bytes-length(encoded), 3), bytes-length(raw-bytes))
+
+  sift flate-decode(encoded)
+    case error
+      want hold, false
+    case okay
+      link value, name decoded
+      want hold, bytes-equal(decoded, raw-bytes)
+
+# ---- 25. ISO 32000-2 R=6 AES-256-CBC Encryption & Decryption ----
+
+test 'encrypts and decrypts PDF 2.0 via R=6 AES-256-CBC and rejects wrong password'
+  firm built, build-pdf-document('BT /F1 12 Tf 72 720 Td (Secret R6 CBC) Tj ET')
+  firm options
+    make pdf-encryption-options
+      bind user-password, 'cluesurf-user'
+      bind owner-password, 'cluesurf-owner'
+      bind permissions, -4
+      bind encrypt-metadata, true
+      bind use-aes-gcm, false
+  firm rendered, render-pdf-encrypted-bytes(built, options, wait true)
+
+  sift rendered
+    case error
+      want hold, false
+
+    case okay
+      link value, name encrypted-bytes
+      firm parsed, parse-pdf-bytes(encrypted-bytes)
+
+      want hold, parsed.ok
+
+      # User password decrypts cleanly
+      sift decrypt-pdf-document(parsed, 'cluesurf-user', wait true)
+        case error
+          want hold, false
+
+        case okay
+          link value, name unlocked-user
+          want hold, is-equal(unlocked-user.pages.length, 1)
+
+          sift extract-page-content-bytes(unlocked-user, unlocked-user.pages.get(0))
+            case okay
+              link value, name content-bytes
+              want hold, contains(to-text(content-bytes), 'Secret R6 CBC')
+            case error
+              want hold, false
+
+      # Owner password also decrypts cleanly
+      sift decrypt-pdf-document(parsed, 'cluesurf-owner', wait true)
+        case error
+          want hold, false
+        case okay
+          link value, name unlocked-owner
+          want hold, is-equal(unlocked-owner.pages.length, 1)
+
+      # Wrong password fails closed
+      sift decrypt-pdf-document(parsed, 'wrong-password', wait true)
+        case error
+          want hold, true
+        case okay
+          want hold, false
+
+# ---- 26. ISO/TS 32003 AES-256-GCM AEAD + Tamper Rejection ----
+
+test 'encrypts and authenticates ISO/TS 32003 AES-256-GCM and rejects tampering'
+  firm key, from-text('0123456789abcdef0123456789abcdef')
+  firm plain, from-text('ISO/TS 32003 authenticated PDF 2.0 stream payload')
+  firm aad, from-text('pdf-2.0-object-7-gen-0')
+  firm aad-maybe, make some, bind value, aad
+  firm sealed, encrypt-pdf-aes-gcm(key, plain, aad-maybe, wait true)
+
+  sift sealed
+    case error
+      want hold, false
+
+    case okay
+      link value, name cipher-bytes
+
+      # 12-byte IV + ciphertext + 16-byte GCM tag
+      want hold, is-equal(bytes-length(cipher-bytes), add(bytes-length(plain), 28))
+
+      sift decrypt-pdf-aes-gcm(key, cipher-bytes, aad-maybe, wait true)
+        case error
+          want hold, false
+        case okay
+          link value, name opened
+          want hold, bytes-equal(opened, plain)
+
+      # Tampering 1 bit in auth tag fails closed
+      flex tampered-list, make list
+      flex idx, 0
+      firm total, bytes-length(cipher-bytes)
+
+      walk test
+        hook test, is-below(idx, total)
+        hook step
+          flex octet, byte-at-or(cipher-bytes, idx, 0)
+          fork test, is-equal(idx, subtract(total, 1))
+            hold
+              save octet, bitwise-exclusive-or(octet, 1)
+          tampered-list.push(octet)
+          save idx, add(idx, 1)
+
+      firm tampered-bytes, from-byte-list(tampered-list)
+      firm bad-tag
+        decrypt-pdf-aes-gcm
+          bind key, key
+          bind payload, tampered-bytes
+          bind associated-data, make some, bind value, aad
+          wait true
+
+      sift bad-tag
+        case error
+          want hold, true
+        case okay
+          want hold, false
+
+      # Wrong AAD fails closed
+      firm wrong-aad, from-text('pdf-2.0-object-9-gen-0')
+      firm bad-aad
+        decrypt-pdf-aes-gcm
+          bind key, key
+          bind payload, cipher-bytes
+          bind associated-data, make some, bind value, wrong-aad
+          wait true
+
+      sift bad-aad
+        case error
+          want hold, true
+        case okay
+          want hold, false
+
+  # Full V=6 R=6 /AESV4 document round-trip
+  firm built, build-pdf-document('BT /F1 12 Tf 72 720 Td (Secret GCM V6) Tj ET')
+  firm gcm-options
+    make pdf-encryption-options
+      bind user-password, 'gcm-secret'
+      bind owner-password, 'gcm-owner'
+      bind permissions, -4
+      bind encrypt-metadata, true
+      bind use-aes-gcm, true
+
+  sift render-pdf-encrypted-bytes(built, gcm-options, wait true)
+    case error
+      want hold, false
+
+    case okay
+      link value, name gcm-pdf
+      firm parsed-gcm, parse-pdf-bytes(gcm-pdf)
+
+      want hold, parsed-gcm.ok
+
+      sift decrypt-pdf-document(parsed-gcm, 'gcm-secret', wait true)
+        case error
+          want hold, false
+
+        case okay
+          link value, name unlocked-gcm
+
+          sift extract-page-content-bytes(unlocked-gcm, unlocked-gcm.pages.get(0))
+            case okay
+              link value, name gcm-content
+              want hold, contains(to-text(gcm-content), 'Secret GCM V6')
+            case error
+              want hold, false
+
+# ---- 27. ISO/TS 32004 Document MAC (HMAC-SHA256 & HMAC-SHA512) ----
+
+test 'signs and verifies ISO/TS 32004 HMAC-SHA256/512 MAC and rejects tamper'
+  firm mac-key, from-text('iso-ts-32004-mac-key-32-bytes-ok')
+  firm payload, from-text('%PDF-2.0 authentic document bytes %%EOF')
+  firm tampered, from-text('%PDF-2.0 tampered! document bytes %%EOF')
+  firm tag-256
+    sign-pdf-mac mac-key, payload, make pdf-mac-sha-256, wait true
+  firm tag-512
+    sign-pdf-mac mac-key, payload, make pdf-mac-sha-512, wait true
+
+  want hold, is-equal(bytes-length(tag-256), 32)
+  want hold, is-equal(bytes-length(tag-512), 64)
+  want hold
+    verify-pdf-mac mac-key, payload, tag-256, make pdf-mac-sha-256, wait true
+  want hold
+    verify-pdf-mac mac-key, payload, tag-512, make pdf-mac-sha-512, wait true
+  want hold
+    is-equal
+      verify-pdf-mac(mac-key, tampered, tag-256, make pdf-mac-sha-256, wait true)
+      false
+  want hold
+    is-equal
+      verify-pdf-mac(mac-key, tampered, tag-512, make pdf-mac-sha-512, wait true)
+      false
+
+# ---- 28. On-disk Showcase 4-Page & Encrypted PDF 2.0 Verification ----
+
+test 'parses, validates, and decrypts on-disk showcase-2-0 PDF fixtures'
+  firm showcase-bytes, wait read-bytes('test/fixture/pdf/showcase-2-0.pdf')
+  firm showcase-doc, parse-pdf-bytes(showcase-bytes)
+  firm showcase-report, validate-pdf-document(showcase-doc, '2.0')
+
+  want hold, showcase-doc.ok
+  want hold, is-equal(showcase-doc.version-text, '2.0')
+  want hold, is-equal(showcase-doc.pages.length, 4)
+  want hold, showcase-report.valid
+  want hold, is-equal(showcase-report.error-count, 0)
+
+  # Outlines (4 bookmarks), Optional Content (2 layers),
+  # AcroForm (6 fields)
+  firm outlines, extract-outlines(showcase-doc)
+
+  want hold, is-equal(outlines.length, 4)
+
+  sift extract-optional-content(showcase-doc)
+    case none
+      want hold, false
+    case some
+      link value, name oc
+      want hold, is-equal(oc.group-count, 2)
+
+  sift extract-acroform(showcase-doc)
+    case none
+      want hold, false
+    case some
+      link value, name acro
+      want hold, is-equal(acro.field-count, 6)
+      want hold, is-equal(acro.has-need-appearances, false)
+
+  firm page4-annots
+    extract-page-annotations
+      bind document, showcase-doc
+      bind page-object-number, showcase-doc.pages.get(3).object-number
+
+  want hold, is-minimum(page4-annots.length, 18)
+
+  # Encrypted showcase PDF decrypts with user & owner passwords,
+  # rejects wrong
+  firm enc-bytes, wait read-bytes('test/fixture/pdf/showcase-2-0-encrypted.pdf')
+  firm enc-doc, parse-pdf-bytes(enc-bytes)
+
+  want hold, enc-doc.ok
+
+  sift decrypt-pdf-document(enc-doc, 'cluesurf', wait true)
+    case error
+      want hold, false
+
+    case okay
+      link value, name unlocked
+      want hold, is-equal(unlocked.pages.length, 1)
+
+      sift extract-page-content-bytes(unlocked, unlocked.pages.get(0))
+        case okay
+          link value, name unlocked-content
+          want hold
+            contains(to-text(unlocked-content), 'Password Authentication Succeeded')
+        case error
+          want hold, false
+
+  sift decrypt-pdf-document(enc-doc, 'cluesurf-owner', wait true)
+    case error
+      want hold, false
+    case okay
+      link value, name unlocked-owner
+      want hold, is-equal(unlocked-owner.pages.length, 1)
+
+  sift decrypt-pdf-document(enc-doc, 'wrong', wait true)
+    case error
+      want hold, true
+    case okay
       want hold, false
 
 # ---- 10. Optional real PDF 2.0 on-disk smoke test via `TERM_TEST_PDF_PATH` ----
