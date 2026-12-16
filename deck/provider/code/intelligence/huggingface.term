@@ -1,0 +1,252 @@
+# HuggingFace Inference Router (`/v1/chat/completions`,
+# `/v1/embeddings`) and Hub Model Metadata API
+# (`/api/models/{repo}`) connectors for
+# `@tree/provider/intelligence`.
+mark stable
+
+load @term/base/float
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-number
+  find as-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-null
+  find is-object
+  find is-text
+  find parse, name json-parse
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find ends-with
+  find starts-with
+  find substring
+  find trim
+
+load ../transport
+  find join-url
+  find make-bearer-headers
+  find send-service-call
+  find service-call
+
+load ./base
+  find error-kind
+  find provider-endpoint
+  find provider-error
+  find provider-kind
+
+# Parsed HuggingFace Hub model metadata summary including
+# discovered `.safetensors` weight filenames.
+form hub-model-summary
+  link identifier, like text
+  link pipeline-tag, like text
+  link downloads, like number
+  link safetensors-files, like list, like text
+
+# Safe integer extraction from a JSON object field with fallback
+# 0.
+task read-hub-integer, mark private
+  take object, like dynamic
+  take field-name, like text
+  like number
+
+  fork test, not(is-object(object))
+    hold back 0
+
+  firm raw, get-field(object, field-name)
+
+  fork test
+    hook test
+      or
+        is-null(raw)
+        is-text(raw)
+        is-array(raw)
+        is-object(raw)
+        is-boolean(raw)
+    hold back 0
+
+  back to-number(as-number(raw))
+
+# Build a preset HuggingFace Inference Router endpoint.
+task hub-endpoint
+  take api-key, like text
+  take model, like text
+    fall 'meta-llama/Llama-3.3-70B-Instruct'
+  like provider-endpoint
+
+  firm no-organization, like maybe, like text
+    make none
+
+  back
+    make provider-endpoint
+      bind kind, make provider-kind.huggingface
+      bind base-url, 'https://router.huggingface.co/v1'
+      bind api-key, api-key
+      bind model, model
+      bind organization, no-organization
+      bind timeout-milliseconds, 60000
+      bind maximum-retries, 2
+
+# Resolve the `/chat/completions` URL for a HuggingFace Router
+# endpoint.
+task hub-chat-url
+  take endpoint, like provider-endpoint
+  like text
+
+  back join-url(endpoint.base-url, 'chat/completions')
+
+# Resolve the `/embeddings` URL for a HuggingFace Router
+# endpoint.
+task hub-embeddings-url
+  take endpoint, like provider-endpoint
+  like text
+
+  back join-url(endpoint.base-url, 'embeddings')
+
+# Build HTTP headers for HuggingFace Inference Router requests.
+task hub-headers
+  take endpoint, like provider-endpoint
+  like hash
+    like text
+    like text
+
+  back make-bearer-headers(endpoint.api-key, 'application/json')
+
+# Resolve the HuggingFace Hub metadata URL
+# (`{hub-base-url}/api/models/{repository-id}`).
+task hub-model-url
+  take hub-base-url, like text
+  take repository-id, like text
+  like text
+
+  firm trimmed, trim(repository-id)
+  firm clean-repository
+    fork test, starts-with(trimmed, '/')
+      hold
+        substring(trimmed, 1)
+      miss
+        trimmed
+
+  back join-url(hub-base-url, 'api/models/{clean-repository}')
+
+# Decode a HuggingFace Hub `/api/models/{repository-id}` JSON
+# payload into a `hub-model-summary`.
+task decode-hub-model
+  take body, like text
+  like result
+    like hub-model-summary
+    like provider-error
+
+  firm parsed, json-parse(body)
+
+  fork test, not(is-object(parsed))
+    hold
+      back
+        make error
+          bind value
+            make provider-error
+              bind kind, make error-kind.parse-error
+              bind status-code, 0
+              bind message, 'hub model response is not a JSON object'
+              bind retryable, false
+
+  firm identifier-value, get-field(parsed, 'id')
+  firm identifier
+    fork test, is-text(identifier-value)
+      hold
+        as-text(identifier-value)
+      miss
+        ''
+  firm pipeline-value, get-field(parsed, 'pipeline_tag')
+  firm pipeline-tag
+    fork test, is-text(pipeline-value)
+      hold
+        as-text(pipeline-value)
+      miss
+        ''
+  firm downloads, read-hub-integer(parsed, 'downloads')
+  flex safetensors-files, like list, like text
+    make list
+  firm siblings, get-field(parsed, 'siblings')
+
+  fork test, is-array(siblings)
+    hold
+      firm sibling-count, array-size(siblings)
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, sibling-count)
+        hook hold
+          firm item, array-item(siblings, index)
+
+          fork test, is-object(item)
+            hold
+              firm filename-value, get-field(item, 'rfilename')
+
+              fork test, is-text(filename-value)
+                hold
+                  firm filename, as-text(filename-value)
+
+                  fork test, ends-with(filename, '.safetensors')
+                    hold
+                      safetensors-files.push(filename)
+
+          save index, add(index, 1)
+
+  back
+    make okay
+      bind value
+        make hub-model-summary
+          bind identifier, identifier
+          bind pipeline-tag, pipeline-tag
+          bind downloads, downloads
+          bind safetensors-files, safetensors-files
+
+# Fetch live HuggingFace Hub model metadata and `.safetensors`
+# weight listings from `GET /api/models/{repository-id}`.
+task fetch-hub-model, mark async
+  take hub-base-url, like text
+  take repository-id, like text
+  take api-key, like text
+    fall ''
+  like result
+    like hub-model-summary
+    like provider-error
+
+  firm headers, make-bearer-headers(api-key, '')
+
+  headers.set('accept', 'application/json')
+
+  firm reply
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, hub-model-url(hub-base-url, repository-id)
+        bind body, ''
+        bind headers, headers
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply
+    case error
+      link value, name failure
+      back make error, bind value, failure
+    case okay
+      link value, name response
+      back decode-hub-model(response.body)

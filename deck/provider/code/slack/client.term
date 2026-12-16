@@ -1,0 +1,343 @@
+# Slack Web API connector for `@tree/provider/slack` with
+# automatic normalization of Slack `ok: false` envelopes into
+# typed `provider-error` failures.
+mark stable
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-boolean
+  find as-text
+  find format, name json-format
+  find from-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-object
+  find is-text
+  find make-object
+  find parse, name json-parse
+  find set-field
+
+load @term/base/list
+  find list
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find trim
+
+load ../intelligence/base
+  find error-kind
+  find provider-error
+
+load ../transport
+  find encode-query-string
+  find field-pair
+  find join-url
+  find make-bearer-headers
+  find send-service-call
+  find service-call
+
+# Bot token credentials and base URL for the Slack Web API.
+form slack-credentials
+  link bot-token, like text
+  link base-url, like text
+    fall 'https://slack.com/api'
+
+# Input fields for posting a Slack message via
+# `chat.postMessage`.
+form slack-post-input
+  link channel, like text
+  link text, like text
+  link thread-timestamp, like text
+    fall ''
+
+# Decoded Slack message reply returned by `chat.postMessage` and
+# `chat.update`.
+form slack-message-reply
+  link delivered, like boolean
+  link channel, like text
+  link timestamp, like text
+  link error-code, like text
+
+# Channel summary returned by `conversations.list`.
+form slack-channel-summary
+  link identifier, like text
+  link name, like text
+  link is-private, like boolean
+
+# Construct a non-retryable parse error.
+task parse-failure, mark private
+  take message, like text
+  like provider-error
+
+  back
+    make provider-error
+      bind kind, make error-kind.parse-error
+      bind status-code, 0
+      bind message, message
+      bind retryable, false
+
+# Map a Slack `ok: false` error code into a typed
+# `provider-error`.
+task classify-slack-error, mark private
+  take error-code, like text
+  like provider-error
+
+  firm normalized
+    fork test, is-equal(trim(error-code), '')
+      hold
+        'unknown_error'
+      miss
+        trim(error-code)
+
+  fork test
+    hook test
+      or
+        is-equal(normalized, 'invalid_auth')
+        is-equal(normalized, 'not_authed')
+        is-equal(normalized, 'token_revoked')
+        is-equal(normalized, 'account_inactive')
+    hold
+      back
+        make provider-error
+          bind kind, make error-kind.unauthorized
+          bind status-code, 401
+          bind message, normalized
+          bind retryable, false
+  fork test, is-equal(normalized, 'ratelimited')
+    hold
+      back
+        make provider-error
+          bind kind, make error-kind.rate-limited
+          bind status-code, 429
+          bind message, normalized
+          bind retryable, true
+
+  back
+    make provider-error
+      bind kind, make error-kind.bad-request
+      bind status-code, 400
+      bind message, normalized
+      bind retryable, false
+
+# Safely read a JSON text field with an empty-text fallback.
+task read-text, mark private
+  take object, like dynamic
+  take field-name, like text
+  like text
+
+  fork test, not(is-object(object))
+    hold back ''
+
+  firm raw, get-field(object, field-name)
+
+  fork test, is-text(raw)
+    hold back as-text(raw)
+
+  back ''
+
+# Safely read a JSON boolean field with a false fallback.
+task read-boolean, mark private
+  take object, like dynamic
+  take field-name, like text
+  like boolean
+
+  fork test, not(is-object(object))
+    hold back false
+
+  firm raw, get-field(object, field-name)
+
+  fork test, is-boolean(raw)
+    hold back as-boolean(raw)
+
+  back false
+
+# Decode a Slack message response envelope and normalize
+# `ok: false` into `provider-error`.
+task decode-message-reply, mark private
+  take raw-body, like text
+  like result
+    like slack-message-reply
+    like provider-error
+
+  firm parsed, json-parse(raw-body)
+
+  fork test, not(is-object(parsed))
+    hold
+      back make error, bind value, parse-failure('slack response is not a JSON object')
+
+  firm is-ok, read-boolean(parsed, 'ok')
+
+  fork test, not(is-ok)
+    hold
+      back make error, bind value, classify-slack-error(read-text(parsed, 'error'))
+
+  back
+    make okay
+      bind value
+        make slack-message-reply
+          bind delivered, true
+          bind channel, read-text(parsed, 'channel')
+          bind timestamp, read-text(parsed, 'ts')
+          bind error-code, ''
+
+# Build default production Slack credentials from a bot token.
+task workspace-endpoint
+  take bot-token, like text
+  like slack-credentials
+
+  back
+    make slack-credentials
+      bind bot-token, bot-token
+      bind base-url, 'https://slack.com/api'
+
+# Post a message to a Slack channel via
+# `POST /chat.postMessage`.
+task post-channel-message, mark async
+  take credentials, like slack-credentials
+  take input, like slack-post-input
+  like result
+    like slack-message-reply
+    like provider-error
+
+  firm payload, make-object()
+
+  set-field(payload, 'channel', from-text(input.channel))
+  set-field(payload, 'text', from-text(input.text))
+
+  fork test, is-unequal(trim(input.thread-timestamp), '')
+    hold
+      set-field(payload, 'thread_ts', from-text(input.thread-timestamp))
+
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, join-url(credentials.base-url, '/chat.postMessage')
+        bind body, json-format(payload)
+        bind headers
+          make-bearer-headers(credentials.bot-token, 'application/json; charset=utf-8')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+    case okay
+      link value, name reply
+      back decode-message-reply(reply.body)
+
+# Update an existing Slack message via `POST /chat.update`.
+task update-channel-message, mark async
+  take credentials, like slack-credentials
+  take channel, like text
+  take timestamp, like text
+  take message-text, like text
+  like result
+    like slack-message-reply
+    like provider-error
+
+  firm payload, make-object()
+
+  set-field(payload, 'channel', from-text(channel))
+  set-field(payload, 'ts', from-text(timestamp))
+  set-field(payload, 'text', from-text(message-text))
+
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, join-url(credentials.base-url, '/chat.update')
+        bind body, json-format(payload)
+        bind headers
+          make-bearer-headers(credentials.bot-token, 'application/json; charset=utf-8')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+    case okay
+      link value, name reply
+      back decode-message-reply(reply.body)
+
+# List Slack workspace channels via `GET /conversations.list`.
+task list-workspace-channels, mark async
+  take credentials, like slack-credentials
+  take limit, like number
+    fall 100
+  like result
+    like list, like slack-channel-summary
+    like provider-error
+
+  flex query-pairs, like list, like field-pair
+    make list
+
+  fork test, is-above(limit, 0)
+    hold
+      query-pairs.push
+        make field-pair
+          bind key, 'limit'
+          bind value, '{limit}'
+
+  firm query, encode-query-string(query-pairs)
+  firm endpoint-url, join-url(credentials.base-url, '/conversations.list{query}')
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, endpoint-url
+        bind body, ''
+        bind headers, make-bearer-headers(credentials.bot-token, '')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-object(parsed))
+        hold
+          back
+            make error
+              bind value, parse-failure('slack channels response is not a JSON object')
+      fork test, not(read-boolean(parsed, 'ok'))
+        hold
+          back make error, bind value, classify-slack-error(read-text(parsed, 'error'))
+
+      flex channels, like list, like slack-channel-summary
+        make list
+      firm items, get-field(parsed, 'channels')
+
+      fork test, is-array(items)
+        hold
+          firm count, array-size(items)
+          flex index, 0
+
+          walk test
+            hook test, is-below(index, count)
+            hook hold
+              firm entry, array-item(items, index)
+
+              channels.push
+                make slack-channel-summary
+                  bind identifier, read-text(entry, 'id')
+                  bind name, read-text(entry, 'name')
+                  bind is-private, read-boolean(entry, 'is_private')
+
+              save index, add(index, 1)
+
+      back make okay, bind value, channels

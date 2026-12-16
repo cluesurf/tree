@@ -2,15 +2,23 @@
 # training loop for `@tree/intelligence`:
 #
 # - Exact analytical RMSNorm Jacobian backward pass (`rms-norm-backward`)
+# - Exact analytical RoPE adjoint backward pass (`rope-backward`)
+# - Exact multi-token causal Grouped-Query Attention forward and
+#   backward passes (`causal-attention-forward`,
+#   `causal-attention-backward`)
 # - Exact analytical SwiGLU backward pass (`silu'` + gate/up/down)
-# - Analytical LM-head, SwiGLU FFN, residual stream, attention
-#   projection, and token-embedding gradient descent updates
-# - Next-token cross-entropy training loop (`train-sequence`) with
-#   cosine warmup learning-rate decay and gradient norm clipping
+# - Decoupled AdamW optimizer (`adamw-step-vector`,
+#   `adamw-step-matrix`) with bias correction and weight decay
+# - Next-token cross-entropy training loops (`train-sequence`,
+#   `train-sequence-adamw`) with cosine warmup learning-rate decay
+#   and global L2 gradient norm clipping
 mark stable
 
 load @term/base/float
+  find cosine
   find natural-logarithm
+  find power
+  find sine
   find square-root
   find to-decimal
 
@@ -34,10 +42,13 @@ load ./training
   find schedule-options
 
 load ./transformer
+  find apply-rope-head
   find decoder-layer-weights
   find linear-weights
+  find make-rope-frequencies
   find model-configuration
   find project-linear
+  find rope-frequencies
   find scaled-rms-norm
   find swiglu-weights
   find transformer-model
@@ -649,3 +660,1696 @@ task train-sequence
       bind initial-loss, first-epoch-loss
       bind final-loss, last-epoch-loss
       bind steps-completed, global-step
+
+# Head geometry specification for multi-token causal
+# Grouped-Query Attention.
+form attention-shape
+  link query-head-count, like number
+  link key-value-head-count, like number
+  link head-dimension, like number
+
+# Cached tensors from `causal-attention-forward` required for
+# exact analytical backpropagation.
+form attention-cache
+  link queries, like list, like list, like float
+  link keys, like list, like list, like float
+  link values, like list, like list, like float
+  link weights, like list, like list, like list, like float
+  link shape, like attention-shape
+
+# Output and cached attention probabilities from
+# `causal-attention-forward`.
+form attention-forward-result
+  link outputs, like list, like list, like float
+  link weights, like list, like list, like list, like float
+  link cache, like attention-cache
+  link query-head-count, like number
+  link key-value-head-count, like number
+  link head-dimension, like number
+
+# Analytical gradients with respect to multi-token queries,
+# keys, and values from `causal-attention-backward`.
+form attention-gradients
+  link query-gradients, like list, like list, like float
+  link key-gradients, like list, like list, like float
+  link value-gradients, like list, like list, like float
+
+# Hyperparameters for decoupled AdamW parameter updates.
+form adamw-options
+  link learning-rate, like float
+    fall 0.01
+  link beta-one, like float
+    fall 0.9
+  link beta-two, like float
+    fall 0.999
+  link epsilon, like float
+    fall 0.00000001
+  link weight-decay, like float
+    fall 0.01
+
+# Persistent first and second moment buffers for one parameter
+# tensor updated with AdamW.
+form adamw-state, mark shared
+  link first-moment, like list, like float
+  link second-moment, like list, like float
+  link step, like number
+
+# Hyperparameters for multi-token causal Transformer training
+# with full attention backpropagation and decoupled AdamW.
+form adamw-train-options
+  link epochs, like number
+    fall 40
+  link peak-learning-rate, like float
+    fall 0.03
+  link minimum-learning-rate, like float
+    fall 0.003
+  link warmup-steps, like number
+    fall 4
+  link maximum-gradient-norm, like float
+    fall 2.0
+  link weight-decay, like float
+    fall 0.01
+  link beta-one, like float
+    fall 0.9
+  link beta-two, like float
+    fall 0.999
+  link epsilon, like float
+    fall 0.00000001
+
+# Internal per-layer multi-token activation cache for causal
+# Transformer backpropagation.
+form sequence-layer-trace, mark hide
+  link residual-inputs, like list, like list, like float
+  link attention-normed, like list, like list, like float
+  link raw-queries, like list, like list, like float
+  link raw-keys, like list, like list, like float
+  link attention-cache, like attention-cache
+  link attention-outputs, like list, like list, like float
+  link post-attention, like list, like list, like float
+  link feedforward-normed, like list, like list, like float
+  link feedforward-gate-pre, like list, like list, like float
+  link feedforward-up, like list, like list, like float
+  link feedforward-hidden, like list, like list, like float
+
+# Internal per-layer gradient accumulators for global norm
+# clipping and AdamW updates.
+form layer-gradient-accumulator
+  mark shared
+  mark hide
+  link attention-norm-gradient, like list, like float
+  link query-gradient, like list, like float
+  link key-gradient, like list, like float
+  link value-gradient, like list, like float
+  link output-gradient, like list, like float
+  link query-norm-gradient, like list, like float
+  link key-norm-gradient, like list, like float
+  link feedforward-norm-gradient, like list, like float
+  link gate-gradient, like list, like float
+  link up-gradient, like list, like float
+  link down-gradient, like list, like float
+
+# Internal per-layer persistent AdamW moment states.
+form layer-adamw-state
+  mark shared
+  mark hide
+  link attention-norm-state, like adamw-state
+  link query-state, like adamw-state
+  link key-state, like adamw-state
+  link value-state, like adamw-state
+  link output-state, like adamw-state
+  link query-norm-state, like adamw-state
+  link key-norm-state, like adamw-state
+  link feedforward-norm-state, like adamw-state
+  link gate-state, like adamw-state
+  link up-state, like adamw-state
+  link down-state, like adamw-state
+
+# Exact RoPE transpose `R(position)^T` applied to one or more
+# concatenated head vectors using precomputed `frequencies`.
+task rope-backward-frequencies, mark private
+  take gradient, like list, like float
+  take position, like number
+  take frequencies, like rope-frequencies
+  like list, like float
+
+  firm half, frequencies.half-dimension
+  firm head-dimension, multiply(2, half)
+  firm total, gradient.length
+
+  fork test, is-below(head-dimension, 2)
+    hold back gradient
+
+  firm head-count, divide(total, head-dimension)
+  firm position-float, to-decimal(position)
+
+  flex output, zero-vector(total)
+  flex head-index, 0
+
+  walk test
+    hook test, is-below(head-index, head-count)
+    hook hold
+      firm head-offset, multiply(head-index, head-dimension)
+      flex pair-index, 0
+
+      walk test
+        hook test, is-below(pair-index, half)
+        hook hold
+          firm angle
+            multiply(position-float, get(frequencies.inverse-frequencies, pair-index))
+          firm cosine-angle, cosine(angle)
+          firm sine-angle, sine(angle)
+          firm even-index, add(head-offset, multiply(2, pair-index))
+          firm odd-index, add(even-index, 1)
+          firm g0, get(gradient, even-index)
+          firm g1, get(gradient, odd-index)
+
+          output.set even-index
+            add(multiply(g0, cosine-angle), multiply(g1, sine-angle))
+          output.set odd-index
+            subtract(multiply(g1, cosine-angle), multiply(g0, sine-angle))
+
+          save pair-index, add(pair-index, 1)
+
+      save head-index, add(head-index, 1)
+
+  back output
+
+# Exact analytical backward pass through interleaved Rotary
+# Position Embedding (`apply-rope-head` transpose) at
+# `position`. Supports single-head vectors and concatenated
+# multi-head vectors of length `heads * head-dimension`.
+task rope-backward
+  take gradient, like list, like float
+  take position, like number
+  take head-dimension, like number
+  take rope-theta, like float
+    fall 10000.0
+  like list, like float
+
+  firm frequencies
+    make-rope-frequencies
+      bind head-dimension, head-dimension
+      bind rope-theta, rope-theta
+      bind rope-scale, 1.0
+
+  back
+    rope-backward-frequencies
+      bind gradient, gradient
+      bind position, position
+      bind frequencies, frequencies
+
+# Allocate a `rows x columns` list of zero-filled float vectors.
+task make-zero-matrix, mark private
+  take rows, like number
+  take columns, like number
+  like list, like list, like float
+
+  flex matrix, like list, like list, like float
+    make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, rows)
+    hook hold
+      matrix.push(zero-vector(columns))
+
+      save row, add(row, 1)
+
+  back matrix
+
+# Exact multi-token causal Grouped-Query Attention forward pass.
+# Computes `softmax(Q K^T / sqrt(d) + causal_mask) V` across all
+# `T` positions and caches probabilities for exact backward.
+task causal-attention-forward
+  take queries, like list, like list, like float
+  take keys, like list, like list, like float
+  take values, like list, like list, like float
+  take shape, like attention-shape
+  like attention-forward-result
+
+  firm sequence-length, queries.length
+  firm query-heads, shape.query-head-count
+  firm kv-heads, shape.key-value-head-count
+  firm head-dimension, shape.head-dimension
+  firm query-total-dimension, multiply(query-heads, head-dimension)
+  firm inv-sqrt-d, divide(1.0, square-root(to-decimal(head-dimension)))
+
+  flex outputs, make-zero-matrix(sequence-length, query-total-dimension)
+  flex weights, like list, like list, like list, like float
+    make list
+  flex query-head, 0
+
+  walk test
+    hook test, is-below(query-head, query-heads)
+    hook hold
+      firm kv-head, divide(multiply(query-head, kv-heads), query-heads)
+      firm query-offset, multiply(query-head, head-dimension)
+      firm kv-offset, multiply(kv-head, head-dimension)
+      flex head-weights, like list, like list, like float
+        make list
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, sequence-length)
+        hook hold
+          firm query-row, get(queries, i)
+          firm output-row, get(outputs, i)
+          flex scores, like list, like float
+            make list
+          flex j, 0
+          firm causal-limit, add(i, 1)
+
+          walk test
+            hook test, is-below(j, causal-limit)
+            hook hold
+              firm key-row, get(keys, j)
+              flex dot, 0.0
+              flex m, 0
+
+              walk test
+                hook test, is-below(m, head-dimension)
+                hook hold
+                  firm q-val, get(query-row, add(query-offset, m))
+                  firm k-val, get(key-row, add(kv-offset, m))
+                  save dot, add(dot, multiply(q-val, k-val))
+                  save m, add(m, 1)
+
+              scores.push(multiply(dot, inv-sqrt-d))
+
+              save j, add(j, 1)
+
+          firm probabilities, softmax(scores)
+          flex full-row, like list, like float
+            make list
+          flex col, 0
+
+          walk test
+            hook test, is-below(col, sequence-length)
+            hook hold
+              fork test, is-below(col, causal-limit)
+                hold
+                  full-row.push(get(probabilities, col))
+                miss
+                  full-row.push(0.0)
+
+              save col, add(col, 1)
+
+          head-weights.push(full-row)
+
+          flex k-index, 0
+
+          walk test
+            hook test, is-below(k-index, causal-limit)
+            hook hold
+              firm prob, get(probabilities, k-index)
+              firm value-row, get(values, k-index)
+              flex d, 0
+
+              walk test
+                hook test, is-below(d, head-dimension)
+                hook hold
+                  firm out-slot, add(query-offset, d)
+                  firm v-val, get(value-row, add(kv-offset, d))
+
+                  output-row.set out-slot
+                    add(get(output-row, out-slot), multiply(prob, v-val))
+
+                  save d, add(d, 1)
+
+              save k-index, add(k-index, 1)
+
+          save i, add(i, 1)
+
+      weights.push(head-weights)
+
+      save query-head, add(query-head, 1)
+
+  firm cache
+    make attention-cache
+      bind queries, queries
+      bind keys, keys
+      bind values, values
+      bind weights, weights
+      bind shape, shape
+
+  back
+    make attention-forward-result
+      bind outputs, outputs
+      bind weights, weights
+      bind cache, cache
+      bind query-head-count, query-heads
+      bind key-value-head-count, kv-heads
+      bind head-dimension, head-dimension
+
+# Exact analytical backward pass through multi-token causal
+# Grouped-Query Attention, accumulating `dQ`, `dK`, and `dV`
+# across all heads and causal pairs `j <= i`.
+task causal-attention-backward
+  take cache, like attention-cache
+  take output-gradients, like list, like list, like float
+  like attention-gradients
+
+  firm queries, cache.queries
+  firm keys, cache.keys
+  firm values, cache.values
+  firm weights, cache.weights
+  firm shape, cache.shape
+  firm sequence-length, queries.length
+  firm query-heads, shape.query-head-count
+  firm kv-heads, shape.key-value-head-count
+  firm head-dimension, shape.head-dimension
+  firm inv-sqrt-d, divide(1.0, square-root(to-decimal(head-dimension)))
+
+  flex query-gradients
+    make-zero-matrix(sequence-length, multiply(query-heads, head-dimension))
+  flex key-gradients
+    make-zero-matrix(sequence-length, multiply(kv-heads, head-dimension))
+  flex value-gradients
+    make-zero-matrix(sequence-length, multiply(kv-heads, head-dimension))
+  flex query-head, 0
+
+  walk test
+    hook test, is-below(query-head, query-heads)
+    hook hold
+      firm kv-head, divide(multiply(query-head, kv-heads), query-heads)
+      firm query-offset, multiply(query-head, head-dimension)
+      firm kv-offset, multiply(kv-head, head-dimension)
+      firm head-weights, get(weights, query-head)
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, sequence-length)
+        hook hold
+          firm query-row, get(queries, i)
+          firm grad-output-row, get(output-gradients, i)
+          firm grad-query-row, get(query-gradients, i)
+          firm prob-row, get(head-weights, i)
+          firm causal-limit, add(i, 1)
+          flex dp-values, like list, like float
+            make list
+          flex dot-i, 0.0
+          flex j, 0
+
+          walk test
+            hook test, is-below(j, causal-limit)
+            hook hold
+              firm value-row, get(values, j)
+              flex dp, 0.0
+              flex m, 0
+
+              walk test
+                hook test, is-below(m, head-dimension)
+                hook hold
+                  firm do-val, get(grad-output-row, add(query-offset, m))
+                  firm v-val, get(value-row, add(kv-offset, m))
+                  save dp, add(dp, multiply(do-val, v-val))
+                  save m, add(m, 1)
+
+              dp-values.push(dp)
+
+              save dot-i, add(dot-i, multiply(get(prob-row, j), dp))
+              save j, add(j, 1)
+
+          flex k-index, 0
+
+          walk test
+            hook test, is-below(k-index, causal-limit)
+            hook hold
+              firm prob, get(prob-row, k-index)
+              firm dp, get(dp-values, k-index)
+              firm ds, multiply(multiply(prob, subtract(dp, dot-i)), inv-sqrt-d)
+              firm key-row, get(keys, k-index)
+              firm grad-key-row, get(key-gradients, k-index)
+              firm grad-value-row, get(value-gradients, k-index)
+              flex m, 0
+
+              walk test
+                hook test, is-below(m, head-dimension)
+                hook hold
+                  firm q-slot, add(query-offset, m)
+                  firm kv-slot, add(kv-offset, m)
+                  firm do-val, get(grad-output-row, q-slot)
+                  firm q-val, get(query-row, q-slot)
+                  firm k-val, get(key-row, kv-slot)
+
+                  grad-value-row.set kv-slot
+                    add(get(grad-value-row, kv-slot), multiply(prob, do-val))
+                  grad-query-row.set q-slot
+                    add(get(grad-query-row, q-slot), multiply(ds, k-val))
+                  grad-key-row.set kv-slot
+                    add(get(grad-key-row, kv-slot), multiply(ds, q-val))
+
+                  save m, add(m, 1)
+
+              save k-index, add(k-index, 1)
+
+          save i, add(i, 1)
+
+      save query-head, add(query-head, 1)
+
+  back
+    make attention-gradients
+      bind query-gradients, query-gradients
+      bind key-gradients, key-gradients
+      bind value-gradients, value-gradients
+
+# Allocate a zero-initialized `adamw-state` for a flat parameter
+# buffer of `length` floats.
+task make-adamw-state
+  take length, like number
+  like adamw-state
+
+  back
+    make adamw-state
+      bind first-moment, zero-vector(length)
+      bind second-moment, zero-vector(length)
+      bind step, 0
+
+# Apply one bias-corrected decoupled AdamW update to a 1D float
+# parameter vector, mutating `state` in place and returning the
+# updated parameter vector.
+task adamw-step-vector
+  take values, like list, like float
+  take gradients, like list, like float
+  take state, like adamw-state
+  take options, like adamw-options
+  like list, like float
+
+  firm next-step, add(state.step, 1)
+  save state.step, next-step
+  firm step-float, to-decimal(next-step)
+  firm beta-one, options.beta-one
+  firm beta-two, options.beta-two
+  firm one-minus-beta-one, subtract(1.0, beta-one)
+  firm one-minus-beta-two, subtract(1.0, beta-two)
+  firm bias-one, subtract(1.0, power(beta-one, step-float))
+  firm bias-two, subtract(1.0, power(beta-two, step-float))
+  firm learning-rate, options.learning-rate
+  firm decay-factor, subtract(1.0, multiply(learning-rate, options.weight-decay))
+  firm total, values.length
+
+  flex updated, like list, like float
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm gradient, get(gradients, index)
+      firm prev-m, get(state.first-moment, index)
+      firm prev-v, get(state.second-moment, index)
+      firm next-m
+        add(multiply(beta-one, prev-m), multiply(one-minus-beta-one, gradient))
+      firm next-v
+        add multiply(beta-two, prev-v)
+          multiply(one-minus-beta-two, multiply(gradient, gradient))
+
+      state.first-moment.set(index, next-m)
+      state.second-moment.set(index, next-v)
+
+      firm m-hat, safe-divide(next-m, bias-one, 0.0)
+      firm v-hat, safe-divide(next-v, bias-two, 0.0)
+      firm step-delta, divide(m-hat, add(square-root(v-hat), options.epsilon))
+      firm decayed, multiply(get(values, index), decay-factor)
+
+      updated.push(subtract(decayed, multiply(learning-rate, step-delta)))
+
+      save index, add(index, 1)
+
+  back updated
+
+# Apply one bias-corrected decoupled AdamW update to a 2D
+# `linear-weights` matrix, mutating `state` in place and
+# returning updated `linear-weights`.
+task adamw-step-matrix
+  take weights, like linear-weights
+  take gradients, like list, like float
+  take state, like adamw-state
+  take options, like adamw-options
+  like linear-weights
+
+  firm next-values
+    adamw-step-vector
+      bind values, weights.values
+      bind gradients, gradients
+      bind state, state
+      bind options, options
+
+  back
+    make linear-weights
+      bind output-dimension, weights.output-dimension
+      bind input-dimension, weights.input-dimension
+      bind values, next-values
+
+# Accumulate `delta` into `target` in place.
+task add-into-vector, mark private
+  take target, like list, like float
+  take delta, like list, like float
+  like number
+
+  firm total, target.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      target.set(index, add(get(target, index), get(delta, index)))
+
+      save index, add(index, 1)
+
+  back 0
+
+# Scale every element of `values` by `factor` in place.
+task scale-vector-inplace, mark private
+  take values, like list, like float
+  take factor, like float
+  like number
+
+  firm total, values.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      values.set(index, multiply(get(values, index), factor))
+
+      save index, add(index, 1)
+
+  back 0
+
+# Return a new vector equal to `factor * values`.
+task scale-vector, mark private
+  take values, like list, like float
+  take factor, like float
+  like list, like float
+
+  firm total, values.length
+
+  flex output, like list, like float
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      output.push(multiply(get(values, index), factor))
+
+      save index, add(index, 1)
+
+  back output
+
+# Accumulate `outer(output-gradient, input)` into
+# `weight-gradient` and return `W^T * output-gradient`.
+task accumulate-linear-backward, mark private
+  take weights, like linear-weights
+  take input, like list, like float
+  take output-gradient, like list, like float
+  take weight-gradient, like list, like float
+  like list, like float
+
+  firm rows, weights.output-dimension
+  firm cols, weights.input-dimension
+
+  flex input-gradient, zero-vector(cols)
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, rows)
+    hook hold
+      firm g, get(output-gradient, row)
+      firm base, multiply(row, cols)
+      flex col, 0
+
+      walk test
+        hook test, is-below(col, cols)
+        hook hold
+          firm slot, add(base, col)
+          firm w, get(weights.values, slot)
+
+          input-gradient.set(col, add(get(input-gradient, col), multiply(w, g)))
+          weight-gradient.set slot
+            add(get(weight-gradient, slot), multiply(g, get(input, col)))
+
+          save col, add(col, 1)
+
+      save row, add(row, 1)
+
+  back input-gradient
+
+# Backward pass through per-head QK-RMSNorm across `head-count`
+# concatenated heads, accumulating into `scale-gradient`.
+task qk-norm-backward-heads, mark private
+  take raw-flat, like list, like float
+  take grad-flat, like list, like float
+  take scale, like list, like float
+  take head-count, like number
+  take head-dim, like number
+  take eps, like float
+  take scale-gradient, like list, like float
+  like list, like float
+
+  flex output, like list, like float
+    make list
+  flex head-idx, 0
+
+  walk test
+    hook test, is-below(head-idx, head-count)
+    hook hold
+      firm offset, multiply(head-idx, head-dim)
+      firm raw-h, slice-row(raw-flat, offset, head-dim)
+      firm grad-h, slice-row(grad-flat, offset, head-dim)
+      firm norm-back
+        rms-norm-backward
+          bind input, raw-h
+          bind scale, scale
+          bind output-gradient, grad-h
+          bind epsilon, eps
+
+      add-into-vector(scale-gradient, norm-back.scale-gradient)
+
+      flex m, 0
+
+      walk test
+        hook test, is-below(m, head-dim)
+        hook hold
+          output.push(get(norm-back.input-gradient, m))
+
+          save m, add(m, 1)
+
+      save head-idx, add(head-idx, 1)
+
+  back output
+
+# Allocate zeroed gradient accumulators matching `layer`.
+task make-layer-gradient-accumulator, mark private
+  take layer, like decoder-layer-weights
+  like layer-gradient-accumulator
+
+  back
+    make layer-gradient-accumulator
+      bind attention-norm-gradient, zero-vector(layer.attention-norm-scale.length)
+      bind query-gradient, zero-vector(layer.query-projection.values.length)
+      bind key-gradient, zero-vector(layer.key-projection.values.length)
+      bind value-gradient, zero-vector(layer.value-projection.values.length)
+      bind output-gradient, zero-vector(layer.output-projection.values.length)
+      bind query-norm-gradient, zero-vector(layer.query-norm-scale.length)
+      bind key-norm-gradient, zero-vector(layer.key-norm-scale.length)
+      bind feedforward-norm-gradient, zero-vector(layer.feedforward-norm-scale.length)
+      bind gate-gradient, zero-vector(layer.feedforward.gate-projection.values.length)
+      bind up-gradient, zero-vector(layer.feedforward.up-projection.values.length)
+      bind down-gradient, zero-vector(layer.feedforward.down-projection.values.length)
+
+# Allocate persistent AdamW moment states for every tensor in
+# `layer`.
+task make-layer-adamw-state, mark private
+  take layer, like decoder-layer-weights
+  like layer-adamw-state
+
+  back
+    make layer-adamw-state
+      bind attention-norm-state, make-adamw-state(layer.attention-norm-scale.length)
+      bind query-state, make-adamw-state(layer.query-projection.values.length)
+      bind key-state, make-adamw-state(layer.key-projection.values.length)
+      bind value-state, make-adamw-state(layer.value-projection.values.length)
+      bind output-state, make-adamw-state(layer.output-projection.values.length)
+      bind query-norm-state, make-adamw-state(layer.query-norm-scale.length)
+      bind key-norm-state, make-adamw-state(layer.key-norm-scale.length)
+      bind feedforward-norm-state, make-adamw-state(layer.feedforward-norm-scale.length)
+      bind gate-state, make-adamw-state(layer.feedforward.gate-projection.values.length)
+      bind up-state, make-adamw-state(layer.feedforward.up-projection.values.length)
+      bind down-state, make-adamw-state(layer.feedforward.down-projection.values.length)
+
+# Sum of squared entries across all 11 parameter gradient
+# buffers in one decoder layer.
+task layer-gradient-sum-squares, mark private
+  take grad, like layer-gradient-accumulator
+  like float
+
+  flex total, 0.0
+  save total
+    add(total, dot-product(grad.attention-norm-gradient, grad.attention-norm-gradient))
+  save total, add(total, dot-product(grad.query-gradient, grad.query-gradient))
+  save total, add(total, dot-product(grad.key-gradient, grad.key-gradient))
+  save total, add(total, dot-product(grad.value-gradient, grad.value-gradient))
+  save total, add(total, dot-product(grad.output-gradient, grad.output-gradient))
+  save total
+    add(total, dot-product(grad.query-norm-gradient, grad.query-norm-gradient))
+  save total, add(total, dot-product(grad.key-norm-gradient, grad.key-norm-gradient))
+  save total
+    add total
+      dot-product(grad.feedforward-norm-gradient, grad.feedforward-norm-gradient)
+  save total, add(total, dot-product(grad.gate-gradient, grad.gate-gradient))
+  save total, add(total, dot-product(grad.up-gradient, grad.up-gradient))
+  save total, add(total, dot-product(grad.down-gradient, grad.down-gradient))
+
+  back total
+
+# Scale all 11 gradient buffers in one decoder layer by
+# `factor`.
+task scale-layer-gradients, mark private
+  take grad, like layer-gradient-accumulator
+  take factor, like float
+  like number
+
+  scale-vector-inplace(grad.attention-norm-gradient, factor)
+  scale-vector-inplace(grad.query-gradient, factor)
+  scale-vector-inplace(grad.key-gradient, factor)
+  scale-vector-inplace(grad.value-gradient, factor)
+  scale-vector-inplace(grad.output-gradient, factor)
+  scale-vector-inplace(grad.query-norm-gradient, factor)
+  scale-vector-inplace(grad.key-norm-gradient, factor)
+  scale-vector-inplace(grad.feedforward-norm-gradient, factor)
+  scale-vector-inplace(grad.gate-gradient, factor)
+  scale-vector-inplace(grad.up-gradient, factor)
+  scale-vector-inplace(grad.down-gradient, factor)
+
+  back 0
+
+# Apply decoupled AdamW updates to all parameters in one decoder
+# layer (weight decay on 2D matrices, 0.0 weight decay on 1D
+# norm scales).
+task apply-layer-adamw, mark private
+  take layer, like decoder-layer-weights
+  take grad, like layer-gradient-accumulator
+  take state, like layer-adamw-state
+  take matrix-options, like adamw-options
+  take norm-options, like adamw-options
+  take use-qk-norm, like boolean
+  like decoder-layer-weights
+
+  firm next-attention-norm
+    adamw-step-vector
+      bind values, layer.attention-norm-scale
+      bind gradients, grad.attention-norm-gradient
+      bind state, state.attention-norm-state
+      bind options, norm-options
+  firm next-query
+    adamw-step-matrix
+      bind weights, layer.query-projection
+      bind gradients, grad.query-gradient
+      bind state, state.query-state
+      bind options, matrix-options
+  firm next-key
+    adamw-step-matrix
+      bind weights, layer.key-projection
+      bind gradients, grad.key-gradient
+      bind state, state.key-state
+      bind options, matrix-options
+  firm next-value
+    adamw-step-matrix
+      bind weights, layer.value-projection
+      bind gradients, grad.value-gradient
+      bind state, state.value-state
+      bind options, matrix-options
+  firm next-output
+    adamw-step-matrix
+      bind weights, layer.output-projection
+      bind gradients, grad.output-gradient
+      bind state, state.output-state
+      bind options, matrix-options
+  firm next-query-norm
+    fork test, use-qk-norm
+      hold
+        adamw-step-vector
+          bind values, layer.query-norm-scale
+          bind gradients, grad.query-norm-gradient
+          bind state, state.query-norm-state
+          bind options, norm-options
+      miss
+        layer.query-norm-scale
+  firm next-key-norm
+    fork test, use-qk-norm
+      hold
+        adamw-step-vector
+          bind values, layer.key-norm-scale
+          bind gradients, grad.key-norm-gradient
+          bind state, state.key-norm-state
+          bind options, norm-options
+      miss
+        layer.key-norm-scale
+  firm next-feedforward-norm
+    adamw-step-vector
+      bind values, layer.feedforward-norm-scale
+      bind gradients, grad.feedforward-norm-gradient
+      bind state, state.feedforward-norm-state
+      bind options, norm-options
+  firm next-gate
+    adamw-step-matrix
+      bind weights, layer.feedforward.gate-projection
+      bind gradients, grad.gate-gradient
+      bind state, state.gate-state
+      bind options, matrix-options
+  firm next-up
+    adamw-step-matrix
+      bind weights, layer.feedforward.up-projection
+      bind gradients, grad.up-gradient
+      bind state, state.up-state
+      bind options, matrix-options
+  firm next-down
+    adamw-step-matrix
+      bind weights, layer.feedforward.down-projection
+      bind gradients, grad.down-gradient
+      bind state, state.down-state
+      bind options, matrix-options
+
+  back
+    make decoder-layer-weights
+      bind attention-norm-scale, next-attention-norm
+      bind query-projection, next-query
+      bind key-projection, next-key
+      bind value-projection, next-value
+      bind output-projection, next-output
+      bind query-norm-scale, next-query-norm
+      bind key-norm-scale, next-key-norm
+      bind feedforward-norm-scale, next-feedforward-norm
+      bind feedforward
+        make swiglu-weights
+          bind gate-projection, next-gate
+          bind up-projection, next-up
+          bind down-projection, next-down
+
+# Evaluate exact multi-token causal next-token cross-entropy
+# loss over `tokens[0..T-1] -> tokens[1..T]`.
+task evaluate-causal-loss, mark private
+  take model, like transformer-model
+  take tokens, like list, like number
+  like float
+
+  firm pair-count, subtract(tokens.length, 1)
+
+  fork test, is-below(pair-count, 1)
+    hold back 0.0
+
+  firm cfg, model.configuration
+  firm hidden-dim, cfg.hidden-dimension
+  firm head-dim, cfg.head-dimension
+  firm q-heads, cfg.query-head-count
+  firm kv-heads, cfg.key-value-head-count
+  firm eps, cfg.rms-epsilon
+  firm layer-count, model.layers.length
+  firm rope
+    make-rope-frequencies
+      bind head-dimension, head-dim
+      bind rope-theta, cfg.rope-theta
+      bind rope-scale, cfg.rope-scale
+  firm shape
+    make attention-shape
+      bind query-head-count, q-heads
+      bind key-value-head-count, kv-heads
+      bind head-dimension, head-dim
+
+  flex hidden, like list, like list, like float
+    make list
+  flex pos, 0
+
+  walk test
+    hook test, is-below(pos, pair-count)
+    hook hold
+      firm tok, get(tokens, pos)
+
+      hidden.push
+        slice-row(model.token-embeddings.values, multiply(tok, hidden-dim), hidden-dim)
+
+      save pos, add(pos, 1)
+
+  flex layer-idx, 0
+
+  walk test
+    hook test, is-below(layer-idx, layer-count)
+    hook hold
+      firm layer, get(model.layers, layer-idx)
+      flex rot-queries, like list, like list, like float
+        make list
+      flex rot-keys, like list, like list, like float
+        make list
+      flex raw-values, like list, like list, like float
+        make list
+      flex t, 0
+
+      walk test
+        hook test, is-below(t, pair-count)
+        hook hold
+          firm h-in, get(hidden, t)
+          firm an, scaled-rms-norm(h-in, layer.attention-norm-scale, eps)
+          firm rq, project-linear(layer.query-projection, an)
+          firm rk, project-linear(layer.key-projection, an)
+          firm rv, project-linear(layer.value-projection, an)
+          flex q-rot-row, like list, like float
+            make list
+          flex qh, 0
+
+          walk test
+            hook test, is-below(qh, q-heads)
+            hook hold
+              firm q-slice, slice-row(rq, multiply(qh, head-dim), head-dim)
+              firm q-norm
+                fork test, cfg.use-qk-norm
+                  hold
+                    scaled-rms-norm(q-slice, layer.query-norm-scale, eps)
+                  miss
+                    q-slice
+              firm q-rot, apply-rope-head(q-norm, t, rope)
+              flex m, 0
+
+              walk test
+                hook test, is-below(m, head-dim)
+                hook hold
+                  q-rot-row.push(get(q-rot, m))
+
+                  save m, add(m, 1)
+
+              save qh, add(qh, 1)
+
+          flex k-rot-row, like list, like float
+            make list
+          flex kvh, 0
+
+          walk test
+            hook test, is-below(kvh, kv-heads)
+            hook hold
+              firm k-slice, slice-row(rk, multiply(kvh, head-dim), head-dim)
+              firm k-norm
+                fork test, cfg.use-qk-norm
+                  hold
+                    scaled-rms-norm(k-slice, layer.key-norm-scale, eps)
+                  miss
+                    k-slice
+              firm k-rot, apply-rope-head(k-norm, t, rope)
+              flex m, 0
+
+              walk test
+                hook test, is-below(m, head-dim)
+                hook hold
+                  k-rot-row.push(get(k-rot, m))
+
+                  save m, add(m, 1)
+
+              save kvh, add(kvh, 1)
+
+          rot-queries.push(q-rot-row)
+          rot-keys.push(k-rot-row)
+          raw-values.push(rv)
+
+          save t, add(t, 1)
+
+      firm attn-res
+        causal-attention-forward
+          bind queries, rot-queries
+          bind keys, rot-keys
+          bind values, raw-values
+          bind shape, shape
+      flex next-hidden, like list, like list, like float
+        make list
+      flex pt, 0
+
+      walk test
+        hook test, is-below(pt, pair-count)
+        hook hold
+          firm h-in, get(hidden, pt)
+          firm ao, project-linear(layer.output-projection, get(attn-res.outputs, pt))
+          firm pa, add-vecs(h-in, ao)
+          firm fn, scaled-rms-norm(pa, layer.feedforward-norm-scale, eps)
+          firm gp, project-linear(layer.feedforward.gate-projection, fn)
+          firm up, project-linear(layer.feedforward.up-projection, fn)
+          firm fw, gp.length
+          flex fh, like list, like float
+            make list
+          flex fi, 0
+
+          walk test
+            hook test, is-below(fi, fw)
+            hook hold
+              firm g, get(gp, fi)
+
+              fh.push(multiply(multiply(g, sigmoid(g)), get(up, fi)))
+
+              save fi, add(fi, 1)
+
+          firm fo, project-linear(layer.feedforward.down-projection, fh)
+
+          next-hidden.push(add-vecs(pa, fo))
+
+          save pt, add(pt, 1)
+
+      save hidden, next-hidden
+      save layer-idx, add(layer-idx, 1)
+
+  flex total-loss, 0.0
+  flex lp, 0
+
+  walk test
+    hook test, is-below(lp, pair-count)
+    hook hold
+      firm fn, scaled-rms-norm(get(hidden, lp), model.final-norm-scale, eps)
+      firm logits, project-linear(model.output-head, fn)
+      firm probs, softmax(logits)
+      firm target-token, get(tokens, add(lp, 1))
+      firm target-prob, clamp-float(get(probs, target-token), 0.000000000001, 1.0)
+      save total-loss, add(total-loss, subtract(0.0, natural-logarithm(target-prob)))
+      save lp, add(lp, 1)
+
+  back divide(total-loss, to-decimal(pair-count))
+
+# Train `model` end-to-end over a full causal token sequence
+# (`tokens[0..T-2] -> tokens[1..T-1]`) using exact multi-token
+# causal GQA attention backpropagation, exact RoPE and
+# QK-RMSNorm backward passes, global L2 gradient norm clipping,
+# cosine warmup scheduling, and persistent decoupled AdamW
+# optimizer states for every parameter tensor.
+task train-sequence-adamw
+  take model, like transformer-model
+  take tokens, like list, like number
+  take options, like adamw-train-options
+  like training-report
+
+  firm pair-count, subtract(tokens.length, 1)
+
+  fork test, is-below(pair-count, 1)
+    hold
+      back
+        make training-report
+          bind model, model
+          bind initial-loss, 0.0
+          bind final-loss, 0.0
+          bind steps-completed, 0
+
+  firm epochs, options.epochs
+
+  fork test, is-below(epochs, 1)
+    hold
+      firm zero-step-loss, evaluate-causal-loss(model, tokens)
+
+      back
+        make training-report
+          bind model, model
+          bind initial-loss, zero-step-loss
+          bind final-loss, zero-step-loss
+          bind steps-completed, 0
+
+  firm cfg, model.configuration
+  firm hidden-dim, cfg.hidden-dimension
+  firm head-dim, cfg.head-dimension
+  firm q-heads, cfg.query-head-count
+  firm kv-heads, cfg.key-value-head-count
+  firm eps, cfg.rms-epsilon
+  firm layer-count, model.layers.length
+  firm inv-pair-count, divide(1.0, to-decimal(pair-count))
+  firm rope
+    make-rope-frequencies
+      bind head-dimension, head-dim
+      bind rope-theta, cfg.rope-theta
+      bind rope-scale, cfg.rope-scale
+  firm shape
+    make attention-shape
+      bind query-head-count, q-heads
+      bind key-value-head-count, kv-heads
+      bind head-dimension, head-dim
+  firm sched
+    make schedule-options
+      bind peak-learning-rate, options.peak-learning-rate
+      bind minimum-learning-rate, options.minimum-learning-rate
+      bind warmup-steps, options.warmup-steps
+      bind total-steps, epochs
+
+  # Persistent per-tensor AdamW states across all epochs.
+  firm embedding-state, make-adamw-state(model.token-embeddings.values.length)
+  firm final-norm-state, make-adamw-state(model.final-norm-scale.length)
+  firm output-head-state, make-adamw-state(model.output-head.values.length)
+
+  flex layer-states, like list, like layer-adamw-state
+    make list
+  flex init-layer, 0
+
+  walk test
+    hook test, is-below(init-layer, layer-count)
+    hook hold
+      layer-states.push(make-layer-adamw-state(get(model.layers, init-layer)))
+
+      save init-layer, add(init-layer, 1)
+
+  flex current-model, model
+  flex initial-loss, 0.0
+  flex epoch, 0
+
+  walk test
+    hook test, is-below(epoch, epochs)
+    hook hold
+      # 1. Full multi-token causal forward pass caching all layer
+      #    traces.
+      flex hidden, like list, like list, like float
+        make list
+      flex pos, 0
+
+      walk test
+        hook test, is-below(pos, pair-count)
+        hook hold
+          firm tok, get(tokens, pos)
+
+          hidden.push
+            slice-row current-model.token-embeddings.values
+              multiply(tok, hidden-dim)
+              hidden-dim
+
+          save pos, add(pos, 1)
+
+      flex traces, like list, like sequence-layer-trace
+        make list
+      flex layer-idx, 0
+
+      walk test
+        hook test, is-below(layer-idx, layer-count)
+        hook hold
+          firm layer, get(current-model.layers, layer-idx)
+          flex attn-normed-seq, like list, like list, like float
+            make list
+          flex raw-q-seq, like list, like list, like float
+            make list
+          flex raw-k-seq, like list, like list, like float
+            make list
+          flex rot-q-seq, like list, like list, like float
+            make list
+          flex rot-k-seq, like list, like list, like float
+            make list
+          flex raw-v-seq, like list, like list, like float
+            make list
+          flex t, 0
+
+          walk test
+            hook test, is-below(t, pair-count)
+            hook hold
+              firm h-in, get(hidden, t)
+              firm an, scaled-rms-norm(h-in, layer.attention-norm-scale, eps)
+              firm rq, project-linear(layer.query-projection, an)
+              firm rk, project-linear(layer.key-projection, an)
+              firm rv, project-linear(layer.value-projection, an)
+              flex q-rot-row, like list, like float
+                make list
+              flex qh, 0
+
+              walk test
+                hook test, is-below(qh, q-heads)
+                hook hold
+                  firm q-slice, slice-row(rq, multiply(qh, head-dim), head-dim)
+                  firm q-norm
+                    fork test, cfg.use-qk-norm
+                      hold
+                        scaled-rms-norm(q-slice, layer.query-norm-scale, eps)
+                      miss
+                        q-slice
+                  firm q-rot, apply-rope-head(q-norm, t, rope)
+                  flex m, 0
+
+                  walk test
+                    hook test, is-below(m, head-dim)
+                    hook hold
+                      q-rot-row.push(get(q-rot, m))
+
+                      save m, add(m, 1)
+
+                  save qh, add(qh, 1)
+
+              flex k-rot-row, like list, like float
+                make list
+              flex kvh, 0
+
+              walk test
+                hook test, is-below(kvh, kv-heads)
+                hook hold
+                  firm k-slice, slice-row(rk, multiply(kvh, head-dim), head-dim)
+                  firm k-norm
+                    fork test, cfg.use-qk-norm
+                      hold
+                        scaled-rms-norm(k-slice, layer.key-norm-scale, eps)
+                      miss
+                        k-slice
+                  firm k-rot, apply-rope-head(k-norm, t, rope)
+                  flex m, 0
+
+                  walk test
+                    hook test, is-below(m, head-dim)
+                    hook hold
+                      k-rot-row.push(get(k-rot, m))
+
+                      save m, add(m, 1)
+
+                  save kvh, add(kvh, 1)
+
+              attn-normed-seq.push(an)
+              raw-q-seq.push(rq)
+              raw-k-seq.push(rk)
+              rot-q-seq.push(q-rot-row)
+              rot-k-seq.push(k-rot-row)
+              raw-v-seq.push(rv)
+
+              save t, add(t, 1)
+
+          firm attn-res
+            causal-attention-forward
+              bind queries, rot-q-seq
+              bind keys, rot-k-seq
+              bind values, raw-v-seq
+              bind shape, shape
+          flex post-attn-seq, like list, like list, like float
+            make list
+          flex ffn-normed-seq, like list, like list, like float
+            make list
+          flex ffn-gate-seq, like list, like list, like float
+            make list
+          flex ffn-up-seq, like list, like list, like float
+            make list
+          flex ffn-hidden-seq, like list, like list, like float
+            make list
+          flex next-hidden, like list, like list, like float
+            make list
+          flex pt, 0
+
+          walk test
+            hook test, is-below(pt, pair-count)
+            hook hold
+              firm h-in, get(hidden, pt)
+              firm ao
+                project-linear(layer.output-projection, get(attn-res.outputs, pt))
+              firm pa, add-vecs(h-in, ao)
+              firm fn, scaled-rms-norm(pa, layer.feedforward-norm-scale, eps)
+              firm gp, project-linear(layer.feedforward.gate-projection, fn)
+              firm up, project-linear(layer.feedforward.up-projection, fn)
+              firm fw, gp.length
+              flex fh, like list, like float
+                make list
+              flex fi, 0
+
+              walk test
+                hook test, is-below(fi, fw)
+                hook hold
+                  firm g, get(gp, fi)
+
+                  fh.push(multiply(multiply(g, sigmoid(g)), get(up, fi)))
+
+                  save fi, add(fi, 1)
+
+              firm fo, project-linear(layer.feedforward.down-projection, fh)
+
+              post-attn-seq.push(pa)
+              ffn-normed-seq.push(fn)
+              ffn-gate-seq.push(gp)
+              ffn-up-seq.push(up)
+              ffn-hidden-seq.push(fh)
+              next-hidden.push(add-vecs(pa, fo))
+
+              save pt, add(pt, 1)
+
+          traces.push
+            make sequence-layer-trace
+              bind residual-inputs, hidden
+              bind attention-normed, attn-normed-seq
+              bind raw-queries, raw-q-seq
+              bind raw-keys, raw-k-seq
+              bind attention-cache, attn-res.cache
+              bind attention-outputs, attn-res.outputs
+              bind post-attention, post-attn-seq
+              bind feedforward-normed, ffn-normed-seq
+              bind feedforward-gate-pre, ffn-gate-seq
+              bind feedforward-up, ffn-up-seq
+              bind feedforward-hidden, ffn-hidden-seq
+
+          save hidden, next-hidden
+          save layer-idx, add(layer-idx, 1)
+
+      # 2. Final RMSNorm, LM head logits, mean cross-entropy loss,
+      #    and logit gradients across all `T-1` positions.
+      flex final-normed-seq, like list, like list, like float
+        make list
+      flex d-logits-seq, like list, like list, like float
+        make list
+      flex total-loss, 0.0
+      flex lp, 0
+
+      walk test
+        hook test, is-below(lp, pair-count)
+        hook hold
+          firm fn, scaled-rms-norm(get(hidden, lp), current-model.final-norm-scale, eps)
+          firm logits, project-linear(current-model.output-head, fn)
+          firm probs, softmax(logits)
+          firm target-token, get(tokens, add(lp, 1))
+          firm target-prob, clamp-float(get(probs, target-token), 0.000000000001, 1.0)
+          save total-loss
+            add(total-loss, subtract(0.0, natural-logarithm(target-prob)))
+
+          final-normed-seq.push(fn)
+          d-logits-seq.push
+            scale-vector(cross-entropy-gradient(logits, target-token), inv-pair-count)
+
+          save lp, add(lp, 1)
+
+      firm step-loss, multiply(total-loss, inv-pair-count)
+
+      fork test, is-equal(epoch, 0)
+        hold
+          save initial-loss, step-loss
+
+      # 3. Allocate zero gradient accumulators for all model
+      #    parameters.
+      flex embedding-grad, zero-vector(current-model.token-embeddings.values.length)
+      flex final-norm-grad, zero-vector(current-model.final-norm-scale.length)
+      flex output-head-grad, zero-vector(current-model.output-head.values.length)
+      flex layer-grads, like list, like layer-gradient-accumulator
+        make list
+      flex gl, 0
+
+      walk test
+        hook test, is-below(gl, layer-count)
+        hook hold
+          layer-grads.push
+            make-layer-gradient-accumulator(get(current-model.layers, gl))
+
+          save gl, add(gl, 1)
+
+      # 4. Backward through LM head and final RMSNorm.
+      flex d-hidden-seq, like list, like list, like float
+        make list
+      flex bt, 0
+
+      walk test
+        hook test, is-below(bt, pair-count)
+        hook hold
+          firm d-fn
+            accumulate-linear-backward
+              bind weights, current-model.output-head
+              bind input, get(final-normed-seq, bt)
+              bind output-gradient, get(d-logits-seq, bt)
+              bind weight-gradient, output-head-grad
+          firm fn-back
+            rms-norm-backward
+              bind input, get(hidden, bt)
+              bind scale, current-model.final-norm-scale
+              bind output-gradient, d-fn
+              bind epsilon, eps
+
+          add-into-vector(final-norm-grad, fn-back.scale-gradient)
+          d-hidden-seq.push(fn-back.input-gradient)
+
+          save bt, add(bt, 1)
+
+      # 5. Backward through decoder layers in reverse order.
+      flex rev-step, 0
+
+      walk test
+        hook test, is-below(rev-step, layer-count)
+        hook hold
+          firm l-idx, subtract(subtract(layer-count, 1), rev-step)
+          firm layer, get(current-model.layers, l-idx)
+          firm trace, get(traces, l-idx)
+          firm l-grad, get(layer-grads, l-idx)
+
+          # 5a. SwiGLU FFN + FFN RMSNorm + output projection
+          #     backward for every position.
+          flex d-post-attn-seq, like list, like list, like float
+            make list
+          flex d-attn-out-seq, like list, like list, like float
+            make list
+          flex ft, 0
+
+          walk test
+            hook test, is-below(ft, pair-count)
+            hook hold
+              firm dh-in, get(d-hidden-seq, ft)
+              firm d-ffn-hidden
+                accumulate-linear-backward
+                  bind weights, layer.feedforward.down-projection
+                  bind input, get(trace.feedforward-hidden, ft)
+                  bind output-gradient, dh-in
+                  bind weight-gradient, l-grad.down-gradient
+              firm gate-pre, get(trace.feedforward-gate-pre, ft)
+              firm up-val, get(trace.feedforward-up, ft)
+              firm fw, gate-pre.length
+              flex d-gate-pre, like list, like float
+                make list
+              flex d-up, like list, like float
+                make list
+              flex fi, 0
+
+              walk test
+                hook test, is-below(fi, fw)
+                hook hold
+                  firm g-in, get(gate-pre, fi)
+                  firm dh, get(d-ffn-hidden, fi)
+                  firm u-val, get(up-val, fi)
+
+                  d-gate-pre.push(multiply(multiply(dh, u-val), silu-derivative(g-in)))
+                  d-up.push(multiply(dh, multiply(g-in, sigmoid(g-in))))
+
+                  save fi, add(fi, 1)
+
+              firm ffn-norm-in, get(trace.feedforward-normed, ft)
+              firm d-fn-g
+                accumulate-linear-backward
+                  bind weights, layer.feedforward.gate-projection
+                  bind input, ffn-norm-in
+                  bind output-gradient, d-gate-pre
+                  bind weight-gradient, l-grad.gate-gradient
+              firm d-fn-u
+                accumulate-linear-backward
+                  bind weights, layer.feedforward.up-projection
+                  bind input, ffn-norm-in
+                  bind output-gradient, d-up
+                  bind weight-gradient, l-grad.up-gradient
+              firm d-fn-total, add-vecs(d-fn-g, d-fn-u)
+              firm ffn-norm-back
+                rms-norm-backward
+                  bind input, get(trace.post-attention, ft)
+                  bind scale, layer.feedforward-norm-scale
+                  bind output-gradient, d-fn-total
+                  bind epsilon, eps
+
+              add-into-vector l-grad.feedforward-norm-gradient
+                ffn-norm-back.scale-gradient
+
+              firm d-pa, add-vecs(dh-in, ffn-norm-back.input-gradient)
+              firm d-ao
+                accumulate-linear-backward
+                  bind weights, layer.output-projection
+                  bind input, get(trace.attention-outputs, ft)
+                  bind output-gradient, d-pa
+                  bind weight-gradient, l-grad.output-gradient
+
+              d-post-attn-seq.push(d-pa)
+              d-attn-out-seq.push(d-ao)
+
+              save ft, add(ft, 1)
+
+          # 5b. Exact multi-token causal GQA attention backward.
+          firm attn-grads
+            causal-attention-backward(trace.attention-cache, d-attn-out-seq)
+
+          # 5c. RoPE backward -> QK-RMSNorm backward -> Wq/Wk/Wv
+          #     backward -> attention RMSNorm backward + residual.
+          flex next-d-hidden-seq, like list, like list, like float
+            make list
+          flex at, 0
+
+          walk test
+            hook test, is-below(at, pair-count)
+            hook hold
+              firm d-normed-q
+                rope-backward-frequencies
+                  bind gradient, get(attn-grads.query-gradients, at)
+                  bind position, at
+                  bind frequencies, rope
+              firm d-normed-k
+                rope-backward-frequencies
+                  bind gradient, get(attn-grads.key-gradients, at)
+                  bind position, at
+                  bind frequencies, rope
+              firm d-raw-q
+                fork test, cfg.use-qk-norm
+                  hold
+                    qk-norm-backward-heads
+                      bind raw-flat, get(trace.raw-queries, at)
+                      bind grad-flat, d-normed-q
+                      bind scale, layer.query-norm-scale
+                      bind head-count, q-heads
+                      bind head-dim, head-dim
+                      bind eps, eps
+                      bind scale-gradient, l-grad.query-norm-gradient
+                  miss
+                    d-normed-q
+              firm d-raw-k
+                fork test, cfg.use-qk-norm
+                  hold
+                    qk-norm-backward-heads
+                      bind raw-flat, get(trace.raw-keys, at)
+                      bind grad-flat, d-normed-k
+                      bind scale, layer.key-norm-scale
+                      bind head-count, kv-heads
+                      bind head-dim, head-dim
+                      bind eps, eps
+                      bind scale-gradient, l-grad.key-norm-gradient
+                  miss
+                    d-normed-k
+              firm d-raw-v, get(attn-grads.value-gradients, at)
+              firm an-in, get(trace.attention-normed, at)
+              firm d-an-q
+                accumulate-linear-backward
+                  bind weights, layer.query-projection
+                  bind input, an-in
+                  bind output-gradient, d-raw-q
+                  bind weight-gradient, l-grad.query-gradient
+              firm d-an-k
+                accumulate-linear-backward
+                  bind weights, layer.key-projection
+                  bind input, an-in
+                  bind output-gradient, d-raw-k
+                  bind weight-gradient, l-grad.key-gradient
+              firm d-an-v
+                accumulate-linear-backward
+                  bind weights, layer.value-projection
+                  bind input, an-in
+                  bind output-gradient, d-raw-v
+                  bind weight-gradient, l-grad.value-gradient
+              firm d-an-total, add-vecs(add-vecs(d-an-q, d-an-k), d-an-v)
+              firm an-back
+                rms-norm-backward
+                  bind input, get(trace.residual-inputs, at)
+                  bind scale, layer.attention-norm-scale
+                  bind output-gradient, d-an-total
+                  bind epsilon, eps
+
+              add-into-vector(l-grad.attention-norm-gradient, an-back.scale-gradient)
+              next-d-hidden-seq.push
+                add-vecs(get(d-post-attn-seq, at), an-back.input-gradient)
+
+              save at, add(at, 1)
+
+          save d-hidden-seq, next-d-hidden-seq
+          save rev-step, add(rev-step, 1)
+
+      # 6. Accumulate token embedding row gradients.
+      flex et, 0
+
+      walk test
+        hook test, is-below(et, pair-count)
+        hook hold
+          firm tok, get(tokens, et)
+          firm row-start, multiply(tok, hidden-dim)
+          firm d-row, get(d-hidden-seq, et)
+          flex c, 0
+
+          walk test
+            hook test, is-below(c, hidden-dim)
+            hook hold
+              firm slot, add(row-start, c)
+
+              embedding-grad.set(slot, add(get(embedding-grad, slot), get(d-row, c)))
+
+              save c, add(c, 1)
+
+          save et, add(et, 1)
+
+      # 7. Global L2 gradient norm clipping across all parameter
+      #    tensors.
+      flex total-grad-sq, 0.0
+      save total-grad-sq
+        add(total-grad-sq, dot-product(embedding-grad, embedding-grad))
+      save total-grad-sq
+        add(total-grad-sq, dot-product(final-norm-grad, final-norm-grad))
+      save total-grad-sq
+        add(total-grad-sq, dot-product(output-head-grad, output-head-grad))
+      flex nl, 0
+
+      walk test
+        hook test, is-below(nl, layer-count)
+        hook hold
+          save total-grad-sq
+            add(total-grad-sq, layer-gradient-sum-squares(get(layer-grads, nl)))
+          save nl, add(nl, 1)
+
+      firm global-norm, square-root(total-grad-sq)
+
+      fork test, is-above(global-norm, options.maximum-gradient-norm)
+        hold
+          firm clip-scale, safe-divide(options.maximum-gradient-norm, global-norm, 1.0)
+
+          scale-vector-inplace(embedding-grad, clip-scale)
+          scale-vector-inplace(final-norm-grad, clip-scale)
+          scale-vector-inplace(output-head-grad, clip-scale)
+
+          flex cl, 0
+
+          walk test
+            hook test, is-below(cl, layer-count)
+            hook hold
+              scale-layer-gradients(get(layer-grads, cl), clip-scale)
+
+              save cl, add(cl, 1)
+
+      # 8. Decoupled AdamW parameter updates with cosine warmup
+      #    learning rate (weight decay on 2D matrices, 0.0 on 1D
+      #    norm scales).
+      firm lr, cosine-warmup-rate(epoch, sched)
+      firm matrix-options
+        make adamw-options
+          bind learning-rate, lr
+          bind beta-one, options.beta-one
+          bind beta-two, options.beta-two
+          bind epsilon, options.epsilon
+          bind weight-decay, options.weight-decay
+      firm norm-options
+        make adamw-options
+          bind learning-rate, lr
+          bind beta-one, options.beta-one
+          bind beta-two, options.beta-two
+          bind epsilon, options.epsilon
+          bind weight-decay, 0.0
+      firm next-embeddings
+        adamw-step-matrix
+          bind weights, current-model.token-embeddings
+          bind gradients, embedding-grad
+          bind state, embedding-state
+          bind options, matrix-options
+      firm next-final-scale
+        adamw-step-vector
+          bind values, current-model.final-norm-scale
+          bind gradients, final-norm-grad
+          bind state, final-norm-state
+          bind options, norm-options
+      firm next-output-head
+        adamw-step-matrix
+          bind weights, current-model.output-head
+          bind gradients, output-head-grad
+          bind state, output-head-state
+          bind options, matrix-options
+      flex next-layers, like list, like decoder-layer-weights
+        make list
+      flex ul, 0
+
+      walk test
+        hook test, is-below(ul, layer-count)
+        hook hold
+          next-layers.push
+            apply-layer-adamw
+              bind layer, get(current-model.layers, ul)
+              bind grad, get(layer-grads, ul)
+              bind state, get(layer-states, ul)
+              bind matrix-options, matrix-options
+              bind norm-options, norm-options
+              bind use-qk-norm, cfg.use-qk-norm
+
+          save ul, add(ul, 1)
+
+      save current-model
+        make transformer-model
+          bind configuration, cfg
+          bind token-embeddings, next-embeddings
+          bind layers, next-layers
+          bind final-norm-scale, next-final-scale
+          bind output-head, next-output-head
+      save epoch, add(epoch, 1)
+
+  firm final-loss, evaluate-causal-loss(current-model, tokens)
+
+  back
+    make training-report
+      bind model, current-model
+      bind initial-loss, initial-loss
+      bind final-loss, final-loss
+      bind steps-completed, epochs

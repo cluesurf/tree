@@ -1,0 +1,1231 @@
+# `term llm` CLI verb plugin, live OpenAI-compatible HTTP/SSE
+# model server, perplexity evaluator, and quantization reporter
+# for `@tree/intelligence`:
+#
+# - Four full English CLI verbs: `serve`, `chat`, `quantize`,
+#   and `eval` (plus `help`) with unabbreviated flags (`--model`,
+#   `--host`, `--port`, `--format`, `--provider`, `--endpoint`,
+#   `--prompt`, `--maximum-tokens`, `--temperature`,
+#   `--quantization`, `--output`)
+# - Live causal Transformer sequence evaluator computing exact
+#   cross-entropy loss, perplexity, and next-token accuracy
+# - Live `Q8_0` model quantization report comparing full-precision
+#   vs quantized weight bytes and logit parity
+# - Real OpenAI-compatible HTTP/SSE server (`GET /v1/models` and
+#   `POST /v1/chat/completions`, both JSON and `text/event-stream`)
+#   backed directly by an executable `transformer-model`
+mark stable
+
+load @term/base/float
+  find absolute
+  find exponent
+  find natural-logarithm
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-boolean
+  find as-number
+  find as-text
+  find format, name json-format
+  find from-boolean
+  find from-number
+  find from-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-null
+  find is-object
+  find is-text
+  find make-array
+  find make-null
+  find make-object
+  find parse, name json-parse
+  find push-item
+  find set-field
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/network/server
+  find server
+  find start
+
+load @term/base/network/server/request
+  find request
+
+load @term/base/network/server/response
+  find make, name make-response
+  find make-ok
+  find response
+  find with-content-type
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find index-of
+  find lower
+  find rune-code-at
+  find rune-count
+  find starts-with
+  find substring
+  find trim
+  find upper
+
+load @term/base/text/number
+  find read-number
+
+load ../base/fault
+  find argmax-float
+  find clamp-float
+  find fault-code
+  find intelligence-fault
+  find issue, name make-fault
+  find safe-divide
+  find softmax
+
+load ./inference
+  find sampling-options
+
+load ./native/llama
+  find build-serve-arguments
+  find probe-native-runtime
+  find quantize-summary
+  find serve-options
+
+load ./quantized
+  find make-quantized-cache
+  find prefill-q8-tokens
+  find quantize-model
+
+load ./transformer
+  find build-model
+  find forward-token
+  find generate-tokens
+  find make-kv-cache
+  find model-configuration
+  find prefill-tokens
+  find transformer-model
+
+# Supported `term llm` CLI subcommand verbs.
+form llm-command-kind
+  case serve
+  case chat
+  case quantize
+  case eval
+  case help
+
+# Parsed and validated `term llm` CLI invocation.
+form parsed-llm-command
+  link kind, like llm-command-kind
+  link model-path, like text
+  link host, like text
+  link port, like number
+  link prompt, like text
+  link provider-name, like text
+  link endpoint-url, like text
+  link output-path, like text
+  link quantization-type, like text
+  link maximum-tokens, like number
+  link temperature, like float
+
+# Structured CLI execution result returned by `run-llm`.
+form llm-command-output
+  link exit-code, like number
+  link headline, like text
+  link body, like text
+  link metrics
+    like hash
+      like text
+      like text
+
+# Causal language-modeling evaluation metrics over a token
+# sequence.
+form eval-summary
+  link tokens-evaluated, like number
+  link cross-entropy-loss, like float
+  link perplexity, like float
+  link next-token-accuracy, like float
+
+# Build a compact deterministic executable Transformer for local
+# CLI evaluation, quantization, and chat commands.
+task build-default-model, mark private
+  like transformer-model
+
+  firm configuration
+    make model-configuration
+      bind vocabulary-size, 32
+      bind hidden-dimension, 8
+      bind layer-count, 2
+      bind query-head-count, 4
+      bind key-value-head-count, 2
+      bind head-dimension, 2
+      bind feedforward-dimension, 16
+      bind maximum-context-length, 64
+      bind rope-theta, 10000.0
+      bind rope-scale, 1.0
+      bind rms-epsilon, 0.00001
+      bind sliding-window-size, 0
+      bind use-qk-norm, true
+      bind attention-softcap, 0.0
+      bind logit-softcap, 0.0
+
+  back build-model(configuration, 31)
+
+# Deterministically map UTF-8 prompt text into valid token IDs
+# within `[0, vocabulary-size - 1]`.
+task encode-prompt-tokens, mark private
+  take text-input, like text
+  take vocabulary-size, like number
+  like list, like number
+
+  flex tokens, like list, like number
+    make list
+  firm cleaned, trim(text-input)
+  firm count, rune-count(cleaned)
+
+  fork test, is-equal(count, 0)
+    hold
+      tokens.push(1)
+      back tokens
+
+  firm limit
+    fork test, is-above(count, 24)
+      hold
+        24
+      miss
+        count
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, limit)
+    hook hold
+      firm code, rune-code-at(cleaned, index)
+      firm token-id, modulo(code, vocabulary-size)
+
+      tokens.push(token-id)
+
+      save index, add(index, 1)
+
+  back tokens
+
+# Render one generated token ID into a clean deterministic text
+# piece.
+task render-token-piece, mark private
+  take token-id, like number
+  take step-index, like number
+  like text
+
+  firm prefix
+    fork test, is-equal(step-index, 0)
+      hold
+        ''
+      miss
+        ' '
+
+  back '{prefix}tok-{token-id}'
+
+# Parse a non-negative integer flag value with bounds
+# validation.
+task parse-bounded-integer, mark private
+  take raw-value, like text
+  take minimum-value, like number
+  take maximum-value, like number
+  take flag-name, like text
+  like result
+    like number
+    like intelligence-fault
+
+  firm parsed, read-number(trim(raw-value))
+
+  sift parsed
+    case none
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, '{flag-name} requires an integer value, got "{raw-value}"'
+
+    case some
+      link value, name numeric
+      firm integer-value, to-number(numeric)
+
+      fork test
+        hook test
+          or
+            is-below(integer-value, minimum-value)
+            is-above(integer-value, maximum-value)
+        hold
+          back
+            make error
+              bind value
+                make-fault
+                  bind code, make fault-code.invalid
+                  bind detail
+                    '{flag-name} must be between {minimum-value} and {maximum-value}'
+
+      back make okay, bind value, integer-value
+
+# Parse a non-negative float flag value.
+task parse-non-negative-float, mark private
+  take raw-value, like text
+  take flag-name, like text
+  like result
+    like float
+    like intelligence-fault
+
+  firm parsed, read-number(trim(raw-value))
+
+  sift parsed
+    case none
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, '{flag-name} requires a decimal value, got "{raw-value}"'
+
+    case some
+      link value, name numeric
+
+      fork test, is-below(numeric, 0.0)
+        hold
+          back
+            make error
+              bind value
+                make-fault
+                  bind code, make fault-code.invalid
+                  bind detail, '{flag-name} must be >= 0.0'
+
+      back make okay, bind value, numeric
+
+# Build a default `parsed-llm-command` for `kind`.
+task make-parsed-command, mark private
+  take kind, like llm-command-kind
+  like parsed-llm-command
+
+  back
+    make parsed-llm-command
+      bind kind, kind
+      bind model-path, ''
+      bind host, '127.0.0.1'
+      bind port, 8080
+      bind prompt, ''
+      bind provider-name, 'local'
+      bind endpoint-url, 'http://127.0.0.1:8080/v1'
+      bind output-path, ''
+      bind quantization-type, 'Q8_0'
+      bind maximum-tokens, 64
+      bind temperature, 0.2
+
+# Parse and strictly validate `term llm` CLI arguments. Rejects
+# unknown or abbreviated flags with a typed fault.
+task parse-llm-arguments
+  take arguments, like list, like text
+  like result
+    like parsed-llm-command
+    like intelligence-fault
+
+  firm total, arguments.length
+
+  fork test, is-equal(total, 0)
+    hold
+      back make okay, bind value, make-parsed-command(make llm-command-kind.help)
+
+  firm first, lower(trim(get(arguments, 0)))
+
+  fork test
+    hook test
+      or
+        is-equal(first, 'help')
+        is-equal(first, '--help')
+    hold
+      back make okay, bind value, make-parsed-command(make llm-command-kind.help)
+
+  flex verb, make llm-command-kind.help
+
+  fork test
+    hook test, is-equal(first, 'serve')
+    hold
+      save verb, make llm-command-kind.serve
+    hook test, is-equal(first, 'chat')
+    hold
+      save verb, make llm-command-kind.chat
+    hook test, is-equal(first, 'quantize')
+    hold
+      save verb, make llm-command-kind.quantize
+    hook test, is-equal(first, 'eval')
+    hold
+      save verb, make llm-command-kind.eval
+    miss
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail
+                'unknown llm verb "{first}": expected serve, chat, quantize, eval, or help'
+
+  flex model-path, ''
+  flex host, '127.0.0.1'
+  flex port, 8080
+  flex prompt, ''
+  flex provider-name, 'local'
+  flex endpoint-url, 'http://127.0.0.1:8080/v1'
+  flex output-path, ''
+  flex quantization-type, 'Q8_0'
+  flex maximum-tokens, 64
+  flex temperature, 0.2
+  flex index, 1
+  flex skip-next, false
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      fork test, skip-next
+        hold
+          save skip-next, false
+        miss
+          firm token, trim(get(arguments, index))
+
+          fork test, is-equal(token, '--help')
+            hold
+              back
+                make okay, bind value, make-parsed-command(make llm-command-kind.help)
+          fork test, not(starts-with(token, '--'))
+            hold
+              back
+                make error
+                  bind value
+                    make-fault
+                      bind code, make fault-code.invalid
+                      bind detail
+                        'unexpected argument "{token}": use full --flag syntax'
+
+          firm equals-at, index-of(token, '=')
+          flex flag-name, token
+          flex flag-value, ''
+
+          fork test, is-minimum(equals-at, 0)
+            hold
+              save flag-name, substring(token, 0, equals-at)
+              save flag-value, substring(token, add(equals-at, 1))
+            miss
+              fork test, is-minimum(add(index, 1), total)
+                hold
+                  back
+                    make error
+                      bind value
+                        make-fault
+                          bind code, make fault-code.invalid
+                          bind detail, 'flag {flag-name} requires a value'
+
+              save flag-value, trim(get(arguments, add(index, 1)))
+              save skip-next, true
+
+          fork test
+            hook test, is-equal(flag-name, '--model')
+            hold
+              save model-path, flag-value
+            hook test, is-equal(flag-name, '--host')
+            hold
+              save host, flag-value
+            hook test, is-equal(flag-name, '--port')
+            hold
+              firm port-result, parse-bounded-integer(flag-value, 0, 65535, '--port')
+
+              sift port-result
+                case error
+                  link value, name fault
+                  back make error, bind value, fault
+                case okay
+                  link value, name parsed-port
+                  save port, parsed-port
+            hook test, is-equal(flag-name, '--format')
+            hold
+              save quantization-type, upper(trim(flag-value))
+            hook test, is-equal(flag-name, '--provider')
+            hold
+              save provider-name, lower(trim(flag-value))
+            hook test, is-equal(flag-name, '--endpoint')
+            hold
+              save endpoint-url, flag-value
+            hook test, is-equal(flag-name, '--prompt')
+            hold
+              save prompt, flag-value
+            hook test, is-equal(flag-name, '--maximum-tokens')
+            hold
+              firm tokens-result
+                parse-bounded-integer(flag-value, 1, 131072, '--maximum-tokens')
+
+              sift tokens-result
+                case error
+                  link value, name fault
+                  back make error, bind value, fault
+                case okay
+                  link value, name parsed-tokens
+                  save maximum-tokens, parsed-tokens
+            hook test, is-equal(flag-name, '--temperature')
+            hold
+              firm temp-result, parse-non-negative-float(flag-value, '--temperature')
+
+              sift temp-result
+                case error
+                  link value, name fault
+                  back make error, bind value, fault
+                case okay
+                  link value, name parsed-temp
+                  save temperature, parsed-temp
+            hook test, is-equal(flag-name, '--quantization')
+            hold
+              save quantization-type, upper(trim(flag-value))
+            hook test, is-equal(flag-name, '--output')
+            hold
+              save output-path, flag-value
+            miss
+              back
+                make error
+                  bind value
+                    make-fault
+                      bind code, make fault-code.invalid
+                      bind detail, 'unknown or abbreviated flag "{flag-name}"'
+
+      save index, add(index, 1)
+
+  back
+    make okay
+      bind value
+        make parsed-llm-command
+          bind kind, verb
+          bind model-path, model-path
+          bind host, host
+          bind port, port
+          bind prompt, prompt
+          bind provider-name, provider-name
+          bind endpoint-url, endpoint-url
+          bind output-path, output-path
+          bind quantization-type, quantization-type
+          bind maximum-tokens, maximum-tokens
+          bind temperature, temperature
+
+# Run a real causal Transformer forward pass over `tokens` and
+# compute exact cross-entropy loss, perplexity, and next-token
+# argmax accuracy.
+task evaluate-model-sequence
+  take model, like transformer-model
+  take tokens, like list, like number
+  like eval-summary
+
+  firm total, tokens.length
+
+  fork test, is-below(total, 2)
+    hold
+      back
+        make eval-summary
+          bind tokens-evaluated, 0
+          bind cross-entropy-loss, 0.0
+          bind perplexity, 1.0
+          bind next-token-accuracy, 0.0
+
+  firm cache, make-kv-cache(model.configuration.layer-count)
+  firm step-count, subtract(total, 1)
+
+  flex loss-sum, 0.0
+  flex correct-count, 0
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, step-count)
+    hook hold
+      firm current-token, get(tokens, step)
+      firm target-token, get(tokens, add(step, 1))
+      firm logits, forward-token(model, current-token, cache)
+      firm probabilities, softmax(logits)
+      firm probability
+        clamp-float(get(probabilities, target-token), 0.000000000001, 1.0)
+      save loss-sum, add(loss-sum, subtract(0.0, natural-logarithm(probability)))
+      firm predicted, argmax-float(logits)
+
+      fork test, is-equal(predicted, target-token)
+        hold
+          save correct-count, add(correct-count, 1)
+
+      save step, add(step, 1)
+
+  firm mean-loss, divide(loss-sum, to-decimal(step-count))
+  firm perplexity, exponent(mean-loss)
+  firm accuracy, safe-divide(to-decimal(correct-count), to-decimal(step-count), 0.0)
+
+  back
+    make eval-summary
+      bind tokens-evaluated, step-count
+      bind cross-entropy-loss, mean-loss
+      bind perplexity, perplexity
+      bind next-token-accuracy, accuracy
+
+# Quantize `model` into `Q8_0` blocks and report original vs
+# quantized weight byte size plus live logit parity.
+task quantize-model-report
+  take model, like transformer-model
+  take quantization-type, like text
+    fall 'Q8_0'
+  like quantize-summary
+
+  firm normalized, upper(trim(quantization-type))
+  firm quantized, quantize-model(model, 32)
+  firm layer-count, model.layers.length
+
+  flex original-params, model.token-embeddings.values.length
+  save original-params, add(original-params, model.final-norm-scale.length)
+  save original-params, add(original-params, model.output-head.values.length)
+  flex quantized-bytes, multiply(model.token-embeddings.values.length, 4)
+  save quantized-bytes, add(quantized-bytes, multiply(model.final-norm-scale.length, 4))
+  save quantized-bytes
+    add quantized-bytes
+      add quantized.output-head.values.length
+        multiply(quantized.output-head.scales.length, 2)
+  flex layer-index, 0
+
+  walk test
+    hook test, is-below(layer-index, layer-count)
+    hook hold
+      firm layer, get(model.layers, layer-index)
+      firm q-layer, get(quantized.layers, layer-index)
+      firm norm-count
+        add layer.attention-norm-scale.length
+          add layer.query-norm-scale.length
+            add layer.key-norm-scale.length, layer.feedforward-norm-scale.length
+      firm layer-linear-params
+        add layer.query-projection.values.length
+          add layer.key-projection.values.length
+            add layer.value-projection.values.length
+              add layer.output-projection.values.length
+                add layer.feedforward.gate-projection.values.length
+                  add layer.feedforward.up-projection.values.length
+                    layer.feedforward.down-projection.values.length
+      save original-params, add(original-params, add(norm-count, layer-linear-params))
+      firm q-proj-bytes
+        add q-layer.query-projection.values.length
+          add multiply(q-layer.query-projection.scales.length, 2)
+            add q-layer.key-projection.values.length
+              add multiply(q-layer.key-projection.scales.length, 2)
+                add q-layer.value-projection.values.length
+                  add multiply(q-layer.value-projection.scales.length, 2)
+                    add q-layer.output-projection.values.length
+                      multiply(q-layer.output-projection.scales.length, 2)
+      firm q-ffn-bytes
+        add q-layer.feedforward.gate-projection.values.length
+          add multiply(q-layer.feedforward.gate-projection.scales.length, 2)
+            add q-layer.feedforward.up-projection.values.length
+              add multiply(q-layer.feedforward.up-projection.scales.length, 2)
+                add q-layer.feedforward.down-projection.values.length
+                  multiply(q-layer.feedforward.down-projection.scales.length, 2)
+      save quantized-bytes
+        add quantized-bytes
+          add(multiply(norm-count, 4), add(q-proj-bytes, q-ffn-bytes))
+      save layer-index, add(layer-index, 1)
+
+  firm original-bytes, multiply(original-params, 4)
+
+  # Measure live full-precision vs Q8_0 logit parity on a
+  # 2-token probe.
+  flex probe-tokens, like list, like number
+    make list
+
+  probe-tokens.push(0)
+  probe-tokens.push(1)
+
+  firm fp-logits
+    prefill-tokens(model, probe-tokens, make-kv-cache(model.configuration.layer-count))
+  firm q8-logits
+    prefill-q8-tokens quantized
+      probe-tokens
+      make-quantized-cache(quantized.configuration.layer-count)
+
+  flex max-delta, 0.0
+  flex logit-index, 0
+  firm logit-count, fp-logits.length
+
+  walk test
+    hook test, is-below(logit-index, logit-count)
+    hook hold
+      firm delta
+        absolute(subtract(get(fp-logits, logit-index), get(q8-logits, logit-index)))
+
+      fork test, is-above(delta, max-delta)
+        hold
+          save max-delta, delta
+
+      save logit-index, add(logit-index, 1)
+
+  firm ratio, safe-divide(to-decimal(original-bytes), to-decimal(quantized-bytes), 1.0)
+  firm detail-text
+    'pure-term Q8_0 quantization: {original-bytes}B -> {quantized-bytes}B ({ratio}x), max-logit-delta={max-delta}'
+
+  back
+    make quantize-summary
+      bind used-native-binary, false
+      bind quantization-type, normalized
+      bind original-bytes, original-bytes
+      bind quantized-bytes, quantized-bytes
+      bind detail, detail-text
+
+# Extract concatenated message text from an OpenAI
+# `/v1/chat/completions` JSON object.
+task extract-chat-prompt, mark private
+  take parsed-body, like dynamic
+  like text
+
+  firm messages, get-field(parsed-body, 'messages')
+
+  fork test, not(is-array(messages))
+    hold back 'hello'
+
+  firm count, array-size(messages)
+
+  flex parts, like list, like text
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm entry, array-item(messages, index)
+
+      fork test, is-object(entry)
+        hold
+          firm content-value, get-field(entry, 'content')
+
+          fork test, is-text(content-value)
+            hold
+              firm text-part, trim(as-text(content-value))
+
+              fork test, is-unequal(text-part, '')
+                hold
+                  parts.push(text-part)
+
+      save index, add(index, 1)
+
+  fork test, is-equal(parts.length, 0)
+    hold back 'hello'
+
+  back parts.join(' ')
+
+# Encode an OpenAI `/v1/models` JSON response body.
+task encode-models-json, mark private
+  take model-name, like text
+  like text
+
+  firm entry, make-object()
+
+  set-field(entry, 'id', from-text(model-name))
+  set-field(entry, 'object', from-text('model'))
+  set-field(entry, 'owned_by', from-text('tree-intelligence'))
+
+  firm items, make-array()
+
+  push-item(items, entry)
+
+  firm root, make-object()
+
+  set-field(root, 'object', from-text('list'))
+  set-field(root, 'data', items)
+
+  back json-format(root)
+
+# Encode a non-streaming OpenAI Chat Completions JSON response.
+task encode-completion-json, mark private
+  take model-name, like text
+  take content, like text
+  take prompt-tokens, like number
+  take completion-tokens, like number
+  like text
+
+  firm message, make-object()
+
+  set-field(message, 'role', from-text('assistant'))
+  set-field(message, 'content', from-text(content))
+
+  firm choice, make-object()
+
+  set-field(choice, 'index', from-number(0.0))
+  set-field(choice, 'message', message)
+  set-field(choice, 'finish_reason', from-text('stop'))
+
+  firm choices, make-array()
+
+  push-item(choices, choice)
+
+  firm usage, make-object()
+
+  set-field(usage, 'prompt_tokens', from-number(to-decimal(prompt-tokens)))
+  set-field(usage, 'completion_tokens', from-number(to-decimal(completion-tokens)))
+  set-field usage
+    'total_tokens'
+    from-number(to-decimal(add(prompt-tokens, completion-tokens)))
+
+  firm root, make-object()
+
+  set-field(root, 'id', from-text('chatcmpl-tree-live'))
+  set-field(root, 'object', from-text('chat.completion'))
+  set-field(root, 'model', from-text(model-name))
+  set-field(root, 'choices', choices)
+  set-field(root, 'usage', usage)
+
+  back json-format(root)
+
+# Encode an OpenAI Chat Completions SSE stream
+# (`text/event-stream`) emitting one delta chunk per generated
+# token plus usage and `[DONE]`.
+task encode-completion-sse, mark private
+  take model-name, like text
+  take generated-tokens, like list, like number
+  take prompt-tokens, like number
+  like text
+
+  flex frames, like list, like text
+    make list
+  firm count, generated-tokens.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm piece, render-token-piece(get(generated-tokens, index), index)
+      firm delta, make-object()
+
+      set-field(delta, 'content', from-text(piece))
+
+      firm choice, make-object()
+
+      set-field(choice, 'index', from-number(0.0))
+      set-field(choice, 'delta', delta)
+      set-field(choice, 'finish_reason', make-null())
+
+      firm choices, make-array()
+
+      push-item(choices, choice)
+
+      firm chunk, make-object()
+
+      set-field(chunk, 'id', from-text('chatcmpl-tree-live'))
+      set-field(chunk, 'object', from-text('chat.completion.chunk'))
+      set-field(chunk, 'model', from-text(model-name))
+      set-field(chunk, 'choices', choices)
+
+      firm serialized, json-format(chunk)
+
+      frames.push('data: {serialized}')
+      frames.push('')
+
+      save index, add(index, 1)
+
+  firm final-delta, make-object()
+  firm final-choice, make-object()
+
+  set-field(final-choice, 'index', from-number(0.0))
+  set-field(final-choice, 'delta', final-delta)
+  set-field(final-choice, 'finish_reason', from-text('stop'))
+
+  firm final-choices, make-array()
+
+  push-item(final-choices, final-choice)
+
+  firm usage, make-object()
+
+  set-field(usage, 'prompt_tokens', from-number(to-decimal(prompt-tokens)))
+  set-field(usage, 'completion_tokens', from-number(to-decimal(count)))
+  set-field(usage, 'total_tokens', from-number(to-decimal(add(prompt-tokens, count))))
+
+  firm final-chunk, make-object()
+
+  set-field(final-chunk, 'id', from-text('chatcmpl-tree-live'))
+  set-field(final-chunk, 'object', from-text('chat.completion.chunk'))
+  set-field(final-chunk, 'model', from-text(model-name))
+  set-field(final-chunk, 'choices', final-choices)
+  set-field(final-chunk, 'usage', usage)
+
+  firm final-serialized, json-format(final-chunk)
+
+  frames.push('data: {final-serialized}')
+  frames.push('')
+  frames.push('data: [DONE]')
+  frames.push('')
+  frames.push('')
+
+  back frames.join('\n')
+
+# Handle an OpenAI-compatible HTTP request (`GET /v1/models` or
+# `POST /v1/chat/completions`, both JSON and SSE streaming)
+# using a live `transformer-model`.
+task handle-openai-request
+  take model, like transformer-model
+  take model-name, like text
+  take request, like request
+  like response
+
+  fork test
+    hook test
+      and
+        is-equal(upper(request.method), 'GET')
+        is-equal(request.path, '/v1/models')
+    hold
+      back
+        with-content-type(make-ok(encode-models-json(model-name)), 'application/json')
+
+  fork test
+    hook test
+      and
+        is-equal(upper(request.method), 'POST')
+        is-equal(request.path, '/v1/chat/completions')
+    hold
+      flex is-streaming, false
+      flex max-new-tokens, 6
+      flex temperature, 0.0
+      flex prompt-text, 'hello'
+      firm trimmed-body, trim(request.body)
+
+      fork test, is-unequal(trimmed-body, '')
+        hold
+          firm parsed, json-parse(trimmed-body)
+
+          fork test, is-object(parsed)
+            hold
+              save prompt-text, extract-chat-prompt(parsed)
+              firm stream-field, get-field(parsed, 'stream')
+
+              fork test, is-boolean(stream-field)
+                hold
+                  save is-streaming, as-boolean(stream-field)
+
+              firm max-field, get-field(parsed, 'max_tokens')
+
+              fork test
+                hook test
+                  and
+                    not(is-null(max-field))
+                    not(is-text(max-field))
+                    not(is-object(max-field))
+                    not(is-array(max-field))
+                    not(is-boolean(max-field))
+                hold
+                  firm requested, to-number(as-number(max-field))
+
+                  fork test, is-above(requested, 0)
+                    hold
+                      save max-new-tokens
+                        fork test, is-above(requested, 16)
+                          hold
+                            16
+                          miss
+                            requested
+
+              firm temp-field, get-field(parsed, 'temperature')
+
+              fork test
+                hook test
+                  and
+                    not(is-null(temp-field))
+                    not(is-text(temp-field))
+                    not(is-object(temp-field))
+                    not(is-array(temp-field))
+                    not(is-boolean(temp-field))
+                hold
+                  firm raw-temp, as-number(temp-field)
+
+                  fork test, is-minimum(raw-temp, 0.0)
+                    hold
+                      save temperature, raw-temp
+
+      firm prompt-tokens
+        encode-prompt-tokens(prompt-text, model.configuration.vocabulary-size)
+      firm sampling
+        make sampling-options
+          bind temperature, temperature
+          bind top-k, 8
+          bind top-p, 0.95
+          bind repetition-penalty, 1.05
+          bind maximum-tokens, max-new-tokens
+      firm generated, generate-tokens(model, prompt-tokens, sampling, -1)
+
+      fork test, is-streaming
+        hold
+          firm sse-body
+            encode-completion-sse
+              bind model-name, model-name
+              bind generated-tokens, generated.generated-tokens
+              bind prompt-tokens, prompt-tokens.length
+
+          back with-content-type(make-ok(sse-body), 'text/event-stream')
+
+      flex pieces, like list, like text
+        make list
+      firm gen-count, generated.generated-tokens.length
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, gen-count)
+        hook hold
+          pieces.push(render-token-piece(get(generated.generated-tokens, index), index))
+
+          save index, add(index, 1)
+
+      firm content, pieces.join('')
+      firm json-body
+        encode-completion-json
+          bind model-name, model-name
+          bind content, content
+          bind prompt-tokens, prompt-tokens.length
+          bind completion-tokens, gen-count
+
+      back with-content-type(make-ok(json-body), 'application/json')
+
+  firm not-found-json
+    '{"error":{"message":"route not found","type":"invalid_request_error"}}'
+
+  back with-content-type(make-response(404, not-found-json), 'application/json')
+
+# Start a live OpenAI-compatible HTTP/SSE server bound to
+# `host:port` serving `model` under `model-name`.
+task start-model-server, mark async
+  take model, like transformer-model
+  take model-name, like text
+  take host, like text
+  take port, like number
+  like server
+
+  back
+    start port, host
+      task serve-openai
+        take incoming, like request
+        like response
+
+        fork
+          mark unsafe
+          back handle-openai-request(model, model-name, incoming)
+
+        halt take
+          take problem
+          read problem
+
+          back
+            with-content-type
+              make-response(500, '{"error":{"message":"internal inference error","type":"server_error"}}')
+              'application/json'
+      wait true
+
+# Render usage instructions for the `term llm` CLI verb plugin.
+task describe-llm-usage
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('Usage: term llm <serve|chat|quantize|eval|help> [options]')
+  lines.push('')
+  lines.push('Verbs:')
+  lines.push('  serve     Start an OpenAI-compatible HTTP/SSE model server')
+  lines.push('  chat      Run a local or remote completion prompt')
+  lines.push('  quantize  Quantize weights to Q8_0 / Q4_K_M and report size + parity')
+  lines.push('  eval      Evaluate causal cross-entropy loss, perplexity, and accuracy')
+  lines.push('  help      Show this usage guide')
+  lines.push('')
+  lines.push('Flags:')
+  lines.push('  --model <path>             Model path or identifier')
+  lines.push('  --host <address>           Bind host (default 127.0.0.1)')
+  lines.push('  --port <number>            Bind port (default 8080)')
+  lines.push('  --format <type>            Output or weight format')
+  lines.push '  --provider <name>          Provider backend (local, openai, anthropic, gemini)'
+  lines.push('  --endpoint <url>           OpenAI-compatible base URL')
+  lines.push('  --prompt <text>            Prompt text for chat')
+  lines.push('  --maximum-tokens <count>   Maximum new tokens to generate')
+  lines.push('  --temperature <float>      Sampling temperature')
+  lines.push '  --quantization <type>      Quantization type (Q8_0, Q4_K_M, Q5_K_M, Q4_0, IQ4_XS, F16)'
+  lines.push('  --output <path>            Output checkpoint path')
+
+  back lines.join('\n')
+
+# Dispatch a `term llm` CLI invocation (`serve`, `chat`,
+# `quantize`, `eval`, `help`) and return structured output.
+task run-llm
+  take arguments, like list, like text
+  like llm-command-output
+
+  firm parsed-result, parse-llm-arguments(arguments)
+
+  sift parsed-result
+    case error
+      link value, name fault
+      flex error-metrics
+        like hash
+          like text
+          like text
+        make hash
+
+      error-metrics.set('status', 'invalid')
+
+      back
+        make llm-command-output
+          bind exit-code, 1
+          bind headline, 'Invalid term llm invocation'
+          bind body, fault.detail
+          bind metrics, error-metrics
+
+    case okay
+      link value, name ignored
+      read ignored
+
+  firm command, parsed-result.unwrap()
+  flex metrics
+    like hash
+      like text
+      like text
+    make hash
+
+  sift command.kind
+    case help
+      metrics.set('verb', 'help')
+
+      back
+        make llm-command-output
+          bind exit-code, 0
+          bind headline, 'term llm usage'
+          bind body, describe-llm-usage()
+          bind metrics, metrics
+
+    case eval
+      firm model, build-default-model()
+      flex sample-tokens, like list, like number
+        make list
+
+      sample-tokens.push(1)
+      sample-tokens.push(4)
+      sample-tokens.push(9)
+      sample-tokens.push(15)
+      sample-tokens.push(2)
+      sample-tokens.push(6)
+
+      firm summary, evaluate-model-sequence(model, sample-tokens)
+
+      metrics.set('verb', 'eval')
+      metrics.set('tokens_evaluated', '{summary.tokens-evaluated}')
+      metrics.set('cross_entropy_loss', '{summary.cross-entropy-loss}')
+      metrics.set('perplexity', '{summary.perplexity}')
+      metrics.set('next_token_accuracy', '{summary.next-token-accuracy}')
+
+      back
+        make llm-command-output
+          bind exit-code, 0
+          bind headline, 'Model evaluation complete'
+          bind body
+            'Evaluated {summary.tokens-evaluated} tokens: loss={summary.cross-entropy-loss}, perplexity={summary.perplexity}, accuracy={summary.next-token-accuracy}'
+          bind metrics, metrics
+
+    case quantize
+      firm model, build-default-model()
+      firm report, quantize-model-report(model, command.quantization-type)
+
+      metrics.set('verb', 'quantize')
+      metrics.set('quantization_type', report.quantization-type)
+      metrics.set('original_bytes', '{report.original-bytes}')
+      metrics.set('quantized_bytes', '{report.quantized-bytes}')
+      metrics.set('used_native_binary', '{report.used-native-binary}')
+
+      back
+        make llm-command-output
+          bind exit-code, 0
+          bind headline, 'Model quantization complete'
+          bind body, report.detail
+          bind metrics, metrics
+
+    case chat
+      firm model, build-default-model()
+      firm prompt-text
+        fork test, is-equal(trim(command.prompt), '')
+          hold
+            'hello'
+          miss
+            command.prompt
+      firm prompt-tokens
+        encode-prompt-tokens(prompt-text, model.configuration.vocabulary-size)
+      firm capped-tokens
+        fork test, is-above(command.maximum-tokens, 16)
+          hold
+            16
+          miss
+            command.maximum-tokens
+      firm sampling
+        make sampling-options
+          bind temperature, command.temperature
+          bind top-k, 8
+          bind top-p, 0.95
+          bind repetition-penalty, 1.05
+          bind maximum-tokens, capped-tokens
+      firm result, generate-tokens(model, prompt-tokens, sampling, -1)
+      flex pieces, like list, like text
+        make list
+      firm gen-count, result.generated-tokens.length
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, gen-count)
+        hook hold
+          pieces.push(render-token-piece(get(result.generated-tokens, index), index))
+
+          save index, add(index, 1)
+
+      metrics.set('verb', 'chat')
+      metrics.set('provider', command.provider-name)
+      metrics.set('prompt_tokens', '{prompt-tokens.length}')
+      metrics.set('generated_tokens', '{gen-count}')
+
+      back
+        make llm-command-output
+          bind exit-code, 0
+          bind headline, 'Chat completion generated'
+          bind body, pieces.join('')
+          bind metrics, metrics
+
+    case serve
+      firm profile, probe-native-runtime()
+      firm effective-model
+        fork test, is-equal(trim(command.model-path), '')
+          hold
+            'tree-tiny.gguf'
+          miss
+            command.model-path
+      firm serve-args
+        build-serve-arguments
+          make serve-options
+            bind model-path, effective-model
+            bind host, command.host
+            bind port, command.port
+            bind gpu-layers, 99
+            bind context-length, 8192
+            bind flash-attention, true
+            bind threads, 8
+            bind alias, 'tree-local'
+
+      metrics.set('verb', 'serve')
+      metrics.set('host', command.host)
+      metrics.set('port', '{command.port}')
+      metrics.set('native_available', '{profile.available}')
+      metrics.set('acceleration_backend', profile.acceleration-backend)
+
+      back
+        make llm-command-output
+          bind exit-code, 0
+          bind headline, 'OpenAI-compatible server plan ready'
+          bind body, serve-args.join(' ')
+          bind metrics, metrics

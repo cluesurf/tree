@@ -1,0 +1,448 @@
+# Stripe Payments HTTP API connector and HMAC-SHA256 webhook
+# verifier for `@tree/provider/stripe`.
+mark stable
+
+load @term/base/bytes
+  find encode
+  find from-text
+
+load @term/base/cryptography/hmac
+  find is-equal-secret
+  find sha256
+
+load @term/base/float
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find as-number
+  find as-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-null
+  find is-object
+  find is-text
+  find parse, name json-parse
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load ../intelligence/base
+  find error-kind
+  find provider-error
+
+load ../transport
+  find encode-form-fields
+  find field-pair
+  find join-url
+  find make-bearer-headers
+  find send-service-call
+  find service-call
+
+# Authentication credentials and endpoint settings for Stripe.
+form stripe-credentials
+  link secret-key, like text
+  link base-url, like text
+    fall 'https://api.stripe.com/v1'
+  link api-version, like text
+    fall '2024-06-20'
+
+# Input fields for creating a Stripe customer record.
+form stripe-customer-input
+  link email, like text
+  link name, like text
+  link description, like text
+
+# Decoded Stripe customer summary returned by `/customers`.
+form stripe-customer
+  link identifier, like text
+  link email, like text
+  link name, like text
+
+# Input fields for creating a Stripe PaymentIntent.
+form stripe-payment-intent-input
+  link amount-cents, like number
+  link currency, like text
+  link customer-identifier, like text
+  link idempotency-key, like text
+
+# Decoded Stripe PaymentIntent returned by `/payment_intents`.
+form stripe-payment-intent
+  link identifier, like text
+  link amount-cents, like number
+  link currency, like text
+  link status, like text
+  link client-secret, like text
+
+# Input fields for creating a hosted Stripe Checkout Session.
+form stripe-checkout-input
+  link price-identifier, like text
+  link quantity, like number
+  link success-url, like text
+  link cancel-url, like text
+  link mode, like text
+    fall 'payment'
+
+# Decoded Stripe Checkout Session returned by
+# `/checkout/sessions`.
+form stripe-checkout-session
+  link identifier, like text
+  link url, like text
+  link status, like text
+
+# Parsed fields from a `Stripe-Signature` webhook header.
+form stripe-webhook-header
+  link timestamp, like text
+  link signature-v1, like text
+
+# Build Stripe request headers with Bearer auth, version pin,
+# and optional idempotency key.
+task stripe-headers, mark private
+  take credentials, like stripe-credentials
+  take idempotency-key, like text
+    fall ''
+  like hash
+    like text
+    like text
+
+  firm headers
+    make-bearer-headers(credentials.secret-key, 'application/x-www-form-urlencoded')
+
+  fork test, is-unequal(trim(credentials.api-version), '')
+    hold
+      headers.set('stripe-version', trim(credentials.api-version))
+
+  fork test, is-unequal(trim(idempotency-key), '')
+    hold
+      headers.set('idempotency-key', trim(idempotency-key))
+
+  back headers
+
+# Construct a single form field pair.
+task pair, mark private
+  take key, like text
+  take value, like text
+  like field-pair
+
+  back
+    make field-pair
+      bind key, key
+      bind value, value
+
+# Construct a non-retryable parse error for malformed payloads.
+task parse-failure, mark private
+  take message, like text
+  like provider-error
+
+  back
+    make provider-error
+      bind kind, make error-kind.parse-error
+      bind status-code, 0
+      bind message, message
+      bind retryable, false
+
+# Safely read a JSON text field with an empty-text fallback.
+task read-text, mark private
+  take object, like dynamic
+  take field-name, like text
+  like text
+
+  fork test, not(is-object(object))
+    hold back ''
+
+  firm raw, get-field(object, field-name)
+
+  fork test, is-text(raw)
+    hold back as-text(raw)
+
+  back ''
+
+# Safely read a JSON integer field with a zero fallback.
+task read-integer, mark private
+  take object, like dynamic
+  take field-name, like text
+  like number
+
+  fork test, not(is-object(object))
+    hold back 0
+
+  firm raw, get-field(object, field-name)
+
+  fork test
+    hook test
+      or
+        is-null(raw)
+        is-text(raw)
+        is-boolean(raw)
+        is-array(raw)
+        is-object(raw)
+    hold back 0
+
+  back to-number(as-number(raw))
+
+# Build default production Stripe credentials from a secret key.
+task billing-endpoint
+  take secret-key, like text
+  like stripe-credentials
+
+  back
+    make stripe-credentials
+      bind secret-key, secret-key
+      bind base-url, 'https://api.stripe.com/v1'
+      bind api-version, '2024-06-20'
+
+# Create a Stripe customer via `POST /customers`.
+task make-billing-customer, mark async
+  take credentials, like stripe-credentials
+  take input, like stripe-customer-input
+  like result
+    like stripe-customer
+    like provider-error
+
+  flex pairs, like list, like field-pair
+    make list
+
+  fork test, is-unequal(trim(input.email), '')
+    hold
+      pairs.push(pair('email', input.email))
+
+  fork test, is-unequal(trim(input.name), '')
+    hold
+      pairs.push(pair('name', input.name))
+
+  fork test, is-unequal(trim(input.description), '')
+    hold
+      pairs.push(pair('description', input.description))
+
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, join-url(credentials.base-url, '/customers')
+        bind body, encode-form-fields(pairs)
+        bind headers, stripe-headers(credentials, '')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-object(parsed))
+        hold
+          back
+            make error
+              bind value, parse-failure('stripe customer response is not a JSON object')
+
+      back
+        make okay
+          bind value
+            make stripe-customer
+              bind identifier, read-text(parsed, 'id')
+              bind email, read-text(parsed, 'email')
+              bind name, read-text(parsed, 'name')
+
+# Create a Stripe PaymentIntent via `POST /payment_intents` with
+# an optional `Idempotency-Key` header.
+task make-payment-intent, mark async
+  take credentials, like stripe-credentials
+  take input, like stripe-payment-intent-input
+  like result
+    like stripe-payment-intent
+    like provider-error
+
+  flex pairs, like list, like field-pair
+    make list
+
+  pairs.push(pair('amount', '{input.amount-cents}'))
+  pairs.push(pair('currency', input.currency))
+
+  fork test, is-unequal(trim(input.customer-identifier), '')
+    hold
+      pairs.push(pair('customer', input.customer-identifier))
+
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, join-url(credentials.base-url, '/payment_intents')
+        bind body, encode-form-fields(pairs)
+        bind headers, stripe-headers(credentials, input.idempotency-key)
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-object(parsed))
+        hold
+          back
+            make error
+              bind value
+                parse-failure('stripe payment intent response is not a JSON object')
+
+      back
+        make okay
+          bind value
+            make stripe-payment-intent
+              bind identifier, read-text(parsed, 'id')
+              bind amount-cents, read-integer(parsed, 'amount')
+              bind currency, read-text(parsed, 'currency')
+              bind status, read-text(parsed, 'status')
+              bind client-secret, read-text(parsed, 'client_secret')
+
+# Create a hosted Stripe Checkout Session via
+# `POST /checkout/sessions`.
+task make-checkout-session, mark async
+  take credentials, like stripe-credentials
+  take input, like stripe-checkout-input
+  like result
+    like stripe-checkout-session
+    like provider-error
+
+  flex pairs, like list, like field-pair
+    make list
+
+  pairs.push(pair('mode', input.mode))
+  pairs.push(pair('success_url', input.success-url))
+  pairs.push(pair('cancel_url', input.cancel-url))
+  pairs.push(pair('line_items[0][price]', input.price-identifier))
+  pairs.push(pair('line_items[0][quantity]', '{input.quantity}'))
+
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, join-url(credentials.base-url, '/checkout/sessions')
+        bind body, encode-form-fields(pairs)
+        bind headers, stripe-headers(credentials, '')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-object(parsed))
+        hold
+          back
+            make error
+              bind value
+                parse-failure('stripe checkout session response is not a JSON object')
+
+      back
+        make okay
+          bind value
+            make stripe-checkout-session
+              bind identifier, read-text(parsed, 'id')
+              bind url, read-text(parsed, 'url')
+              bind status, read-text(parsed, 'status')
+
+# Parse a `Stripe-Signature` webhook header of the form
+# `t=<timestamp>,v1=<hex-digest>`.
+task parse-webhook-header
+  take header-value, like text
+  like result
+    like stripe-webhook-header
+    like provider-error
+
+  firm parts, split(header-value, ',')
+  firm count, parts.length
+
+  flex timestamp, ''
+  flex signature-v1, ''
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm token, trim(get(parts, index))
+
+      fork test, starts-with(token, 't=')
+        hold
+          save timestamp, trim(substring(token, 2))
+        hook test
+          and
+            starts-with(token, 'v1=')
+            is-equal(signature-v1, '')
+        hold
+          save signature-v1, trim(substring(token, 3))
+
+      save index, add(index, 1)
+
+  fork test
+    hook test
+      or
+        is-equal(timestamp, '')
+        is-equal(signature-v1, '')
+    hold
+      back
+        make error
+          bind value, parse-failure('stripe webhook header missing t or v1 field')
+
+  back
+    make okay
+      bind value
+        make stripe-webhook-header
+          bind timestamp, timestamp
+          bind signature-v1, signature-v1
+
+# Verify a Stripe webhook payload against its `Stripe-Signature`
+# header using constant-time HMAC-SHA256 comparison.
+task verify-webhook-signature, mark async
+  take header-value, like text
+  take payload, like text
+  take signing-secret, like text
+  like result
+    like boolean
+    like provider-error
+
+  firm header-result, parse-webhook-header(header-value)
+
+  sift header-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name parsed
+      firm signed-payload, '{parsed.timestamp}.{payload}'
+      firm digest
+        sha256(from-text(signing-secret), from-text(signed-payload), wait true)
+      firm computed-hex, encode(digest, 16)
+      firm matched
+        is-equal-secret(from-text(computed-hex), from-text(parsed.signature-v1))
+
+      back make okay, bind value, matched

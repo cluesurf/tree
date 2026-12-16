@@ -1,0 +1,476 @@
+# Cloudflare REST v4 cloud connector for `@tree/provider`:
+#
+# - Cloudflare D1 SQL query execution (`/accounts/{id}/d1/database/{db}/query`)
+# - Cloudflare Workers KV read, write (with optional TTL), and remove
+# - Cloudflare R2 bucket listing and S3-compatible endpoint URL builder
+mark stable
+
+load @term/base/float
+  find to-number
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-boolean
+  find as-number
+  find as-text
+  find format, name json-format
+  find from-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-null
+  find is-object
+  find is-text
+  find make-array
+  find make-object
+  find parse, name json-parse
+  find push-item
+  find set-field
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find trim
+
+load ../intelligence/base
+  find error-kind
+  find provider-error
+
+load ../transport
+  find join-url
+  find make-bearer-headers
+  find percent-encode
+  find send-service-call
+  find service-call
+
+# Account credentials and API base URL for Cloudflare REST v4.
+form cloudflare-credentials
+  link account-identifier, like text
+  link api-token, like text
+  link base-url, like text
+    fall 'https://api.cloudflare.com/client/v4'
+
+# Parameterized SQL query targeting a Cloudflare D1 database.
+form cloudflare-d1-query
+  link database-identifier, like text
+  link sql, like text
+  link parameters, like list, like text
+
+# Normalized execution result returned by Cloudflare D1.
+form cloudflare-d1-result
+  link success, like boolean
+  link rows-json, like text
+  link changes, like number
+  link duration-milliseconds, like number
+
+# Key-value write payload targeting a Cloudflare Workers KV
+# namespace (`expiration` is optional TTL in seconds; 0 omits).
+form cloudflare-kv-entry
+  link namespace-identifier, like text
+  link key, like text
+  link value, like text
+  link expiration, like number
+    fall 0
+
+# Metadata for a single Cloudflare R2 bucket.
+form cloudflare-r2-bucket
+  link name, like text
+  link location, like text
+  link creation-date, like text
+
+# Safe text extraction from a JSON object field.
+task read-json-text, mark private
+  take source, like dynamic
+  take field-name, like text
+  like text
+
+  fork test, not(is-object(source))
+    hold back ''
+
+  firm value, get-field(source, field-name)
+
+  fork test, is-text(value)
+    hold back as-text(value)
+
+  back ''
+
+# Safe integer extraction from a JSON object field.
+task read-json-number, mark private
+  take source, like dynamic
+  take field-name, like text
+  like number
+
+  fork test, not(is-object(source))
+    hold back 0
+
+  firm value, get-field(source, field-name)
+
+  fork test
+    hook test
+      or
+        is-null(value)
+        is-text(value)
+        is-array(value)
+        is-object(value)
+        is-boolean(value)
+    hold back 0
+
+  back to-number(as-number(value))
+
+# Safe boolean extraction from a JSON object field.
+task read-json-boolean, mark private
+  take source, like dynamic
+  take field-name, like text
+  take fallback, like boolean
+  like boolean
+
+  fork test, not(is-object(source))
+    hold back fallback
+
+  firm value, get-field(source, field-name)
+
+  fork test, is-boolean(value)
+    hold back as-boolean(value)
+
+  back fallback
+
+# Extract the first Cloudflare API error message when `success`
+# is false in a v4 response envelope.
+task extract-cloudflare-error, mark private
+  take envelope, like dynamic
+  take fallback, like text
+  like text
+
+  firm errors, get-field(envelope, 'errors')
+
+  fork test
+    hook test
+      and
+        is-array(errors)
+        is-above(array-size(errors), 0)
+    hold
+      firm first, array-item(errors, 0)
+      firm message, read-json-text(first, 'message')
+
+      fork test, is-unequal(trim(message), '')
+        hold back message
+
+  back fallback
+
+# Construct Cloudflare REST v4 credentials.
+task make-cloudflare-credentials
+  take account-identifier, like text
+  take api-token, like text
+  take base-url, like text
+    fall 'https://api.cloudflare.com/client/v4'
+  like cloudflare-credentials
+
+  back
+    make cloudflare-credentials
+      bind account-identifier, trim(account-identifier)
+      bind api-token, api-token
+      bind base-url, trim(base-url)
+
+# Return the S3-compatible Cloudflare R2 storage endpoint URL
+# for `account-identifier`.
+task r2-storage-url
+  take account-identifier, like text
+  like text
+
+  firm clean-account, trim(account-identifier)
+  back 'https://{clean-account}.r2.cloudflarestorage.com'
+
+# Execute a parameterized SQL query against Cloudflare D1.
+task query-d1-database, mark async
+  take credentials, like cloudflare-credentials
+  take query, like cloudflare-d1-query
+  like result
+    like cloudflare-d1-result
+    like provider-error
+
+  firm endpoint
+    join-url credentials.base-url
+      '/accounts/{credentials.account-identifier}/d1/database/{query.database-identifier}/query'
+  firm headers, make-bearer-headers(credentials.api-token, 'application/json')
+  firm payload, make-object()
+
+  set-field(payload, 'sql', from-text(query.sql))
+
+  firm parameter-array, make-array()
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, query.parameters.length)
+    hook hold
+      push-item(parameter-array, from-text(get(query.parameters, index)))
+
+      save index, add(index, 1)
+
+  set-field(payload, 'params', parameter-array)
+
+  firm response-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, endpoint
+        bind body, json-format(payload)
+        bind headers, headers
+      wait true
+
+  sift response-result
+    case error
+      back make error, bind value, response-result.value
+
+    case okay
+      firm reply, response-result.value
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-object(parsed))
+        hold
+          back
+            make error
+              bind value
+                make provider-error
+                  bind kind, make error-kind.parse-error
+                  bind status-code, reply.status
+                  bind message, 'cloudflare d1 response is not a JSON object'
+                  bind retryable, false
+
+      firm outer-success, read-json-boolean(parsed, 'success', false)
+
+      fork test, not(outer-success)
+        hold
+          back
+            make error
+              bind value
+                make provider-error
+                  bind kind, make error-kind.bad-request
+                  bind status-code, reply.status
+                  bind message
+                    extract-cloudflare-error parsed
+                      'cloudflare d1 query returned success=false'
+                  bind retryable, false
+
+      flex rows-json, '[]'
+      flex changes, 0
+      flex duration-milliseconds, 0
+      flex inner-success, true
+      firm result-field, get-field(parsed, 'result')
+
+      fork test
+        hook test
+          and
+            is-array(result-field)
+            is-above(array-size(result-field), 0)
+        hold
+          firm first-entry, array-item(result-field, 0)
+
+          fork test, is-object(first-entry)
+            hold
+              save inner-success, read-json-boolean(first-entry, 'success', true)
+              firm rows-field, get-field(first-entry, 'results')
+
+              fork test, is-array(rows-field)
+                hold
+                  save rows-json, json-format(rows-field)
+
+              firm meta-field, get-field(first-entry, 'meta')
+
+              fork test, is-object(meta-field)
+                hold
+                  save changes, read-json-number(meta-field, 'changes')
+                  save duration-milliseconds, read-json-number(meta-field, 'duration')
+
+      back
+        make okay
+          bind value
+            make cloudflare-d1-result
+              bind success, inner-success
+              bind rows-json, rows-json
+              bind changes, changes
+              bind duration-milliseconds, duration-milliseconds
+
+# Read a raw text value from a Cloudflare Workers KV namespace.
+task read-kv-value, mark async
+  take credentials, like cloudflare-credentials
+  take namespace-identifier, like text
+  take key, like text
+  like result
+    like text
+    like provider-error
+
+  firm encoded-key, percent-encode(key)
+  firm endpoint
+    join-url credentials.base-url
+      '/accounts/{credentials.account-identifier}/storage/kv/namespaces/{namespace-identifier}/values/{encoded-key}'
+  firm headers, make-bearer-headers(credentials.api-token, '')
+  firm response-result
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, endpoint
+        bind body, ''
+        bind headers, headers
+      wait true
+
+  sift response-result
+    case error
+      back make error, bind value, response-result.value
+    case okay
+      back make okay, bind value, response-result.value.body
+
+# Write a key-value entry into a Cloudflare Workers KV
+# namespace.
+task write-kv-value, mark async
+  take credentials, like cloudflare-credentials
+  take entry, like cloudflare-kv-entry
+  like result
+    like boolean
+    like provider-error
+
+  firm encoded-key, percent-encode(entry.key)
+  firm base-path
+    '/accounts/{credentials.account-identifier}/storage/kv/namespaces/{entry.namespace-identifier}/values/{encoded-key}'
+  firm full-path
+    fork test, is-above(entry.expiration, 0)
+      hold
+        '{base-path}?expiration_ttl={entry.expiration}'
+      miss
+        base-path
+  firm endpoint, join-url(credentials.base-url, full-path)
+  firm headers, make-bearer-headers(credentials.api-token, 'text/plain; charset=utf-8')
+  firm response-result
+    send-service-call
+      make service-call
+        bind method, 'PUT'
+        bind url, endpoint
+        bind body, entry.value
+        bind headers, headers
+      wait true
+
+  sift response-result
+    case error
+      back make error, bind value, response-result.value
+    case okay
+      back make okay, bind value, true
+
+# Remove a key from a Cloudflare Workers KV namespace.
+task remove-kv-value, mark async
+  take credentials, like cloudflare-credentials
+  take namespace-identifier, like text
+  take key, like text
+  like result
+    like boolean
+    like provider-error
+
+  firm encoded-key, percent-encode(key)
+  firm endpoint
+    join-url credentials.base-url
+      '/accounts/{credentials.account-identifier}/storage/kv/namespaces/{namespace-identifier}/values/{encoded-key}'
+  firm headers, make-bearer-headers(credentials.api-token, '')
+  firm response-result
+    send-service-call
+      make service-call
+        bind method, 'DELETE'
+        bind url, endpoint
+        bind body, ''
+        bind headers, headers
+      wait true
+
+  sift response-result
+    case error
+      back make error, bind value, response-result.value
+    case okay
+      back make okay, bind value, true
+
+# List all Cloudflare R2 buckets belonging to the account.
+task list-r2-buckets, mark async
+  take credentials, like cloudflare-credentials
+  like result
+    like list, like cloudflare-r2-bucket
+    like provider-error
+
+  firm endpoint
+    join-url credentials.base-url
+      '/accounts/{credentials.account-identifier}/r2/buckets'
+  firm headers, make-bearer-headers(credentials.api-token, '')
+  firm response-result
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, endpoint
+        bind body, ''
+        bind headers, headers
+      wait true
+
+  sift response-result
+    case error
+      back make error, bind value, response-result.value
+
+    case okay
+      firm reply, response-result.value
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-object(parsed))
+        hold
+          back
+            make error
+              bind value
+                make provider-error
+                  bind kind, make error-kind.parse-error
+                  bind status-code, reply.status
+                  bind message
+                    'cloudflare r2 bucket list response is not a JSON object'
+                  bind retryable, false
+
+      firm outer-success, read-json-boolean(parsed, 'success', false)
+
+      fork test, not(outer-success)
+        hold
+          back
+            make error
+              bind value
+                make provider-error
+                  bind kind, make error-kind.bad-request
+                  bind status-code, reply.status
+                  bind message
+                    extract-cloudflare-error parsed
+                      'cloudflare r2 list returned success=false'
+                  bind retryable, false
+
+      flex buckets, like list, like cloudflare-r2-bucket
+        make list
+      firm result-field, get-field(parsed, 'result')
+      flex bucket-array, result-field
+
+      fork test, is-object(result-field)
+        hold
+          save bucket-array, get-field(result-field, 'buckets')
+
+      fork test, is-array(bucket-array)
+        hold
+          firm count, array-size(bucket-array)
+          flex index, 0
+
+          walk test
+            hook test, is-below(index, count)
+            hook hold
+              firm item, array-item(bucket-array, index)
+
+              fork test, is-object(item)
+                hold
+                  buckets.push
+                    make cloudflare-r2-bucket
+                      bind name, read-json-text(item, 'name')
+                      bind location, read-json-text(item, 'location')
+                      bind creation-date, read-json-text(item, 'creation_date')
+
+              save index, add(index, 1)
+
+      back make okay, bind value, buckets

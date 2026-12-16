@@ -1,0 +1,659 @@
+# Cross-backend `llama.cpp` native runtime bridge, C-ABI header
+# contract, Rust `extern "C"` FFI binding generator, and CLI
+# launcher for `@tree/intelligence`:
+#
+# - Host capability probing for `llama-server`, `llama-cli`,
+#   `llama-quantize`, and `libllama.dylib` / `libllama.so` across
+#   Node, Browser, Rust, Swift, and Kotlin
+# - Validated `llama-server` and `llama-quantize` CLI argument
+#   builders
+# - Live native `llama-quantize` process execution with byte-size
+#   accounting
+# - Exact C-ABI contract and ready-to-compile Rust FFI module for
+#   direct `libllama` linkage
+mark stable
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find index-of
+  find substring
+  find trim
+  find upper
+
+load ../../base/fault
+  find fault-code
+  find intelligence-fault
+  find issue, name make-fault
+
+# Discovered host `llama.cpp` runtime capabilities and binary
+# paths.
+form native-runtime-profile
+  link available, like boolean
+  link server-binary, like text
+  link cli-binary, like text
+  link quantize-binary, like text
+  link shared-library, like text
+  link acceleration-backend, like text
+
+# Launch options for an OpenAI-compatible `llama-server`
+# instance.
+form serve-options
+  link model-path, like text
+  link host, like text
+    fall '127.0.0.1'
+  link port, like number
+    fall 8080
+  link gpu-layers, like number
+    fall 99
+  link context-length, like number
+    fall 8192
+  link flash-attention, like boolean
+    fall true
+  link threads, like number
+    fall 8
+  link alias, like text
+    fall ''
+
+# Request parameters for quantizing a GGUF checkpoint via
+# `llama-quantize`.
+form quantize-request
+  link input-path, like text
+  link output-path, like text
+  link quantization-type, like text
+    fall 'Q4_K_M'
+  link threads, like number
+    fall 4
+
+# Summary of a native or pure-Term model quantization pass.
+form quantize-summary
+  link used-native-binary, like boolean
+  link quantization-type, like text
+  link original-bytes, like number
+  link quantized-bytes, like number
+  link detail, like text
+
+# Host primitive: probe PATH and common system prefixes for an
+# executable binary name.
+bind host-probe-binary
+  mark private
+  take binary-name, like text
+  like text
+
+  case node
+    role typescript
+      ((name: string): string => {
+        try {
+          const getMod = (process as unknown as { getBuiltinModule?: (m: string) => unknown }).getBuiltinModule
+          const fs = (typeof getMod === 'function' ? getMod('node:fs') : require('node:fs')) as {
+            existsSync: (p: string) => boolean
+            accessSync: (p: string, mode?: number) => void
+            constants: { X_OK: number }
+          }
+          const path = (typeof getMod === 'function' ? getMod('node:path') : require('node:path')) as {
+            join: (...parts: string[]) => string
+            delimiter: string
+          }
+          const envPath = process.env.PATH ?? ''
+          const dirs = envPath.split(path.delimiter).filter(Boolean)
+          for (const extra of ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']) {
+            if (!dirs.includes(extra)) dirs.push(extra)
+          }
+          for (const dir of dirs) {
+            const candidate = path.join(dir, name)
+            if (fs.existsSync(candidate)) {
+              try {
+                fs.accessSync(candidate, fs.constants.X_OK)
+                return candidate
+              } catch {
+                // continue probing next directory
+              }
+            }
+          }
+          return ''
+        } catch {
+          return ''
+        }
+      })({binary-name})
+  case browser
+    role typescript
+      ''
+  case rust
+    role rust
+      {
+        let __name: &str = &*({binary-name});
+        let mut __found = String::new();
+        let mut __dirs: Vec<String> = std::env::var("PATH")
+          .unwrap_or_default()
+          .split(':')
+          .filter(|s| !s.is_empty())
+          .map(|s| s.to_string())
+          .collect();
+        for __extra in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+          if !__dirs.iter().any(|d| d == __extra) {
+            __dirs.push(__extra.to_string());
+          }
+        }
+        for __dir in __dirs {
+          let __cand = std::path::Path::new(&__dir).join(__name);
+          if __cand.is_file() {
+            __found = __cand.to_string_lossy().to_string();
+            break;
+          }
+        }
+        __found
+      }
+  case swift
+    role swift
+      ({ () -> String in
+        let __name = {binary-name}
+        let __fm = FileManager.default
+        for __dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+          let __cand = "\(__dir)/\(__name)"
+          if __fm.isExecutableFile(atPath: __cand) { return __cand }
+        }
+        return ""
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val __name = {binary-name}
+        val __dirs = listOf("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
+        var __found = ""
+        for (__dir in __dirs) {
+          val __file = java.io.File(__dir, __name)
+          if (__file.exists() && __file.canExecute()) {
+            __found = __file.absolutePath
+            break
+          }
+        }
+        __found
+      }
+
+# Host primitive: probe standard shared-library paths for
+# `libllama.dylib` or `libllama.so`.
+bind host-probe-library
+  mark private
+  like text
+
+  case node
+    role typescript
+      ((): string => {
+        try {
+          const getMod = (process as unknown as { getBuiltinModule?: (m: string) => unknown }).getBuiltinModule
+          const fs = (typeof getMod === 'function' ? getMod('node:fs') : require('node:fs')) as {
+            existsSync: (p: string) => boolean
+          }
+          const path = (typeof getMod === 'function' ? getMod('node:path') : require('node:path')) as {
+            join: (...parts: string[]) => string
+            delimiter: string
+          }
+          const names = process.platform === 'darwin'
+            ? ['libllama.dylib', 'libllama.so']
+            : ['libllama.so', 'libllama.dylib']
+          const dirs: string[] = []
+          for (const key of ['DYLD_LIBRARY_PATH', 'LD_LIBRARY_PATH']) {
+            const raw = process.env[key] ?? ''
+            for (const part of raw.split(path.delimiter)) {
+              if (part && !dirs.includes(part)) dirs.push(part)
+            }
+          }
+          for (const extra of ['/opt/homebrew/lib', '/usr/local/lib', '/usr/lib', '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu']) {
+            if (!dirs.includes(extra)) dirs.push(extra)
+          }
+          for (const dir of dirs) {
+            for (const name of names) {
+              const candidate = path.join(dir, name)
+              if (fs.existsSync(candidate)) return candidate
+            }
+          }
+          return ''
+        } catch {
+          return ''
+        }
+      })()
+  case browser
+    role typescript
+      ''
+  case rust
+    role rust
+      {
+        let __names = if cfg!(target_os = "macos") {
+          ["libllama.dylib", "libllama.so"]
+        } else {
+          ["libllama.so", "libllama.dylib"]
+        };
+        let __dirs = [
+          "/opt/homebrew/lib",
+          "/usr/local/lib",
+          "/usr/lib",
+          "/usr/lib/x86_64-linux-gnu",
+          "/usr/lib/aarch64-linux-gnu",
+        ];
+        let mut __found = String::new();
+        'outer: for __dir in __dirs {
+          for __name in __names {
+            let __cand = std::path::Path::new(__dir).join(__name);
+            if __cand.is_file() {
+              __found = __cand.to_string_lossy().to_string();
+              break 'outer;
+            }
+          }
+        }
+        __found
+      }
+  case swift
+    role swift
+      ({ () -> String in
+        let __fm = FileManager.default
+        for __dir in ["/opt/homebrew/lib", "/usr/local/lib", "/usr/lib"] {
+          for __name in ["libllama.dylib", "libllama.so"] {
+            let __cand = "\(__dir)/\(__name)"
+            if __fm.fileExists(atPath: __cand) { return __cand }
+          }
+        }
+        return ""
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val __dirs = listOf("/opt/homebrew/lib", "/usr/local/lib", "/usr/lib")
+        val __names = listOf("libllama.dylib", "libllama.so")
+        var __found = ""
+        for (__dir in __dirs) {
+          for (__name in __names) {
+            val __file = java.io.File(__dir, __name)
+            if (__file.exists()) {
+              __found = __file.absolutePath
+              break
+            }
+          }
+          if (__found.isNotEmpty()) break
+        }
+        __found
+      }
+
+# Host primitive: report the active native acceleration backend
+# label (`metal`, `cuda-or-cpu`, `webgpu`, etc.).
+bind host-acceleration-label
+  mark private
+  like text
+
+  case node
+    role typescript
+      (process.platform === 'darwin' ? 'metal' : (process.platform === 'linux' ? 'cpu-or-cuda' : 'cpu'))
+  case browser
+    role typescript
+      'webgpu'
+  case rust
+    role rust
+      (if cfg!(target_os = "macos") { "metal" } else { "cpu-native" }).to_string()
+  case swift
+    role swift
+      "metal"
+  case kotlin
+    role kotlin
+      "jvm-cpu"
+
+# Host primitive: read file byte length, returning 0 if missing.
+bind host-file-bytes
+  mark private
+  take path, like text
+  like number
+
+  case node
+    role typescript
+      ((target: string): number => {
+        try {
+          const getMod = (process as unknown as { getBuiltinModule?: (m: string) => unknown }).getBuiltinModule
+          const fs = (typeof getMod === 'function' ? getMod('node:fs') : require('node:fs')) as {
+            statSync: (p: string) => { size: number }
+          }
+          return fs.statSync(target).size
+        } catch {
+          return 0
+        }
+      })({path})
+  case browser
+    role typescript
+      0
+  case rust
+    role rust
+      (std::fs::metadata(&*({path})).map(|m| m.len() as i64).unwrap_or(0))
+  case swift
+    role swift
+      (((try? FileManager.default.attributesOfItem(atPath: {path})[.size] as? Int) ?? 0))
+  case kotlin
+    role kotlin
+      kotlin.run {
+        val __file = java.io.File({path})
+        if (__file.exists()) __file.length() else 0L
+      }
+
+# Host primitive: invoke `llama-quantize` synchronously and
+# return `"<exit-code>|<output-summary>"`.
+bind host-spawn-quantize
+  mark private
+  take binary-path, like text
+  take arguments, like list, like text
+  like text
+
+  case node
+    role typescript
+      ((bin: string, argv: string[]): string => {
+        try {
+          const getMod = (process as unknown as { getBuiltinModule?: (m: string) => unknown }).getBuiltinModule
+          const cp = (typeof getMod === 'function' ? getMod('node:child_process') : require('node:child_process')) as {
+            spawnSync: (cmd: string, args: string[], opts: { encoding: string }) => {
+              status: number | null
+              stdout?: string
+              stderr?: string
+              error?: Error
+            }
+          }
+          const run = cp.spawnSync(bin, argv, { encoding: 'utf8' })
+          if (run.error) return `-1|${run.error.message}`
+          const code = typeof run.status === 'number' ? run.status : -1
+          const detail = (run.stderr || run.stdout || 'ok').trim()
+          return `${code}|${detail}`
+        } catch (err) {
+          return `-1|${String(err)}`
+        }
+      })({binary-path}, {arguments})
+  case browser
+    role typescript
+      '-1|native llama-quantize process execution is unavailable in browser'
+  case rust
+    role rust
+      {
+        let __bin: &str = &*({binary-path});
+        let __args = ({arguments}).borrow();
+        match std::process::Command::new(__bin).args(__args.iter()).output() {
+          Ok(__out) => {
+            let __code = __out.status.code().unwrap_or(-1);
+            let __msg = String::from_utf8_lossy(
+              if !__out.stderr.is_empty() { &__out.stderr } else { &__out.stdout }
+            ).trim().to_string();
+            format!("{}|{}", __code, __msg)
+          }
+          Err(__err) => format!("-1|{}", __err),
+        }
+      }
+  case swift
+    role swift
+      "-1|swift target requires direct libllama linkage for quantization"
+  case kotlin
+    role kotlin
+      "-1|kotlin target requires direct libllama JNI linkage for quantization"
+
+# Check whether `quantization-type` is in the supported GGML
+# quantization vocabulary.
+task is-supported-quantization, mark private
+  take quantization-type, like text
+  like boolean
+
+  firm normalized, upper(trim(quantization-type))
+
+  back
+    or
+      is-equal(normalized, 'Q4_K_M')
+      is-equal(normalized, 'Q5_K_M')
+      is-equal(normalized, 'Q8_0')
+      is-equal(normalized, 'Q4_0')
+      is-equal(normalized, 'IQ4_XS')
+      is-equal(normalized, 'F16')
+
+# Probe the host machine for installed `llama.cpp` binaries and
+# shared library linkage.
+task probe-native-runtime
+  like native-runtime-profile
+
+  firm server-bin, host-probe-binary('llama-server')
+  firm cli-bin, host-probe-binary('llama-cli')
+  firm quantize-bin, host-probe-binary('llama-quantize')
+  firm shared-lib, host-probe-library()
+  firm backend, host-acceleration-label()
+  firm is-available
+    or
+      is-unequal(server-bin, '')
+      is-unequal(cli-bin, '')
+      is-unequal(quantize-bin, '')
+      is-unequal(shared-lib, '')
+
+  back
+    make native-runtime-profile
+      bind available, is-available
+      bind server-binary, server-bin
+      bind cli-binary, cli-bin
+      bind quantize-binary, quantize-bin
+      bind shared-library, shared-lib
+      bind acceleration-backend, backend
+
+# Validate `options` and build exact `llama-server` CLI flags.
+# Returns an empty list if `options` is invalid.
+task build-serve-arguments
+  take options, like serve-options
+  like list, like text
+
+  flex arguments, like list, like text
+    make list
+  firm model, trim(options.model-path)
+  firm host, trim(options.host)
+
+  fork test
+    hook test
+      or
+        is-equal(model, '')
+        is-equal(host, '')
+        is-below(options.port, 0)
+        is-above(options.port, 65535)
+        is-below(options.context-length, 128)
+        is-below(options.threads, 1)
+    hold back arguments
+
+  arguments.push('-m')
+  arguments.push(model)
+  arguments.push('--host')
+  arguments.push(host)
+  arguments.push('--port')
+  arguments.push('{options.port}')
+  arguments.push('-ngl')
+  arguments.push('{options.gpu-layers}')
+  arguments.push('-c')
+  arguments.push('{options.context-length}')
+  arguments.push('-t')
+  arguments.push('{options.threads}')
+
+  fork test, options.flash-attention
+    hold
+      arguments.push('--flash-attn')
+
+  firm alias-name, trim(options.alias)
+
+  fork test, is-unequal(alias-name, '')
+    hold
+      arguments.push('--alias')
+      arguments.push(alias-name)
+
+  back arguments
+
+# Validate `request` and build exact `llama-quantize` CLI
+# arguments. Returns an empty list if `request` is invalid.
+task build-quantize-arguments
+  take request, like quantize-request
+  like list, like text
+
+  flex arguments, like list, like text
+    make list
+  firm input-file, trim(request.input-path)
+  firm output-file, trim(request.output-path)
+  firm quant-type, upper(trim(request.quantization-type))
+
+  fork test
+    hook test
+      or
+        is-equal(input-file, '')
+        is-equal(output-file, '')
+        not(is-supported-quantization(quant-type))
+        is-below(request.threads, 1)
+    hold back arguments
+
+  arguments.push(input-file)
+  arguments.push(output-file)
+  arguments.push(quant-type)
+  arguments.push('{request.threads}')
+
+  back arguments
+
+# Execute native `llama-quantize` on `request` when installed on
+# the host, returning a typed `intelligence-fault` otherwise.
+task run-native-quantize
+  take request, like quantize-request
+  like result
+    like quantize-summary
+    like intelligence-fault
+
+  firm quant-type, upper(trim(request.quantization-type))
+
+  fork test, not(is-supported-quantization(quant-type))
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'unsupported quantization type: {request.quantization-type}'
+
+  firm arguments, build-quantize-arguments(request)
+
+  fork test, is-equal(arguments.length, 0)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail
+                'quantize request requires valid input-path, output-path, and threads >= 1'
+
+  firm profile, probe-native-runtime()
+
+  fork test, is-equal(profile.quantize-binary, '')
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.unavailable
+              bind detail
+                'llama-quantize binary not found on PATH or standard install prefixes'
+
+  firm original-size, host-file-bytes(trim(request.input-path))
+  firm raw-result, host-spawn-quantize(profile.quantize-binary, arguments)
+  firm separator, index-of(raw-result, '|')
+  firm status-text
+    fork test, is-minimum(separator, 0)
+      hold
+        substring(raw-result, 0, separator)
+      miss
+        '-1'
+  firm detail-text
+    fork test, is-minimum(separator, 0)
+      hold
+        substring(raw-result, add(separator, 1))
+      miss
+        raw-result
+
+  fork test, is-unequal(status-text, '0')
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.tool-failed
+              bind detail
+                'llama-quantize exited with code {status-text}: {detail-text}'
+
+  firm quantized-size, host-file-bytes(trim(request.output-path))
+
+  back
+    make okay
+      bind value
+        make quantize-summary
+          bind used-native-binary, true
+          bind quantization-type, quant-type
+          bind original-bytes, original-size
+          bind quantized-bytes, quantized-size
+          bind detail, detail-text
+
+# Render the canonical C-ABI header contract for direct
+# `libllama` native linkage.
+task render-abi-contract
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('/* @tree/intelligence libllama C-ABI contract */')
+  lines.push('#pragma once')
+  lines.push('#include <stddef.h>')
+  lines.push('#include <stdint.h>')
+  lines.push('#include <stdbool.h>')
+  lines.push('')
+  lines.push('typedef int32_t llama_token;')
+  lines.push('struct llama_model;')
+  lines.push('struct llama_context;')
+  lines.push('struct llama_vocab;')
+  lines.push('struct llama_batch;')
+  lines.push('struct llama_model_params;')
+  lines.push('struct llama_context_params;')
+  lines.push('')
+  lines.push('void llama_backend_init(void);')
+  lines.push 'struct llama_model * llama_model_load_from_file(const char * path_model, struct llama_model_params params);'
+  lines.push 'struct llama_context * llama_init_from_model(struct llama_model * model, struct llama_context_params params);'
+  lines.push 'int32_t llama_decode(struct llama_context * ctx, struct llama_batch batch);'
+  lines.push 'int32_t llama_tokenize(const struct llama_vocab * vocab, const char * text, int32_t text_len, llama_token * tokens, int32_t n_tokens_max, bool add_special, bool parse_special);'
+  lines.push 'int32_t llama_token_to_piece(const struct llama_vocab * vocab, llama_token token, char * buf, int32_t length, int32_t lstrip, bool special);'
+  lines.push('void llama_free(struct llama_context * ctx);')
+  lines.push('void llama_model_free(struct llama_model * model);')
+
+  back lines.join('\n')
+
+# Render a ready-to-compile Rust `extern "C"` FFI binding module
+# targeting `libllama`.
+task render-rust-ffi
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  lines.push('// @tree/intelligence generated Rust FFI bindings for libllama')
+  lines.push('#![allow(non_camel_case_types)]')
+  lines.push('use std::ffi::\{c_char, c_int\};')
+  lines.push('')
+  lines.push('pub type llama_token = i32;')
+  lines.push('#[repr(C)] pub struct llama_model \{ _private: [u8; 0] \}')
+  lines.push('#[repr(C)] pub struct llama_context \{ _private: [u8; 0] \}')
+  lines.push('#[repr(C)] pub struct llama_vocab \{ _private: [u8; 0] \}')
+  lines.push('#[repr(C)] pub struct llama_batch \{ _private: [u8; 0] \}')
+  lines.push('#[repr(C)] pub struct llama_model_params \{ _private: [u8; 0] \}')
+  lines.push('#[repr(C)] pub struct llama_context_params \{ _private: [u8; 0] \}')
+  lines.push('')
+  lines.push('#[link(name = "llama")]')
+  lines.push('extern "C" \{')
+  lines.push('    pub fn llama_backend_init();')
+  lines.push '    pub fn llama_model_load_from_file(path_model: *const c_char, params: llama_model_params) -> *mut llama_model;'
+  lines.push '    pub fn llama_init_from_model(model: *mut llama_model, params: llama_context_params) -> *mut llama_context;'
+  lines.push '    pub fn llama_decode(ctx: *mut llama_context, batch: llama_batch) -> c_int;'
+  lines.push '    pub fn llama_tokenize(vocab: *const llama_vocab, text: *const c_char, text_len: c_int, tokens: *mut llama_token, n_tokens_max: c_int, add_special: bool, parse_special: bool) -> c_int;'
+  lines.push '    pub fn llama_token_to_piece(vocab: *const llama_vocab, token: llama_token, buf: *mut c_char, length: c_int, lstrip: c_int, special: bool) -> c_int;'
+  lines.push('    pub fn llama_free(ctx: *mut llama_context);')
+  lines.push('    pub fn llama_model_free(model: *mut llama_model);')
+  lines.push('\}')
+
+  back lines.join('\n')

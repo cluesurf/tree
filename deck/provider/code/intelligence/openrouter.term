@@ -1,0 +1,250 @@
+# OpenRouter API (`/api/v1/chat/completions`,
+# `/api/v1/embeddings`, `/api/v1/models`) wire helpers and live
+# catalog discovery for `@tree/provider/intelligence`.
+#
+# Reuses OpenAI-compatible chat/streaming/embedding codecs from
+# `./openai` and adds OpenRouter attribution headers
+# (`HTTP-Referer`, `X-Title`), fallback model routing, and live
+# `/models` catalog listing over `../transport`.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-text
+  find format, name json-format
+  find from-text
+  find get-field
+  find is-array
+  find is-object
+  find is-text
+  find make-array
+  find parse, name json-parse
+  find push-item
+  find set-field
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find trim
+
+load ../transport
+  find join-url
+  find make-bearer-headers
+  find send-service-call
+  find service-call
+
+load ./base
+  find completion-request
+  find error-kind
+  find provider-endpoint
+  find provider-error
+  find provider-kind
+
+load ./openai
+  find encode-chat-body
+
+# OpenRouter-specific attribution and fallback routing options.
+form router-options
+  link site-url, like text
+    fall ''
+  link app-title, like text
+    fall ''
+  link fallback-models, like list, like text
+
+# Build a preset OpenRouter API endpoint.
+task router-endpoint
+  take api-key, like text
+  take model, like text
+    fall 'openai/gpt-4o-mini'
+  like provider-endpoint
+
+  firm no-organization, like maybe, like text
+    make none
+
+  back
+    make provider-endpoint
+      bind kind, make provider-kind.openrouter
+      bind base-url, 'https://openrouter.ai/api/v1'
+      bind api-key, api-key
+      bind model, model
+      bind organization, no-organization
+      bind timeout-milliseconds, 60000
+      bind maximum-retries, 2
+
+# Build HTTP headers for OpenRouter requests, including optional
+# `http-referer` and `x-title` attribution headers.
+task router-headers
+  take endpoint, like provider-endpoint
+  take site-url, like text
+    fall ''
+  take app-title, like text
+    fall ''
+  like hash
+    like text
+    like text
+
+  firm headers, make-bearer-headers(endpoint.api-key, 'application/json')
+
+  fork test, is-unequal(trim(site-url), '')
+    hold
+      headers.set('http-referer', trim(site-url))
+
+  fork test, is-unequal(trim(app-title), '')
+    hold
+      headers.set('x-title', trim(app-title))
+
+  back headers
+
+# Resolve the `/chat/completions` URL for an OpenRouter
+# endpoint.
+task router-chat-url
+  take endpoint, like provider-endpoint
+  like text
+
+  back join-url(endpoint.base-url, 'chat/completions')
+
+# Resolve the `/embeddings` URL for an OpenRouter endpoint.
+task router-embeddings-url
+  take endpoint, like provider-endpoint
+  like text
+
+  back join-url(endpoint.base-url, 'embeddings')
+
+# Resolve the `/models` catalog URL for an OpenRouter endpoint.
+task router-models-url
+  take endpoint, like provider-endpoint
+  like text
+
+  back join-url(endpoint.base-url, 'models')
+
+# Encode an OpenRouter Chat Completions JSON body using
+# `./openai`, attaching `models` fallback routing when
+# `options.fallback-models` is non-empty.
+task encode-router-body
+  take endpoint, like provider-endpoint
+  take request, like completion-request
+  take options, like router-options
+  take stream, like boolean
+    fall false
+  like text
+
+  firm base-json, encode-chat-body(endpoint, request, stream)
+
+  fork test, is-equal(options.fallback-models.length, 0)
+    hold back base-json
+
+  firm parsed, json-parse(base-json)
+
+  fork test, not(is-object(parsed))
+    hold back base-json
+
+  firm models-array, make-array()
+
+  push-item(models-array, from-text(endpoint.model))
+
+  firm fallback-count, options.fallback-models.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, fallback-count)
+    hook hold
+      firm candidate, trim(get(options.fallback-models, index))
+
+      fork test, is-unequal(candidate, '')
+        hold
+          push-item(models-array, from-text(candidate))
+
+      save index, add(index, 1)
+
+  set-field(parsed, 'models', models-array)
+  back json-format(parsed)
+
+# Decode an OpenRouter `/models` JSON payload into a list of
+# model identifiers.
+task decode-router-models
+  take body, like text
+  like result
+    like list, like text
+    like provider-error
+
+  firm parsed, json-parse(body)
+
+  fork test, not(is-object(parsed))
+    hold
+      back
+        make error
+          bind value
+            make provider-error
+              bind kind, make error-kind.parse-error
+              bind status-code, 0
+              bind message, 'router models response is not a JSON object'
+              bind retryable, false
+
+  flex identifiers, like list, like text
+    make list
+  firm items, get-field(parsed, 'data')
+
+  fork test, is-array(items)
+    hold
+      firm item-count, array-size(items)
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, item-count)
+        hook hold
+          firm entry, array-item(items, index)
+
+          fork test, is-object(entry)
+            hold
+              firm identifier-value, get-field(entry, 'id')
+
+              fork test
+                hook test
+                  and
+                    is-text(identifier-value)
+                    is-unequal(trim(as-text(identifier-value)), '')
+                hold
+                  identifiers.push(as-text(identifier-value))
+
+          save index, add(index, 1)
+
+  back make okay, bind value, identifiers
+
+# Fetch the live list of available OpenRouter model identifiers
+# from `GET /models`.
+task list-router-models, mark async
+  take endpoint, like provider-endpoint
+  like result
+    like list, like text
+    like provider-error
+
+  firm reply
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, router-models-url(endpoint)
+        bind body, ''
+        bind headers, router-headers(endpoint, '', '')
+        bind timeout-milliseconds, endpoint.timeout-milliseconds
+        bind maximum-retries, endpoint.maximum-retries
+      wait true
+
+  sift reply
+    case error
+      link value, name failure
+      back make error, bind value, failure
+    case okay
+      link value, name response
+      back decode-router-models(response.body)

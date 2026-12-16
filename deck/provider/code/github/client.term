@@ -1,0 +1,388 @@
+# Pure-HTTP GitHub REST API (v2022-11-28) connector for
+# `@tree/provider/github`. Uses `send-service-call` exclusively
+# with zero CLI subprocesses.
+mark stable
+
+load @term/base/float
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-number
+  find as-text
+  find format, name json-format
+  find from-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-null
+  find is-object
+  find is-text
+  find make-object
+  find parse, name json-parse
+  find set-field
+
+load @term/base/list
+  find list
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find trim
+
+load ../intelligence/base
+  find error-kind
+  find provider-error
+
+load ../transport
+  find encode-query-string
+  find field-pair
+  find join-url
+  find make-bearer-headers
+  find percent-encode
+  find send-service-call
+  find service-call
+
+# Token credentials and REST endpoint settings for GitHub.
+form github-credentials
+  link token, like text
+  link base-url, like text
+    fall 'https://api.github.com'
+  link user-agent, like text
+    fall 'tree-provider'
+
+# Decoded GitHub repository metadata returned by
+# `/repos/{owner}/{repo}`.
+form github-repository
+  link full-name, like text
+  link description, like text
+  link default-branch, like text
+  link stars, like number
+
+# Input fields for opening a GitHub repository issue.
+form github-issue-input
+  link owner, like text
+  link repository, like text
+  link title, like text
+  link body, like text
+
+# Decoded GitHub issue summary.
+form github-issue
+  link number, like number
+  link title, like text
+  link state, like text
+  link html-url, like text
+
+# Decoded GitHub release summary.
+form github-release
+  link tag-name, like text
+  link name, like text
+  link html-url, like text
+
+# Build standard GitHub REST API v2022-11-28 HTTP headers.
+task github-headers, mark private
+  take credentials, like github-credentials
+  take content-type, like text
+    fall ''
+  like hash
+    like text
+    like text
+
+  firm headers, make-bearer-headers(credentials.token, content-type)
+
+  headers.set('accept', 'application/vnd.github+json')
+  headers.set('x-github-api-version', '2022-11-28')
+  headers.set('user-agent', credentials.user-agent)
+
+  back headers
+
+# Construct a non-retryable parse error.
+task parse-failure, mark private
+  take message, like text
+  like provider-error
+
+  back
+    make provider-error
+      bind kind, make error-kind.parse-error
+      bind status-code, 0
+      bind message, message
+      bind retryable, false
+
+# Safely read a JSON text field with an empty-text fallback.
+task read-text, mark private
+  take object, like dynamic
+  take field-name, like text
+  like text
+
+  fork test, not(is-object(object))
+    hold back ''
+
+  firm raw, get-field(object, field-name)
+
+  fork test, is-text(raw)
+    hold back as-text(raw)
+
+  back ''
+
+# Safely read a JSON integer field with a zero fallback.
+task read-integer, mark private
+  take object, like dynamic
+  take field-name, like text
+  like number
+
+  fork test, not(is-object(object))
+    hold back 0
+
+  firm raw, get-field(object, field-name)
+
+  fork test
+    hook test
+      or
+        is-null(raw)
+        is-text(raw)
+        is-boolean(raw)
+        is-array(raw)
+        is-object(raw)
+    hold back 0
+
+  back to-number(as-number(raw))
+
+# Decode one JSON issue object into `github-issue`.
+task decode-issue, mark private
+  take object, like dynamic
+  like github-issue
+
+  back
+    make github-issue
+      bind number, read-integer(object, 'number')
+      bind title, read-text(object, 'title')
+      bind state, read-text(object, 'state')
+      bind html-url, read-text(object, 'html_url')
+
+# Build default production GitHub REST credentials from a token.
+task forge-endpoint
+  take token, like text
+  like github-credentials
+
+  back
+    make github-credentials
+      bind token, token
+      bind base-url, 'https://api.github.com'
+      bind user-agent, 'tree-provider'
+
+# Fetch repository metadata via
+# `GET /repos/{owner}/{repository}`.
+task get-repository, mark async
+  take credentials, like github-credentials
+  take owner, like text
+  take repository, like text
+  like result
+    like github-repository
+    like provider-error
+
+  firm path, '/repos/{percent-encode(owner)}/{percent-encode(repository)}'
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, join-url(credentials.base-url, path)
+        bind body, ''
+        bind headers, github-headers(credentials, '')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-object(parsed))
+        hold
+          back
+            make error
+              bind value
+                parse-failure('github repository response is not a JSON object')
+
+      back
+        make okay
+          bind value
+            make github-repository
+              bind full-name, read-text(parsed, 'full_name')
+              bind description, read-text(parsed, 'description')
+              bind default-branch, read-text(parsed, 'default_branch')
+              bind stars, read-integer(parsed, 'stargazers_count')
+
+# Open a new repository issue via
+# `POST /repos/{owner}/{repository}/issues`.
+task open-repository-issue, mark async
+  take credentials, like github-credentials
+  take input, like github-issue-input
+  like result
+    like github-issue
+    like provider-error
+
+  firm payload, make-object()
+
+  set-field(payload, 'title', from-text(input.title))
+  set-field(payload, 'body', from-text(input.body))
+
+  firm path
+    '/repos/{percent-encode(input.owner)}/{percent-encode(input.repository)}/issues'
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, join-url(credentials.base-url, path)
+        bind body, json-format(payload)
+        bind headers, github-headers(credentials, 'application/json')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-object(parsed))
+        hold
+          back
+            make error
+              bind value, parse-failure('github issue response is not a JSON object')
+
+      back make okay, bind value, decode-issue(parsed)
+
+# List repository issues via
+# `GET /repos/{owner}/{repository}/issues?state=...`.
+task list-repository-issues, mark async
+  take credentials, like github-credentials
+  take owner, like text
+  take repository, like text
+  take state, like text
+    fall 'open'
+  like result
+    like list, like github-issue
+    like provider-error
+
+  flex query-pairs, like list, like field-pair
+    make list
+
+  fork test, is-unequal(trim(state), '')
+    hold
+      query-pairs.push
+        make field-pair
+          bind key, 'state'
+          bind value, trim(state)
+
+  firm query, encode-query-string(query-pairs)
+  firm path, '/repos/{percent-encode(owner)}/{percent-encode(repository)}/issues{query}'
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, join-url(credentials.base-url, path)
+        bind body, ''
+        bind headers, github-headers(credentials, '')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-array(parsed))
+        hold
+          back
+            make error
+              bind value, parse-failure('github issues response is not a JSON array')
+
+      flex issues, like list, like github-issue
+        make list
+      firm count, array-size(parsed)
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, count)
+        hook hold
+          issues.push(decode-issue(array-item(parsed, index)))
+
+          save index, add(index, 1)
+
+      back make okay, bind value, issues
+
+# List repository releases via
+# `GET /repos/{owner}/{repository}/releases`.
+task list-repository-releases, mark async
+  take credentials, like github-credentials
+  take owner, like text
+  take repository, like text
+  like result
+    like list, like github-release
+    like provider-error
+
+  firm path, '/repos/{percent-encode(owner)}/{percent-encode(repository)}/releases'
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, join-url(credentials.base-url, path)
+        bind body, ''
+        bind headers, github-headers(credentials, '')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-array(parsed))
+        hold
+          back
+            make error
+              bind value, parse-failure('github releases response is not a JSON array')
+
+      flex releases, like list, like github-release
+        make list
+      firm count, array-size(parsed)
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, count)
+        hook hold
+          firm entry, array-item(parsed, index)
+
+          releases.push
+            make github-release
+              bind tag-name, read-text(entry, 'tag_name')
+              bind name, read-text(entry, 'name')
+              bind html-url, read-text(entry, 'html_url')
+
+          save index, add(index, 1)
+
+      back make okay, bind value, releases

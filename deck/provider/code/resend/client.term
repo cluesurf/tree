@@ -1,0 +1,253 @@
+# Resend transactional email HTTP API connector for
+# `@tree/provider/resend`.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-text
+  find format, name json-format
+  find from-text
+  find get-field
+  find is-array
+  find is-object
+  find is-text
+  find make-array
+  find make-object
+  find parse, name json-parse
+  find push-item
+  find set-field
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find trim
+
+load ../intelligence/base
+  find error-kind
+  find provider-error
+
+load ../transport
+  find join-url
+  find make-bearer-headers
+  find send-service-call
+  find service-call
+
+# API key credentials and endpoint settings for Resend.
+form resend-credentials
+  link api-key, like text
+  link base-url, like text
+    fall 'https://api.resend.com'
+
+# Single transactional email payload for `/emails` or
+# `/emails/batch`.
+form resend-email-input
+  link sender, like text
+  link recipients, like list, like text
+  link subject, like text
+  link html, like text
+  link text-body, like text
+    fall ''
+  link reply-to, like text
+    fall ''
+  link idempotency-key, like text
+    fall ''
+
+# Reply returned after accepting a single Resend email.
+form resend-email-reply
+  link identifier, like text
+
+# Construct a non-retryable parse error.
+task parse-failure, mark private
+  take message, like text
+  like provider-error
+
+  back
+    make provider-error
+      bind kind, make error-kind.parse-error
+      bind status-code, 0
+      bind message, message
+      bind retryable, false
+
+# Safely read a JSON text field with an empty-text fallback.
+task read-text, mark private
+  take object, like dynamic
+  take field-name, like text
+  like text
+
+  fork test, not(is-object(object))
+    hold back ''
+
+  firm raw, get-field(object, field-name)
+
+  fork test, is-text(raw)
+    hold back as-text(raw)
+
+  back ''
+
+# Encode a `resend-email-input` into its Resend JSON object.
+task encode-email-object, mark private
+  take input, like resend-email-input
+  like dynamic
+
+  firm payload, make-object()
+
+  set-field(payload, 'from', from-text(input.sender))
+
+  firm recipients-array, make-array()
+  firm count, input.recipients.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      push-item(recipients-array, from-text(get(input.recipients, index)))
+
+      save index, add(index, 1)
+
+  set-field(payload, 'to', recipients-array)
+  set-field(payload, 'subject', from-text(input.subject))
+
+  fork test, is-unequal(trim(input.html), '')
+    hold
+      set-field(payload, 'html', from-text(input.html))
+
+  fork test, is-unequal(trim(input.text-body), '')
+    hold
+      set-field(payload, 'text', from-text(input.text-body))
+
+  fork test, is-unequal(trim(input.reply-to), '')
+    hold
+      set-field(payload, 'reply_to', from-text(input.reply-to))
+
+  back payload
+
+# Build default production Resend credentials from an API key.
+task mail-endpoint
+  take api-key, like text
+  like resend-credentials
+
+  back
+    make resend-credentials
+      bind api-key, api-key
+      bind base-url, 'https://api.resend.com'
+
+# Send a single transactional email via `POST /emails` with
+# optional `Idempotency-Key` header support.
+task send-email, mark async
+  take credentials, like resend-credentials
+  take input, like resend-email-input
+  like result
+    like resend-email-reply
+    like provider-error
+
+  firm headers, make-bearer-headers(credentials.api-key, 'application/json')
+
+  fork test, is-unequal(trim(input.idempotency-key), '')
+    hold
+      headers.set('idempotency-key', trim(input.idempotency-key))
+
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, join-url(credentials.base-url, '/emails')
+        bind body, json-format(encode-email-object(input))
+        bind headers, headers
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-object(parsed))
+        hold
+          back
+            make error
+              bind value, parse-failure('resend email response is not a JSON object')
+
+      back
+        make okay
+          bind value, make resend-email-reply, bind identifier, read-text(parsed, 'id')
+
+# Send a batch of transactional emails via `POST /emails/batch`.
+task send-email-batch, mark async
+  take credentials, like resend-credentials
+  take emails, like list, like resend-email-input
+  like result
+    like list, like text
+    like provider-error
+
+  firm batch-array, make-array()
+  firm email-count, emails.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, email-count)
+    hook hold
+      push-item(batch-array, encode-email-object(get(emails, index)))
+
+      save index, add(index, 1)
+
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, join-url(credentials.base-url, '/emails/batch')
+        bind body, json-format(batch-array)
+        bind headers, make-bearer-headers(credentials.api-key, 'application/json')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+      flex identifiers, like list, like text
+        make list
+      firm data-items
+        fork test, is-object(parsed)
+          hold
+            get-field(parsed, 'data')
+          miss
+            parsed
+
+      fork test, not(is-array(data-items))
+        hold
+          back
+            make error
+              bind value, parse-failure('resend batch response missing data array')
+
+      firm count, array-size(data-items)
+      flex item-index, 0
+
+      walk test
+        hook test, is-below(item-index, count)
+        hook hold
+          firm entry, array-item(data-items, item-index)
+
+          identifiers.push(read-text(entry, 'id'))
+
+          save item-index, add(item-index, 1)
+
+      back make okay, bind value, identifiers

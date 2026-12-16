@@ -1,0 +1,489 @@
+# Track-B verification suite for `@tree/intelligence`:
+#
+# 1. Exact RoPE adjoint backward pass finite-difference check
+# 2. Exact multi-token causal Grouped-Query Attention forward and
+#    backward finite-difference check across all dQ, dK, and dV
+#    elements
+# 3. Decoupled AdamW optimizer quadratic convergence, exact zero-
+#    gradient weight decay, and 2D matrix step verification
+# 4. End-to-end 2-layer GQA + RoPE + QK-Norm + SwiGLU causal
+#    Transformer training with full attention backprop and AdamW
+
+load @term/base/float
+  find absolute
+  find sine
+  find to-decimal
+
+load @term/base/list
+  find get
+  find list
+
+load ../../deck/intelligence/code/base/fault
+  find argmax-float
+  find dot-product
+  find l2-norm
+  find maximum-float
+
+load ../../deck/intelligence/code/language-model/trainer
+  find adamw-options
+  find adamw-step-matrix
+  find adamw-step-vector
+  find adamw-train-options
+  find attention-shape
+  find causal-attention-backward
+  find causal-attention-forward
+  find make-adamw-state
+  find rope-backward
+  find train-sequence-adamw
+
+load ../../deck/intelligence/code/language-model/transformer
+  find apply-rope-head
+  find build-model
+  find forward-token
+  find linear-weights
+  find make-deterministic-linear
+  find make-kv-cache
+  find make-rope-frequencies
+  find model-configuration
+
+task tiny-gqa-configuration
+  like model-configuration
+
+  back
+    make model-configuration
+      bind vocabulary-size, 16
+      bind hidden-dimension, 8
+      bind layer-count, 2
+      bind query-head-count, 4
+      bind key-value-head-count, 2
+      bind head-dimension, 2
+      bind feedforward-dimension, 16
+      bind maximum-context-length, 64
+      bind rope-theta, 10000.0
+      bind rope-scale, 1.0
+      bind rms-epsilon, 0.00001
+      bind sliding-window-size, 0
+      bind use-qk-norm, true
+      bind attention-softcap, 0.0
+      bind logit-softcap, 0.0
+
+task make-trig-matrix
+  take rows, like number
+  take columns, like number
+  take seed, like number
+  like list, like list, like float
+
+  flex matrix, like list, like list, like float
+    make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, rows)
+    hook hold
+      flex vec, like list, like float
+        make list
+      flex col, 0
+
+      walk test
+        hook test, is-below(col, columns)
+        hook hold
+          firm idx, add(multiply(row, columns), col)
+          firm phase, multiply(to-decimal(add(idx, seed)), 0.8137)
+
+          vec.push(multiply(0.6, sine(phase)))
+
+          save col, add(col, 1)
+
+      matrix.push(vec)
+
+      save row, add(row, 1)
+
+  back matrix
+
+task copy-matrix-perturbed
+  take matrix, like list, like list, like float
+  take target-row, like number
+  take target-col, like number
+  take delta, like float
+  like list, like list, like float
+
+  firm rows, matrix.length
+
+  flex out, like list, like list, like float
+    make list
+  flex r, 0
+
+  walk test
+    hook test, is-below(r, rows)
+    hook hold
+      firm src, get(matrix, r)
+      firm cols, src.length
+      flex row-copy, like list, like float
+        make list
+      flex c, 0
+
+      walk test
+        hook test, is-below(c, cols)
+        hook hold
+          firm base-val, get(src, c)
+
+          fork test
+            hook test
+              and
+                is-equal(r, target-row)
+                is-equal(c, target-col)
+            hold
+              row-copy.push(add(base-val, delta))
+            miss
+              row-copy.push(base-val)
+
+          save c, add(c, 1)
+
+      out.push(row-copy)
+
+      save r, add(r, 1)
+
+  back out
+
+task matrix-inner-product
+  take left, like list, like list, like float
+  take right, like list, like list, like float
+  like float
+
+  firm rows, left.length
+
+  flex total, 0.0
+  flex r, 0
+
+  walk test
+    hook test, is-below(r, rows)
+    hook hold
+      save total, add(total, dot-product(get(left, r), get(right, r)))
+      save r, add(r, 1)
+
+  back total
+
+test 'Exact RoPE backward matches central finite differences across all coordinates'
+  firm head-dim, 4
+  firm pos, 5
+  firm theta, 10000.0
+  firm freqs, make-rope-frequencies(head-dim, theta, 1.0)
+  flex x, like list, like float
+    make list
+
+  x.push(0.75)
+  x.push(-1.15)
+  x.push(0.42)
+  x.push(0.93)
+
+  flex upstream, like list, like float
+    make list
+
+  upstream.push(-0.61)
+  upstream.push(0.84)
+  upstream.push(-0.27)
+  upstream.push(0.55)
+
+  firm analytical, rope-backward(upstream, pos, head-dim, theta)
+  firm h, 0.00001
+  flex max-err, 0.0
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, head-dim)
+    hook hold
+      flex x-plus, like list, like float
+        make list
+      flex x-minus, like list, like float
+        make list
+      flex k, 0
+
+      walk test
+        hook test, is-below(k, head-dim)
+        hook hold
+          firm base-v, get(x, k)
+
+          fork test, is-equal(k, idx)
+            hold
+              x-plus.push(add(base-v, h))
+              x-minus.push(subtract(base-v, h))
+            miss
+              x-plus.push(base-v)
+              x-minus.push(base-v)
+
+          save k, add(k, 1)
+
+      firm f-plus, dot-product(apply-rope-head(x-plus, pos, freqs), upstream)
+      firm f-minus, dot-product(apply-rope-head(x-minus, pos, freqs), upstream)
+      firm numeric, divide(subtract(f-plus, f-minus), multiply(2.0, h))
+      firm err, absolute(subtract(get(analytical, idx), numeric))
+      save max-err, maximum-float(max-err, err)
+      save idx, add(idx, 1)
+
+  want hold, is-below(max-err, 0.00001)
+
+test 'Exact multi-token causal GQA attention backward matches finite differences for dQ, dK, and dV'
+  firm seq-len, 4
+  firm q-heads, 4
+  firm kv-heads, 2
+  firm head-dim, 4
+  firm q-dim, multiply(q-heads, head-dim)
+  firm kv-dim, multiply(kv-heads, head-dim)
+  firm shape
+    make attention-shape
+      bind query-head-count, q-heads
+      bind key-value-head-count, kv-heads
+      bind head-dimension, head-dim
+  firm queries, make-trig-matrix(seq-len, q-dim, 7)
+  firm keys, make-trig-matrix(seq-len, kv-dim, 29)
+  firm values, make-trig-matrix(seq-len, kv-dim, 53)
+  firm d-outputs, make-trig-matrix(seq-len, q-dim, 97)
+  firm forward-res, causal-attention-forward(queries, keys, values, shape)
+
+  # Check strict causality and unit row sums on attention
+  # weights.
+  firm head0, get(forward-res.weights, 0)
+  firm row1, get(head0, 1)
+
+  want hold, is-below(absolute(get(row1, 2)), 0.000000000001)
+  want hold, is-below(absolute(get(row1, 3)), 0.000000000001)
+  want hold
+    is-below(absolute(subtract(add(get(row1, 0), get(row1, 1)), 1.0)), 0.000000001)
+
+  firm grads, causal-attention-backward(forward-res.cache, d-outputs)
+  firm h, 0.00001
+
+  # Finite-difference check across all dQ entries.
+  flex max-dq-err, 0.0
+  flex qr, 0
+
+  walk test
+    hook test, is-below(qr, seq-len)
+    hook hold
+      flex qc, 0
+
+      walk test
+        hook test, is-below(qc, q-dim)
+        hook hold
+          firm qp, copy-matrix-perturbed(queries, qr, qc, h)
+          firm qm, copy-matrix-perturbed(queries, qr, qc, subtract(0.0, h))
+          firm fp
+            matrix-inner-product causal-attention-forward(qp, keys, values, shape).outputs
+              d-outputs
+          firm fm
+            matrix-inner-product causal-attention-forward(qm, keys, values, shape).outputs
+              d-outputs
+          firm num-g, divide(subtract(fp, fm), multiply(2.0, h))
+          firm err, absolute(subtract(get(get(grads.query-gradients, qr), qc), num-g))
+          save max-dq-err, maximum-float(max-dq-err, err)
+          save qc, add(qc, 1)
+
+      save qr, add(qr, 1)
+
+  want hold, is-below(max-dq-err, 0.0001)
+
+  # Finite-difference check across all dK entries.
+  flex max-dk-err, 0.0
+  flex kr, 0
+
+  walk test
+    hook test, is-below(kr, seq-len)
+    hook hold
+      flex kc, 0
+
+      walk test
+        hook test, is-below(kc, kv-dim)
+        hook hold
+          firm kp, copy-matrix-perturbed(keys, kr, kc, h)
+          firm km, copy-matrix-perturbed(keys, kr, kc, subtract(0.0, h))
+          firm fp
+            matrix-inner-product causal-attention-forward(queries, kp, values, shape).outputs
+              d-outputs
+          firm fm
+            matrix-inner-product causal-attention-forward(queries, km, values, shape).outputs
+              d-outputs
+          firm num-g, divide(subtract(fp, fm), multiply(2.0, h))
+          firm err, absolute(subtract(get(get(grads.key-gradients, kr), kc), num-g))
+          save max-dk-err, maximum-float(max-dk-err, err)
+          save kc, add(kc, 1)
+
+      save kr, add(kr, 1)
+
+  want hold, is-below(max-dk-err, 0.0001)
+
+  # Finite-difference check across all dV entries.
+  flex max-dv-err, 0.0
+  flex vr, 0
+
+  walk test
+    hook test, is-below(vr, seq-len)
+    hook hold
+      flex vc, 0
+
+      walk test
+        hook test, is-below(vc, kv-dim)
+        hook hold
+          firm vp, copy-matrix-perturbed(values, vr, vc, h)
+          firm vm, copy-matrix-perturbed(values, vr, vc, subtract(0.0, h))
+          firm fp
+            matrix-inner-product causal-attention-forward(queries, keys, vp, shape).outputs
+              d-outputs
+          firm fm
+            matrix-inner-product causal-attention-forward(queries, keys, vm, shape).outputs
+              d-outputs
+          firm num-g, divide(subtract(fp, fm), multiply(2.0, h))
+          firm err, absolute(subtract(get(get(grads.value-gradients, vr), vc), num-g))
+          save max-dv-err, maximum-float(max-dv-err, err)
+          save vc, add(vc, 1)
+
+      save vr, add(vr, 1)
+
+  want hold, is-below(max-dv-err, 0.0001)
+
+test 'Decoupled AdamW minimizes quadratic objective and applies exact weight decay'
+  flex target, like list, like float
+    make list
+
+  target.push(0.3)
+  target.push(1.2)
+  target.push(-0.7)
+  target.push(0.5)
+
+  flex params, like list, like float
+    make list
+
+  params.push(2.5)
+  params.push(-1.8)
+  params.push(0.9)
+  params.push(-3.1)
+
+  firm state, make-adamw-state(4)
+  firm opts
+    make adamw-options
+      bind learning-rate, 0.1
+      bind beta-one, 0.9
+      bind beta-two, 0.999
+      bind epsilon, 0.00000001
+      bind weight-decay, 0.0
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, 180)
+    hook hold
+      flex grad, like list, like float
+        make list
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, 4)
+        hook hold
+          grad.push(subtract(get(params, i), get(target, i)))
+
+          save i, add(i, 1)
+
+      save params, adamw-step-vector(params, grad, state, opts)
+      save step, add(step, 1)
+
+  want hold, is-equal(state.step, 180)
+
+  flex residual, like list, like float
+    make list
+  flex ri, 0
+
+  walk test
+    hook test, is-below(ri, 4)
+    hook hold
+      residual.push(subtract(get(params, ri), get(target, ri)))
+
+      save ri, add(ri, 1)
+
+  want hold, is-below(l2-norm(residual), 0.01)
+
+  # Exact decoupled weight decay with zero gradient leaves
+  # moments at zero while shrinking parameters by (1 - lr * wd).
+  flex wd-vals, like list, like float
+    make list
+
+  wd-vals.push(2.0)
+  wd-vals.push(-4.0)
+  wd-vals.push(1.5)
+
+  flex zero-g, like list, like float
+    make list
+
+  zero-g.push(0.0)
+  zero-g.push(0.0)
+  zero-g.push(0.0)
+
+  firm wd-state, make-adamw-state(3)
+  firm wd-opts
+    make adamw-options
+      bind learning-rate, 0.1
+      bind beta-one, 0.9
+      bind beta-two, 0.999
+      bind epsilon, 0.00000001
+      bind weight-decay, 0.05
+  firm decayed, adamw-step-vector(wd-vals, zero-g, wd-state, wd-opts)
+
+  want hold, is-below(absolute(subtract(get(decayed, 0), 1.99)), 0.000000000001)
+  want hold, is-below(absolute(subtract(get(decayed, 1), -3.98)), 0.000000000001)
+  want hold, is-below(absolute(subtract(get(decayed, 2), 1.4925)), 0.000000000001)
+  want hold, is-below(absolute(get(wd-state.first-moment, 0)), 0.000000000001)
+
+  # Matrix AdamW step preserves shape and steps toward zero.
+  firm mat, make-deterministic-linear(2, 3, 5, 0.5)
+  firm mat-state, make-adamw-state(6)
+  firm next-mat, adamw-step-matrix(mat, mat.values, mat-state, wd-opts)
+
+  want hold, is-equal(next-mat.output-dimension, 2)
+  want hold, is-equal(next-mat.input-dimension, 3)
+  want hold, is-below(l2-norm(next-mat.values), l2-norm(mat.values))
+
+test 'End-to-end 2-layer GQA + RoPE + QK-Norm Transformer trains with AdamW'
+  firm cfg, tiny-gqa-configuration()
+  firm initial-model, build-model(cfg, 41)
+  flex seq, like list, like number
+    make list
+
+  seq.push(1)
+  seq.push(4)
+  seq.push(9)
+  seq.push(2)
+  seq.push(7)
+  seq.push(13)
+
+  firm opts
+    make adamw-train-options
+      bind epochs, 60
+      bind peak-learning-rate, 0.04
+      bind minimum-learning-rate, 0.004
+      bind warmup-steps, 5
+      bind maximum-gradient-norm, 2.0
+      bind weight-decay, 0.01
+      bind beta-one, 0.9
+      bind beta-two, 0.999
+      bind epsilon, 0.00000001
+  firm report, train-sequence-adamw(initial-model, seq, opts)
+
+  want hold, is-equal(report.steps-completed, 60)
+  want hold, is-below(report.final-loss, multiply(0.25, report.initial-loss))
+
+  # Verify autoregressive predictions via transformer.term
+  # `forward-token` match the trained sequence targets.
+  firm kv-cache, make-kv-cache(2)
+  flex correct, 0
+  flex pos, 0
+
+  walk test
+    hook test, is-below(pos, 5)
+    hook hold
+      firm logits, forward-token(report.model, get(seq, pos), kv-cache)
+      firm predicted, argmax-float(logits)
+
+      fork test, is-equal(predicted, get(seq, add(pos, 1)))
+        hold
+          save correct, add(correct, 1)
+
+      save pos, add(pos, 1)
+
+  want hold, is-minimum(correct, 4)

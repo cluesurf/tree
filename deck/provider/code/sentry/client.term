@@ -1,0 +1,405 @@
+# Sentry DSN parser, event store capture, and Project Issues
+# REST API connector for `@tree/provider/sentry`.
+mark stable
+
+load @term/base/float
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-number
+  find as-text
+  find format, name json-format
+  find from-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-null
+  find is-object
+  find is-text
+  find make-object
+  find parse, name json-parse
+  find set-field
+
+load @term/base/list
+  find list
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find index-of
+  find last-index-of
+  find rune-code-at
+  find rune-count
+  find substring
+  find trim
+
+load ../intelligence/base
+  find error-kind
+  find provider-error
+
+load ../transport
+  find encode-query-string
+  find field-pair
+  find join-url
+  find make-bearer-headers
+  find percent-encode
+  find send-service-call
+  find service-call
+
+# Parsed Sentry Data Source Name
+# (`protocol://key@host/project`).
+form sentry-dsn
+  link protocol, like text
+  link public-key, like text
+  link host, like text
+  link project-identifier, like text
+
+# Event payload submitted to Sentry's `/api/{project}/store/`
+# endpoint.
+form sentry-event-input
+  link message, like text
+  link level, like text
+    fall 'error'
+  link environment, like text
+    fall 'production'
+  link release, like text
+    fall ''
+
+# Event ingestion reply returned by Sentry's store endpoint.
+form sentry-capture-reply
+  link event-identifier, like text
+
+# Auth token and project coordinates for Sentry's REST API v0.
+form sentry-api-credentials
+  link auth-token, like text
+  link organization-slug, like text
+  link project-slug, like text
+  link base-url, like text
+    fall 'https://sentry.io/api/0'
+
+# Issue summary returned by `/projects/{org}/{project}/issues/`.
+form sentry-issue-summary
+  link identifier, like text
+  link short-identifier, like text
+  link title, like text
+  link status, like text
+  link count, like number
+
+# Construct a non-retryable parse error.
+task parse-failure, mark private
+  take message, like text
+  like provider-error
+
+  back
+    make provider-error
+      bind kind, make error-kind.parse-error
+      bind status-code, 0
+      bind message, message
+      bind retryable, false
+
+# Safely read a JSON text field with an empty-text fallback.
+task read-text, mark private
+  take object, like dynamic
+  take field-name, like text
+  like text
+
+  fork test, not(is-object(object))
+    hold back ''
+
+  firm raw, get-field(object, field-name)
+
+  fork test, is-text(raw)
+    hold back as-text(raw)
+
+  back ''
+
+# Parse a non-negative ASCII integer from text, returning 0 on
+# non-digit input.
+task parse-digits, mark private
+  take raw-text, like text
+  like number
+
+  firm cleaned, trim(raw-text)
+  firm total-runes, rune-count(cleaned)
+
+  fork test, is-equal(total-runes, 0)
+    hold back 0
+
+  flex acc, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total-runes)
+    hook hold
+      firm code, rune-code-at(cleaned, index)
+
+      fork test
+        hook test, and(is-minimum(code, 48), is-maximum(code, 57))
+        hold
+          save acc, add(multiply(acc, 10), subtract(code, 48))
+        miss back 0
+
+      save index, add(index, 1)
+
+  back acc
+
+# Read a Sentry issue `count` field that may be encoded as
+# either a JSON string (`"42"`) or a JSON number (`42`).
+task read-count, mark private
+  take object, like dynamic
+  take field-name, like text
+  like number
+
+  fork test, not(is-object(object))
+    hold back 0
+
+  firm raw, get-field(object, field-name)
+
+  fork test, is-text(raw)
+    hold back parse-digits(as-text(raw))
+  fork test
+    hook test
+      or
+        is-null(raw)
+        is-boolean(raw)
+        is-array(raw)
+        is-object(raw)
+    hold back 0
+
+  back to-number(as-number(raw))
+
+# Parse a Sentry DSN of the form
+# `https://{public-key}@{host}/{project-identifier}` (or
+# `http://` with an optional `:port` for local relay testing).
+task parse-dsn
+  take dsn-text, like text
+  like result
+    like sentry-dsn
+    like provider-error
+
+  firm cleaned, trim(dsn-text)
+  firm scheme-pos, index-of(cleaned, '://')
+
+  fork test, is-below(scheme-pos, 1)
+    hold
+      back make error, bind value, parse-failure('sentry DSN missing protocol scheme')
+
+  firm protocol, substring(cleaned, 0, scheme-pos)
+
+  fork test
+    hook test
+      and
+        is-unequal(protocol, 'https')
+        is-unequal(protocol, 'http')
+    hold
+      back
+        make error
+          bind value, parse-failure('sentry DSN protocol must be http or https')
+
+  firm after-scheme, substring(cleaned, add(scheme-pos, 3))
+  firm at-pos, index-of(after-scheme, '@')
+
+  fork test, is-below(at-pos, 1)
+    hold
+      back
+        make error, bind value, parse-failure('sentry DSN missing public key before @')
+
+  firm raw-auth, substring(after-scheme, 0, at-pos)
+  firm colon-pos, index-of(raw-auth, ':')
+  firm public-key
+    fork test, is-minimum(colon-pos, 0)
+      hold
+        substring(raw-auth, 0, colon-pos)
+      miss
+        raw-auth
+
+  fork test, is-equal(trim(public-key), '')
+    hold
+      back make error, bind value, parse-failure('sentry DSN public key is empty')
+
+  firm host-and-path, substring(after-scheme, add(at-pos, 1))
+  firm slash-pos, last-index-of(host-and-path, '/')
+
+  fork test, is-below(slash-pos, 1)
+    hold
+      back
+        make error
+          bind value, parse-failure('sentry DSN missing project identifier path')
+
+  firm host, trim(substring(host-and-path, 0, slash-pos))
+  firm project-identifier, trim(substring(host-and-path, add(slash-pos, 1)))
+
+  fork test
+    hook test
+      or
+        is-equal(host, '')
+        is-equal(project-identifier, '')
+    hold
+      back
+        make error
+          bind value, parse-failure('sentry DSN missing host or project identifier')
+
+  back
+    make okay
+      bind value
+        make sentry-dsn
+          bind protocol, protocol
+          bind public-key, public-key
+          bind host, host
+          bind project-identifier, project-identifier
+
+# Capture an event into Sentry via
+# `POST {protocol}://{host}/api/{project-identifier}/store/`
+# authenticated with the `X-Sentry-Auth` header.
+task capture-event, mark async
+  take dsn, like sentry-dsn
+  take event, like sentry-event-input
+  like result
+    like sentry-capture-reply
+    like provider-error
+
+  firm payload, make-object()
+
+  set-field(payload, 'message', from-text(event.message))
+  set-field(payload, 'level', from-text(event.level))
+  set-field(payload, 'environment', from-text(event.environment))
+  set-field(payload, 'platform', from-text('term'))
+
+  fork test, is-unequal(trim(event.release), '')
+    hold
+      set-field(payload, 'release', from-text(event.release))
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+  firm auth-header
+    'Sentry sentry_version=7, sentry_client=tree-provider/1.0, sentry_key={dsn.public-key}'
+
+  headers.set('content-type', 'application/json')
+  headers.set('x-sentry-auth', auth-header)
+
+  firm endpoint-url
+    '{dsn.protocol}://{dsn.host}/api/{percent-encode(dsn.project-identifier)}/store/'
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'POST'
+        bind url, endpoint-url
+        bind body, json-format(payload)
+        bind headers, headers
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-object(parsed))
+        hold
+          back
+            make error
+              bind value, parse-failure('sentry capture response is not a JSON object')
+
+      back
+        make okay
+          bind value
+            make sentry-capture-reply, bind event-identifier, read-text(parsed, 'id')
+
+# Build default production Sentry REST API v0 credentials.
+task telemetry-endpoint
+  take auth-token, like text
+  take organization-slug, like text
+  take project-slug, like text
+  like sentry-api-credentials
+
+  back
+    make sentry-api-credentials
+      bind auth-token, auth-token
+      bind organization-slug, organization-slug
+      bind project-slug, project-slug
+      bind base-url, 'https://sentry.io/api/0'
+
+# List Sentry project issues via
+# `GET /projects/{organization}/{project}/issues/?query=...`.
+task list-project-issues, mark async
+  take credentials, like sentry-api-credentials
+  take query, like text
+    fall ''
+  like result
+    like list, like sentry-issue-summary
+    like provider-error
+
+  flex query-pairs, like list, like field-pair
+    make list
+
+  fork test, is-unequal(trim(query), '')
+    hold
+      query-pairs.push
+        make field-pair
+          bind key, 'query'
+          bind value, trim(query)
+
+  firm query-string, encode-query-string(query-pairs)
+  firm path
+    '/projects/{percent-encode(credentials.organization-slug)}/{percent-encode(credentials.project-slug)}/issues/{query-string}'
+  firm reply-result
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, join-url(credentials.base-url, path)
+        bind body, ''
+        bind headers, make-bearer-headers(credentials.auth-token, '')
+        bind timeout-milliseconds, 30000
+        bind maximum-retries, 2
+      wait true
+
+  sift reply-result
+    case error
+      link value, name failure
+      back make error, bind value, failure
+
+    case okay
+      link value, name reply
+      firm parsed, json-parse(reply.body)
+
+      fork test, not(is-array(parsed))
+        hold
+          back
+            make error
+              bind value, parse-failure('sentry issues response is not a JSON array')
+
+      flex issues, like list, like sentry-issue-summary
+        make list
+      firm count, array-size(parsed)
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, count)
+        hook hold
+          firm entry, array-item(parsed, index)
+
+          issues.push
+            make sentry-issue-summary
+              bind identifier, read-text(entry, 'id')
+              bind short-identifier, read-text(entry, 'shortId')
+              bind title, read-text(entry, 'title')
+              bind status, read-text(entry, 'status')
+              bind count, read-count(entry, 'count')
+
+          save index, add(index, 1)
+
+      back make okay, bind value, issues

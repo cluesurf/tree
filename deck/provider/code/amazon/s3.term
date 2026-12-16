@@ -1,0 +1,738 @@
+# S3-compatible object storage connector (AWS S3, Cloudflare R2,
+# DigitalOcean Spaces, MinIO) with AWS Signature Version 4
+# (HMAC-SHA256) request signing and ListObjectsV2 XML parsing.
+mark stable
+
+load @term/base/bit
+  find bitwise-exclusive-or
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find concat
+  find from-hex
+  find from-text
+  find length, name bytes-length
+  find to-hex
+
+load @term/base/cryptography/digest
+  find digest-sha256-bytes-text
+  find digest-sha256-text
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find ends-with
+  find index-of
+  find replace-all
+  find rune-at
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find to-upper-case
+  find trim
+
+load @term/base/time
+  find now-instant
+
+load ../intelligence/base
+  find provider-error
+
+load ../transport
+  find percent-encode
+  find send-service-call
+  find service-call
+
+# S3-compatible storage endpoint and SigV4 signing credentials.
+form storage-endpoint
+  link endpoint-url, like text
+  link region, like text
+  link bucket, like text
+  link access-key, like text
+  link secret-key, like text
+  link path-style, like boolean
+    fall true
+
+# Stored or fetched bucket object payload and metadata.
+form storage-object
+  link key, like text
+  link body, like text
+  link content-type, like text
+  link etag, like text
+
+# Single object summary entry returned by `list-bucket-objects`.
+form storage-list-item
+  link key, like text
+  link size-bytes, like number
+  link etag, like text
+
+# Canonical AWS Signature Version 4 signing inputs.
+form sigv4-context
+  link method, like text
+  link canonical-uri, like text
+  link canonical-query, like text
+  link timestamp-iso, like text
+  link payload-hash, like text
+
+# RFC 2104 HMAC-SHA256 over Term's synchronous FIPS 180-4
+# SHA-256.
+task hmac-sha256-bytes, mark private
+  take secret, like bytes
+  take message, like bytes
+  like bytes
+
+  firm block-size, 64
+  flex key-bytes, secret
+
+  fork test, is-above(bytes-length(key-bytes), block-size)
+    hold
+      save key-bytes, from-hex(digest-sha256-bytes-text(key-bytes))
+
+  firm inner-pad, make-byte-builder()
+  firm outer-pad, make-byte-builder()
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, block-size)
+    hook hold
+      firm octet, byte-at-or(key-bytes, index, 0)
+
+      inner-pad.append-byte(bitwise-exclusive-or(octet, 54))
+      outer-pad.append-byte(bitwise-exclusive-or(octet, 92))
+
+      save index, add(index, 1)
+
+  firm inner-input, concat(inner-pad.finish(), message)
+  firm inner-digest, from-hex(digest-sha256-bytes-text(inner-input))
+  firm outer-input, concat(outer-pad.finish(), inner-digest)
+
+  back from-hex(digest-sha256-bytes-text(outer-input))
+
+# Zero-pad a non-negative integer to `width` decimal digits.
+task pad-decimal, mark private
+  take value, like number
+  take width, like number
+  like text
+
+  flex rendered, '{value}'
+
+  walk test
+    hook test, is-below(rune-count(rendered), width)
+    hook hold
+      save rendered, '0{rendered}'
+
+  back rendered
+
+# Format the current UTC wall-clock time as `YYYYMMDDTHHMMSSZ`
+# using Howard Hinnant's civil-from-days algorithm.
+task format-utc-timestamp, mark private
+  like text
+
+  firm epoch-milliseconds, now-instant().to-epoch-milliseconds()
+  firm epoch-seconds, divide(epoch-milliseconds, 1000)
+  firm days-since-epoch, divide(epoch-seconds, 86400)
+  firm seconds-of-day, modulo(epoch-seconds, 86400)
+  firm shifted-days, add(days-since-epoch, 719468)
+  firm era, divide(shifted-days, 146097)
+  firm day-of-era, subtract(shifted-days, multiply(era, 146097))
+  firm year-of-era
+    divide
+      add
+        subtract subtract(day-of-era, divide(day-of-era, 1460))
+          divide(day-of-era, 146096)
+        divide(day-of-era, 36524)
+      365
+  firm raw-year, add(year-of-era, multiply(era, 400))
+  firm day-of-year
+    subtract day-of-era
+      subtract add(multiply(365, year-of-era), divide(year-of-era, 4))
+        divide(year-of-era, 100)
+  firm march-month, divide(add(multiply(5, day-of-year), 2), 153)
+  firm day, add(subtract(day-of-year, divide(add(multiply(153, march-month), 2), 5)), 1)
+  firm month
+    fork test, is-below(march-month, 10)
+      hold
+        add(march-month, 3)
+      miss
+        subtract(march-month, 9)
+  firm year
+    fork test, is-maximum(month, 2)
+      hold
+        add(raw-year, 1)
+      miss
+        raw-year
+  firm hour, divide(seconds-of-day, 3600)
+  firm minute, divide(modulo(seconds-of-day, 3600), 60)
+  firm second, modulo(seconds-of-day, 60)
+  firm yyyy, pad-decimal(year, 4)
+  firm mm, pad-decimal(month, 2)
+  firm dd, pad-decimal(day, 2)
+  firm hh, pad-decimal(hour, 2)
+  firm mi, pad-decimal(minute, 2)
+  firm ss, pad-decimal(second, 2)
+
+  back '{yyyy}{mm}{dd}T{hh}{mi}{ss}Z'
+
+# Strip any trailing slash from a URL.
+task strip-trailing-slash, mark private
+  take raw-url, like text
+  like text
+
+  firm cleaned, trim(raw-url)
+
+  fork test, ends-with(cleaned, '/')
+    hold
+      back substring(cleaned, 0, subtract(rune-count(cleaned), 1))
+
+  back cleaned
+
+# Percent-encode an S3 object key while preserving `/`
+# separators.
+task encode-object-path, mark private
+  take key, like text
+  like text
+
+  flex trimmed, trim(key)
+
+  fork test, starts-with(trimmed, '/')
+    hold
+      save trimmed, substring(trimmed, 1)
+
+  fork test, is-equal(trimmed, '')
+    hold back ''
+
+  firm segments, split(trimmed, '/')
+
+  flex output, ''
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, segments.length)
+    hook hold
+      firm encoded, percent-encode(get(segments, index))
+
+      fork test, is-equal(index, 0)
+        hold
+          save output, encoded
+        miss
+          save output, '{output}/{encoded}'
+
+      save index, add(index, 1)
+
+  back output
+
+# Extract the `host[:port]` authority component from a full URL.
+task extract-url-host, mark private
+  take raw-url, like text
+  like text
+
+  firm cleaned, trim(raw-url)
+  firm scheme-index, index-of(cleaned, '://')
+  flex rest, cleaned
+
+  fork test, is-minimum(scheme-index, 0)
+    hold
+      save rest, substring(cleaned, add(scheme-index, 3))
+
+  firm slash-index, index-of(rest, '/')
+
+  fork test, is-minimum(slash-index, 0)
+    hold
+      save rest, substring(rest, 0, slash-index)
+
+  firm query-index, index-of(rest, '?')
+
+  fork test, is-minimum(query-index, 0)
+    hold
+      save rest, substring(rest, 0, query-index)
+
+  back rest
+
+# Extract the canonical URI path (`/...`) from a full URL.
+task extract-url-path, mark private
+  take raw-url, like text
+  like text
+
+  firm cleaned, trim(raw-url)
+  firm scheme-index, index-of(cleaned, '://')
+  flex rest, cleaned
+
+  fork test, is-minimum(scheme-index, 0)
+    hold
+      save rest, substring(cleaned, add(scheme-index, 3))
+
+  firm query-index, index-of(rest, '?')
+
+  fork test, is-minimum(query-index, 0)
+    hold
+      save rest, substring(rest, 0, query-index)
+
+  firm slash-index, index-of(rest, '/')
+
+  fork test, is-below(slash-index, 0)
+    hold back '/'
+
+  back substring(rest, slash-index)
+
+# Unescape standard XML character entities.
+task unescape-xml, mark private
+  take value, like text
+  like text
+
+  flex output, replace-all(value, '&quot;', '"')
+  save output, replace-all(output, '&apos;', '\'')
+  save output, replace-all(output, '&lt;', '<')
+  save output, replace-all(output, '&gt;', '>')
+  save output, replace-all(output, '&amp;', '&')
+
+  back output
+
+# Extract inner text between `<tag>` and `</tag>` inside an XML
+# fragment.
+task extract-xml-tag, mark private
+  take xml, like text
+  take tag, like text
+  like text
+
+  firm open-tag, '<{tag}>'
+  firm close-tag, '</{tag}>'
+  firm start, index-of(xml, open-tag)
+
+  fork test, is-below(start, 0)
+    hold back ''
+
+  firm content-start, add(start, rune-count(open-tag))
+  firm tail, substring(xml, content-start)
+  firm end-offset, index-of(tail, close-tag)
+
+  fork test, is-below(end-offset, 0)
+    hold back ''
+
+  back unescape-xml(substring(tail, 0, end-offset))
+
+# Parse a non-negative base-10 integer string with fallback 0.
+task parse-unsigned-integer, mark private
+  take value, like text
+  like number
+
+  firm cleaned, trim(value)
+  firm total-runes, rune-count(cleaned)
+
+  flex total, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total-runes)
+    hook hold
+      firm letter, rune-at(cleaned, index)
+      flex digit, -1
+
+      fork test
+        hook test, is-equal(letter, '0')
+        hold
+          save digit, 0
+        hook test, is-equal(letter, '1')
+        hold
+          save digit, 1
+        hook test, is-equal(letter, '2')
+        hold
+          save digit, 2
+        hook test, is-equal(letter, '3')
+        hold
+          save digit, 3
+        hook test, is-equal(letter, '4')
+        hold
+          save digit, 4
+        hook test, is-equal(letter, '5')
+        hold
+          save digit, 5
+        hook test, is-equal(letter, '6')
+        hold
+          save digit, 6
+        hook test, is-equal(letter, '7')
+        hold
+          save digit, 7
+        hook test, is-equal(letter, '8')
+        hold
+          save digit, 8
+        hook test, is-equal(letter, '9')
+        hold
+          save digit, 9
+
+      fork test, is-minimum(digit, 0)
+        hold
+          save total, add(multiply(total, 10), digit)
+
+      save index, add(index, 1)
+
+  back total
+
+# Read a case-insensitive header value from a reply header map.
+task read-header-value, mark private
+  take headers
+    like hash
+      like text
+      like text
+  take lower-name, like text
+  take title-name, like text
+  like text
+
+  fork test, headers.has(lower-name)
+    hold back headers.get(lower-name)
+  fork test, headers.has(title-name)
+    hold back headers.get(title-name)
+
+  back ''
+
+# Construct a path-style S3-compatible `storage-endpoint` (chain
+# `with-storage-secret` to attach the secret access key).
+task make-storage-endpoint
+  take endpoint-url, like text
+  take region, like text
+  take bucket, like text
+  take access-key, like text
+  like storage-endpoint
+
+  back
+    make storage-endpoint
+      bind endpoint-url, strip-trailing-slash(endpoint-url)
+      bind region, trim(region)
+      bind bucket, trim(bucket)
+      bind access-key, trim(access-key)
+      bind secret-key, ''
+      bind path-style, true
+
+# Attach a secret access key to an existing `storage-endpoint`.
+task with-storage-secret
+  take endpoint, like storage-endpoint
+  take secret-key, like text
+  like storage-endpoint
+
+  back
+    make storage-endpoint
+      bind endpoint-url, endpoint.endpoint-url
+      bind region, endpoint.region
+      bind bucket, endpoint.bucket
+      bind access-key, endpoint.access-key
+      bind secret-key, secret-key
+      bind path-style, endpoint.path-style
+
+# Switch a `storage-endpoint` to virtual-hosted-style URLs
+# (`https://{bucket}.{host}/{key}`).
+task with-virtual-host
+  take endpoint, like storage-endpoint
+  like storage-endpoint
+
+  back
+    make storage-endpoint
+      bind endpoint-url, endpoint.endpoint-url
+      bind region, endpoint.region
+      bind bucket, endpoint.bucket
+      bind access-key, endpoint.access-key
+      bind secret-key, endpoint.secret-key
+      bind path-style, false
+
+# Build the full request URL for `key` on `endpoint` (path-style
+# `{endpoint}/{bucket}/{key}` or virtual-hosted
+# `{scheme}://{bucket}.{host}/{key}`).
+task build-object-url
+  take endpoint, like storage-endpoint
+  take key, like text
+  like text
+
+  firm clean-endpoint, strip-trailing-slash(endpoint.endpoint-url)
+  firm encoded-key, encode-object-path(key)
+
+  fork test, endpoint.path-style
+    hold
+      fork test, is-equal(encoded-key, '')
+        hold back '{clean-endpoint}/{endpoint.bucket}'
+
+      back '{clean-endpoint}/{endpoint.bucket}/{encoded-key}'
+
+  firm scheme-index, index-of(clean-endpoint, '://')
+  firm scheme
+    fork test, is-minimum(scheme-index, 0)
+      hold
+        substring(clean-endpoint, 0, scheme-index)
+      miss
+        'https'
+  firm host, extract-url-host(clean-endpoint)
+
+  fork test, is-equal(encoded-key, '')
+    hold back '{scheme}://{endpoint.bucket}.{host}'
+
+  back '{scheme}://{endpoint.bucket}.{host}/{encoded-key}'
+
+# Build the exact AWS Signature Version 4 canonical request
+# string.
+task build-canonical-request
+  take context, like sigv4-context
+  take host, like text
+  like text
+
+  firm method-upper, to-upper-case(trim(context.method))
+  firm lower-host, to-lower-case(trim(host))
+  firm canonical-headers
+    'host:{lower-host}\nx-amz-content-sha256:{context.payload-hash}\nx-amz-date:{context.timestamp-iso}\n'
+  firm signed-headers, 'host;x-amz-content-sha256;x-amz-date'
+
+  back '{method-upper}\n{context.canonical-uri}\n{context.canonical-query}\n{canonical-headers}\n{signed-headers}\n{context.payload-hash}'
+
+# Compute the AWS Signature Version 4 `Authorization` header
+# value
+# (`AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...`).
+task build-authorization-header
+  take endpoint, like storage-endpoint
+  take context, like sigv4-context
+  take host, like text
+  like text
+
+  firm date-stamp, substring(context.timestamp-iso, 0, 8)
+  firm credential-scope, '{date-stamp}/{endpoint.region}/s3/aws4_request'
+  firm canonical-request, build-canonical-request(context, host)
+  firm canonical-hash, digest-sha256-text(canonical-request)
+  firm string-to-sign
+    'AWS4-HMAC-SHA256\n{context.timestamp-iso}\n{credential-scope}\n{canonical-hash}'
+  firm k-secret, from-text('AWS4{endpoint.secret-key}')
+  firm k-date, hmac-sha256-bytes(k-secret, from-text(date-stamp))
+  firm k-region, hmac-sha256-bytes(k-date, from-text(endpoint.region))
+  firm k-service, hmac-sha256-bytes(k-region, from-text('s3'))
+  firm k-signing, hmac-sha256-bytes(k-service, from-text('aws4_request'))
+  firm signature, to-hex(hmac-sha256-bytes(k-signing, from-text(string-to-sign)))
+
+  back 'AWS4-HMAC-SHA256 Credential={endpoint.access-key}/{credential-scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={signature}'
+
+# Build signed SigV4 HTTP headers for an S3-compatible call.
+task build-signed-headers, mark private
+  take endpoint, like storage-endpoint
+  take method, like text
+  take target-url, like text
+  take canonical-query, like text
+  take body, like text
+  take content-type, like text
+  like hash
+    like text
+    like text
+
+  firm host, extract-url-host(target-url)
+  firm canonical-uri, extract-url-path(target-url)
+  firm payload-hash, digest-sha256-text(body)
+  firm timestamp-iso, format-utc-timestamp()
+  firm context
+    make sigv4-context
+      bind method, method
+      bind canonical-uri, canonical-uri
+      bind canonical-query, canonical-query
+      bind timestamp-iso, timestamp-iso
+      bind payload-hash, payload-hash
+  firm authorization, build-authorization-header(endpoint, context, host)
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('host', host)
+  headers.set('x-amz-content-sha256', payload-hash)
+  headers.set('x-amz-date', timestamp-iso)
+  headers.set('authorization', authorization)
+
+  fork test, is-unequal(trim(content-type), '')
+    hold
+      headers.set('content-type', content-type)
+
+  back headers
+
+# Upload an object into an S3-compatible bucket using SigV4
+# signing.
+task put-bucket-object, mark async
+  take endpoint, like storage-endpoint
+  take key, like text
+  take body, like text
+  take content-type, like text
+    fall 'application/octet-stream'
+  like result
+    like storage-object
+    like provider-error
+
+  firm target-url, build-object-url(endpoint, key)
+  firm headers
+    build-signed-headers(endpoint, 'PUT', target-url, '', body, content-type)
+  firm response-result
+    send-service-call
+      make service-call
+        bind method, 'PUT'
+        bind url, target-url
+        bind body, body
+        bind headers, headers
+      wait true
+
+  sift response-result
+    case error
+      back make error, bind value, response-result.value
+
+    case okay
+      firm reply, response-result.value
+      firm etag, read-header-value(reply.headers, 'etag', 'ETag')
+
+      back
+        make okay
+          bind value
+            make storage-object
+              bind key, key
+              bind body, body
+              bind content-type, content-type
+              bind etag, etag
+
+# Download an object from an S3-compatible bucket using SigV4
+# signing.
+task get-bucket-object, mark async
+  take endpoint, like storage-endpoint
+  take key, like text
+  like result
+    like storage-object
+    like provider-error
+
+  firm target-url, build-object-url(endpoint, key)
+  firm headers, build-signed-headers(endpoint, 'GET', target-url, '', '', '')
+  firm response-result
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, target-url
+        bind body, ''
+        bind headers, headers
+      wait true
+
+  sift response-result
+    case error
+      back make error, bind value, response-result.value
+
+    case okay
+      firm reply, response-result.value
+      firm content-type
+        read-header-value(reply.headers, 'content-type', 'Content-Type')
+      firm etag, read-header-value(reply.headers, 'etag', 'ETag')
+
+      back
+        make okay
+          bind value
+            make storage-object
+              bind key, key
+              bind body, reply.body
+              bind content-type, content-type
+              bind etag, etag
+
+# Delete an object from an S3-compatible bucket using SigV4
+# signing.
+task delete-bucket-object, mark async
+  take endpoint, like storage-endpoint
+  take key, like text
+  like result
+    like boolean
+    like provider-error
+
+  firm target-url, build-object-url(endpoint, key)
+  firm headers, build-signed-headers(endpoint, 'DELETE', target-url, '', '', '')
+  firm response-result
+    send-service-call
+      make service-call
+        bind method, 'DELETE'
+        bind url, target-url
+        bind body, ''
+        bind headers, headers
+      wait true
+
+  sift response-result
+    case error
+      back make error, bind value, response-result.value
+    case okay
+      back make okay, bind value, true
+
+# Parse S3 ListObjectsV2 XML `<Contents>` entries into a list of
+# `storage-list-item`.
+task parse-list-xml, mark private
+  take xml-body, like text
+  like list, like storage-list-item
+
+  flex items, like list, like storage-list-item
+    make list
+  flex cursor, xml-body
+  firm open-marker, '<Contents>'
+  firm close-marker, '</Contents>'
+
+  walk test
+    hook test, is-minimum(index-of(cursor, open-marker), 0)
+    hook hold
+      firm open-at, index-of(cursor, open-marker)
+      firm after-open, substring(cursor, add(open-at, rune-count(open-marker)))
+      firm close-at, index-of(after-open, close-marker)
+
+      fork test, is-below(close-at, 0)
+        hold
+          save cursor, ''
+        miss
+          firm block, substring(after-open, 0, close-at)
+          firm item-key, extract-xml-tag(block, 'Key')
+          firm size-text, extract-xml-tag(block, 'Size')
+          firm item-etag, extract-xml-tag(block, 'ETag')
+
+          items.push
+            make storage-list-item
+              bind key, item-key
+              bind size-bytes, parse-unsigned-integer(size-text)
+              bind etag, item-etag
+
+          save cursor, substring(after-open, add(close-at, rune-count(close-marker)))
+
+  back items
+
+# List objects in an S3-compatible bucket using ListObjectsV2
+# (`GET ?list-type=2&prefix=...`) and SigV4 signing.
+task list-bucket-objects, mark async
+  take endpoint, like storage-endpoint
+  take prefix, like text
+    fall ''
+  like result
+    like list, like storage-list-item
+    like provider-error
+
+  firm bucket-url, build-object-url(endpoint, '')
+  firm clean-prefix, trim(prefix)
+  firm canonical-query
+    fork test, is-unequal(clean-prefix, '')
+      hold
+        'list-type=2&prefix={percent-encode(clean-prefix)}'
+      miss
+        'list-type=2'
+  firm target-url, '{bucket-url}?{canonical-query}'
+  firm headers
+    build-signed-headers(endpoint, 'GET', target-url, canonical-query, '', '')
+  firm response-result
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, target-url
+        bind body, ''
+        bind headers, headers
+      wait true
+
+  sift response-result
+    case error
+      back make error, bind value, response-result.value
+    case okay
+      back make okay, bind value, parse-list-xml(response-result.value.body)

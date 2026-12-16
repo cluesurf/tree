@@ -1,0 +1,228 @@
+# Shared HTTP transport, automatic 429/5xx retry backoff, URL
+# joining, and RFC 3986 query/form encoding for all
+# `@tree/provider` connectors (AI, Cloud, Payments, Comms, and
+# Dev).
+mark stable
+
+load @term/base/clock
+  find sleep
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/network/http
+  find request
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find ends-with
+  find replace-all
+  find rune-count
+  find starts-with
+  find substring
+  find trim
+
+load ./intelligence/base
+  find backoff-milliseconds
+  find classify-status
+  find error-kind
+  find provider-error
+
+# Key-value pair used for URL query strings and form bodies.
+form field-pair
+  link key, like text
+  link value, like text
+
+# Outbound HTTP request envelope executed by
+# `send-service-call`.
+form service-call
+  link method, like text
+  link url, like text
+  link body, like text
+    fall ''
+  link headers
+    like hash
+      like text
+      like text
+  link timeout-milliseconds, like number
+    fall 30000
+  link maximum-retries, like number
+    fall 2
+
+# Successful 2xx HTTP response returned by `send-service-call`.
+form service-reply
+  link status, like number
+  link body, like text
+  link headers
+    like hash
+      like text
+      like text
+
+# Join a base URL and path segment without duplicate slashes.
+task join-url
+  take base-url, like text
+  take path, like text
+  like text
+
+  firm trimmed-base, trim(base-url)
+  firm clean-base
+    fork test, ends-with(trimmed-base, '/')
+      hold
+        substring(trimmed-base, 0, subtract(rune-count(trimmed-base), 1))
+      miss
+        trimmed-base
+  firm trimmed-path, trim(path)
+
+  fork test, is-equal(trimmed-path, '')
+    hold back clean-base
+  fork test, starts-with(trimmed-path, '/')
+    hold back '{clean-base}{trimmed-path}'
+
+  back '{clean-base}/{trimmed-path}'
+
+# Percent-encode reserved URL/form characters for safe query
+# strings and `application/x-www-form-urlencoded` bodies.
+task percent-encode
+  take value, like text
+  like text
+
+  flex out, replace-all(value, '%', '%25')
+  save out, replace-all(out, ' ', '%20')
+  save out, replace-all(out, '&', '%26')
+  save out, replace-all(out, '=', '%3D')
+  save out, replace-all(out, '+', '%2B')
+  save out, replace-all(out, '?', '%3F')
+  save out, replace-all(out, '#', '%23')
+  save out, replace-all(out, '/', '%2F')
+  save out, replace-all(out, ':', '%3A')
+  save out, replace-all(out, '@', '%40')
+  save out, replace-all(out, '[', '%5B')
+  save out, replace-all(out, ']', '%5D')
+
+  back out
+
+# Encode key-value pairs as `application/x-www-form-urlencoded`.
+task encode-form-fields
+  take pairs, like list, like field-pair
+  like text
+
+  flex out, ''
+  firm count, pairs.length
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm pair, get(pairs, idx)
+      firm piece, '{percent-encode(pair.key)}={percent-encode(pair.value)}'
+
+      fork test, is-equal(idx, 0)
+        hold
+          save out, piece
+        miss
+          save out, '{out}&{piece}'
+
+      save idx, add(idx, 1)
+
+  back out
+
+# Encode key-value pairs into a query string (`?a=1&b=2` or
+# `""`).
+task encode-query-string
+  take pairs, like list, like field-pair
+  like text
+
+  fork test, is-equal(pairs.length, 0)
+    hold back ''
+
+  firm body, encode-form-fields(pairs)
+  back '?{body}'
+
+# Build standard Bearer Authorization + Content-Type headers.
+task make-bearer-headers
+  take token, like text
+  take content-type, like text
+    fall 'application/json'
+  like hash
+    like text
+    like text
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  fork test, is-unequal(trim(content-type), '')
+    hold
+      headers.set('content-type', content-type)
+
+  fork test, is-unequal(trim(token), '')
+    hold
+      headers.set('authorization', 'Bearer {token}')
+
+  back headers
+
+# Execute a live HTTP call with unified `provider-error`
+# classification and exponential retry backoff on 429 and 5xx.
+task send-service-call, mark async
+  take call, like service-call
+  like result
+    like service-reply
+    like provider-error
+
+  firm max-attempts, add(call.maximum-retries, 1)
+
+  flex attempt, 0
+  flex last-err
+    make provider-error
+      bind kind, make error-kind.network-error
+      bind status-code, 0
+      bind message, 'service call did not execute'
+      bind retryable, false
+
+  walk test
+    hook test, is-below(attempt, max-attempts)
+    hook hold
+      firm resp
+        request call.method
+          call.url
+          call.body
+          call.headers
+          call.timeout-milliseconds
+          wait true
+
+      fork test
+        hook test
+          and
+            is-minimum(resp.status, 200)
+            is-below(resp.status, 300)
+        hold
+          back
+            make okay
+              bind value
+                make service-reply
+                  bind status, resp.status
+                  bind body, resp.body
+                  bind headers, resp.headers
+
+      save last-err, classify-status(resp.status, resp.body)
+
+      fork test
+        hook test
+          and
+            last-err.retryable
+            is-below(add(attempt, 1), max-attempts)
+        hold
+          sleep(backoff-milliseconds(attempt, 200), wait true)
+        miss back make error, bind value, last-err
+
+      save attempt, add(attempt, 1)
+
+  back make error, bind value, last-err
