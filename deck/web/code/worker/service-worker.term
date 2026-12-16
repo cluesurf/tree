@@ -1,0 +1,206 @@
+# Deterministic Service Worker cache-strategy router evaluating
+# longest-prefix routes across `cache-first`, `network-first`,
+# `stale-while-revalidate`, `network-only`, and `cache-only`.
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find rune-count
+  find starts-with
+
+# Caching policy governing how a Service Worker fulfills a
+# matched fetch event.
+form cache-strategy
+  case cache-first
+  case network-first
+  case stale-while-revalidate
+  case network-only
+  case cache-only
+
+# One prefix-scoped Service Worker cache routing rule.
+form service-worker-route
+  link path-prefix, like text
+  link strategy, like cache-strategy
+  link cache-name, like text
+  link maximum-age-seconds, like number
+
+# Return the canonical kebab-case name of a `cache-strategy`.
+task cache-strategy-name
+  take strategy, like cache-strategy
+  like text
+
+  sift strategy
+    case cache-first
+      back 'cache-first'
+    case network-first
+      back 'network-first'
+    case stale-while-revalidate
+      back 'stale-while-revalidate'
+    case network-only
+      back 'network-only'
+    case cache-only
+      back 'cache-only'
+
+# Longest-prefix Service Worker router evaluating fetch
+# decisions deterministically from cache hit, entry age, and
+# connectivity state.
+form service-worker-router, mark shared
+  link routes, like list, like service-worker-route
+  link default-strategy, like cache-strategy
+
+  # Register a prefix-scoped `service-worker-route`.
+  task add-route
+    take self
+    take path-prefix, like text
+    take strategy, like cache-strategy
+    take cache-name, like text
+    take maximum-age-seconds, like number
+      fall 3600
+    like void
+
+    self.routes.push
+      make service-worker-route
+        bind path-prefix, path-prefix
+        bind strategy, strategy
+        bind cache-name, cache-name
+        bind maximum-age-seconds, maximum-age-seconds
+
+  # Return the longest matching `service-worker-route` for
+  # `url-path`, or `none` if no route prefix matches.
+  task match-route
+    take self
+    take url-path, like text
+    like maybe, like service-worker-route
+
+    flex best-route, like maybe, like service-worker-route
+      make none
+    flex best-length, subtract(0, 1)
+
+    walk self.routes
+      take site, name candidate
+
+      fork test
+        hook test, starts-with(url-path, candidate.path-prefix)
+        hold
+          firm prefix-length, rune-count(candidate.path-prefix)
+
+          fork test
+            hook test, is-above(prefix-length, best-length)
+            hold
+              save best-length, prefix-length
+              save best-route, make some, bind value, candidate
+
+    back best-route
+
+  # Resolve the active `cache-strategy` for `url-path`, falling
+  # back to `self.default-strategy` when no route matches.
+  task match-strategy
+    take self
+    take url-path, like text
+    like cache-strategy
+
+    firm matched, self.match-route(url-path)
+
+    sift matched
+      case some
+        back matched.value.strategy
+      case none
+        back self.default-strategy
+
+  # Evaluate the deterministic fetch action for `url-path` given
+  # cache hit state, cached entry age in seconds, and network
+  # availability. Returns one of `'serve-cache'`,
+  # `'fetch-network'`, `'serve-cache-and-revalidate'`, or
+  # `'offline-error'`.
+  task evaluate-fetch
+    take self
+    take url-path, like text
+    take cache-hit, like boolean
+    take cache-age-seconds, like number
+    take online, like boolean
+    like text
+
+    firm matched, self.match-route(url-path)
+    flex active-strategy, like cache-strategy
+      self.default-strategy
+    flex maximum-age-seconds, 3600
+
+    sift matched
+      case some
+        firm route, matched.value
+        save active-strategy, route.strategy
+        save maximum-age-seconds, route.maximum-age-seconds
+      case none
+        save active-strategy, self.default-strategy
+
+    firm is-fresh
+      and
+        cache-hit
+        not(is-above(cache-age-seconds, maximum-age-seconds))
+
+    sift active-strategy
+      case cache-first
+        fork test
+          hook test, is-fresh
+          hold back 'serve-cache'
+        fork test
+          hook test, online
+          hold back 'fetch-network'
+        fork test
+          hook test, cache-hit
+          hold back 'serve-cache'
+
+        back 'offline-error'
+      case network-first
+        fork test
+          hook test, online
+          hold back 'fetch-network'
+        fork test
+          hook test, cache-hit
+          hold back 'serve-cache'
+
+        back 'offline-error'
+      case stale-while-revalidate
+        fork test
+          hook test, and(cache-hit, online)
+          hold back 'serve-cache-and-revalidate'
+        fork test
+          hook test, cache-hit
+          hold back 'serve-cache'
+        fork test
+          hook test, online
+          hold back 'fetch-network'
+
+        back 'offline-error'
+      case network-only
+        fork test
+          hook test, online
+          hold back 'fetch-network'
+
+        back 'offline-error'
+      case cache-only
+        fork test
+          hook test, is-fresh
+          hold back 'serve-cache'
+
+        back 'offline-error'
+
+# Construct a `service-worker-router` with an optional fallback
+# strategy (defaulting to `network-first`).
+task make-service-worker-router
+  take default-strategy, like cache-strategy
+    fall make network-first
+  like service-worker-router
+
+  flex empty-routes, like list, like service-worker-route
+    make list
+
+  back
+    make service-worker-router
+      bind routes, empty-routes
+      bind default-strategy, default-strategy

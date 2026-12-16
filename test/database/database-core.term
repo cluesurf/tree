@@ -1,0 +1,398 @@
+# Unit and integration tests for `@tree/database` (typed SQL query algebra,
+# keyset pagination, checksummed migrations, and transactional outbox).
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains
+  find starts-with
+
+load @term/base/database/sqlite
+  find open-sqlite
+
+load @term/base/database/value
+  find sql-param
+  find sql-text
+  find sql-number
+  find transaction-decision
+
+load ../../deck/database/code/query/query
+  find sql-dialect
+  find comparison-operator
+  find query-predicate
+  find sort-direction
+  find aggregate-function
+  find aggregate-measure
+  find sql-placeholder
+  find quote-sql-identifier
+  find select-from
+  find filter-query
+  find order-query
+  find group-query
+  find limit-query
+  find for-first
+  find for-exactly-one
+  find compile-select
+  find run-select-sqlite
+
+load ../../deck/database/code/query/pagination
+  find keyset-cursor
+  find encode-keyset-cursor
+  find decode-keyset-cursor
+  find apply-keyset-page
+  find finalize-keyset-page
+
+load ../../deck/database/code/query/migration
+  find make-migration-step
+  find compute-migration-checksum
+  find verify-migration-plan
+  find run-migrations-sqlite
+  find list-applied-migrations-sqlite
+
+load ../../deck/database/code/query/outbox
+  find outbox-event-draft
+  find ensure-outbox-tables-sqlite
+  find with-outbox-transaction-sqlite
+  find append-outbox-event-sqlite
+  find read-partition-events-sqlite
+  find mark-outbox-dispatched-sqlite
+
+test 'database query: parameterized SQL compilation for Postgres and SQLite dialects'
+  firm pg, make dialect-postgres
+  firm sq, make dialect-sqlite
+  want equal, sql-placeholder(pg, 1), '$1'
+  want equal, sql-placeholder(pg, 3), '$3'
+  want equal, sql-placeholder(sq, 3), '?'
+  want equal, quote-sql-identifier('orders.created_at'), '"orders"."created_at"'
+
+  flex allowed, like list, like text
+    make list
+  allowed.push('id')
+  allowed.push('status')
+  allowed.push('amount')
+  allowed.push('workspace_id')
+
+  flex proj, like list, like text
+    make list
+  proj.push('id')
+  proj.push('amount')
+
+  firm base-q, select-from('orders', proj, allowed)
+  firm filtered
+    filter-query base-q
+      make predicate-compare
+        bind column, 'status'
+        bind operator, make operator-equal
+        bind value, sql-text('paid')
+  firm ordered, order-query(filtered, 'amount', make sort-descending)
+  firm limited, limit-query(ordered, 25)
+
+  firm pg-sql, compile-select(limited, pg)
+  want hold, contains(pg-sql.sql, 'SELECT "id", "amount" FROM "orders"')
+  want hold, contains(pg-sql.sql, 'WHERE "status" = $1')
+  want hold, contains(pg-sql.sql, 'ORDER BY "amount" DESC')
+  want hold, contains(pg-sql.sql, 'LIMIT $2')
+  want equal, pg-sql.parameters.length, 2
+
+  firm sq-sql, compile-select(limited, sq)
+  want hold, contains(sq-sql.sql, 'WHERE "status" = ?')
+  want hold, contains(sq-sql.sql, 'LIMIT ?')
+  want equal, sq-sql.parameters.length, 2
+
+  # Cardinality pushdown: for-first -> LIMIT 1, for-exactly-one -> LIMIT 2.
+  want hold, contains(compile-select(for-first(filtered), pg).sql, 'LIMIT 1')
+  want hold, contains(compile-select(for-exactly-one(filtered), pg).sql, 'LIMIT 2')
+
+  # GROUP BY + aggregate measure.
+  flex dims, like list, like text
+    make list
+  dims.push('status')
+  flex measures, like list, like aggregate-measure
+    make list
+  measures.push
+    make aggregate-measure
+      bind alias, 'total_amount'
+      bind function, make aggregate-sum
+      bind column, make some, bind value, 'amount'
+  flex g-proj, like list, like text
+    make list
+  g-proj.push('status')
+  firm grouped, group-query(select-from('orders', g-proj, allowed), dims, measures)
+  firm g-sql, compile-select(grouped, pg)
+  want hold, contains(g-sql.sql, 'SUM("amount") AS "total_amount"')
+  want hold, contains(g-sql.sql, 'GROUP BY "status"')
+
+test 'database pagination: opaque keyset cursor across equal sort keys and scope isolation'
+  firm db, open-sqlite(':memory:')
+  flex empty-params, like list, like sql-param
+    make list
+  db.run('CREATE TABLE items (id INTEGER PRIMARY KEY, score INTEGER NOT NULL, label TEXT NOT NULL)', empty-params)
+  flex row-p, like list, like sql-param
+    make list
+  row-p.push(sql-text('a'))
+  row-p.push(sql-text('b'))
+  row-p.push(sql-text('c'))
+  row-p.push(sql-text('d'))
+  row-p.push(sql-text('e'))
+  db.run('INSERT INTO items (id, score, label) VALUES (1, 100, ?), (2, 100, ?), (3, 90, ?), (4, 80, ?), (5, 80, ?)', row-p)
+
+  flex cols, like list, like text
+    make list
+  cols.push('id')
+  cols.push('score')
+  cols.push('label')
+  firm base-q, select-from('items', cols, cols)
+  firm desc, make sort-descending
+  firm scope, 'ws-1:items'
+
+  # Page 1 (size 2): expects ids 2 (score 100), 1 (score 100) and has-more=true.
+  firm q1, apply-keyset-page(base-q, 'score', 'id', desc, make none, 2)
+  firm rows1, run-select-sqlite(db, q1)
+  firm page1, finalize-keyset-page(rows1, 'score', 'id', desc, 2, scope)
+  want equal, page1.items.length, 2
+  want hold, page1.has-more
+  want equal, page1.items.get(0).get-number('id').unwrap-or(0), 2
+  want equal, page1.items.get(1).get-number('id').unwrap-or(0), 1
+
+  flex tok1, ''
+  sift page1.next-cursor
+    case some
+      link tok
+      save tok1, tok
+      want hold, starts-with(tok, 'k1.')
+    case none
+      want equal, 1, 0
+
+  # Cross-scope cursor reuse is rejected.
+  sift decode-keyset-cursor(tok1, 'ws-2:items')
+    case error
+      link err
+      want equal, err, 'cursor-scope-mismatch'
+    case okay
+      link c
+      want equal, c.sort-column, 'should-reject-scope'
+
+  # Malformed version prefix rejected.
+  sift decode-keyset-cursor('bad-token', scope)
+    case error
+      link err
+      want equal, err, 'invalid-cursor-version'
+    case okay
+      link c
+      want equal, c.sort-column, 'should-reject-version'
+
+  # Page 2 using decoded cursor: expects ids 3 (90), 5 (80) and has-more=true.
+  flex cursor1, like maybe, like keyset-cursor
+    make none
+  sift decode-keyset-cursor(tok1, scope)
+    case okay
+      link cur
+      save cursor1, make some, bind value, cur
+    case error
+      link err
+      want equal, err, 'should-decode'
+
+  firm q2, apply-keyset-page(base-q, 'score', 'id', desc, cursor1, 2)
+  firm rows2, run-select-sqlite(db, q2)
+  firm page2, finalize-keyset-page(rows2, 'score', 'id', desc, 2, scope)
+  want equal, page2.items.length, 2
+  want hold, page2.has-more
+  want equal, page2.items.get(0).get-number('id').unwrap-or(0), 3
+  want equal, page2.items.get(1).get-number('id').unwrap-or(0), 5
+
+  # Page 3: expects remaining id 4 (80) and has-more=false.
+  flex tok2, ''
+  sift page2.next-cursor
+    case some
+      link tok
+      save tok2, tok
+    case none
+      want equal, 1, 0
+
+  flex cursor2, like maybe, like keyset-cursor
+    make none
+  sift decode-keyset-cursor(tok2, scope)
+    case okay
+      link cur
+      save cursor2, make some, bind value, cur
+    case error
+      link err
+      want equal, err, 'should-decode-2'
+
+  firm q3, apply-keyset-page(base-q, 'score', 'id', desc, cursor2, 2)
+  firm rows3, run-select-sqlite(db, q3)
+  firm page3, finalize-keyset-page(rows3, 'score', 'id', desc, 2, scope)
+  want equal, page3.items.length, 1
+  want hold, not(page3.has-more)
+  want equal, page3.items.get(0).get-number('id').unwrap-or(0), 4
+
+test 'database migration: checksummed SQLite migrations, idempotent rerun, and drift rejection'
+  firm db, open-sqlite(':memory:')
+
+  flex s1, like list, like text
+    make list
+  s1.push('CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL)')
+  firm m1, make-migration-step('0001', 'create_accounts', s1)
+
+  flex s2, like list, like text
+    make list
+  s2.push('ALTER TABLE accounts ADD COLUMN active INTEGER NOT NULL DEFAULT 1')
+  firm m2, make-migration-step('0002', 'add_active', s2)
+
+  want equal, m1.checksum, compute-migration-checksum('0001', 'create_accounts', s1)
+
+  flex plan1, like list, like migration-step
+    make list
+  plan1.push(m1)
+  plan1.push(m2)
+
+  # First run applies both migrations.
+  sift run-migrations-sqlite(db, plan1, 1700000000)
+    case migration-completed
+      link applied-versions
+      link skipped-versions
+      want equal, applied-versions.length, 2
+      want equal, skipped-versions.length, 0
+    miss
+      want equal, 1, 0
+
+  firm ledger, list-applied-migrations-sqlite(db)
+  want equal, ledger.length, 2
+  want equal, ledger.get(0).version, '0001'
+  want equal, ledger.get(1).version, '0002'
+
+  # Second run skips both migrations cleanly.
+  sift run-migrations-sqlite(db, plan1, 1700000010)
+    case migration-completed
+      link applied-versions
+      link skipped-versions
+      want equal, applied-versions.length, 0
+      want equal, skipped-versions.length, 2
+    miss
+      want equal, 1, 0
+
+  # Modified SQL for already-applied 0001 triggers checksum drift and blocks 0003.
+  flex s1-tampered, like list, like text
+    make list
+  s1-tampered.push('CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT)')
+  firm m1-bad, make-migration-step('0001', 'create_accounts', s1-tampered)
+
+  flex s3, like list, like text
+    make list
+  s3.push('CREATE TABLE should_not_exist (id TEXT PRIMARY KEY)')
+  firm m3, make-migration-step('0003', 'extra', s3)
+
+  flex bad-plan, like list, like migration-step
+    make list
+  bad-plan.push(m1-bad)
+  bad-plan.push(m2)
+  bad-plan.push(m3)
+
+  sift run-migrations-sqlite(db, bad-plan, 1700000020)
+    case migration-checksum-drift
+      link version
+      link expected-checksum
+      link actual-checksum
+      want equal, version, '0001'
+      want hold, is-unequal(expected-checksum, actual-checksum)
+    miss
+      want equal, 1, 0
+
+  # Ledger still has only 2 migrations (0003 was NOT applied).
+  want equal, list-applied-migrations-sqlite(db).length, 2
+
+test 'database outbox: atomic commit with monotonic sequences, dispatch, and rollback on reject'
+  firm db, open-sqlite(':memory:')
+  ensure-outbox-tables-sqlite(db)
+
+  flex empty-params, like list, like sql-param
+    make list
+  db.run('CREATE TABLE ledger (id TEXT PRIMARY KEY, delta INTEGER NOT NULL)', empty-params)
+
+  # Committed transaction appends two events with monotonic sequences 1 and 2.
+  firm committed
+    with-outbox-transaction-sqlite db
+      task
+        like transaction-decision
+          like text
+          like text
+        flex ins1, like list, like sql-param
+          make list
+        ins1.push(sql-text('tx-1'))
+        db.run('INSERT INTO ledger (id, delta) VALUES (?, 50)', ins1)
+        firm e1
+          append-outbox-event-sqlite db
+            make outbox-event-draft
+              bind partition-key, 'acct-1'
+              bind aggregate-kind, 'ledger'
+              bind aggregate-id, 'tx-1'
+              bind aggregate-revision, 1
+              bind event-type, 'ledger.credited'
+              bind payload-version, 1
+              bind payload-json, 'delta=50'
+            1000
+        firm e2
+          append-outbox-event-sqlite db
+            make outbox-event-draft
+              bind partition-key, 'acct-1'
+              bind aggregate-kind, 'ledger'
+              bind aggregate-id, 'tx-1'
+              bind aggregate-revision, 2
+              bind event-type, 'ledger.settled'
+              bind payload-version, 1
+              bind payload-json, 'settled=true'
+            1001
+        read e2
+        back make commit, bind value, e1.event-id
+
+  flex first-event-id, ''
+  sift committed
+    case committed
+      link val
+      save first-event-id, val
+    miss
+      want equal, 1, 0
+
+  firm events, read-partition-events-sqlite(db, 'acct-1', 0, 10)
+  want equal, events.length, 2
+  want equal, events.get(0).partition-sequence, 1
+  want equal, events.get(1).partition-sequence, 2
+
+  # Mark first event dispatched once; second call returns false.
+  want hold, mark-outbox-dispatched-sqlite(db, first-event-id)
+  want hold, not(mark-outbox-dispatched-sqlite(db, first-event-id))
+
+  # Rejected transaction rolls back both ledger write and outbox event.
+  firm rejected
+    with-outbox-transaction-sqlite db
+      task
+        like transaction-decision
+          like text
+          like text
+        flex ins2, like list, like sql-param
+          make list
+        ins2.push(sql-text('tx-2'))
+        db.run('INSERT INTO ledger (id, delta) VALUES (?, 999)', ins2)
+        append-outbox-event-sqlite db
+          make outbox-event-draft
+            bind partition-key, 'acct-1'
+            bind aggregate-kind, 'ledger'
+            bind aggregate-id, 'tx-2'
+            bind aggregate-revision, 1
+            bind event-type, 'ledger.credited'
+            bind payload-version, 1
+            bind payload-json, 'delta=999'
+          1005
+        back make reject, bind reason, 'insufficient-funds'
+
+  sift rejected
+    case rejected
+      link reason
+      want equal, reason, 'insufficient-funds'
+    miss
+      want equal, 1, 0
+
+  # Still only 2 events in outbox and 1 row in ledger.
+  want equal, read-partition-events-sqlite(db, 'acct-1', 0, 10).length, 2
+  want equal, db.query-all('SELECT id FROM ledger', empty-params).length, 1

@@ -1,0 +1,465 @@
+# Substantive unit and integration tests for `@tree/messaging`.
+mark unstable
+
+load @term/base/bytes
+  find from-text
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find contains
+  find starts-with
+
+load @tree/cluster/inbox
+  find make-consumer-inbox
+
+load @tree/cluster/retry
+  find default-retry-policy
+
+load ../../deck/messaging/code/mail
+  find mail-template
+  find make-mail-gateway
+  find make-memory-mail-adapter
+
+load ../../deck/messaging/code/smtp
+  find build-mime-message
+  find build-resend-request
+  find build-smtp-session-commands
+  find email-attachment
+  find fold-base64-lines
+  find mime-email-message
+  find parse-smtp-reply
+  find smtp-configuration
+  find smtp-dot-stuff
+
+load ../../deck/messaging/code/notification
+  find channel-email
+  find channel-in-app
+  find channel-push
+  find default-notification-preferences
+  find dispatch-notification
+  find is-in-quiet-hours
+  find make-notification-router
+  find notification-channel
+  find notification-plan
+  find notification-preferences
+  find quiet-hours-window
+  find set-notification-preferences
+  find urgency-critical
+  find urgency-normal
+
+load ../../deck/messaging/code/webhooks
+  find deliver-outbound-webhook
+  find make-outbound-webhook-hub
+  find receive-inbound-webhook
+  find register-webhook-subscription
+  find sign-webhook-payload
+  find sign-webhook-payload-rotated
+  find signed-webhook-envelope
+  find verify-inbound-webhook-signature
+  find webhook-subscription
+
+load ../../deck/messaging/code/presence
+  find make-presence-tracker
+  find presence-join-input
+
+test 'messaging mail template escaping suppression and receipt deduplication'
+  firm adapter, make-memory-mail-adapter('test-smtp')
+  firm gateway, make-mail-gateway(adapter, 'en')
+
+  flex req-vars, like list, like text
+    make list
+  req-vars.push('name')
+
+  gateway.register-template
+    make mail-template
+      bind template-name, 'welcome'
+      bind template-version, 1
+      bind locale, 'en'
+      bind required-variables, req-vars
+      bind subject-template, 'Welcome \{\{name\}\}'
+      bind text-template, 'Hello \{\{name\}\} & friends'
+      bind html-template, '<p>Hello \{\{name\}\}</p>'
+
+  flex empty-vars
+    like hash
+      like text
+      like text
+    make hash
+
+  sift gateway.render('welcome', 'en', empty-vars)
+    case mail-render-failed
+      link missing-variables
+      want hold, is-equal(missing-variables.length, 1)
+    case mail-rendered
+      want hold, false
+
+  flex vars
+    like hash
+      like text
+      like text
+    make hash
+  vars.set('name', '<Alice & Bob>')
+
+  sift gateway.render('welcome', 'en', vars)
+    case mail-render-failed
+      want hold, false
+    case mail-rendered
+      link mail
+      # Plain text stays unescaped while HTML escapes user input.
+      want hold, is-equal(mail.text-body, 'Hello <Alice & Bob> & friends')
+      want hold, is-equal(mail.html-body, '<p>Hello &lt;Alice &amp; Bob&gt;</p>')
+
+      firm rec1, gateway.send('rcpt-1', 'no-reply@cluesurf.com', 'alice@example.com', mail, 1000)
+      sift rec1.status
+        case mail-delivered
+          want hold, true
+        miss
+          want hold, false
+
+      # Duplicate receipt key does not double-send.
+      firm rec2, gateway.send('rcpt-1', 'no-reply@cluesurf.com', 'alice@example.com', mail, 1005)
+      want hold, is-equal(rec2.message-identifier, rec1.message-identifier)
+      want hold, is-equal(gateway.deliveries().length, 1)
+
+      # Suppressed recipient is blocked.
+      gateway.suppress('blocked@example.com', 'hard-bounce')
+      firm rec3, gateway.send('rcpt-2', 'no-reply@cluesurf.com', 'blocked@example.com', mail, 1010)
+      sift rec3.status
+        case mail-suppressed
+          link reason
+          want hold, is-equal(reason, 'hard-bounce')
+        miss
+          want hold, false
+
+test 'messaging smtp MIME multipart dot-stuffing replies and session commands'
+  firm long-b64, 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+  firm folded, fold-base64-lines(long-b64)
+  want hold, contains(folded, '\r\n')
+
+  flex recipients, like list, like text
+    make list
+  recipients.push('bob@example.com')
+
+  flex attachments, like list, like email-attachment
+    make list
+  attachments.push
+    make email-attachment
+      bind filename, 'report.txt'
+      bind content-type, 'text/plain'
+      bind content-bytes, from-text('hello attachment')
+
+  firm msg
+    make mime-email-message
+      bind message-identifier, 'msg-1@cluesurf.com'
+      bind from-address, 'ops@cluesurf.com'
+      bind to-addresses, recipients
+      bind subject, 'Status Update'
+      bind text-body, make some, bind value, 'Plain line\n.Leading dot'
+      bind html-body, make some, bind value, '<p>HTML line</p>'
+      bind attachments, attachments
+
+  firm mime, build-mime-message(msg, 'seed42')
+  want hold, contains(mime, 'Content-Type: multipart/mixed; boundary="mixed-seed42"')
+  want hold, contains(mime, 'Content-Type: multipart/alternative; boundary="alt-seed42"')
+  want hold, contains(mime, 'filename="report.txt"')
+
+  firm stuffed, smtp-dot-stuff('First\r\n.DotLine\r\nLast')
+  want hold, contains(stuffed, '\r\n..DotLine\r\n')
+  want hold, contains(stuffed, '\r\n.\r\n')
+
+  sift parse-smtp-reply('250-PIPELINING')
+    case okay
+      link value, name rep
+      want hold, is-equal(rep.status-code, 250)
+      want hold, rep.is-multiline
+      want hold, is-equal(rep.text, 'PIPELINING')
+    case error
+      want hold, false
+
+  sift parse-smtp-reply('250 OK')
+    case okay
+      link value, name rep
+      want hold, is-equal(rep.status-code, 250)
+      want hold, not(rep.is-multiline)
+    case error
+      want hold, false
+
+  sift parse-smtp-reply('99')
+    case error
+      want hold, true
+    case okay
+      want hold, false
+
+  firm cfg
+    make smtp-configuration
+      bind host, 'smtp.cluesurf.example'
+      bind port, 587
+      bind client-domain, 'mail.cluesurf.example'
+      bind username, make some, bind value, 'smtp-user'
+      bind password, make some, bind value, 'smtp-pass'
+      bind require-starttls, true
+
+  firm cmds, build-smtp-session-commands(cfg, msg, 's1')
+  want hold, is-equal(get(cmds, 0), 'EHLO mail.cluesurf.example\r\n')
+  want hold, is-equal(get(cmds, 1), 'STARTTLS\r\n')
+  want hold, starts-with(get(cmds, 3), 'AUTH PLAIN ')
+
+  firm resend, build-resend-request('re_test_key', msg)
+  want hold, is-equal(resend.method, 'POST')
+  want hold, contains(resend.body-json, 'Status Update')
+
+test 'messaging notification quiet-hours wrap preferences urgency and dedupe'
+  firm window
+    make quiet-hours-window
+      bind enabled, true
+      bind start-minute, 1320
+      bind end-minute, 420
+
+  want hold, is-in-quiet-hours(window, 1380)
+  want hold, is-in-quiet-hours(window, 120)
+  want hold, not(is-in-quiet-hours(window, 600))
+
+  firm router, make-notification-router()
+  flex muted, like list, like text
+    make list
+  muted.push('marketing')
+
+  set-notification-preferences
+    router
+    make notification-preferences
+      bind account-identifier, 'acct-n1'
+      bind allow-in-app, true
+      bind allow-email, true
+      bind allow-push, false
+      bind allow-sms, false
+      bind muted-categories, muted
+      bind quiet-hours, window
+
+  flex channels, like list, like notification-channel
+    make list
+  channels.push(make channel-in-app)
+  channels.push(make channel-push)
+
+  # Normal urgency during quiet hours defers in-app and suppresses push.
+  firm quiet-plan
+    make notification-plan
+      bind receipt-key, 'notif-1'
+      bind recipient-account-identifier, 'acct-n1'
+      bind category, 'billing'
+      bind title, 'Invoice'
+      bind body, 'Ready'
+      bind urgency, make urgency-normal
+      bind requested-channels, channels
+      bind recipient-local-minute, 1380
+      bind expires-at-seconds, 5000
+
+  firm outcomes1, dispatch-notification(router, quiet-plan, 1000)
+  want hold, is-equal(outcomes1.length, 2)
+  sift get(outcomes1, 0)
+    case delivery-deferred-quiet-hours
+      link resume-at-local-minute
+      want hold, is-equal(resume-at-local-minute, 420)
+    miss
+      want hold, false
+  sift get(outcomes1, 1)
+    case delivery-suppressed-preference
+      link reason
+      want hold, is-equal(reason, 'channel-disabled')
+    miss
+      want hold, false
+
+  # Duplicate receipt returns delivery-duplicate.
+  firm outcomes-dup, dispatch-notification(router, quiet-plan, 1001)
+  sift get(outcomes-dup, 0)
+    case delivery-duplicate
+      want hold, true
+    miss
+      want hold, false
+
+  # Critical urgency bypasses quiet hours and muted category.
+  firm crit-plan
+    make notification-plan
+      bind receipt-key, 'notif-2'
+      bind recipient-account-identifier, 'acct-n1'
+      bind category, 'marketing'
+      bind title, 'Security Alert'
+      bind body, 'New login'
+      bind urgency, make urgency-critical
+      bind requested-channels, channels
+      bind recipient-local-minute, 1380
+      bind expires-at-seconds, 5000
+
+  firm outcomes-crit, dispatch-notification(router, crit-plan, 1002)
+  sift get(outcomes-crit, 0)
+    case delivery-sent
+      want hold, true
+    miss
+      want hold, false
+
+test 'messaging webhooks signing rotation replay inbox dedupe and outbound retry'
+  firm payload, '{"event":"invoice.paid","amount":4900}'
+  firm sig-header, sign-webhook-payload(payload, 'whsec-new', 1000, wait true)
+  want hold, starts-with(sig-header, 't=1000,v1=')
+
+  firm prev-secret
+    make some
+      bind value, 'whsec-old'
+  firm rot-header, sign-webhook-payload-rotated(payload, 'whsec-new', prev-secret, 1000, wait true)
+
+  flex old-only, like list, like text
+    make list
+  old-only.push('whsec-old')
+
+  # Old secret verifies rotated dual-signature header.
+  sift verify-inbound-webhook-signature(payload, rot-header, old-only, 1050, 300, wait true)
+    case webhook-signature-valid
+      link timestamp-seconds
+      want hold, is-equal(timestamp-seconds, 1000)
+    case webhook-signature-invalid
+      want hold, false
+
+  # Timestamp outside replay tolerance rejected.
+  sift verify-inbound-webhook-signature(payload, sig-header, old-only, 2000, 300, wait true)
+    case webhook-signature-invalid
+      link reason
+      want hold, is-equal(reason, 'timestamp-outside-replay-window')
+    case webhook-signature-valid
+      want hold, false
+
+  # Inbound receive with consumer-inbox deduplication.
+  firm inbox, make-consumer-inbox()
+  flex new-secrets, like list, like text
+    make list
+  new-secrets.push('whsec-new')
+
+  sift receive-inbound-webhook(inbox, 'stripe', 'evt_1', payload, sig-header, new-secrets, 1010, 300, wait true)
+    case inbound-webhook-accepted
+      link event-identifier
+      want hold, is-equal(event-identifier, 'evt_1')
+    miss
+      want hold, false
+
+  sift receive-inbound-webhook(inbox, 'stripe', 'evt_1', payload, sig-header, new-secrets, 1020, 300, wait true)
+    case inbound-webhook-duplicate
+      link event-identifier
+      want hold, is-equal(event-identifier, 'evt_1')
+    miss
+      want hold, false
+
+  # Outbound delivery: 200 delivered, 503 scheduled for retry, 400 permanent failure.
+  firm hub, make-outbound-webhook-hub()
+  flex sub-events, like list, like text
+    make list
+  sub-events.push('invoice.paid')
+
+  register-webhook-subscription
+    hub
+    make webhook-subscription
+      bind subscription-identifier, 'sub-1'
+      bind workspace-identifier, 'ws-1'
+      bind target-url, 'https://hooks.example/receive'
+      bind subscribed-events, sub-events
+      bind active-secret, 'whsec-out'
+      bind previous-secret, make none
+      bind paused, false
+      bind retry-policy, default-retry-policy()
+
+  firm ok-transport
+    task send-200
+      take target-url, like text
+      take envelope, like signed-webhook-envelope
+      like number
+      read target-url
+      read envelope
+      back 200
+
+  firm retry-transport
+    task send-503
+      take target-url, like text
+      take envelope, like signed-webhook-envelope
+      like number
+      read target-url
+      read envelope
+      back 503
+
+  firm perm-transport
+    task send-400
+      take target-url, like text
+      take envelope, like signed-webhook-envelope
+      like number
+      read target-url
+      read envelope
+      back 400
+
+  sift deliver-outbound-webhook(hub, 'sub-1', 'evt-1', 'invoice.paid', 1, payload, 1, 1000, ok-transport, wait true)
+    case outbound-delivered
+      link attempt
+      want hold, attempt.succeeded
+    miss
+      want hold, false
+
+  sift deliver-outbound-webhook(hub, 'sub-1', 'evt-2', 'invoice.paid', 1, payload, 1, 1000, retry-transport, wait true)
+    case outbound-retry-scheduled
+      link delay-milliseconds
+      want hold, is-above(delay-milliseconds, 0)
+    miss
+      want hold, false
+
+  sift deliver-outbound-webhook(hub, 'sub-1', 'evt-3', 'invoice.paid', 1, payload, 1, 1000, perm-transport, wait true)
+    case outbound-failed-permanently
+      want hold, true
+    miss
+      want hold, false
+
+test 'messaging presence multi-tab lease aggregation heartbeat and expiry'
+  firm tracker, make-presence-tracker()
+
+  tracker.join
+    make presence-join-input
+      bind workspace-identifier, 'ws-1'
+      bind topic, 'doc:42'
+      bind account-identifier, 'acct-a'
+      bind session-identifier, 'tab-1'
+      bind display-name, 'Alice'
+      bind status-label, 'editing'
+      bind lease-seconds, 30
+      bind now-seconds, 1000
+
+  tracker.join
+    make presence-join-input
+      bind workspace-identifier, 'ws-1'
+      bind topic, 'doc:42'
+      bind account-identifier, 'acct-a'
+      bind session-identifier, 'tab-2'
+      bind display-name, 'Alice'
+      bind status-label, 'editing'
+      bind lease-seconds, 30
+      bind now-seconds, 1005
+
+  firm members1, tracker.list-members('ws-1', 'doc:42', 1010)
+  want hold, is-equal(members1.length, 1)
+  want hold, is-equal(get(members1, 0).active-session-count, 2)
+
+  # Closing one tab keeps account present with 1 session.
+  want hold, tracker.leave('ws-1', 'doc:42', 'tab-1')
+  firm members2, tracker.list-members('ws-1', 'doc:42', 1015)
+  want hold, is-equal(members2.length, 1)
+  want hold, is-equal(get(members2, 0).active-session-count, 1)
+
+  # Heartbeat extends tab-2 to 1050; pruning at 1040 keeps it, at 1060 removes it.
+  want hold, tracker.heartbeat('ws-1', 'doc:42', 'tab-2', 30, 1020)
+  want hold, is-equal(tracker.prune-expired(1040), 0)
+  want hold, is-equal(tracker.prune-expired(1060), 1)
+  want hold, is-equal(tracker.list-members('ws-1', 'doc:42', 1060).length, 0)

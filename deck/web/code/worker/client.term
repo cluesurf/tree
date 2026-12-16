@@ -1,0 +1,307 @@
+# Worker host task dispatcher and client-side typed RPC channel
+# with monotonic request identifiers, pending request tracking,
+# timeout detection, and clean termination.
+mark stable
+
+load @term/base/hash
+  find get
+  find hash
+  find has
+  find length
+  find remove
+  find set
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./protocol
+  find decode-worker-request
+  find decode-worker-response
+  find encode-worker-request
+  find encode-worker-response
+  find make-worker-request
+  find make-worker-response
+  find transferable-descriptor
+  find worker-request
+  find worker-response
+
+# Registered task handler stored inside a `worker-host`.
+form worker-task-entry
+  link task-name, like text
+  link handler
+    like task
+      take payload-json, like text
+      like text
+
+# In-flight request record tracked by `worker-channel` until a
+# matching response arrives or the request times out.
+form pending-worker-request
+  link request-identifier, like text
+  link task-name, like text
+  link timeout-milliseconds, like number
+  link completed, like boolean
+  link timed-out, like boolean
+
+# Worker-side RPC host that maps named tasks to handlers and
+# dispatches incoming JSON `worker-request` strings into JSON
+# `worker-response` strings.
+form worker-host, mark shared
+  link handlers
+    like hash
+      like text
+      like worker-task-entry
+  link processed-count, like number
+  link error-count, like number
+
+  # Register or replace a named worker task handler.
+  task register-task
+    take self
+    take name, like text
+    take handler
+      like task
+        take payload-json, like text
+        like text
+    like void
+
+    firm entry
+      make worker-task-entry
+        bind task-name, name
+        bind handler, handler
+    set(self.handlers, name, entry)
+
+  # Return whether a task named `name` is registered on this host.
+  task has-task
+    take self
+    take name, like text
+    like boolean
+
+    back has(self.handlers, name)
+
+  # Dispatch a decoded `worker-request` and return a structured
+  # `worker-response`, catching unknown tasks cleanly.
+  task handle-request
+    take self
+    take incoming, like worker-request
+    like worker-response
+
+    firm lookup, get(self.handlers, incoming.task-name)
+
+    sift lookup
+      case some
+        firm entry, lookup.value
+        firm output, entry.handler(incoming.payload-json)
+        save self.processed-count, add(self.processed-count, 1)
+
+        back
+          make-worker-response
+            bind request-identifier, incoming.request-identifier
+            bind succeeded, true
+            bind result-json, output
+            bind error-message, ''
+            bind duration-milliseconds, 0
+      case none
+        save self.error-count, add(self.error-count, 1)
+
+        back
+          make-worker-response
+            bind request-identifier, incoming.request-identifier
+            bind succeeded, false
+            bind result-json, ''
+            bind error-message, 'Unknown worker task: {incoming.task-name}'
+            bind duration-milliseconds, 0
+
+  # Decode a raw JSON `worker-request`, dispatch it to the
+  # matching task handler, and encode the resulting
+  # `worker-response` as JSON.
+  task handle-request-json, mark roam
+    take self
+    take raw-json, like text
+    like text
+
+    firm incoming, decode-worker-request(raw-json)
+    firm outgoing, self.handle-request(incoming)
+    back encode-worker-response(outgoing)
+
+# Construct an empty `worker-host`.
+task make-worker-host
+  like worker-host
+
+  flex handlers
+    like hash
+      like text
+      like worker-task-entry
+    make hash
+
+  back
+    make worker-host
+      bind handlers, handlers
+      bind processed-count, 0
+      bind error-count, 0
+
+# Client-side RPC channel with auto-incrementing request
+# identifiers, pending request tracking, timeout enforcement,
+# and an injectable JSON transport callback.
+form worker-channel, mark shared
+  link next-request-identifier, like number
+  link default-timeout-milliseconds, like number
+  link terminated, like boolean
+  link pending-requests
+    like hash
+      like text
+      like pending-worker-request
+  link completed-count, like number
+  link timed-out-count, like number
+  link transport
+    like task
+      take request-json, like text
+      like text
+
+  # Return the number of currently tracked pending requests.
+  task pending-count
+    take self
+    like number
+
+    back length(self.pending-requests)
+
+  # Return whether this channel has been terminated.
+  task is-terminated
+    take self
+    like boolean
+
+    back self.terminated
+
+  # Terminate the channel and clear pending request state so
+  # subsequent calls fail immediately without hitting transport.
+  task terminate
+    take self
+    like void
+
+    save self.terminated, true
+    flex cleared
+      like hash
+        like text
+        like pending-worker-request
+      make hash
+    save self.pending-requests, cleared
+
+  # Invoke a named remote worker task with explicit transferable
+  # descriptors and an optional per-call timeout override.
+  task call-task-with-transferables, mark roam
+    take self
+    take task-name, like text
+    take payload-json, like text
+    take transferables, like list, like transferable-descriptor
+    take timeout-milliseconds, like number
+      fall 0
+    like worker-response
+
+    fork test
+      hook test, self.terminated
+      hold
+        back
+          make-worker-response
+            bind request-identifier, ''
+            bind succeeded, false
+            bind result-json, ''
+            bind error-message, 'Worker channel is terminated'
+            bind duration-milliseconds, 0
+
+    firm sequence, self.next-request-identifier
+    save self.next-request-identifier, add(sequence, 1)
+    firm request-identifier, 'worker-request-{sequence}'
+
+    flex effective-timeout, timeout-milliseconds
+
+    fork test
+      hook test, not(is-above(effective-timeout, 0))
+      hold
+        save effective-timeout, self.default-timeout-milliseconds
+
+    firm pending-entry
+      make pending-worker-request
+        bind request-identifier, request-identifier
+        bind task-name, task-name
+        bind timeout-milliseconds, effective-timeout
+        bind completed, false
+        bind timed-out, false
+    set(self.pending-requests, request-identifier, pending-entry)
+
+    firm request
+      make-worker-request
+        bind request-identifier, request-identifier
+        bind task-name, task-name
+        bind payload-json, payload-json
+        bind transferables, transferables
+        bind timeout-milliseconds, effective-timeout
+
+    firm encoded-request, encode-worker-request(request)
+    firm raw-response, self.transport(encoded-request)
+    firm decoded-response, decode-worker-response(raw-response)
+    remove(self.pending-requests, request-identifier)
+
+    fork test
+      hook test, is-above(decoded-response.duration-milliseconds, effective-timeout)
+      hold
+        save self.timed-out-count, add(self.timed-out-count, 1)
+
+        firm timeout-note
+          'Worker request timed out after {effective-timeout} milliseconds'
+
+        back
+          make-worker-response
+            bind request-identifier, request-identifier
+            bind succeeded, false
+            bind result-json, ''
+            bind error-message, timeout-note
+            bind duration-milliseconds, decoded-response.duration-milliseconds
+
+    save self.completed-count, add(self.completed-count, 1)
+    back decoded-response
+
+  # Invoke a named remote worker task with no transferables.
+  task call-task, mark roam
+    take self
+    take task-name, like text
+    take payload-json, like text
+    take timeout-milliseconds, like number
+      fall 0
+    like worker-response
+
+    flex empty-transferables, like list, like transferable-descriptor
+      make list
+
+    back
+      self.call-task-with-transferables
+        bind task-name, task-name
+        bind payload-json, payload-json
+        bind transferables, empty-transferables
+        bind timeout-milliseconds, timeout-milliseconds
+
+# Construct a `worker-channel` backed by `transport`.
+task make-worker-channel
+  take transport
+    like task
+      take request-json, like text
+      like text
+  take default-timeout-milliseconds, like number
+    fall 30000
+  like worker-channel
+
+  flex pending-requests
+    like hash
+      like text
+      like pending-worker-request
+    make hash
+
+  back
+    make worker-channel
+      bind next-request-identifier, 1
+      bind default-timeout-milliseconds, default-timeout-milliseconds
+      bind terminated, false
+      bind pending-requests, pending-requests
+      bind completed-count, 0
+      bind timed-out-count, 0
+      bind transport, transport

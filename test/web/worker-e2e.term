@@ -1,0 +1,376 @@
+# End-to-end verification of typed Web Worker JSON-RPC protocol,
+# `worker-host` and `worker-channel` round-trips, bounded
+# `worker-pool` scheduling/backpressure/respawn/metrics, and
+# `service-worker-router` across all 5 cache strategies.
+
+load @term/base/list
+  find get
+  find length
+  find list
+
+load @term/base/json
+  find field-number
+  find field-text
+  find format
+  find from-number
+  find from-text
+  find make-object
+  find parse
+  find set-field
+
+load @term/base/test
+  find assert-equal
+  find assert-false
+  find assert-true
+
+load ../../deck/web/code/worker/base
+  find array-buffer
+  find cache-first
+  find cache-only
+  find cache-strategy-name
+  find decode-worker-request
+  find decode-worker-response
+  find encode-worker-request
+  find encode-worker-response
+  find image-bitmap
+  find make-service-worker-router
+  find make-transferable-descriptor
+  find make-worker-channel
+  find make-worker-host
+  find make-worker-pool
+  find make-worker-request
+  find make-worker-response
+  find message-port
+  find network-first
+  find network-only
+  find parse-transferable-kind
+  find parse-worker-message-kind
+  find progress
+  find request
+  find response
+  find stale-while-revalidate
+  find transferable-descriptor
+  find transferable-kind-name
+  find worker-message-kind-name
+  find worker-response
+
+test 'worker protocol: JSON RPC request and response encode/decode with transferables and default timeout'
+  assert-equal(worker-message-kind-name(make request), 'request')
+  assert-equal(worker-message-kind-name(make response), 'response')
+  assert-equal(worker-message-kind-name(make progress), 'progress')
+  assert-equal(worker-message-kind-name(parse-worker-message-kind('cancel')), 'cancel')
+  assert-equal(worker-message-kind-name(parse-worker-message-kind('error')), 'error')
+
+  flex transferables, like list, like transferable-descriptor
+    make list
+  transferables.push(make-transferable-descriptor('buffer-1', 4096, make array-buffer))
+  transferables.push(make-transferable-descriptor('port-2', 0, make message-port))
+  transferables.push(make-transferable-descriptor('bitmap-3', 16384, make image-bitmap))
+
+  firm outgoing-request
+    make-worker-request
+      bind request-identifier, 'request-42'
+      bind task-name, 'sum-buffer'
+      bind payload-json, '{"scale":2}'
+      bind transferables, transferables
+
+  assert-equal(outgoing-request.timeout-milliseconds, 30000)
+
+  firm encoded-request, encode-worker-request(outgoing-request)
+  firm decoded-request, decode-worker-request(encoded-request)
+
+  assert-equal(decoded-request.request-identifier, 'request-42')
+  assert-equal(decoded-request.task-name, 'sum-buffer')
+  assert-equal(decoded-request.payload-json, '{"scale":2}')
+  assert-equal(decoded-request.timeout-milliseconds, 30000)
+  assert-equal(length(decoded-request.transferables), 3)
+
+  firm first-transfer, get(decoded-request.transferables, 0)
+  firm second-transfer, get(decoded-request.transferables, 1)
+  firm third-transfer, get(decoded-request.transferables, 2)
+
+  assert-equal(first-transfer.identifier, 'buffer-1')
+  assert-equal(first-transfer.byte-length, 4096)
+  assert-equal(transferable-kind-name(first-transfer.kind), 'array-buffer')
+
+  assert-equal(second-transfer.identifier, 'port-2')
+  assert-equal(transferable-kind-name(second-transfer.kind), 'message-port')
+
+  assert-equal(third-transfer.identifier, 'bitmap-3')
+  assert-equal(third-transfer.byte-length, 16384)
+  assert-equal(transferable-kind-name(third-transfer.kind), 'image-bitmap')
+
+  assert-equal(transferable-kind-name(parse-transferable-kind('image-bitmap')), 'image-bitmap')
+
+  firm outgoing-response
+    make-worker-response
+      bind request-identifier, 'request-42'
+      bind succeeded, true
+      bind result-json, '{"total":8192}'
+      bind error-message, ''
+      bind duration-milliseconds, 14
+
+  firm encoded-response, encode-worker-response(outgoing-response)
+  firm decoded-response, decode-worker-response(encoded-response)
+
+  assert-equal(decoded-response.request-identifier, 'request-42')
+  assert-true(decoded-response.succeeded)
+  assert-equal(decoded-response.result-json, '{"total":8192}')
+  assert-equal(decoded-response.error-message, '')
+  assert-equal(decoded-response.duration-milliseconds, 14)
+
+test 'worker client: worker-host and worker-channel round-trip, unknown task, timeout, and terminate'
+  firm host, make-worker-host()
+
+  host.register-task 'double'
+    task run-double
+      take payload-json, like text
+      like text
+
+      firm parsed, parse(payload-json)
+      firm amount, field-number(parsed, 'value')
+      firm reply, make-object()
+      set-field(reply, 'doubled', from-number(multiply(amount, 2)))
+      back format(reply)
+
+  host.register-task 'greet'
+    task run-greet
+      take payload-json, like text
+      like text
+
+      firm parsed, parse(payload-json)
+      firm who, field-text(parsed, 'name')
+      firm reply, make-object()
+      set-field(reply, 'greeting', from-text('hello {who}'))
+      back format(reply)
+
+  assert-true(host.has-task('double'))
+  assert-false(host.has-task('missing'))
+
+  firm channel
+    make-worker-channel
+      bind transport
+        task loopback-transport
+          take request-json, like text
+          like text
+
+          back host.handle-request-json(request-json)
+      bind default-timeout-milliseconds, 5000
+
+  firm first-reply, channel.call-task('double', '{"value":21}')
+  assert-true(first-reply.succeeded)
+  assert-equal(first-reply.request-identifier, 'worker-request-1')
+  assert-equal(field-number(parse(first-reply.result-json), 'doubled'), 42)
+  assert-equal(channel.pending-count(), 0)
+
+  firm second-reply, channel.call-task('greet', '{"name":"world"}')
+  assert-true(second-reply.succeeded)
+  assert-equal(second-reply.request-identifier, 'worker-request-2')
+  assert-equal(field-text(parse(second-reply.result-json), 'greeting'), 'hello world')
+
+  firm unknown-reply, channel.call-task('not-registered', '{}')
+  assert-false(unknown-reply.succeeded)
+  assert-equal(unknown-reply.error-message, 'Unknown worker task: not-registered')
+  assert-equal(host.processed-count, 2)
+  assert-equal(host.error-count, 1)
+
+  firm slow-channel
+    make-worker-channel
+      bind transport
+        task slow-transport
+          take request-json, like text
+          like text
+
+          firm decoded, decode-worker-request(request-json)
+          firm delayed
+            make-worker-response
+              bind request-identifier, decoded.request-identifier
+              bind succeeded, true
+              bind result-json, '{"ok":true}'
+              bind error-message, ''
+              bind duration-milliseconds, 250
+          back encode-worker-response(delayed)
+      bind default-timeout-milliseconds, 100
+
+  firm timed-out-reply, slow-channel.call-task('slow-work', '{}')
+  assert-false(timed-out-reply.succeeded)
+  assert-equal(slow-channel.timed-out-count, 1)
+  assert-equal(slow-channel.pending-count(), 0)
+
+  channel.terminate()
+  assert-true(channel.is-terminated())
+
+  firm post-terminate, channel.call-task('double', '{"value":5}')
+  assert-false(post-terminate.succeeded)
+  assert-equal(post-terminate.error-message, 'Worker channel is terminated')
+
+test 'worker pool: least-busy scheduling, bounded backpressure queue, crash respawn, and metrics'
+  firm host, make-worker-host()
+
+  host.register-task 'square'
+    task run-square
+      take payload-json, like text
+      like text
+
+      firm parsed, parse(payload-json)
+      firm amount, field-number(parsed, 'value')
+      firm reply, make-object()
+      set-field(reply, 'squared', from-number(multiply(amount, amount)))
+      back format(reply)
+
+  firm pool
+    make-worker-pool
+      bind worker-count, 2
+      bind maximum-queue-size, 2
+      bind executor
+        task execute-on-worker
+          take worker-identifier, like text
+          take task-name, like text
+          take payload-json, like text
+          like worker-response
+
+          flex empty-transferables, like list, like transferable-descriptor
+            make list
+          firm request
+            make-worker-request
+              bind request-identifier, '{worker-identifier}-{task-name}'
+              bind task-name, task-name
+              bind payload-json, payload-json
+              bind transferables, empty-transferables
+          back host.handle-request(request)
+
+  firm first-outcome, pool.submit('square', '{"value":3}')
+  firm second-outcome, pool.submit('square', '{"value":4}')
+
+  sift first-outcome
+    case dispatched
+      assert-equal(first-outcome.worker-identifier, 'worker-1')
+      assert-true(first-outcome.response.succeeded)
+      assert-equal(field-number(parse(first-outcome.response.result-json), 'squared'), 9)
+    miss
+      assert-true(false)
+
+  sift second-outcome
+    case dispatched
+      assert-equal(second-outcome.worker-identifier, 'worker-2')
+      assert-true(second-outcome.response.succeeded)
+      assert-equal(field-number(parse(second-outcome.response.result-json), 'squared'), 16)
+    miss
+      assert-true(false)
+
+  assert-true(pool.set-worker-busy('worker-1', true))
+  assert-true(pool.set-worker-busy('worker-2', true))
+
+  firm queued-one, pool.submit('square', '{"value":5}')
+  firm queued-two, pool.submit('square', '{"value":6}')
+  firm rejected-three, pool.submit('square', '{"value":7}')
+
+  sift queued-one
+    case queued
+      assert-equal(queued-one.queue-position, 1)
+    miss
+      assert-true(false)
+
+  sift queued-two
+    case queued
+      assert-equal(queued-two.queue-position, 2)
+    miss
+      assert-true(false)
+
+  sift rejected-three
+    case rejected-backpressure
+      assert-equal(rejected-three.maximum-queue-size, 2)
+      assert-equal(rejected-three.current-queue-size, 2)
+    miss
+      assert-true(false)
+
+  firm busy-metrics, pool.get-metrics()
+  assert-equal(busy-metrics.total-workers, 2)
+  assert-equal(busy-metrics.active-workers, 2)
+  assert-equal(busy-metrics.queued-tasks, 2)
+  assert-equal(busy-metrics.completed-tasks, 2)
+
+  assert-true(pool.set-worker-busy('worker-1', false))
+  assert-true(pool.set-worker-busy('worker-2', false))
+
+  firm drained, pool.drain-queue()
+  assert-equal(length(drained), 2)
+
+  assert-true(pool.mark-crashed('worker-1'))
+  firm crashed-metrics, pool.get-metrics()
+  assert-equal(crashed-metrics.crashed-workers, 1)
+
+  firm failed-outcome, pool.submit('unknown-job', '{}')
+  sift failed-outcome
+    case dispatched
+      assert-equal(failed-outcome.worker-identifier, 'worker-2')
+      assert-false(failed-outcome.response.succeeded)
+    miss
+      assert-true(false)
+
+  firm respawned, pool.respawn-crashed-workers()
+  assert-equal(respawned, 1)
+
+  firm final-metrics, pool.get-metrics()
+  assert-equal(final-metrics.total-workers, 2)
+  assert-equal(final-metrics.crashed-workers, 0)
+  assert-equal(final-metrics.queued-tasks, 0)
+  assert-equal(final-metrics.completed-tasks, 4)
+  assert-equal(final-metrics.failed-tasks, 1)
+  assert-equal(final-metrics.respawn-count, 1)
+
+test 'service worker router: all 5 cache strategies and longest-prefix matching'
+  firm router, make-service-worker-router()
+  router.add-route
+    bind path-prefix, '/assets'
+    bind strategy, make cache-first
+    bind cache-name, 'static-cache'
+    bind maximum-age-seconds, 86400
+  router.add-route
+    bind path-prefix, '/assets/live'
+    bind strategy, make network-only
+    bind cache-name, 'live-cache'
+    bind maximum-age-seconds, 0
+  router.add-route
+    bind path-prefix, '/api'
+    bind strategy, make network-first
+    bind cache-name, 'api-cache'
+    bind maximum-age-seconds, 300
+  router.add-route
+    bind path-prefix, '/feed'
+    bind strategy, make stale-while-revalidate
+    bind cache-name, 'feed-cache'
+    bind maximum-age-seconds, 60
+  router.add-route
+    bind path-prefix, '/offline'
+    bind strategy, make cache-only
+    bind cache-name, 'offline-cache'
+    bind maximum-age-seconds, 3600
+
+  assert-equal(cache-strategy-name(router.match-strategy('/assets/app.js')), 'cache-first')
+  assert-equal(cache-strategy-name(router.match-strategy('/assets/live/stream')), 'network-only')
+  assert-equal(cache-strategy-name(router.match-strategy('/api/items')), 'network-first')
+  assert-equal(cache-strategy-name(router.match-strategy('/feed/latest')), 'stale-while-revalidate')
+  assert-equal(cache-strategy-name(router.match-strategy('/offline/shell')), 'cache-only')
+  assert-equal(cache-strategy-name(router.match-strategy('/unmatched')), 'network-first')
+
+  assert-equal(router.evaluate-fetch('/assets/app.js', true, 120, true), 'serve-cache')
+  assert-equal(router.evaluate-fetch('/assets/app.js', true, 90000, true), 'fetch-network')
+  assert-equal(router.evaluate-fetch('/assets/app.js', true, 90000, false), 'serve-cache')
+  assert-equal(router.evaluate-fetch('/assets/app.js', false, 0, false), 'offline-error')
+
+  assert-equal(router.evaluate-fetch('/api/items', true, 10, true), 'fetch-network')
+  assert-equal(router.evaluate-fetch('/api/items', true, 10, false), 'serve-cache')
+  assert-equal(router.evaluate-fetch('/api/items', false, 0, false), 'offline-error')
+
+  assert-equal(router.evaluate-fetch('/feed/latest', true, 20, true), 'serve-cache-and-revalidate')
+  assert-equal(router.evaluate-fetch('/feed/latest', true, 20, false), 'serve-cache')
+  assert-equal(router.evaluate-fetch('/feed/latest', false, 0, true), 'fetch-network')
+  assert-equal(router.evaluate-fetch('/feed/latest', false, 0, false), 'offline-error')
+
+  assert-equal(router.evaluate-fetch('/assets/live/stream', true, 1, true), 'fetch-network')
+  assert-equal(router.evaluate-fetch('/assets/live/stream', true, 1, false), 'offline-error')
+
+  assert-equal(router.evaluate-fetch('/offline/shell', true, 600, false), 'serve-cache')
+  assert-equal(router.evaluate-fetch('/offline/shell', true, 5000, true), 'offline-error')
+  assert-equal(router.evaluate-fetch('/offline/shell', false, 0, true), 'offline-error')

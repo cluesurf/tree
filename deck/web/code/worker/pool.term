@@ -1,0 +1,338 @@
+# Bounded least-busy Web Worker pool with backpressure queuing,
+# crash detection, automatic worker respawning, and live
+# operational metrics.
+mark stable
+
+load @term/base/list
+  find length
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./protocol
+  find worker-response
+
+# Runtime health and utilization state for one worker slot in a
+# `worker-pool`.
+form worker-slot, mark shared
+  link worker-identifier, like text
+  link busy, like boolean
+  link crashed, like boolean
+  link completed-count, like number
+  link failed-count, like number
+
+# Point-in-time operational telemetry snapshot of a
+# `worker-pool`.
+form worker-pool-metrics
+  link total-workers, like number
+  link active-workers, like number
+  link crashed-workers, like number
+  link queued-tasks, like number
+  link completed-tasks, like number
+  link failed-tasks, like number
+  link respawn-count, like number
+
+# One waiting task buffered inside the bounded backpressure
+# queue of a `worker-pool`.
+form queued-worker-task
+  link task-name, like text
+  link payload-json, like text
+
+# Outcome returned when submitting a task to a `worker-pool`.
+form pool-submission-outcome
+  case dispatched
+    link worker-identifier, like text
+    link response, like worker-response
+  case queued
+    link queue-position, like number
+  case rejected-backpressure
+    link maximum-queue-size, like number
+    link current-queue-size, like number
+
+# Least-busy worker pool with bounded backpressure queue and
+# automatic crash recovery.
+form worker-pool, mark shared
+  link slots, like list, like worker-slot
+  link queue, like list, like queued-worker-task
+  link maximum-queue-size, like number
+  link completed-tasks, like number
+  link failed-tasks, like number
+  link respawn-count, like number
+  link next-generation, like number
+  link executor
+    like task
+      take worker-identifier, like text
+      take task-name, like text
+      take payload-json, like text
+      like worker-response
+
+  # Select the idle, non-crashed worker with the fewest total
+  # executed tasks so work balances evenly across the pool.
+  task select-least-busy-slot
+    take self
+    like maybe, like worker-slot
+
+    flex chosen, like maybe, like worker-slot
+      make none
+    flex lowest-load, subtract(0, 1)
+
+    walk self.slots
+      take site, name candidate
+
+      fork test
+        hook test, and(not(candidate.busy), not(candidate.crashed))
+        hold
+          firm candidate-load, add(candidate.completed-count, candidate.failed-count)
+
+          fork test
+            hook test
+              or
+                is-below(lowest-load, 0)
+                is-below(candidate-load, lowest-load)
+            hold
+              save lowest-load, candidate-load
+              save chosen, make some, bind value, candidate
+
+    back chosen
+
+  # Mark a specific worker slot busy or idle, returning whether
+  # the worker identifier was found.
+  task set-worker-busy
+    take self
+    take worker-identifier, like text
+    take busy, like boolean
+    like boolean
+
+    walk self.slots
+      take site, name slot
+
+      fork test
+        hook test, is-equal(slot.worker-identifier, worker-identifier)
+        hold
+          save slot.busy, busy
+          back true
+
+    back false
+
+  # Submit a task to the least-busy idle worker, queue it when
+  # all healthy workers are busy and capacity remains, or reject
+  # with backpressure once the queue is full.
+  task submit
+    take self
+    take task-name, like text
+    take payload-json, like text
+    like pool-submission-outcome
+
+    firm selected, self.select-least-busy-slot()
+
+    sift selected
+      case some
+        firm slot, selected.value
+        save slot.busy, true
+        firm result, self.executor(slot.worker-identifier, task-name, payload-json)
+        save slot.busy, false
+
+        fork test
+          hook test, result.succeeded
+          hold
+            save slot.completed-count, add(slot.completed-count, 1)
+            save self.completed-tasks, add(self.completed-tasks, 1)
+          miss
+            save slot.failed-count, add(slot.failed-count, 1)
+            save self.failed-tasks, add(self.failed-tasks, 1)
+
+        back
+          make dispatched
+            bind worker-identifier, slot.worker-identifier
+            bind response, result
+      case none
+        firm current-size, length(self.queue)
+
+        fork test
+          hook test, not(is-below(current-size, self.maximum-queue-size))
+          hold
+            back
+              make rejected-backpressure
+                bind maximum-queue-size, self.maximum-queue-size
+                bind current-queue-size, current-size
+
+        self.queue.push
+          make queued-worker-task
+            bind task-name, task-name
+            bind payload-json, payload-json
+
+        back make queued, bind queue-position, add(current-size, 1)
+
+  # Drain queued tasks onto available healthy idle workers in
+  # FIFO order, keeping any tasks that still cannot be scheduled
+  # in the queue.
+  task drain-queue
+    take self
+    like list, like pool-submission-outcome
+
+    flex outcomes, like list, like pool-submission-outcome
+      make list
+    flex remaining, like list, like queued-worker-task
+      make list
+
+    walk self.queue
+      take site, name pending
+
+      firm available, self.select-least-busy-slot()
+
+      sift available
+        case some
+          firm slot, available.value
+          save slot.busy, true
+          firm result
+            self.executor
+              bind worker-identifier, slot.worker-identifier
+              bind task-name, pending.task-name
+              bind payload-json, pending.payload-json
+          save slot.busy, false
+
+          fork test
+            hook test, result.succeeded
+            hold
+              save slot.completed-count, add(slot.completed-count, 1)
+              save self.completed-tasks, add(self.completed-tasks, 1)
+            miss
+              save slot.failed-count, add(slot.failed-count, 1)
+              save self.failed-tasks, add(self.failed-tasks, 1)
+
+          outcomes.push
+            make dispatched
+              bind worker-identifier, slot.worker-identifier
+              bind response, result
+        case none
+          remaining.push(pending)
+
+    save self.queue, remaining
+    back outcomes
+
+  # Mark the worker identified by `worker-identifier` as crashed
+  # so it is excluded from scheduling until respawned.
+  task mark-crashed
+    take self
+    take worker-identifier, like text
+    like boolean
+
+    walk self.slots
+      take site, name slot
+
+      fork test
+        hook test, is-equal(slot.worker-identifier, worker-identifier)
+        hold
+          save slot.crashed, true
+          save slot.busy, false
+          back true
+
+    back false
+
+  # Replace every crashed worker slot with a fresh healthy
+  # worker slot and return the number of workers respawned.
+  task respawn-crashed-workers
+    take self
+    like number
+
+    flex respawned, 0
+    flex refreshed-slots, like list, like worker-slot
+      make list
+
+    walk self.slots
+      take site, name slot
+
+      fork test
+        hook test, slot.crashed
+        hold
+          firm generation, self.next-generation
+          save self.next-generation, add(generation, 1)
+          save self.respawn-count, add(self.respawn-count, 1)
+          save respawned, add(respawned, 1)
+
+          refreshed-slots.push
+            make worker-slot
+              bind worker-identifier, 'worker-{generation}'
+              bind busy, false
+              bind crashed, false
+              bind completed-count, 0
+              bind failed-count, 0
+        miss
+          refreshed-slots.push(slot)
+
+    save self.slots, refreshed-slots
+    back respawned
+
+  # Return an up-to-date `worker-pool-metrics` snapshot.
+  task get-metrics
+    take self
+    like worker-pool-metrics
+
+    flex active-workers, 0
+    flex crashed-workers, 0
+
+    walk self.slots
+      take site, name slot
+
+      fork test
+        hook test, slot.crashed
+        hold
+          save crashed-workers, add(crashed-workers, 1)
+        hook test, slot.busy
+        hold
+          save active-workers, add(active-workers, 1)
+
+    back
+      make worker-pool-metrics
+        bind total-workers, length(self.slots)
+        bind active-workers, active-workers
+        bind crashed-workers, crashed-workers
+        bind queued-tasks, length(self.queue)
+        bind completed-tasks, self.completed-tasks
+        bind failed-tasks, self.failed-tasks
+        bind respawn-count, self.respawn-count
+
+# Construct a `worker-pool` with `worker-count` initial healthy
+# workers and a bounded `maximum-queue-size`.
+task make-worker-pool
+  take worker-count, like number
+  take maximum-queue-size, like number
+  take executor
+    like task
+      take worker-identifier, like text
+      take task-name, like text
+      take payload-json, like text
+      like worker-response
+  like worker-pool
+
+  flex slots, like list, like worker-slot
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, worker-count)
+    hold
+      firm worker-number, add(index, 1)
+      slots.push
+        make worker-slot
+          bind worker-identifier, 'worker-{worker-number}'
+          bind busy, false
+          bind crashed, false
+          bind completed-count, 0
+          bind failed-count, 0
+      save index, add(index, 1)
+
+  flex empty-queue, like list, like queued-worker-task
+    make list
+
+  back
+    make worker-pool
+      bind slots, slots
+      bind queue, empty-queue
+      bind maximum-queue-size, maximum-queue-size
+      bind completed-tasks, 0
+      bind failed-tasks, 0
+      bind respawn-count, 0
+      bind next-generation, add(worker-count, 1)
+      bind executor, executor

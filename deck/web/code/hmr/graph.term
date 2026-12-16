@@ -1,0 +1,333 @@
+# Module dependency graph and cycle-safe HMR invalidation planner.
+#
+# Tracks registered modules (`script`, `stylesheet`, `island`,
+# `asset`), their `imports` and reverse `importers` edges, and
+# computes minimal hot-update plans via cycle-safe upward BFS:
+#
+# - Stylesheets always hot-patch without full reload.
+# - Scripts and islands propagate upward until hitting
+#   self-accepting module boundaries.
+# - Reaching a non-accepting root module (or a pure non-accepting
+#   cycle with no boundary) escalates to `needs-full-reload`.
+mark stable
+
+load @term/base/hash
+  find get, name hash-get
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./protocol
+  find hmr-update-item
+  find hmr-update-kind
+  find script-update
+  find stylesheet-update
+
+# Asset category of a module tracked in the HMR dependency graph.
+form hmr-module-kind
+  case script
+  case stylesheet
+  case island
+  case asset
+
+# Mutable dependency-graph node for one tracked source module.
+form hmr-module-node, mark shared
+  link path, like text
+  link kind, like hmr-module-kind
+  link is-self-accepting, like boolean
+  link importers, like list, like text
+  link imports, like list, like text
+  link last-modified, like number
+  link version, like number
+
+# Deterministic result of invalidating a single changed module path.
+form hmr-invalidation-plan
+  link changed-path, like text
+  link needs-full-reload, like boolean
+  link updates, like list, like hmr-update-item
+  link invalidated-paths, like list, like text
+
+# Return whether `kind` is `stylesheet`.
+task is-stylesheet-kind, mark private
+  take kind, like hmr-module-kind
+  like boolean
+
+  sift kind
+    case stylesheet
+      back true
+    miss back false
+
+# Return `items` with `entry` appended if it is not already present.
+task push-unique-path, mark private
+  take items, like list, like text
+  take entry, like text
+  like list, like text
+
+  fork test
+    hook test, not(items.contains(entry))
+    hold
+      items.push(entry)
+
+  back items
+
+# Mutable module dependency graph supporting registration,
+# dependency linking, boundary toggling, and cycle-safe upward
+# invalidation.
+form hmr-graph, mark shared
+  link modules
+    like hash
+      like text
+      like hmr-module-node
+
+  # Register a new module or update an existing module's kind and
+  # self-acceptance flag while preserving existing graph edges.
+  task register-module
+    take self
+    take path, like text
+    take kind, like hmr-module-kind
+    take is-self-accepting, like boolean
+    like hmr-module-node
+
+    firm existing, hash-get(self.modules, path)
+
+    sift existing
+      case some
+        firm node, existing.value
+        save node.kind, kind
+        save node.is-self-accepting, is-self-accepting
+        back node
+      case none
+        flex importers, like list, like text
+          make list
+        flex imports, like list, like text
+          make list
+        firm created
+          make hmr-module-node
+            bind path, path
+            bind kind, kind
+            bind is-self-accepting, is-self-accepting
+            bind importers, importers
+            bind imports, imports
+            bind last-modified, 0
+            bind version, 1
+        self.modules.set(path, created)
+        back created
+
+  # Record a directed dependency edge `importer -> imported` and
+  # its reverse invalidation edge `imported -> importer`.
+  task link-dependency
+    take self
+    take importer, like text
+    take imported, like text
+    like boolean
+
+    firm importer-entry, hash-get(self.modules, importer)
+    firm imported-entry, hash-get(self.modules, imported)
+
+    sift importer-entry
+      case some
+        link value, name importer-node
+
+        sift imported-entry
+          case some
+            link value, name imported-node
+
+            save importer-node.imports
+              push-unique-path(importer-node.imports, imported)
+            save imported-node.importers
+              push-unique-path(imported-node.importers, importer)
+
+            back true
+
+          case none
+            back false
+      case none
+        back false
+
+  # Toggle whether a registered module is a self-accepting HMR
+  # boundary.
+  task mark-self-accepting
+    take self
+    take path, like text
+    take accepted, like boolean
+    like boolean
+
+    firm entry, hash-get(self.modules, path)
+
+    sift entry
+      case some
+        save entry.value.is-self-accepting, accepted
+        back true
+      case none
+        back false
+
+  # Look up a registered module node by path.
+  task get-module
+    take self
+    take path, like text
+    like maybe, like hmr-module-node
+
+    back hash-get(self.modules, path)
+
+  # Compute a cycle-safe upward invalidation plan starting from
+  # `path` at `timestamp`.
+  task invalidate, mark roam
+    take self
+    take path, like text
+    take timestamp, like number
+    like hmr-invalidation-plan
+
+    flex invalidated-paths, like list, like text
+      make list
+    flex updates, like list, like hmr-update-item
+      make list
+
+    firm start-entry, hash-get(self.modules, path)
+
+    sift start-entry
+      case none
+        invalidated-paths.push(path)
+
+        back
+          make hmr-invalidation-plan
+            bind changed-path, path
+            bind needs-full-reload, true
+            bind updates, updates
+            bind invalidated-paths, invalidated-paths
+      case some
+        firm start-node, start-entry.value
+
+        fork test
+          hook test, is-stylesheet-kind(start-node.kind)
+          hold
+            save start-node.version, add(start-node.version, 1)
+            save start-node.last-modified, timestamp
+            invalidated-paths.push(path)
+            updates.push
+              make hmr-update-item
+                bind kind, make stylesheet-update
+                bind path, path
+                bind accepted-path, path
+                bind timestamp, timestamp
+
+            back
+              make hmr-invalidation-plan
+                bind changed-path, path
+                bind needs-full-reload, false
+                bind updates, updates
+                bind invalidated-paths, invalidated-paths
+
+    flex visited
+      like hash
+        like text
+        like boolean
+      make hash
+    flex accepted-seen
+      like hash
+        like text
+        like boolean
+      make hash
+    flex queue, like list, like text
+      make list
+
+    visited.set(path, true)
+    queue.push(path)
+
+    flex queue-index, 0
+    flex needs-full-reload, false
+
+    walk test
+      hook test, is-below(queue-index, queue.length)
+      hook step
+        firm current-path, queue.get(queue-index)
+        save queue-index, add(queue-index, 1)
+
+        firm current-entry, hash-get(self.modules, current-path)
+
+        sift current-entry
+          case none
+            save needs-full-reload, true
+          case some
+            firm current-node, current-entry.value
+            save current-node.version, add(current-node.version, 1)
+            save current-node.last-modified, timestamp
+            invalidated-paths.push(current-path)
+
+            fork test
+              hook test, is-stylesheet-kind(current-node.kind)
+              hold
+                fork test
+                  hook test, not(accepted-seen.has(current-path))
+                  hold
+                    accepted-seen.set(current-path, true)
+                    updates.push
+                      make hmr-update-item
+                        bind kind, make stylesheet-update
+                        bind path, current-path
+                        bind accepted-path, current-path
+                        bind timestamp, timestamp
+
+              hook test, current-node.is-self-accepting
+              hold
+                fork test
+                  hook test, not(accepted-seen.has(current-path))
+                  hold
+                    accepted-seen.set(current-path, true)
+                    updates.push
+                      make hmr-update-item
+                        bind kind, make script-update
+                        bind path, current-path
+                        bind accepted-path, current-path
+                        bind timestamp, timestamp
+
+              hook test, is-equal(current-node.importers.length, 0)
+              hold
+                save needs-full-reload, true
+
+              miss
+                walk current-node.importers
+                  take site, name importer-path
+
+                  fork test
+                    hook test, not(visited.has(importer-path))
+                    hold
+                      visited.set(importer-path, true)
+                      queue.push(importer-path)
+
+    # Pure cycle with no self-accepting boundary and no root must
+    # still trigger a full reload so stale code cannot linger.
+    fork test
+      hook test
+        and
+          not(needs-full-reload)
+          is-equal(updates.length, 0)
+      hold
+        save needs-full-reload, true
+
+    fork test
+      hook test, needs-full-reload
+      hold
+        updates.clear()
+
+    back
+      make hmr-invalidation-plan
+        bind changed-path, path
+        bind needs-full-reload, needs-full-reload
+        bind updates, updates
+        bind invalidated-paths, invalidated-paths
+
+# Construct an empty `hmr-graph`.
+task make-hmr-graph
+  like hmr-graph
+
+  flex modules
+    like hash
+      like text
+      like hmr-module-node
+    make hash
+
+  back make hmr-graph, bind modules, modules

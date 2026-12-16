@@ -1,0 +1,177 @@
+# Server-side HMR broadcast hub coordinating dependency graph
+# invalidation, wire encoding, client fan-out, and error overlay
+# state.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./graph
+  find hmr-graph
+  find hmr-invalidation-plan
+
+load ./protocol
+  find clear-overlay
+  find connected
+  find encode-hmr-message
+  find error-overlay
+  find full-reload
+  find hmr-error-payload
+  find hmr-message
+  find prune
+  find update
+
+# Server-side hub managing connected HMR clients, the live
+# `hmr-graph`, and active build error state.
+form hmr-hub, mark shared
+  link graph, like hmr-graph
+  link clients
+    like hash
+      like text
+      like task
+        take payload, like text
+        like void
+  link last-error, like maybe, like hmr-error-payload
+
+  # Deliver a pre-encoded JSON wire payload to every subscribed
+  # client and return the number of clients reached.
+  task broadcast-raw
+    take self
+    take payload, like text
+    like number
+
+    flex delivered, 0
+
+    walk self.clients.values()
+      take site, name sender
+
+      call sender, payload
+      save delivered, add(delivered, 1)
+
+    back delivered
+
+  # Subscribe a client with its unique identifier and outbound
+  # send callback. Immediately sends `connected` and replays any
+  # active error overlay so newly opened tabs stay in sync.
+  task subscribe
+    take self
+    take client-identifier, like text
+    take sender
+      like task
+        take payload, like text
+        like void
+    like void
+
+    self.clients.set(client-identifier, sender)
+    call sender, encode-hmr-message(make connected)
+
+    sift self.last-error
+      case some
+        firm overlay-message, make error-overlay, bind error, self.last-error.value
+        call sender, encode-hmr-message(overlay-message)
+      case none
+        save self.last-error, make none
+
+  # Remove a client subscription by identifier.
+  task unsubscribe
+    take self
+    take client-identifier, like text
+    like boolean
+
+    back self.clients.remove(client-identifier)
+
+  # Return the number of currently subscribed clients.
+  task client-count
+    take self
+    like number
+
+    back self.clients.length
+
+  # Handle a source file modification at `path` and `timestamp`:
+  # invalidate the dependency graph, clear any stale build error
+  # overlay, encode the resulting HMR wire message, broadcast it
+  # to every connected client, and return the computed plan.
+  task on-file-changed, mark roam
+    take self
+    take path, like text
+    take timestamp, like number
+    like hmr-invalidation-plan
+
+    firm plan, self.graph.invalidate(path, timestamp)
+
+    sift self.last-error
+      case some
+        save self.last-error, make none
+        self.broadcast-raw(encode-hmr-message(make clear-overlay))
+      case none
+        save self.last-error, make none
+
+    fork test
+      hook test, plan.needs-full-reload
+      hold
+        firm reload-message
+          make full-reload, bind reason, 'non-accepting module invalidated: {path}'
+        self.broadcast-raw(encode-hmr-message(reload-message))
+      miss
+        firm update-message, make update, bind updates, plan.updates
+        self.broadcast-raw(encode-hmr-message(update-message))
+
+    back plan
+
+  # Record an active build or runtime error and broadcast an
+  # `error-overlay` message to all connected clients.
+  task broadcast-error
+    take self
+    take error, like hmr-error-payload
+    like number
+
+    save self.last-error, make some, bind value, error
+
+    firm overlay-message, make error-overlay, bind error, error
+
+    back self.broadcast-raw(encode-hmr-message(overlay-message))
+
+  # Clear any active build error and broadcast `clear-overlay`
+  # to all connected clients.
+  task clear-error
+    take self
+    like number
+
+    save self.last-error, make none
+    back self.broadcast-raw(encode-hmr-message(make clear-overlay))
+
+  # Broadcast a `prune` message instructing clients to discard
+  # removed or orphaned modules.
+  task broadcast-prune
+    take self
+    take paths, like list, like text
+    like number
+
+    firm prune-message, make prune, bind paths, paths
+
+    back self.broadcast-raw(encode-hmr-message(prune-message))
+
+# Construct a new `hmr-hub` bound to `graph`.
+task make-hmr-hub
+  take graph, like hmr-graph
+  like hmr-hub
+
+  flex clients
+    like hash
+      like text
+      like task
+        take payload, like text
+        like void
+    make hash
+
+  back
+    make hmr-hub
+      bind graph, graph
+      bind clients, clients
+      bind last-error, make none

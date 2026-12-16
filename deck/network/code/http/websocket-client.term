@@ -1,0 +1,512 @@
+# Cross-runtime WebSocket client state machine with capped exponential
+# backoff reconnection, bounded offline outbound queuing, and heartbeat
+# liveness monitoring.
+#
+# Platform transports bind `transport-send` and `transport-close` to the
+# host WebSocket implementation (Node native `WebSocket` / `ws`, browser
+# `WebSocket`, Cloudflare Workers, or Rust `tokio-tungstenite`) and route
+# wire events into `handle-open`, `handle-message`, `handle-error`, and
+# `handle-disconnect`.
+mark stable
+
+load @term/base/list
+  find list
+  find push
+  find length
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+# Lifecycle state of a `websocket-client` connection.
+form websocket-client-state
+  case connecting
+  case open
+  case reconnecting
+  case closing
+  case closed
+
+# Exponential backoff policy governing automatic reconnection after an
+# unexpected disconnect.
+form reconnect-policy
+  link enabled, like boolean
+    fall true
+  link initial-delay-milliseconds, like number
+    fall 250
+  link maximum-delay-milliseconds, like number
+    fall 30000
+  link backoff-multiplier, like float
+    fall 2.0
+  link maximum-attempts, like number
+    fall 10
+
+# Heartbeat ping/pong liveness policy for detecting silent network drops.
+form heartbeat-policy
+  link enabled, like boolean
+    fall true
+  link interval-milliseconds, like number
+    fall 15000
+  link timeout-milliseconds, like number
+    fall 5000
+  link ping-payload, like text
+    fall '__ping__'
+  link pong-payload, like text
+    fall '__pong__'
+
+# Configuration options for creating a `websocket-client`.
+form websocket-client-options
+  link url, like text
+  link protocols, like list, like text
+    fall make list
+  link reconnect, like reconnect-policy
+    fall make reconnect-policy
+  link heartbeat, like heartbeat-policy
+    fall make heartbeat-policy
+  link maximum-queue-size, like number
+    fall 256
+
+# Return a printable name for `state`.
+task format-websocket-client-state
+  take state, like websocket-client-state
+  like text
+
+  sift state
+    case connecting
+      back 'connecting'
+    case open
+      back 'open'
+    case reconnecting
+      back 'reconnecting'
+    case closing
+      back 'closing'
+    case closed
+      back 'closed'
+
+# Compute the capped exponential backoff delay in milliseconds for
+# 1-based reconnect `attempt` under `policy`.
+task compute-reconnect-delay
+  take policy, like reconnect-policy
+  take attempt, like number
+  like number
+
+  fork test
+    hook test, not(is-above(policy.maximum-delay-milliseconds, 0))
+    hold back 0
+
+  fork test
+    hook test, not(is-above(policy.initial-delay-milliseconds, 0))
+    hold back 0
+
+  flex delay, to-decimal(policy.initial-delay-milliseconds)
+  firm ceiling, to-decimal(policy.maximum-delay-milliseconds)
+  flex step, 1
+
+  walk test
+    hook test, is-below(step, attempt)
+    hold
+      fork test
+        hook test, not(is-below(delay, ceiling))
+        hold back policy.maximum-delay-milliseconds
+
+      save delay, multiply(delay, policy.backoff-multiplier)
+      save step, add(step, 1)
+
+  fork test
+    hook test, not(is-below(delay, ceiling))
+    hold back policy.maximum-delay-milliseconds
+
+  firm rounded, to-number(delay)
+
+  fork test
+    hook test, is-above(rounded, policy.maximum-delay-milliseconds)
+    hold back policy.maximum-delay-milliseconds
+
+  fork test
+    hook test, is-below(rounded, 0)
+    hold back 0
+
+  back rounded
+
+# A live WebSocket client state machine with automatic reconnection,
+# FIFO outbound queuing while connecting or reconnecting, and heartbeat
+# ping/pong monitoring.
+form websocket-client, mark shared
+  link options, like websocket-client-options
+  link state, like websocket-client-state
+    fall make websocket-client-state.connecting
+  link attempt-count, like number
+    fall 0
+  link outbound-queue, like list, like text
+    fall make list
+  link missed-heartbeats, like number
+    fall 0
+  link sent-count, like number
+    fall 0
+  link received-count, like number
+    fall 0
+  link transport-send
+    like task
+      take data, like text
+      like void
+  link transport-close
+    like task
+      take code, like number
+      take reason, like text
+      like void
+  link open-handlers, like list, like task, like void
+    fall make list
+  link message-handlers
+    like list
+      like task
+        take data, like text
+        like void
+    fall make list
+  link close-handlers
+    like list
+      like task
+        take code, like number
+        take reason, like text
+        like void
+    fall make list
+  link error-handlers
+    like list
+      like task
+        take message, like text
+        like void
+    fall make list
+  link reconnect-handlers
+    like list
+      like task
+        take attempt, like number
+        take delay-milliseconds, like number
+        like void
+    fall make list
+
+  # Return whether the client connection is currently open.
+  task is-open
+    take self
+    like boolean
+
+    sift self.state
+      case open
+        back true
+      miss back false
+
+  # Return the current lifecycle state name.
+  task state-name
+    take self
+    like text
+
+    back format-websocket-client-state(self.state)
+
+  # Register a listener invoked each time the connection opens.
+  task on-open
+    take self
+    take handler, like task, like void
+    like void
+
+    call push
+      bind list, self.open-handlers
+      bind item, handler
+
+  # Register a listener invoked for incoming text frames.
+  task on-message
+    take self
+    take handler
+      like task
+        take data, like text
+        like void
+    like void
+
+    call push
+      bind list, self.message-handlers
+      bind item, handler
+
+  # Register a listener invoked when the connection closes.
+  task on-close
+    take self
+    take handler
+      like task
+        take code, like number
+        take reason, like text
+        like void
+    like void
+
+    call push
+      bind list, self.close-handlers
+      bind item, handler
+
+  # Register a listener invoked when a transport or heartbeat error occurs.
+  task on-error
+    take self
+    take handler
+      like task
+        take message, like text
+        like void
+    like void
+
+    call push
+      bind list, self.error-handlers
+      bind item, handler
+
+  # Register a listener invoked when a reconnect attempt is scheduled.
+  task on-reconnect
+    take self
+    take handler
+      like task
+        take attempt, like number
+        take delay-milliseconds, like number
+        like void
+    like void
+
+    call push
+      bind list, self.reconnect-handlers
+      bind item, handler
+
+  # Send `data` immediately if open, or enqueue it up to
+  # `maximum-queue-size` while connecting or reconnecting.
+  task send-text
+    take self
+    take data, like text
+    like boolean
+
+    sift self.state
+      case open
+        self.transport-send(data)
+        save self.sent-count, add(self.sent-count, 1)
+        back true
+
+      case connecting
+        firm queue-length, length(self.outbound-queue)
+        firm queue-limit, self.options.maximum-queue-size
+
+        fork test
+          hook test, is-below(queue-length, queue-limit)
+          hold
+            call push
+              bind list, self.outbound-queue
+              bind item, data
+
+            back true
+
+        back false
+
+      case reconnecting
+        firm queue-length, length(self.outbound-queue)
+        firm queue-limit, self.options.maximum-queue-size
+
+        fork test
+          hook test, is-below(queue-length, queue-limit)
+          hold
+            call push
+              bind list, self.outbound-queue
+              bind item, data
+
+            back true
+
+        back false
+
+      case closing
+        back false
+
+      case closed
+        back false
+
+  # Transition to `open`, reset retry and heartbeat counters, flush
+  # queued outbound frames in FIFO order, and notify open listeners.
+  task handle-open
+    take self
+    like void
+
+    save self.state, make websocket-client-state.open
+    save self.attempt-count, 0
+    save self.missed-heartbeats, 0
+
+    firm pending, self.outbound-queue
+
+    flex empty-queue, like list, like text
+      make list
+
+    save self.outbound-queue, empty-queue
+
+    walk pending
+      take site, name queued-message
+
+      self.transport-send(queued-message)
+      save self.sent-count, add(self.sent-count, 1)
+
+    walk self.open-handlers
+      take site, name handler
+
+      handler()
+
+  # Process an incoming text frame, intercepting heartbeat pongs to reset
+  # `missed-heartbeats` and forwarding all other frames to listeners.
+  task handle-message
+    take self
+    take data, like text
+    like void
+
+    fork test
+      hook test, self.options.heartbeat.enabled
+      hold
+        fork test
+          hook test, is-equal(data, self.options.heartbeat.pong-payload)
+          hold
+            save self.missed-heartbeats, 0
+            back
+
+    save self.received-count, add(self.received-count, 1)
+
+    walk self.message-handlers
+      take site, name handler
+
+      handler(data)
+
+  # Deliver a transport or protocol error message to all error listeners.
+  task handle-error
+    take self
+    take message, like text
+    like void
+
+    walk self.error-handlers
+      take site, name handler
+
+      handler(message)
+
+  # Handle a transport disconnect, returning the next reconnect delay in
+  # milliseconds when policy allows retrying or `none` when closed.
+  task handle-disconnect
+    take self
+    take code, like number
+    take reason, like text
+    like maybe, like number
+
+    sift self.state
+      case closed
+        back make maybe.none
+
+      case closing
+        save self.state, make websocket-client-state.closed
+
+        walk self.close-handlers
+          take site, name handler
+
+          handler(read(code), reason)
+
+        back make maybe.none
+
+      miss
+        walk self.close-handlers
+          take site, name handler
+
+          handler(read(code), reason)
+
+        fork test
+          hook test, self.options.reconnect.enabled
+          hold
+            firm attempt-limit, self.options.reconnect.maximum-attempts
+
+            fork test
+              hook test, is-below(self.attempt-count, attempt-limit)
+              hold
+                firm next-attempt, add(self.attempt-count, 1)
+
+                save self.attempt-count, next-attempt
+                save self.state, make websocket-client-state.reconnecting
+
+                firm delay-milliseconds
+                  call compute-reconnect-delay
+                    bind policy, self.options.reconnect
+                    bind attempt, next-attempt
+
+                walk self.reconnect-handlers
+                  take site, name handler
+
+                  handler(next-attempt, delay-milliseconds)
+
+                back make maybe.some, bind value, delay-milliseconds
+
+        save self.state, make websocket-client-state.closed
+        back make maybe.none
+
+  # Advance one heartbeat interval: send a ping if healthy, or trigger a
+  # timeout disconnect when a prior ping went unanswered.
+  task tick-heartbeat
+    take self
+    like boolean
+
+    fork test
+      hook test, not(self.options.heartbeat.enabled)
+      hold back true
+
+    sift self.state
+      case open
+        fork test
+          hook test, is-above(self.missed-heartbeats, 0)
+          hold
+            self.handle-error('heartbeat timeout')
+            self.transport-close(1006, 'heartbeat timeout')
+            self.handle-disconnect(1006, 'heartbeat timeout')
+            back false
+
+        save self.missed-heartbeats, add(self.missed-heartbeats, 1)
+        self.transport-send(self.options.heartbeat.ping-payload)
+        back true
+
+      miss back true
+
+  # Initiate an intentional close with optional RFC 6455 `code` and
+  # `reason`, suppressing automatic reconnection.
+  task close
+    take self
+    take code, like number
+      fall 1000
+    take reason, like text
+      fall ''
+    like void
+
+    sift self.state
+      case closed
+        back
+
+      case closing
+        back
+
+      miss
+        save self.state, make websocket-client-state.closing
+        self.transport-close(read(code), reason)
+
+        sift self.state
+          case closing
+            save self.state, make websocket-client-state.closed
+
+            walk self.close-handlers
+              take site, name handler
+
+              handler(read(code), reason)
+
+          miss back
+
+# Construct a `websocket-client` bound to platform transport callbacks.
+task make-websocket-client
+  take options, like websocket-client-options
+  take transport-send
+    like task
+      take data, like text
+      like void
+  take transport-close
+    like task
+      take code, like number
+      take reason, like text
+      like void
+  like websocket-client
+
+  back
+    make websocket-client
+      bind options, options
+      bind transport-send, transport-send
+      bind transport-close, transport-close

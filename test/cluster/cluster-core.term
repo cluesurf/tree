@@ -1,0 +1,662 @@
+# Unit and integration tests for `@tree/cluster` (leases, retries,
+# job queue, failed-jobs DLQ, consumer inbox, cron, DST schedules,
+# and durable step-memoized workflows).
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains
+
+load @term/base/calendar/civil
+  find days-from-civil
+
+load ../../deck/cluster/code/lease
+  find make-lease-store
+  find acquire-lease
+  find renew-lease
+  find release-lease
+  find validate-fencing-token
+
+load ../../deck/cluster/code/retry
+  find make-retry-policy
+  find default-retry-policy
+  find compute-backoff-milliseconds
+  find evaluate-retry
+  find failure-class
+
+load ../../deck/cluster/code/failed-jobs
+  find make-failed-job-store
+  find record-failed-job
+  find prepare-failed-job-replay
+  find list-failed-jobs-by-workspace
+  find resolve-failed-job
+  find count-failed-jobs
+  find failed-job-replay-mode
+
+load ../../deck/cluster/code/job-queue
+  find job-enqueue-request
+  find make-job-queue
+  find enqueue-job
+  find claim-next-job
+  find heartbeat-job
+  find complete-job
+  find fail-job
+  find cancel-job
+  find reclaim-expired-jobs
+  find read-job
+
+load ../../deck/cluster/code/inbox
+  find make-consumer-inbox
+  find accept-inbox-message
+  find mark-inbox-processed
+  find read-inbox-entry
+  find has-inbox-message
+
+load ../../deck/cluster/code/cron
+  find parse-cron
+  find cron-matches-utc
+  find cron-next-run-after
+
+load ../../deck/cluster/code/schedule
+  find dst-transition-rule
+  find civil-schedule-rule
+  find dst-gap-policy
+  find dst-fold-policy
+  find missed-occurrence-policy
+  find overlap-policy
+  find resolve-day-occurrences
+  find apply-missed-policy
+  find make-schedule-ledger
+  find claim-scheduled-occurrence
+  find finish-scheduled-run
+
+load ../../deck/cluster/code/workflow
+  find make-workflow-engine
+  find start-workflow
+  find run-memoized-step
+  find register-workflow-compensation
+  find wait-for-workflow-event
+  find deliver-workflow-event
+  find complete-workflow
+  find fail-and-compensate-workflow
+
+test 'cluster lease: acquire, busy conflict, renew, expiry reclaim, and monotonic fencing'
+  firm store, make-lease-store()
+
+  # First acquire gets fencing-generation 1.
+  flex gen1, 0
+  sift acquire-lease(store, 'shard-0', 'worker-a', 30, 1000)
+    case lease-acquired
+      link lease
+      save gen1, lease.fencing-generation
+      want equal, lease.fencing-generation, 1
+      want equal, lease.expires-at-seconds, 1030
+    case lease-busy
+      link current-holder
+      link current-generation
+      link expires-at-seconds
+      want equal, current-holder, 'should-acquire'
+
+  # Competing worker is rejected while lease is unexpired.
+  sift acquire-lease(store, 'shard-0', 'worker-b', 30, 1010)
+    case lease-busy
+      link current-holder
+      link current-generation
+      link expires-at-seconds
+      want equal, current-holder, 'worker-a'
+      want equal, current-generation, 1
+      want equal, expires-at-seconds, 1030
+    case lease-acquired
+      link lease
+      want equal, lease.holder-identifier, 'should-be-busy'
+
+  # Renew extends expiration.
+  sift renew-lease(store, 'shard-0', 'worker-a', gen1, 20, 1020)
+    case lease-current
+      link lease
+      want equal, lease.expires-at-seconds, 1040
+    case lease-stale
+      link expected-generation
+      link given-generation
+      link reason
+      want equal, reason, 'should-renew'
+
+  # After expiry at t=1050, worker-b reclaims with generation 2.
+  flex gen2, 0
+  sift acquire-lease(store, 'shard-0', 'worker-b', 30, 1050)
+    case lease-acquired
+      link lease
+      save gen2, lease.fencing-generation
+      want equal, lease.fencing-generation, 2
+      want equal, lease.holder-identifier, 'worker-b'
+    case lease-busy
+      link current-holder
+      link current-generation
+      link expires-at-seconds
+      want equal, current-holder, 'should-reclaim'
+
+  # Stale worker-a with gen1 is fenced out.
+  sift validate-fencing-token(store, 'shard-0', 'worker-a', gen1, 1055)
+    case lease-stale
+      link expected-generation
+      link given-generation
+      link reason
+      want equal, expected-generation, 2
+      want equal, given-generation, 1
+      want equal, reason, 'stale-fencing-generation'
+    case lease-current
+      link lease
+      want equal, lease.fencing-generation, -1
+
+  # Release allows immediate re-acquisition at generation 3.
+  sift release-lease(store, 'shard-0', 'worker-b', gen2, 1060)
+    case lease-current
+      link lease
+      want hold, lease.released
+    case lease-stale
+      link expected-generation
+      link given-generation
+      link reason
+      want equal, reason, 'should-release'
+
+  sift acquire-lease(store, 'shard-0', 'worker-c', 30, 1061)
+    case lease-acquired
+      link lease
+      want equal, lease.fencing-generation, 3
+    case lease-busy
+      link current-holder
+      link current-generation
+      link expires-at-seconds
+      want equal, current-holder, 'should-acquire-after-release'
+
+test 'cluster retry: deterministic exponential backoff, rate limits, and stop conditions'
+  # Zero jitter gives exact powers of 2 capped at max delay.
+  firm no-jitter, make-retry-policy(4, 1000, 5000, 0, false)
+  want equal, compute-backoff-milliseconds(no-jitter, 'op-1', 1), 1000
+  want equal, compute-backoff-milliseconds(no-jitter, 'op-1', 2), 2000
+  want equal, compute-backoff-milliseconds(no-jitter, 'op-1', 3), 4000
+  want equal, compute-backoff-milliseconds(no-jitter, 'op-1', 4), 5000
+
+  # With 25% jitter, backoff is deterministic and bounded.
+  firm def-pol, default-retry-policy()
+  firm j1, compute-backoff-milliseconds(def-pol, 'order-99', 2)
+  firm j2, compute-backoff-milliseconds(def-pol, 'order-99', 2)
+  want equal, j1, j2
+  want hold, is-minimum(j1, 1000)
+  want hold, is-maximum(j1, 60000)
+
+  firm transient, make failure-transient
+  firm permanent, make failure-permanent
+  firm rate-lim, make failure-rate-limited, bind retry-after-milliseconds, 3500
+
+  # Transient failure schedules next attempt.
+  sift evaluate-retry(no-jitter, 'op-1', transient, 1, true, -1)
+    case retry-scheduled
+      link next-attempt
+      link delay-milliseconds
+      want equal, next-attempt, 2
+      want equal, delay-milliseconds, 1000
+    miss
+      want equal, 1, 0
+
+  # Rate-limited failure respects retry-after when larger than backoff (up to cap).
+  sift evaluate-retry(no-jitter, 'op-1', rate-lim, 1, true, -1)
+    case retry-scheduled
+      link next-attempt
+      link delay-milliseconds
+      want equal, next-attempt, 2
+      want equal, delay-milliseconds, 3500
+    miss
+      want equal, 1, 0
+
+  # Permanent failure stops immediately.
+  sift evaluate-retry(no-jitter, 'op-1', permanent, 1, true, -1)
+    case retry-stop-permanent
+      link reason
+      want equal, reason, 'permanent-failure'
+    miss
+      want equal, 1, 0
+
+  # Non-idempotent operation stops when allow-non-idempotent-retry is false.
+  sift evaluate-retry(no-jitter, 'op-1', transient, 1, false, -1)
+    case retry-stop-permanent
+      link reason
+      want equal, reason, 'unsafe-non-idempotent-operation'
+    miss
+      want equal, 1, 0
+
+  # Budget exhaustion stops cleanly.
+  sift evaluate-retry(no-jitter, 'op-1', transient, 2, true, 500)
+    case retry-stop-exhausted
+      link attempts-used
+      link reason
+      want equal, attempts-used, 2
+      want equal, reason, 'budget-exceeded'
+    miss
+      want equal, 1, 0
+
+  # Attempt exhaustion stops at maximum-attempts.
+  sift evaluate-retry(no-jitter, 'op-1', transient, 4, true, -1)
+    case retry-stop-exhausted
+      link attempts-used
+      link reason
+      want equal, attempts-used, 4
+      want equal, reason, 'maximum-attempts-reached'
+    miss
+      want equal, 1, 0
+
+test 'cluster job-queue and failed-jobs: priority, fencing reclaim, DLQ routing, replay, and cancel'
+  firm q, make-job-queue(4096)
+  firm pol, make-retry-policy(3, 1000, 10000, 0, false)
+
+  firm low-job
+    enqueue-job q
+      make job-enqueue-request
+        bind workspace-identifier, 'ws-1'
+        bind job-kind, 'email.send'
+        bind payload-version, 1
+        bind payload-json, 'payload-low'
+        bind business-intent-key, 'intent-low'
+        bind run-at-seconds, 100
+        bind priority, 1
+        bind is-idempotent, true
+        bind retry-policy, pol
+      100
+
+  firm high-job
+    enqueue-job q
+      make job-enqueue-request
+        bind workspace-identifier, 'ws-1'
+        bind job-kind, 'invoice.charge'
+        bind payload-version, 1
+        bind payload-json, 'payload-high'
+        bind business-intent-key, 'intent-high'
+        bind run-at-seconds, 100
+        bind priority, 10
+        bind is-idempotent, true
+        bind retry-policy, pol
+      100
+
+  # Higher priority job is claimed first.
+  flex claimed-id, ''
+  flex claimed-gen, 0
+  sift claim-next-job(q, 'w-1', 20, 100)
+    case some
+      link c
+      save claimed-id, c.job.job-identifier
+      save claimed-gen, c.fencing-generation
+      want equal, c.job.job-identifier, high-job.job-identifier
+      want equal, c.fencing-generation, 1
+    case none
+      want equal, 1, 0
+
+  # Heartbeat extends lease.
+  sift heartbeat-job(q, claimed-id, 'w-1', claimed-gen, 15, 110)
+    case job-acknowledged
+      link job
+      want equal, job.lease-expires-at-seconds, 125
+    case job-fenced-out
+      link expected-generation
+      link given-generation
+      link reason
+      want equal, reason, 'should-heartbeat'
+
+  # Lease expires at t=130 -> reclaim returns 1 job to ready.
+  want equal, reclaim-expired-jobs(q, 130), 1
+
+  # Worker w-2 reclaims high-job with generation 2.
+  flex gen2, 0
+  sift claim-next-job(q, 'w-2', 30, 131)
+    case some
+      link c
+      save gen2, c.fencing-generation
+      want equal, c.job.job-identifier, high-job.job-identifier
+      want equal, c.fencing-generation, 2
+    case none
+      want equal, 1, 0
+
+  # Stale w-1 with gen 1 is fenced out on complete.
+  sift complete-job(q, claimed-id, 'w-1', claimed-gen, 'stale', 135)
+    case job-fenced-out
+      link expected-generation
+      link given-generation
+      link reason
+      want equal, expected-generation, 2
+      want equal, given-generation, 1
+    case job-acknowledged
+      link job
+      want equal, job.result-summary, 'should-fence-out'
+
+  # w-2 fails permanently -> routed to DLQ.
+  firm perm-fail, make failure-permanent
+  sift fail-job(q, claimed-id, 'w-2', gen2, perm-fail, 'CARD_DECLINED', 'card declined', 136)
+    case job-acknowledged
+      link job
+      want equal, job.last-error-message, 'card declined'
+    case job-fenced-out
+      link expected-generation
+      link given-generation
+      link reason
+      want equal, reason, 'should-ack-fail'
+
+  want equal, count-failed-jobs(q.dead-letters), 1
+  firm dlq-list, list-failed-jobs-by-workspace(q.dead-letters, 'ws-1')
+  want equal, dlq-list.length, 1
+  firm dlq-id, dlq-list.get(0).failure-identifier
+
+  # Replay preserves intent vs deliberate rerun.
+  firm preserve-mode, make replay-preserve-intent
+  sift prepare-failed-job-replay(q.dead-letters, dlq-id, preserve-mode, 'op-alice', 'gateway recovered', 200)
+    case replay-ready
+      link plan
+      want equal, plan.effective-intent-key, 'intent-high'
+    case replay-refused
+      link reason
+      want equal, reason, 'should-replay'
+
+  firm rerun-mode, make replay-deliberate-rerun
+  sift prepare-failed-job-replay(q.dead-letters, dlq-id, rerun-mode, 'op-alice', 'manual rerun', 201)
+    case replay-ready
+      link plan
+      want hold, contains(plan.effective-intent-key, 'intent-high')
+      want hold, is-unequal(plan.effective-intent-key, 'intent-high')
+    case replay-refused
+      link reason
+      want equal, reason, 'should-rerun'
+
+  want hold, resolve-failed-job(q.dead-letters, dlq-id)
+
+  # Cancelling ready low-job succeeds; cancelling again races.
+  sift cancel-job(q, low-job.job-identifier, 205)
+    case job-cancel-applied
+      link job
+      want equal, job.job-identifier, low-job.job-identifier
+    case job-cancel-raced
+      link observed-status
+      link reason
+      want equal, reason, 'should-cancel'
+
+  sift cancel-job(q, low-job.job-identifier, 206)
+    case job-cancel-raced
+      link observed-status
+      link reason
+      want hold, is-unequal(reason, '')
+    case job-cancel-applied
+      link job
+      want equal, job.job-identifier, 'should-race'
+
+test 'cluster inbox: first delivery, exact duplicate dedup, payload conflict, and processed marker'
+  firm inbox, make-consumer-inbox()
+
+  sift accept-inbox-message(inbox, 'billing-worker', 'evt-100', 'amount=500', 1000)
+    case inbox-first
+      link entry
+      want equal, entry.message-identifier, 'evt-100'
+      want hold, not(entry.processed)
+    miss
+      want equal, 1, 0
+
+  want equal, inbox.total-accepted, 1
+  want hold, has-inbox-message(inbox, 'billing-worker', 'evt-100')
+  want hold, mark-inbox-processed(inbox, 'billing-worker', 'evt-100', 'charged')
+
+  # Exact redelivery is deduplicated and returns processed receipt.
+  sift accept-inbox-message(inbox, 'billing-worker', 'evt-100', 'amount=500', 1005)
+    case inbox-duplicate
+      link entry
+      want hold, entry.processed
+      want equal, entry.outcome-summary, 'charged'
+    miss
+      want equal, 1, 0
+
+  want equal, inbox.total-duplicates, 1
+
+  # Altered payload under same message ID raises conflict.
+  sift accept-inbox-message(inbox, 'billing-worker', 'evt-100', 'amount=999', 1006)
+    case inbox-payload-conflict
+      link expected-digest
+      link actual-digest
+      want hold, is-unequal(expected-digest, actual-digest)
+    miss
+      want equal, 1, 0
+
+  sift read-inbox-entry(inbox, 'billing-worker', 'evt-100')
+    case some
+      link entry
+      want equal, entry.outcome-summary, 'charged'
+    case none
+      want equal, 1, 0
+
+test 'cluster cron: 5-field expressions, macros, named fields, validation, and leap-year next-run'
+  # Macro @daily -> 0 0 * * *
+  sift parse-cron('@daily')
+    case okay
+      link sched
+      firm midnight-utc, multiply(days-from-civil(2026, 3, 15), 86400)
+      want hold, cron-matches-utc(sched, midnight-utc)
+      want hold, not(cron-matches-utc(sched, add(midnight-utc, 60)))
+      sift cron-next-run-after(sched, midnight-utc)
+        case some
+          link next-ts
+          want equal, next-ts, add(midnight-utc, 86400)
+        case none
+          want equal, 1, 0
+    case error
+      link err
+      want equal, err, 'should-parse-daily'
+
+  # Stepped range + named months + named weekdays.
+  sift parse-cron('*/15 9-17 * JAN,MAR MON-FRI')
+    case okay
+      link sched
+      want equal, sched.minutes.length, 4
+      want equal, sched.hours.length, 9
+      want equal, sched.months.length, 2
+      want equal, sched.days-of-week.length, 5
+      # 2026-03-16 is a Monday; 09:30 UTC matches.
+      firm mon-0930, add(multiply(days-from-civil(2026, 3, 16), 86400), add(multiply(9, 3600), multiply(30, 60)))
+      want hold, cron-matches-utc(sched, mon-0930)
+      # Next run is 09:45 UTC (+900s).
+      sift cron-next-run-after(sched, mon-0930)
+        case some
+          link next-ts
+          want equal, next-ts, add(mon-0930, 900)
+        case none
+          want equal, 1, 0
+    case error
+      link err
+      want equal, err, 'should-parse-complex'
+
+  # Feb 29 leap year search jumps across non-leap years to 2028-02-29 00:00 UTC.
+  sift parse-cron('0 0 29 FEB *')
+    case okay
+      link sched
+      firm start-2026, multiply(days-from-civil(2026, 3, 1), 86400)
+      firm expected-2028, multiply(days-from-civil(2028, 2, 29), 86400)
+      sift cron-next-run-after(sched, start-2026)
+        case some
+          link next-ts
+          want equal, next-ts, expected-2028
+        case none
+          want equal, 1, 0
+    case error
+      link err
+      want equal, err, 'should-parse-leap'
+
+  # Invalid cron expressions rejected.
+  sift parse-cron('* * *')
+    case error
+      link err
+      want equal, err, 'cron-requires-five-fields'
+    case okay
+      link s
+      want equal, 1, 0
+
+  sift parse-cron('60 * * * *')
+    case error
+      link err
+      want hold, contains(err, 'out-of-range')
+    case okay
+      link s
+      want equal, 1, 0
+
+  sift parse-cron('10-5 * * * *')
+    case error
+      link err
+      want hold, contains(err, 'inverted-cron-range')
+    case okay
+      link s
+      want equal, 1, 0
+
+test 'cluster schedule: DST spring-forward gap, fall-back fold, missed policy, and overlap ledger'
+  # US Pacific spring-forward 2026-03-08 02:00 PST (-480m) -> 03:00 PDT (-420m) at 10:00 UTC.
+  firm spring-utc, add(multiply(days-from-civil(2026, 3, 8), 86400), multiply(10, 3600))
+  flex spring-transitions, like list, like dst-transition-rule
+    make list
+  spring-transitions.push
+    make dst-transition-rule
+      bind timezone-name, 'America/Los_Angeles'
+      bind before-offset-minutes, -480
+      bind after-offset-minutes, -420
+      bind transition-utc-seconds, spring-utc
+
+  firm gap-skip-rule
+    make civil-schedule-rule
+      bind schedule-identifier, 'nightly-report'
+      bind schedule-version, 1
+      bind timezone-name, 'America/Los_Angeles'
+      bind wall-hour, 2
+      bind wall-minute, 30
+      bind base-offset-minutes, -480
+      bind gap-policy, make gap-skip
+      bind fold-policy, make fold-first
+      bind missed-policy, make missed-run-latest-once
+      bind overlap-policy, make overlap-skip
+      bind transitions, spring-transitions
+
+  want equal, resolve-day-occurrences(gap-skip-rule, 2026, 3, 8).length, 0
+
+  firm gap-shift-rule
+    make civil-schedule-rule
+      bind schedule-identifier, 'nightly-report'
+      bind schedule-version, 1
+      bind timezone-name, 'America/Los_Angeles'
+      bind wall-hour, 2
+      bind wall-minute, 30
+      bind base-offset-minutes, -480
+      bind gap-policy, make gap-shift-forward
+      bind fold-policy, make fold-first
+      bind missed-policy, make missed-run-latest-once
+      bind overlap-policy, make overlap-skip
+      bind transitions, spring-transitions
+
+  firm shifted, resolve-day-occurrences(gap-shift-rule, 2026, 3, 8)
+  want equal, shifted.length, 1
+  want equal, shifted.get(0).effective-utc-seconds, spring-utc
+  want equal, shifted.get(0).applied-offset-minutes, -420
+
+  # Fall-back 2026-11-01 02:00 PDT (-420m) -> 01:00 PST (-480m) at 09:00 UTC.
+  firm fall-utc, add(multiply(days-from-civil(2026, 11, 1), 86400), multiply(9, 3600))
+  flex fall-transitions, like list, like dst-transition-rule
+    make list
+  fall-transitions.push
+    make dst-transition-rule
+      bind timezone-name, 'America/Los_Angeles'
+      bind before-offset-minutes, -420
+      bind after-offset-minutes, -480
+      bind transition-utc-seconds, fall-utc
+
+  firm fold-both-rule
+    make civil-schedule-rule
+      bind schedule-identifier, 'hourly-audit'
+      bind schedule-version, 1
+      bind timezone-name, 'America/Los_Angeles'
+      bind wall-hour, 1
+      bind wall-minute, 30
+      bind base-offset-minutes, -420
+      bind gap-policy, make gap-skip
+      bind fold-policy, make fold-both
+      bind missed-policy, make missed-run-latest-once
+      bind overlap-policy, make overlap-skip
+      bind transitions, fall-transitions
+
+  firm folded, resolve-day-occurrences(fold-both-rule, 2026, 11, 1)
+  want equal, folded.length, 2
+  want equal, subtract(folded.get(1).effective-utc-seconds, folded.get(0).effective-utc-seconds), 3600
+
+  # Missed policy (run-latest-once) selects only the newest due occurrence.
+  firm picked, apply-missed-policy(fold-both-rule, folded, 0, add(fall-utc, 7200))
+  want equal, picked.length, 1
+  want equal, picked.get(0).occurrence-key, folded.get(1).occurrence-key
+
+  # Schedule ledger deduplicates occurrences and enforces overlap-skip.
+  firm ledger, make-schedule-ledger()
+  want hold, claim-scheduled-occurrence(ledger, fold-both-rule, folded.get(0), 500)
+  # Duplicate claim rejected.
+  want hold, not(claim-scheduled-occurrence(ledger, fold-both-rule, folded.get(0), 501))
+  # Second occurrence blocked while first is still active (overlap-skip).
+  want hold, not(claim-scheduled-occurrence(ledger, fold-both-rule, folded.get(1), 502))
+  finish-scheduled-run(ledger, 'hourly-audit')
+  want hold, claim-scheduled-occurrence(ledger, fold-both-rule, folded.get(1), 503)
+
+test 'cluster workflow: step memoization, idempotent events, and LIFO compensation'
+  firm eng, make-workflow-engine()
+  firm wf, start-workflow(eng, 'ws-1', 'order-fulfillment', 1, 'order=7', 1000)
+
+  flex exec-count, 0
+  firm step-fn
+    task
+      like text
+      save exec-count, add(exec-count, 1)
+      back 'reserved=true'
+
+  # First execution runs callback.
+  sift run-memoized-step(wf, 'reserve-inventory', step-fn, 1001)
+    case step-executed
+      link output-json
+      want equal, output-json, 'reserved=true'
+    miss
+      want equal, 1, 0
+
+  want equal, exec-count, 1
+
+  # Second call replays memoized output without calling step-fn again.
+  sift run-memoized-step(wf, 'reserve-inventory', step-fn, 1002)
+    case step-replayed
+      link output-json
+      want equal, output-json, 'reserved=true'
+    miss
+      want equal, 1, 0
+
+  want equal, exec-count, 1
+
+  register-workflow-compensation(wf, 'reserve-inventory', 'release-inventory', 'order=7')
+  register-workflow-compensation(wf, 'charge-card', 'refund-card', 'order=7')
+
+  # Wait and idempotent event delivery.
+  wait-for-workflow-event(wf, 'await-shipment', 1005)
+  want hold, deliver-workflow-event(wf, 'ev-1', 'ship-failed', 'carrier=down', 1010)
+  want hold, not(deliver-workflow-event(wf, 'ev-1', 'ship-failed', 'carrier=down', 1011))
+
+  # Failure runs compensations in strict LIFO order.
+  flex ran, like list, like text
+    make list
+  firm run-comp
+    task
+      take action-name, like text
+      take payload-json, like text
+      like void
+      read payload-json
+      ran.push(action-name)
+
+  firm rep, fail-and-compensate-workflow(wf, 'carrier unavailable', run-comp, 1020)
+  want equal, rep.executed-actions.length, 2
+  want equal, rep.executed-actions.get(0), 'refund-card'
+  want equal, rep.executed-actions.get(1), 'release-inventory'
+  want equal, ran.length, 2
+
+  # Re-calling compensation is idempotent (0 duplicate executions).
+  firm rep2, fail-and-compensate-workflow(wf, 'carrier unavailable', run-comp, 1025)
+  want equal, rep2.executed-actions.length, 0
+  want equal, ran.length, 2

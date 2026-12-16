@@ -1,0 +1,236 @@
+# Client-side HMR runtime applying hot stylesheet patches,
+# state-preserving script and island hot-swaps, full-reload
+# fallbacks, module pruning, and error overlays.
+mark stable
+
+load @term/base/hash
+  find get, name hash-get
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./protocol
+  find decode-hmr-message
+  find hmr-error-payload
+  find hmr-message
+  find hmr-update-item
+  find hmr-update-kind
+
+# Per-module hot state preserved across dispose and accept cycles.
+form hmr-module-state, mark shared
+  link path, like text
+  link data-json, like text
+  link version, like number
+  link has-accept, like boolean
+  link has-dispose, like boolean
+
+# Dispose and accept callbacks bound to a hot-accepting module.
+form hmr-module-hooks
+  link on-dispose
+    like task
+      take current-data-json, like text
+      like text
+  link on-accept
+    like task
+      take preserved-data-json, like text
+      take timestamp, like number
+      like text
+
+# Client-side HMR state machine receiving JSON wire messages from
+# `hmr-hub` and applying updates in place.
+form hmr-client, mark shared
+  link modules
+    like hash
+      like text
+      like hmr-module-state
+  link hooks
+    like hash
+      like text
+      like hmr-module-hooks
+  link stylesheets
+    like hash
+      like text
+      like text
+  link active-error-overlay, like maybe, like hmr-error-payload
+  link is-connected, like boolean
+  link full-reload-count, like number
+  link applied-update-count, like number
+  link pruned-paths, like list, like text
+
+  # Register a self-accepting module with its initial serialized
+  # state and dispose/accept lifecycle hooks.
+  task register-hot-module
+    take self
+    take path, like text
+    take initial-data-json, like text
+    take on-dispose
+      like task
+        take current-data-json, like text
+        like text
+    take on-accept
+      like task
+        take preserved-data-json, like text
+        take timestamp, like number
+        like text
+    like hmr-module-state
+
+    firm state
+      make hmr-module-state
+        bind path, path
+        bind data-json, initial-data-json
+        bind version, 1
+        bind has-accept, true
+        bind has-dispose, true
+
+    firm module-hooks
+      make hmr-module-hooks
+        bind on-dispose, on-dispose
+        bind on-accept, on-accept
+
+    self.modules.set(path, state)
+    self.hooks.set(path, module-hooks)
+    back state
+
+  # Register an active stylesheet link URL tracked for hot CSS
+  # patching.
+  task register-stylesheet
+    take self
+    take path, like text
+    take active-url, like text
+    like void
+
+    self.stylesheets.set(path, active-url)
+
+  # Look up the live hot state for a registered module.
+  task get-module-state
+    take self
+    take path, like text
+    like maybe, like hmr-module-state
+
+    back hash-get(self.modules, path)
+
+  # Look up the current versioned URL for a tracked stylesheet.
+  task get-stylesheet-url
+    take self
+    take path, like text
+    like maybe, like text
+
+    back hash-get(self.stylesheets, path)
+
+  # Apply a single `hmr-update-item` to the client runtime.
+  task apply-update-item, mark private
+    take self
+    take item, like hmr-update-item
+    like void
+
+    sift item.kind
+      case stylesheet-update
+        firm versioned-url, '{item.path}?t={item.timestamp}'
+        self.stylesheets.set(item.path, versioned-url)
+        save self.applied-update-count, add(self.applied-update-count, 1)
+      case script-update
+        firm state-entry, hash-get(self.modules, item.accepted-path)
+        firm hooks-entry, hash-get(self.hooks, item.accepted-path)
+
+        sift state-entry
+          case some
+            link value, name state
+
+            sift hooks-entry
+              case some
+                link value, name module-hooks
+
+                firm preserved, call module-hooks.on-dispose, state.data-json
+                firm updated-data
+                  call module-hooks.on-accept, read(preserved), read item.timestamp
+                save state.data-json, updated-data
+                save state.version, add(state.version, 1)
+                save self.applied-update-count, add(self.applied-update-count, 1)
+
+              case none
+                save self.full-reload-count, add(self.full-reload-count, 1)
+          case none
+            save self.full-reload-count, add(self.full-reload-count, 1)
+
+  # Decode and apply a raw JSON HMR wire message. Returns `true`
+  # when the message decoded and applied cleanly, or `false` on
+  # malformed input.
+  task apply-message-json, mark roam
+    take self
+    take raw, like text
+    like boolean
+
+    firm decoded, decode-hmr-message(raw)
+
+    sift decoded
+      case error
+        back false
+      case okay
+        firm message, decoded.value
+
+        sift message
+          case connected
+            save self.is-connected, true
+            back true
+          case update
+            walk message.updates
+              take site, name item
+
+              self.apply-update-item(item)
+
+            back true
+          case full-reload
+            save self.full-reload-count, add(self.full-reload-count, 1)
+            back true
+          case error-overlay
+            save self.active-error-overlay, make some, bind value, message.error
+            back true
+          case clear-overlay
+            save self.active-error-overlay, make none
+            back true
+          case prune
+            walk message.paths
+              take site, name path
+
+              self.modules.remove(path)
+              self.hooks.remove(path)
+              self.pruned-paths.push(path)
+
+            back true
+
+# Construct an empty `hmr-client` instance.
+task make-hmr-client
+  like hmr-client
+
+  flex modules
+    like hash
+      like text
+      like hmr-module-state
+    make hash
+  flex hooks
+    like hash
+      like text
+      like hmr-module-hooks
+    make hash
+  flex stylesheets
+    like hash
+      like text
+      like text
+    make hash
+  flex pruned-paths, like list, like text
+    make list
+
+  back
+    make hmr-client
+      bind modules, modules
+      bind hooks, hooks
+      bind stylesheets, stylesheets
+      bind active-error-overlay, make none
+      bind is-connected, false
+      bind full-reload-count, 0
+      bind applied-update-count, 0
+      bind pruned-paths, pruned-paths

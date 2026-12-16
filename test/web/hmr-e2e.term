@@ -1,0 +1,350 @@
+# End-to-end test suite for `@tree/web/hmr` covering dependency
+# graph invalidation, cycle safety, CSS hot-patching,
+# state-preserving script/island hot-swaps, non-accepting root
+# full reloads, error overlay lifecycle, and JSON protocol
+# round-trips.
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find contains
+
+load ../../deck/web/code/hmr/base
+  find asset
+  find clear-overlay
+  find connected
+  find decode-hmr-message
+  find encode-hmr-message
+  find error-overlay
+  find full-reload
+  find hmr-client
+  find hmr-error-payload
+  find hmr-graph
+  find hmr-hub
+  find hmr-invalidation-plan
+  find hmr-message
+  find hmr-module-kind
+  find hmr-module-node
+  find hmr-module-state
+  find hmr-update-item
+  find hmr-update-kind
+  find island
+  find make-hmr-client
+  find make-hmr-graph
+  find make-hmr-hub
+  find prune
+  find script
+  find script-update
+  find stylesheet
+  find stylesheet-update
+  find update
+
+# Dispose hook that wraps current state in a preserved marker.
+task test-dispose-preserve
+  take current-data-json, like text
+  like text
+
+  back 'preserved:{current-data-json}'
+
+# Accept hook that records preserved state and update timestamp.
+task test-accept-restore
+  take preserved-data-json, like text
+  take timestamp, like number
+  like text
+
+  back '{preserved-data-json}@{timestamp}'
+
+test 'hmr protocol: round-trips all message variants and rejects malformed json'
+  firm connected-json, encode-hmr-message(make connected)
+  firm decoded-connected, decode-hmr-message(connected-json)
+
+  sift decoded-connected
+    case okay
+      sift decoded-connected.value
+        case connected
+          want hold, true
+        miss
+          want hold, false
+    case error
+      want hold, false
+
+  flex update-items, like list, like hmr-update-item
+    make list
+
+  update-items.push
+    make hmr-update-item
+      bind kind, make script-update
+      bind path, '/app/counter.term'
+      bind accepted-path, '/app/counter.term'
+      bind timestamp, 1700001
+
+  update-items.push
+    make hmr-update-item
+      bind kind, make stylesheet-update
+      bind path, '/styles/theme.css'
+      bind accepted-path, '/styles/theme.css'
+      bind timestamp, 1700002
+
+  firm update-message, make update, bind updates, update-items
+
+  firm update-json, encode-hmr-message(update-message)
+  firm decoded-update, decode-hmr-message(update-json)
+
+  sift decoded-update
+    case okay
+      sift decoded-update.value
+        case update
+          want hold, is-equal(decoded-update.value.updates.length, 2)
+          want hold, is-equal(decoded-update.value.updates.get(0).path, '/app/counter.term')
+          want hold, is-equal(decoded-update.value.updates.get(1).timestamp, 1700002)
+        miss
+          want hold, false
+    case error
+      want hold, false
+
+  firm reload-json
+    encode-hmr-message make full-reload, bind reason, 'root entry changed'
+
+  firm decoded-reload, decode-hmr-message(reload-json)
+
+  sift decoded-reload
+    case okay
+      sift decoded-reload.value
+        case full-reload
+          want hold, is-equal(decoded-reload.value.reason, 'root entry changed')
+        miss
+          want hold, false
+    case error
+      want hold, false
+
+  firm error-payload
+    make hmr-error-payload
+      bind message, 'unexpected token'
+      bind file-path, '/app/counter.term'
+      bind line, 42
+      bind column, 8
+      bind frame, '42 | firm x, ('
+
+  firm error-json, encode-hmr-message make error-overlay, bind error, error-payload
+
+  firm decoded-error, decode-hmr-message(error-json)
+
+  sift decoded-error
+    case okay
+      sift decoded-error.value
+        case error-overlay
+          want hold, is-equal(decoded-error.value.error.message, 'unexpected token')
+          want hold, is-equal(decoded-error.value.error.line, 42)
+          want hold, is-equal(decoded-error.value.error.column, 8)
+        miss
+          want hold, false
+    case error
+      want hold, false
+
+  firm clear-json, encode-hmr-message(make clear-overlay)
+  firm decoded-clear, decode-hmr-message(clear-json)
+
+  sift decoded-clear
+    case okay
+      sift decoded-clear.value
+        case clear-overlay
+          want hold, true
+        miss
+          want hold, false
+    case error
+      want hold, false
+
+  flex prune-list, like list, like text
+    make list
+  prune-list.push('/app/old-widget.term')
+
+  firm prune-json, encode-hmr-message make prune, bind paths, prune-list
+
+  firm decoded-prune, decode-hmr-message(prune-json)
+
+  sift decoded-prune
+    case okay
+      sift decoded-prune.value
+        case prune
+          want hold, is-equal(decoded-prune.value.paths.length, 1)
+          want hold, is-equal(decoded-prune.value.paths.get(0), '/app/old-widget.term')
+        miss
+          want hold, false
+    case error
+      want hold, false
+
+  firm invalid-decoded, decode-hmr-message('not valid json {{{')
+
+  sift invalid-decoded
+    case error
+      want hold, true
+    case okay
+      want hold, false
+
+test 'hmr graph: upward bfs stops at self-accepting island boundary'
+  firm graph, make-hmr-graph()
+  firm script-kind, make script
+  firm island-kind, make island
+  graph.register-module('/app/main.term', script-kind, false)
+  graph.register-module('/app/counter-island.term', island-kind, true)
+  graph.register-module('/app/format-number.term', script-kind, false)
+
+  graph.link-dependency('/app/main.term', '/app/counter-island.term')
+  graph.link-dependency('/app/counter-island.term', '/app/format-number.term')
+
+  firm plan, graph.invalidate('/app/format-number.term', 5000)
+
+  want hold, not(plan.needs-full-reload)
+  want hold, is-equal(plan.updates.length, 1)
+  want hold, is-equal(plan.updates.get(0).accepted-path, '/app/counter-island.term')
+  want hold, is-equal(plan.invalidated-paths.length, 2)
+
+test 'hmr graph: cycle-safe bfs handles accepting and non-accepting cycles'
+  firm graph, make-hmr-graph()
+  firm script-kind, make script
+  firm island-kind, make island
+  graph.register-module('/cycle/a.term', script-kind, false)
+  graph.register-module('/cycle/b.term', island-kind, true)
+  graph.link-dependency('/cycle/a.term', '/cycle/b.term')
+  graph.link-dependency('/cycle/b.term', '/cycle/a.term')
+
+  firm accepted-plan, graph.invalidate('/cycle/a.term', 6000)
+
+  want hold, not(accepted-plan.needs-full-reload)
+  want hold, is-equal(accepted-plan.updates.length, 1)
+  want hold, is-equal(accepted-plan.updates.get(0).accepted-path, '/cycle/b.term')
+
+  firm pure-cycle-graph, make-hmr-graph()
+  pure-cycle-graph.register-module('/deadlock/x.term', script-kind, false)
+  pure-cycle-graph.register-module('/deadlock/y.term', script-kind, false)
+  pure-cycle-graph.link-dependency('/deadlock/x.term', '/deadlock/y.term')
+  pure-cycle-graph.link-dependency('/deadlock/y.term', '/deadlock/x.term')
+
+  firm reload-plan, pure-cycle-graph.invalidate('/deadlock/x.term', 6001)
+
+  want hold, reload-plan.needs-full-reload
+  want hold, is-equal(reload-plan.updates.length, 0)
+
+test 'hmr graph: stylesheets always hot-patch without full reload'
+  firm graph, make-hmr-graph()
+  firm script-kind, make script
+  firm stylesheet-kind, make stylesheet
+  graph.register-module('/app/main.term', script-kind, false)
+  graph.register-module('/styles/theme.css', stylesheet-kind, false)
+  graph.link-dependency('/app/main.term', '/styles/theme.css')
+
+  firm plan, graph.invalidate('/styles/theme.css', 7000)
+
+  want hold, not(plan.needs-full-reload)
+  want hold, is-equal(plan.updates.length, 1)
+  want hold, is-equal(plan.updates.get(0).path, '/styles/theme.css')
+
+  sift plan.updates.get(0).kind
+    case stylesheet-update
+      want hold, true
+    case script-update
+      want hold, false
+
+test 'hmr hub and client: hot swap, css patch, reload, and overlay'
+  firm graph, make-hmr-graph()
+  firm script-kind, make script
+  firm island-kind, make island
+  firm stylesheet-kind, make stylesheet
+  graph.register-module('/app/root.term', script-kind, false)
+  graph.register-module('/app/counter.term', island-kind, true)
+  graph.register-module('/app/helper.term', script-kind, false)
+  graph.register-module('/styles/app.css', stylesheet-kind, false)
+
+  graph.link-dependency('/app/root.term', '/app/counter.term')
+  graph.link-dependency('/app/counter.term', '/app/helper.term')
+  graph.link-dependency('/app/root.term', '/styles/app.css')
+
+  firm hub, make-hmr-hub(graph)
+  firm client, make-hmr-client()
+
+  client.register-hot-module
+    bind path, '/app/counter.term'
+    bind initial-data-json, '{"count":7}'
+    bind on-dispose, test-dispose-preserve
+    bind on-accept, test-accept-restore
+
+  client.register-stylesheet('/styles/app.css', '/styles/app.css')
+
+  flex received-wire, like list, like text
+    make list
+
+  hub.subscribe
+    bind client-identifier, 'tab-1'
+    bind sender
+      task forward-to-client
+        take payload, like text
+        like void
+
+        received-wire.push(payload)
+        client.apply-message-json(payload)
+
+  want hold, client.is-connected
+  want hold, is-equal(hub.client-count(), 1)
+
+  # 1. CSS change hot-patches URL without full reload.
+  hub.on-file-changed('/styles/app.css', 1001)
+  want hold, is-equal(client.full-reload-count, 0)
+  want hold, is-equal(client.applied-update-count, 1)
+
+  firm patched-css, client.get-stylesheet-url('/styles/app.css')
+
+  sift patched-css
+    case some
+      want hold, is-equal(patched-css.value, '/styles/app.css?t=1001')
+    case none
+      want hold, false
+
+  # 2. Helper script change bubbles to self-accepting counter
+  # island and preserves state through dispose -> accept.
+  hub.on-file-changed('/app/helper.term', 1002)
+  want hold, is-equal(client.full-reload-count, 0)
+  want hold, is-equal(client.applied-update-count, 2)
+
+  firm counter-state, client.get-module-state('/app/counter.term')
+
+  sift counter-state
+    case some
+      want hold, is-equal(counter-state.value.version, 2)
+      want hold, is-equal(counter-state.value.data-json, 'preserved:{"count":7}@1002')
+    case none
+      want hold, false
+
+  # 3. Error overlay broadcast and clear.
+  hub.broadcast-error
+    make hmr-error-payload
+      bind message, 'type mismatch in counter'
+      bind file-path, '/app/counter.term'
+      bind line, 14
+      bind column, 3
+      bind frame, '14 | save count, "bad"'
+
+  sift client.active-error-overlay
+    case some
+      want hold
+        is-equal(client.active-error-overlay.value.message, 'type mismatch in counter')
+    case none
+      want hold, false
+
+  hub.clear-error()
+
+  sift client.active-error-overlay
+    case none
+      want hold, true
+    case some
+      want hold, false
+
+  # 4. Non-accepting root change triggers full reload.
+  hub.on-file-changed('/app/root.term', 1003)
+  want hold, is-equal(client.full-reload-count, 1)
+  want hold, contains(received-wire.get(subtract(received-wire.length, 1)), 'full-reload')
