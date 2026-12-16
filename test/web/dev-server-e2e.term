@@ -1,0 +1,238 @@
+# End-to-end test suite for `@tree/web/dev` covering browser HMR
+# script injection, idempotency, fragment fallback, static asset
+# serving, `/__dev/status` JSON, live `on-file-changed` hot-patch
+# and full-reload accounting, and compile-error overlay lifecycle.
+load @term/base/json
+  find as-boolean
+  find as-number
+  find as-text
+  find get-field
+  find parse, name parse-json
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains
+  find index-of
+  find last-index-of
+
+load ../../deck/web/code/hmr/base
+  find hmr-error-payload
+  find island
+  find make-hmr-graph
+  find make-hmr-hub
+  find script
+  find stylesheet
+
+load ../../deck/web/code/dev/base
+  find build-hmr-browser-script
+  find dev-http-reply
+  find dev-server
+  find dev-server-config
+  find inject-hmr-script
+  find make-dev-server
+  find make-dev-server-config
+
+# Simple SSR renderer used across request-handling tests.
+task render-sample-page
+  take path, like text
+  like text
+
+  firm head, '<!doctype html><html><head><link rel="stylesheet" href="/app.css"></head>'
+  back '{head}<body><h1>{path}</h1></body></html>'
+
+test 'dev inject: injects browser hmr script before closing body tag with all handlers'
+  firm script, build-hmr-browser-script('/__hmr')
+
+  want hold, contains(script, '<script data-term-hmr="1">')
+  want hold, contains(script, 'new EventSource(endpoint)')
+  want hold, contains(script, '"/__hmr"')
+  want hold, contains(script, 'stylesheet-update')
+  want hold, contains(script, 'script-update')
+  want hold, contains(script, 'term:hmr-update')
+  want hold, contains(script, 'error-overlay')
+  want hold, contains(script, '#0f172a')
+  want hold, contains(script, 'clear-overlay')
+  want hold, contains(script, 'full-reload')
+  want hold, contains(script, 'window.location.reload()')
+  want hold, contains(script, '</script>')
+
+  firm page, '<html><body><main>hello</main></body></html>'
+  firm injected, inject-hmr-script(page, '/__hmr')
+  firm script-position, index-of(injected, '<script data-term-hmr="1">')
+  firm body-close-position, last-index-of(injected, '</body>')
+
+  want hold, not(is-below(script-position, 0))
+  want hold, is-below(script-position, body-close-position)
+
+test 'dev inject: idempotent double-inject guard and fragment fallback'
+  firm page, '<html><body><p>ready</p></body></html>'
+  firm once, inject-hmr-script(page, '/__hmr')
+  firm twice, inject-hmr-script(once, '/__hmr')
+
+  firm first-marker, index-of(twice, 'data-term-hmr="1"')
+  firm last-marker, last-index-of(twice, 'data-term-hmr="1"')
+
+  want hold, is-equal(once, twice)
+  want hold, is-equal(first-marker, last-marker)
+
+  firm fragment, '<section>partial fragment</section>'
+  firm injected-fragment, inject-hmr-script(fragment, '/__custom_hmr')
+  firm expected-prefix, '{fragment}<script data-term-hmr="1">'
+
+  want hold, contains(injected-fragment, expected-prefix)
+  want hold, contains(injected-fragment, '"/__custom_hmr"')
+
+test 'dev server: serves static assets with no-store, status json, and injected html'
+  firm graph, make-hmr-graph()
+  firm hub, make-hmr-hub(graph)
+  firm config, make-dev-server-config()
+  firm server, make-dev-server(config, hub)
+
+  firm css-open, 'body {'
+  firm css-body, '{css-open} color: #0f172a; }'
+  server.register-asset('/app.css', css-body)
+  server.register-asset('/island.js', 'console.log("island");')
+
+  firm css-reply, server.handle-request('GET', '/app.css?v=1234', render-sample-page)
+
+  want hold, is-equal(css-reply.status, 200)
+  want hold, is-equal(css-reply.content-type, 'text/css; charset=utf-8')
+  want hold, is-equal(css-reply.cache-control, 'no-store')
+  want hold, is-equal(css-reply.body, css-body)
+
+  firm js-reply, server.handle-request('GET', '/island.js', render-sample-page)
+
+  want hold, is-equal(js-reply.status, 200)
+  want hold, is-equal(js-reply.content-type, 'application/javascript; charset=utf-8')
+  want hold, is-equal(js-reply.cache-control, 'no-store')
+  want hold, is-equal(js-reply.body, 'console.log("island");')
+
+  firm html-reply, server.handle-request('GET', '/dashboard', render-sample-page)
+
+  want hold, is-equal(html-reply.status, 200)
+  want hold, is-equal(html-reply.content-type, 'text/html; charset=utf-8')
+  want hold, is-equal(html-reply.cache-control, 'no-store')
+  want hold, contains(html-reply.body, '<h1>/dashboard</h1>')
+  want hold, contains(html-reply.body, '<script data-term-hmr="1">')
+
+  firm status-reply, server.handle-request('GET', '/__dev/status', render-sample-page)
+
+  want hold, is-equal(status-reply.status, 200)
+  want hold, is-equal(status-reply.content-type, 'application/json; charset=utf-8')
+  want hold, is-equal(status-reply.cache-control, 'no-store')
+
+  firm parsed-status, parse-json(status-reply.body)
+
+  want hold, is-equal(as-number(get-field(parsed-status, 'clients')), 0)
+  want hold, is-equal(as-number(get-field(parsed-status, 'changeCount')), 0)
+  want hold, is-equal(as-number(get-field(parsed-status, 'reloadCount')), 0)
+  want hold, not(as-boolean(get-field(parsed-status, 'hasError')))
+  want hold, is-equal(as-text(get-field(parsed-status, 'hmrEndpoint')), '/__hmr')
+
+  firm no-inject-config
+    make dev-server-config
+      bind hmr-endpoint, '/__hmr'
+      bind status-endpoint, '/__dev/status'
+      bind inject-hmr, false
+      bind watch-root, './app'
+  firm plain-server, make-dev-server(no-inject-config, hub)
+  firm plain-reply, plain-server.handle-request('GET', '/plain', render-sample-page)
+
+  want hold, not(contains(plain-reply.body, 'data-term-hmr="1"'))
+
+test 'dev server: file changes track css patch, script boundary, reload, and overlay'
+  firm graph, make-hmr-graph()
+  firm script-kind, make script
+  firm island-kind, make island
+  firm stylesheet-kind, make stylesheet
+
+  graph.register-module('/app/entry.term', script-kind, false)
+  graph.register-module('/app/counter.term', island-kind, true)
+  graph.register-module('/app/math.term', script-kind, false)
+  graph.register-module('/styles/main.css', stylesheet-kind, false)
+
+  graph.link-dependency('/app/entry.term', '/app/counter.term')
+  graph.link-dependency('/app/counter.term', '/app/math.term')
+  graph.link-dependency('/app/entry.term', '/styles/main.css')
+
+  firm hub, make-hmr-hub(graph)
+  firm server, make-dev-server(make-dev-server-config(), hub)
+
+  flex broadcast-log, like list, like text
+    make list
+
+  hub.subscribe
+    bind client-identifier, 'browser-tab-1'
+    bind sender
+      task capture-wire
+        take payload, like text
+        like void
+
+        broadcast-log.push(payload)
+
+  # 1. Stylesheet edit hot-patches with zero full reloads.
+  firm css-plan, server.on-file-changed('/styles/main.css', 2001)
+  firm css-wire, broadcast-log.get(subtract(broadcast-log.length, 1))
+
+  want hold, not(css-plan.needs-full-reload)
+  want hold, is-equal(server.change-count, 1)
+  want hold, is-equal(server.reload-count, 0)
+  want hold, contains(css-wire, 'stylesheet-update')
+
+  # 2. Helper script edit bubbles to self-accepting island boundary.
+  firm script-plan, server.on-file-changed('/app/math.term', 2002)
+  firm script-wire, broadcast-log.get(subtract(broadcast-log.length, 1))
+
+  want hold, not(script-plan.needs-full-reload)
+  want hold, is-equal(server.change-count, 2)
+  want hold, is-equal(server.reload-count, 0)
+  want hold, contains(script-wire, 'script-update')
+
+  # 3. Compile error broadcasts overlay and updates status JSON.
+  firm delivered-error
+    server.report-compile-error
+      make hmr-error-payload
+        bind message, 'unexpected token in counter'
+        bind file-path, '/app/counter.term'
+        bind line, 19
+        bind column, 4
+        bind frame, '19 | firm broken, ('
+  firm error-wire, broadcast-log.get(subtract(broadcast-log.length, 1))
+
+  want hold, is-equal(delivered-error, 1)
+  want hold, contains(error-wire, 'error-overlay')
+
+  firm error-status
+    parse-json(server.handle-request('GET', '/__dev/status', render-sample-page).body)
+
+  want hold, as-boolean(get-field(error-status, 'hasError'))
+  want hold, is-equal(as-number(get-field(error-status, 'clients')), 1)
+
+  # 4. Clearing compile error broadcasts clear-overlay and resets status.
+  firm delivered-clear, server.clear-compile-error()
+  firm clear-wire, broadcast-log.get(subtract(broadcast-log.length, 1))
+
+  want hold, is-equal(delivered-clear, 1)
+  want hold, contains(clear-wire, 'clear-overlay')
+
+  firm cleared-status
+    parse-json(server.handle-request('GET', '/__dev/status', render-sample-page).body)
+
+  want hold, not(as-boolean(get-field(cleared-status, 'hasError')))
+
+  # 5. Non-accepting entry edit escalates to full-reload.
+  firm reload-plan, server.on-file-changed('/app/entry.term', 2003)
+  firm reload-wire, broadcast-log.get(subtract(broadcast-log.length, 1))
+
+  want hold, reload-plan.needs-full-reload
+  want hold, is-equal(server.change-count, 3)
+  want hold, is-equal(server.reload-count, 1)
+  want hold, contains(reload-wire, 'full-reload')
+
+  firm final-status
+    parse-json(server.handle-request('GET', '/__dev/status', render-sample-page).body)
+
+  want hold, is-equal(as-number(get-field(final-status, 'changeCount')), 3)
+  want hold, is-equal(as-number(get-field(final-status, 'reloadCount')), 1)

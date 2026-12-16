@@ -1,0 +1,270 @@
+# Deterministic priority route matcher for `@tree/web/route`.
+#
+# Resolves an incoming request path against a `route-manifest` with
+# strict priority ordering:
+#
+# - Exact static segments take highest priority.
+# - Named parameter segments (`:name`) rank next and capture values.
+# - Catch-all wildcards (`**`) rank last and capture `wildcard-tail`.
+# - Any `?query` suffix on the request path is stripped before matching.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find index-of
+  find split
+  find starts-with
+  find substring
+
+load ./manifest
+  find route-entry
+  find route-manifest
+
+# Resolved route match with captured path parameters and wildcard tail.
+form route-match
+  link route, like route-entry
+  link params
+    like hash
+      like text
+      like text
+  link wildcard-tail, like text
+
+# Strip any `?query` suffix from a raw request path.
+task strip-query-suffix, mark private
+  take raw-path, like text
+  like text
+
+  firm query-index, index-of(raw-path, '?')
+
+  fork test
+    hook test, is-below(query-index, 0)
+    hold back raw-path
+
+  back substring(raw-path, 0, query-index)
+
+# Split a normalized slash-delimited path into non-empty segments.
+task split-path-segments, mark private
+  take path, like text
+  like list, like text
+
+  firm raw-parts, split(path, '/')
+  flex segments, like list, like text
+    make list
+
+  walk list, raw-parts
+    take part
+
+    fork test
+      hook test, is-unequal(part, '')
+      hold
+        segments.push(part)
+
+  back segments
+
+# Rank a single pattern segment: 3 for static, 2 for `:param`, 1 for `**`.
+task segment-priority, mark private
+  take segment, like text
+  like number
+
+  fork test
+    hook test, is-equal(segment, '**')
+    hold back 1
+
+  fork test
+    hook test, starts-with(segment, ':')
+    hold back 2
+
+  back 3
+
+# Return whether `segments` terminates in a `**` catch-all wildcard.
+task has-wildcard-segment, mark private
+  take segments, like list, like text
+  like boolean
+
+  fork test
+    hook test, is-equal(segments.length, 0)
+    hold back false
+
+  firm last-index, subtract(segments.length, 1)
+  back is-equal(segments.get(last-index), '**')
+
+# Return true when `candidate` strictly outranks `current` on the same path.
+task outranks-pattern, mark private
+  take candidate, like list, like text
+  take current, like list, like text
+  like boolean
+
+  flex limit, candidate.length
+
+  fork test
+    hook test, is-below(current.length, limit)
+    hold
+      save limit, current.length
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, limit)
+    hold
+      firm candidate-rank, segment-priority(candidate.get(index))
+      firm current-rank, segment-priority(current.get(index))
+
+      fork test
+        hook test, is-above(candidate-rank, current-rank)
+        hold back true
+
+      fork test
+        hook test, is-below(candidate-rank, current-rank)
+        hold back false
+
+      save index, add(index, 1)
+
+  firm candidate-wild, has-wildcard-segment(candidate)
+  firm current-wild, has-wildcard-segment(current)
+
+  fork test
+    hook test, and(not(candidate-wild), current-wild)
+    hold back true
+
+  fork test
+    hook test, and(candidate-wild, not(current-wild))
+    hold back false
+
+  back is-above(candidate.length, current.length)
+
+# Join `segments` starting at `start-index` with `/`.
+task join-tail-segments, mark private
+  take segments, like list, like text
+  take start-index, like number
+  like text
+
+  flex output, ''
+  flex index, start-index
+
+  walk test
+    hook test, is-below(index, segments.length)
+    hold
+      fork test
+        hook test, is-above(index, start-index)
+        hold
+          save output, '{output}/'
+
+      save output, '{output}{segments.get(index)}'
+      save index, add(index, 1)
+
+  back output
+
+# Try matching one route entry against pre-split request segments.
+task try-match-entry, mark private
+  take entry, like route-entry
+  take pattern-segments, like list, like text
+  take path-segments, like list, like text
+  like maybe, head route-match
+
+  firm is-wildcard, has-wildcard-segment(pattern-segments)
+  flex prefix-length, pattern-segments.length
+
+  fork test
+    hook test, is-wildcard
+    hold
+      save prefix-length, subtract(pattern-segments.length, 1)
+
+  fork test
+    hook test
+      and
+        not(is-wildcard)
+        is-unequal(path-segments.length, prefix-length)
+    hold back make none
+
+  fork test
+    hook test
+      and
+        is-wildcard
+        is-below(path-segments.length, prefix-length)
+    hold back make none
+
+  flex params
+    like hash
+      like text
+      like text
+    make hash
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, prefix-length)
+    hold
+      firm pattern-part, pattern-segments.get(index)
+      firm path-part, path-segments.get(index)
+
+      fork test
+        hook test, starts-with(pattern-part, ':')
+        hold
+          firm param-name, substring(pattern-part, 1)
+          params.set(param-name, path-part)
+        miss
+          fork test
+            hook test, is-unequal(pattern-part, path-part)
+            hold back make none
+
+      save index, add(index, 1)
+
+  flex tail, ''
+
+  fork test
+    hook test, is-wildcard
+    hold
+      save tail, join-tail-segments(path-segments, prefix-length)
+
+  back
+    make some
+      bind value
+        make route-match
+          bind route, entry
+          bind params, params
+          bind wildcard-tail, tail
+
+# Match `path` against `manifest` using deterministic static > `:param` > `**` priority.
+task match-route
+  take manifest, like route-manifest
+  take path, like text
+  like maybe, head route-match
+
+  firm clean-path, strip-query-suffix(path)
+  firm path-segments, split-path-segments(clean-path)
+
+  flex best-match, like maybe, head route-match
+    make none
+  flex best-segments, like list, like text
+    make list
+  flex has-best, false
+
+  walk list, manifest.routes
+    take entry
+
+    firm pattern-segments, split-path-segments(entry.pattern)
+    firm candidate, try-match-entry(entry, pattern-segments, path-segments)
+
+    sift candidate
+      case some
+        fork test
+          hook test
+            or
+              not(has-best)
+              outranks-pattern(pattern-segments, best-segments)
+          hold
+            save best-match, candidate
+            save best-segments, pattern-segments
+            save has-best, true
+      case none
+        save has-best, has-best
+
+  back best-match

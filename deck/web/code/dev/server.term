@@ -1,0 +1,286 @@
+# Live development HTTP server composing `@tree/web/hmr` (`hmr-hub`)
+# with automatic browser HMR script injection, no-store static asset
+# serving, status reporting, and compile-error overlay fan-out.
+mark stable
+
+load @term/base/hash
+  find get, name hash-get
+  find hash
+
+load @term/base/json
+  find format, name format-json
+  find from-boolean
+  find from-number
+  find from-text
+  find make-object
+  find set-field
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find ends-with
+  find index-of
+  find substring
+  find to-lower-case
+
+load ../hmr/graph
+  find hmr-invalidation-plan
+
+load ../hmr/protocol
+  find hmr-error-payload
+
+load ../hmr/server
+  find hmr-hub
+
+load ./inject
+  find inject-hmr-script
+
+# Configuration for a live `@tree/web/dev` server instance.
+form dev-server-config
+  link hmr-endpoint, like text, fall '/__hmr'
+  link status-endpoint, like text, fall '/__dev/status'
+  link inject-hmr, like boolean, fall true
+  link watch-root, like text, fall '.'
+
+# Structured HTTP reply returned by `dev-server.handle-request`.
+form dev-http-reply
+  link status, like number
+  link content-type, like text
+  link body, like text
+  link cache-control, like text
+
+# Strip query and fragment components from a request URL path.
+task strip-url-query, mark private
+  take url-path, like text
+  like text
+
+  firm query-index, index-of(url-path, '?')
+
+  fork test
+    hook test, not(is-below(query-index, 0))
+    hold back substring(url-path, 0, query-index)
+
+  firm hash-index, index-of(url-path, '#')
+
+  fork test
+    hook test, not(is-below(hash-index, 0))
+    hold back substring(url-path, 0, hash-index)
+
+  back url-path
+
+# Determine an HTTP `Content-Type` header for a static asset path.
+task detect-asset-content-type, mark private
+  take clean-path, like text
+  like text
+
+  firm lowered, to-lower-case(clean-path)
+
+  fork test
+    hook test, ends-with(lowered, '.css')
+    hold back 'text/css; charset=utf-8'
+
+    hook test
+      or
+        ends-with(lowered, '.js')
+        ends-with(lowered, '.mjs')
+    hold back 'application/javascript; charset=utf-8'
+
+    hook test, ends-with(lowered, '.json')
+    hold back 'application/json; charset=utf-8'
+
+    hook test, ends-with(lowered, '.svg')
+    hold back 'image/svg+xml'
+
+    hook test, ends-with(lowered, '.html')
+    hold back 'text/html; charset=utf-8'
+
+  back 'text/plain; charset=utf-8'
+
+# Live development server coordinating static assets, SSR HTML
+# rendering with HMR client injection, and `hmr-hub` broadcasts.
+form dev-server, mark shared
+  link config, like dev-server-config
+  link hub, like hmr-hub
+  link static-assets
+    like hash
+      like text
+      like text
+  link reload-count, like number
+  link change-count, like number
+
+  # Register or update an in-memory static asset served at
+  # `url-path` with `Cache-Control: no-store`.
+  task register-asset
+    take self
+    take url-path, like text
+    take content, like text
+    like void
+
+    self.static-assets.set(url-path, content)
+
+  # Propagate a source file change through `self.hub`, incrementing
+  # `change-count` and `reload-count` when a full reload is needed.
+  task on-file-changed, mark roam
+    take self
+    take file-path, like text
+    take timestamp, like number
+    like hmr-invalidation-plan
+
+    save self.change-count, add(self.change-count, 1)
+
+    firm plan, self.hub.on-file-changed(file-path, timestamp)
+
+    fork test
+      hook test, plan.needs-full-reload
+      hold
+        save self.reload-count, add(self.reload-count, 1)
+
+    back plan
+
+  # Broadcast a compile or runtime error overlay to all connected
+  # clients via `self.hub`.
+  task report-compile-error
+    take self
+    take error, like hmr-error-payload
+    like number
+
+    back self.hub.broadcast-error(error)
+
+  # Clear any active compile error overlay across all connected
+  # clients via `self.hub`.
+  task clear-compile-error
+    take self
+    like number
+
+    back self.hub.clear-error()
+
+  # Serialize live server diagnostics as JSON for the status
+  # endpoint.
+  task build-status-json
+    take self
+    like text
+
+    flex has-error, false
+
+    sift self.hub.last-error
+      case some
+        save has-error, true
+      case none
+        save has-error, false
+
+    firm payload, make-object()
+    set-field(payload, 'clients', from-number(self.hub.client-count()))
+    set-field(payload, 'changeCount', from-number(self.change-count))
+    set-field(payload, 'reloadCount', from-number(self.reload-count))
+    set-field(payload, 'hasError', from-boolean(has-error))
+    set-field(payload, 'hmrEndpoint', from-text(self.config.hmr-endpoint))
+    set-field(payload, 'watchRoot', from-text(self.config.watch-root))
+    back format-json(payload)
+
+  # Handle an incoming development HTTP request for the status
+  # endpoint, a registered static asset, or an SSR HTML page.
+  task handle-request
+    take self
+    take method, like text
+    take url-path, like text
+    take render-page-html
+      like task
+        take path, like text
+        like text
+    like dev-http-reply
+
+    firm clean-path, strip-url-query(url-path)
+    firm is-head, is-equal(method, 'HEAD')
+
+    fork test
+      hook test, is-equal(clean-path, self.config.status-endpoint)
+      hold
+        firm status-body
+          fork test
+            hook test, is-head
+            hold
+              ''
+            miss
+              self.build-status-json()
+
+        back
+          make dev-http-reply
+            bind status, 200
+            bind content-type, 'application/json; charset=utf-8'
+            bind body, status-body
+            bind cache-control, 'no-store'
+
+    firm asset-entry, hash-get(self.static-assets, clean-path)
+
+    sift asset-entry
+      case some
+        firm asset-body
+          fork test
+            hook test, is-head
+            hold
+              ''
+            miss
+              asset-entry.value
+
+        back
+          make dev-http-reply
+            bind status, 200
+            bind content-type, detect-asset-content-type(clean-path)
+            bind body, asset-body
+            bind cache-control, 'no-store'
+      case none
+        firm rendered, render-page-html(url-path)
+        firm page-html
+          fork test
+            hook test, self.config.inject-hmr
+            hold
+              inject-hmr-script(rendered, self.config.hmr-endpoint)
+            miss
+              rendered
+
+        firm reply-body
+          fork test
+            hook test, is-head
+            hold
+              ''
+            miss
+              page-html
+
+        back
+          make dev-http-reply
+            bind status, 200
+            bind content-type, 'text/html; charset=utf-8'
+            bind body, reply-body
+            bind cache-control, 'no-store'
+
+# Construct a default `dev-server-config`.
+task make-dev-server-config
+  like dev-server-config
+
+  back
+    make dev-server-config
+      bind hmr-endpoint, '/__hmr'
+      bind status-endpoint, '/__dev/status'
+      bind inject-hmr, true
+      bind watch-root, '.'
+
+# Construct a new `dev-server` backed by `config` and `hub`.
+task make-dev-server
+  take config, like dev-server-config
+  take hub, like hmr-hub
+  like dev-server
+
+  flex static-assets
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make dev-server
+      bind config, config
+      bind hub, hub
+      bind static-assets, static-assets
+      bind reload-count, 0
+      bind change-count, 0

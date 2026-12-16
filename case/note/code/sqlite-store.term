@@ -1,0 +1,778 @@
+# Live SQLite store for `case/note` combining reversible schema
+# migrations (`@tree/database/sqlite/migration`), parameterized `find`
+# SQL query compilation (`@tree/grammar/tree/find/render`), and
+# forward-cursor pagination (`@tree/call/page`).
+mark stable
+
+load @term/base/database/sqlite
+  find open-sqlite
+  find sqlite-db
+
+load @term/base/database/value
+  find sql-boolean
+  find sql-null
+  find sql-number
+  find sql-param
+  find sql-row
+  find sql-text
+
+load @term/base/float
+  find round-down
+  find to-number
+
+load @term/base/json
+  find as-number
+  find json-kind
+  find parse, name parse-json
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../../../deck/database/code/migration/ddl
+  find sql-column-spec
+  find sql-column-type
+  find sql-ddl-operation
+
+load ../../../deck/database/code/migration/runner
+  find migrate-fall
+  find migrate-rise
+  find migration-driver
+  find migration-run-report
+  find reversible-migration
+
+load ../../../deck/database/code/sqlite/migration
+  find make-sqlite-migration-driver
+
+load ../../../deck/grammar/code/tree/find/form
+  find sql-bond
+  find sql-find
+  find sql-find-kind
+  find sql-hold
+  find sql-operator
+  find sql-sort
+  find sql-sort-direction
+  find sql-target-dialect
+  find sql-term
+  find sql-view
+
+load ../../../deck/grammar/code/tree/find/render
+  find compile-sql-find
+  find compiled-parameter
+
+load ../../../deck/call/code/page
+  find clamp-page-limit
+  find make-page-reply
+  find page-reply
+
+# One persisted note row stored in SQLite.
+form note-record
+  link id, like number
+  link title, like text
+  link completed, like boolean
+  link priority, like text
+  link created-at, like text
+
+# Live SQLite store handle bundling the open connection, migration
+# driver, and startup migration report.
+form note-sqlite-store, mark shared
+  link database, like sqlite-db
+  link driver, like migration-driver
+  link migration-report, like migration-run-report
+
+# Decode a numeric forward-cursor string using the standard JSON parser.
+task decode-cursor-id
+  mark private
+  mark roam
+  take raw-cursor, like text
+  like number
+
+  fork test, is-equal(raw-cursor, '')
+    hold back 0
+
+  firm parsed, parse-json(raw-cursor)
+
+  fork test, is-equal(json-kind(parsed), 'number')
+    hold back to-number(round-down(as-number(parsed)))
+
+  back 0
+
+# Convert compiled `find` DSL parameters into SQLite `sql-param` values.
+task to-sqlite-parameters, mark private
+  take parameters, like list, like compiled-parameter
+  like list, like sql-param
+
+  flex bound, like list, like sql-param
+    make list
+
+  flex position, 0
+
+  walk test
+    hook test, is-below(position, parameters.length)
+    hook hold
+      firm parameter, parameters.get(position)
+
+      sift parameter.literal-text
+        case some
+          link value
+          bound.push(sql-text(value))
+        case none
+          sift parameter.literal-number
+            case some
+              link value
+              bound.push(sql-number(value))
+            case none
+              sift parameter.literal-boolean
+                case some
+                  link value
+                  bound.push(sql-boolean(value))
+                case none
+                  bound.push(sql-null())
+
+      save position, add(position, 1)
+
+  back bound
+
+# Build a standard `sql-view` projection for a single column name.
+task note-column-view, mark private
+  take column-name, like text
+  like sql-view
+
+  back
+    make sql-view
+      bind expression
+        make column-reference
+          bind table-alias, ''
+          bind column-path, column-name
+      bind alias, ''
+
+# Build the standard 5-column `notes` projection list.
+task note-select-views, mark private
+  like list, like sql-view
+
+  flex views, like list, like sql-view
+    make list
+
+  views.push(note-column-view('id'))
+  views.push(note-column-view('title'))
+  views.push(note-column-view('completed'))
+  views.push(note-column-view('priority'))
+  views.push(note-column-view('created_at'))
+  back views
+
+# Build a `hold-test` comparing a `notes` column against a number literal.
+task note-number-hold, mark private
+  take column-name, like text
+  take operator, like sql-operator
+  take value, like number
+  like sql-hold
+
+  firm literal, make number-literal, bind value, value
+
+  back
+    make hold-test
+      bind operator, operator
+      bind left
+        make column-reference
+          bind table-alias, ''
+          bind column-path, column-name
+      bind right, make some, bind value, literal
+
+# Build a `hold-test` comparing a `notes` column against a text literal.
+task note-text-hold, mark private
+  take column-name, like text
+  take operator, like sql-operator
+  take value, like text
+  like sql-hold
+
+  firm literal, make text-literal, bind value, value
+
+  back
+    make hold-test
+      bind operator, operator
+      bind left
+        make column-reference
+          bind table-alias, ''
+          bind column-path, column-name
+      bind right, make some, bind value, literal
+
+# Append an optional cursor predicate (`id > after-id`) to `holds`.
+task append-cursor-hold
+  mark private
+  mark roam
+  take holds, like list, like sql-hold
+  take cursor, like maybe, like text
+  like list, like sql-hold
+
+  sift cursor
+    case none
+      back holds
+
+    case some
+      link cursor-text
+      firm after-id, decode-cursor-id(cursor-text)
+
+      fork test, is-above(after-id, 0)
+        hold
+          holds.push
+            note-number-hold
+              bind column-name, 'id'
+              bind operator, make is-above
+              bind value, after-id
+
+      back holds
+
+# Append an optional priority filter predicate to `holds`.
+task append-priority-hold, mark private
+  take holds, like list, like sql-hold
+  take priority-filter, like maybe, like text
+  like list, like sql-hold
+
+  sift priority-filter
+    case none
+      back holds
+    case some
+      link wanted-priority
+      holds.push
+        note-text-hold
+          bind column-name, 'priority'
+          bind operator, make is-equal
+          bind value, wanted-priority
+      back holds
+
+# Append an optional completion filter predicate to `holds`.
+task append-completed-hold, mark private
+  take holds, like list, like sql-hold
+  take completed-filter, like maybe, like boolean
+  like list, like sql-hold
+
+  sift completed-filter
+    case none
+      back holds
+    case some
+      link wanted-completed
+      flex completed-value, 0
+
+      fork test, wanted-completed
+        hold
+          save completed-value, 1
+
+      holds.push
+        note-number-hold
+          bind column-name, 'completed'
+          bind operator, make is-equal
+          bind value, completed-value
+      back holds
+
+# Decode one SQLite `sql-row` into a typed `note-record`.
+task decode-note-row, mark private
+  take row, like sql-row
+  like note-record
+
+  firm completed-flag, row.get-number('completed').unwrap-or(0)
+
+  back
+    make note-record
+      bind id, row.get-number('id').unwrap-or(0)
+      bind title, row.get-text('title').unwrap-or('')
+      bind completed, is-above(completed-flag, 0)
+      bind priority, row.get-text('priority').unwrap-or('medium')
+      bind created-at, row.get-text('created_at').unwrap-or('')
+
+# Construct a `sql-find` query shell targeting the `notes` table.
+task build-note-find, mark private
+  take kind, like sql-find-kind
+  take name, like text
+  take views, like list, like sql-view
+  take holds, like list, like sql-hold
+  take sorts, like list, like sql-sort
+  take limit, like maybe, like sql-term
+  like sql-find
+
+  flex empty-ctes, like list, like sql-find
+    make list
+
+  flex empty-bonds, like list, like sql-bond
+    make list
+
+  flex empty-group-by, like list, like text
+    make list
+
+  back
+    make sql-find
+      bind kind, kind
+      bind name, name
+      bind ctes, empty-ctes
+      bind table-name, 'notes'
+      bind table-alias, ''
+      bind distinct, false
+      bind views, views
+      bind bonds, empty-bonds
+      bind holds, holds
+      bind group-by, empty-group-by
+      bind sorts, sorts
+      bind limit, limit
+      bind offset, make none
+      bind mesh-kind, make none
+      bind mesh-right, make none
+
+# Build the reversible SQLite migrations for the `notes` schema.
+task build-note-migrations
+  like list, like reversible-migration
+
+  flex columns, like list, like sql-column-spec
+    make list
+
+  columns.push
+    make sql-column-spec
+      bind name, 'id'
+      bind column-type, make integer
+      bind primary-key, true
+      bind not-null, true
+
+  columns.push
+    make sql-column-spec
+      bind name, 'title'
+      bind column-type, make text
+      bind not-null, true
+
+  columns.push
+    make sql-column-spec
+      bind name, 'completed'
+      bind column-type, make boolean
+      bind not-null, true
+      bind default-sql, '0'
+
+  columns.push
+    make sql-column-spec
+      bind name, 'priority'
+      bind column-type, make text
+      bind not-null, true
+      bind default-sql, '\'medium\''
+
+  columns.push
+    make sql-column-spec
+      bind name, 'created_at'
+      bind column-type, make text
+      bind not-null, true
+
+  flex rise-create, like list, like sql-ddl-operation
+    make list
+
+  rise-create.push
+    make create-table
+      bind table-name, 'notes'
+      bind columns, columns
+      bind safe, true
+
+  flex fall-create, like list, like sql-ddl-operation
+    make list
+
+  fall-create.push
+    make drop-table
+      bind table-name, 'notes'
+      bind safe, true
+      bind cascade, false
+
+  flex index-columns, like list, like text
+    make list
+
+  index-columns.push('completed')
+  index-columns.push('priority')
+
+  flex rise-index, like list, like sql-ddl-operation
+    make list
+
+  rise-index.push
+    make create-index
+      bind index-name, 'idx_notes_completed_priority'
+      bind table-name, 'notes'
+      bind columns, index-columns
+      bind unique, false
+      bind safe, true
+
+  flex fall-index, like list, like sql-ddl-operation
+    make list
+
+  fall-index.push
+    make drop-index
+      bind index-name, 'idx_notes_completed_priority'
+      bind table-name, 'notes'
+      bind safe, true
+
+  flex migrations, like list, like reversible-migration
+    make list
+
+  migrations.push
+    make reversible-migration
+      bind version, '0001'
+      bind name, 'create_notes'
+      bind rise-operations, rise-create
+      bind fall-operations, fall-create
+
+  migrations.push
+    make reversible-migration
+      bind version, '0002'
+      bind name, 'index_notes_completed_priority'
+      bind rise-operations, rise-index
+      bind fall-operations, fall-index
+
+  back migrations
+
+# Open a SQLite note store at `path` (default `:memory:`) and apply
+# all pending reversible migrations.
+task open-note-sqlite-store
+  take path, like text
+    fall ':memory:'
+  like note-sqlite-store
+
+  firm database, open-sqlite(path)
+  firm driver, make-sqlite-migration-driver(database)
+  firm report, migrate-rise(build-note-migrations(), driver)
+
+  back
+    make note-sqlite-store
+      bind database, database
+      bind driver, driver
+      bind migration-report, report
+
+# Compute the next monotonically increasing note identifier via `find-sole`.
+task next-note-id, mark private
+  mark roam
+  take store, like note-sqlite-store
+  like number
+
+  flex views, like list, like sql-view
+    make list
+
+  views.push(note-column-view('id'))
+
+  flex holds, like list, like sql-hold
+    make list
+
+  flex sorts, like list, like sql-sort
+    make list
+
+  sorts.push
+    make sql-sort
+      bind column-path, 'id'
+      bind direction, make fall
+
+  firm query
+    build-note-find
+      bind kind, make find-sole
+      bind name, 'latest-note-id'
+      bind views, views
+      bind holds, holds
+      bind sorts, sorts
+      bind limit, make none
+
+  firm compiled, compile-sql-find(query, make sqlite)
+  firm params, to-sqlite-parameters(compiled.parameters)
+  firm rows, store.database.query-all(compiled.sql, params)
+
+  fork test, is-equal(rows.length, 0)
+    hold back 1
+
+  firm highest, rows.get(0).get-number('id').unwrap-or(0)
+  back add(highest, 1)
+
+# Fetch a single note by identifier using compiled `find-sole`.
+task find-note-by-id, mark roam
+  take store, like note-sqlite-store
+  take note-id, like number
+  like maybe, like note-record
+
+  flex holds, like list, like sql-hold
+    make list
+
+  holds.push
+    note-number-hold
+      bind column-name, 'id'
+      bind operator, make is-equal
+      bind value, note-id
+
+  flex sorts, like list, like sql-sort
+    make list
+
+  firm query
+    build-note-find
+      bind kind, make find-sole
+      bind name, 'find-note-by-id'
+      bind views, note-select-views()
+      bind holds, holds
+      bind sorts, sorts
+      bind limit, make none
+
+  firm compiled, compile-sql-find(query, make sqlite)
+  firm params, to-sqlite-parameters(compiled.parameters)
+  firm rows, store.database.query-all(compiled.sql, params)
+
+  fork test, is-equal(rows.length, 0)
+    hold back make none
+
+  back make some, bind value, decode-note-row(rows.get(0))
+
+# Check whether a note exists by identifier using compiled `find-have`.
+task has-note-by-id, mark roam
+  take store, like note-sqlite-store
+  take note-id, like number
+  like boolean
+
+  flex views, like list, like sql-view
+    make list
+
+  flex holds, like list, like sql-hold
+    make list
+
+  holds.push
+    note-number-hold
+      bind column-name, 'id'
+      bind operator, make is-equal
+      bind value, note-id
+
+  flex sorts, like list, like sql-sort
+    make list
+
+  firm query
+    build-note-find
+      bind kind, make find-have
+      bind name, 'has-note-by-id'
+      bind views, views
+      bind holds, holds
+      bind sorts, sorts
+      bind limit, make none
+
+  firm compiled, compile-sql-find(query, make sqlite)
+  firm params, to-sqlite-parameters(compiled.parameters)
+  firm rows, store.database.query-all(compiled.sql, params)
+
+  fork test, is-equal(rows.length, 0)
+    hold back false
+
+  firm column-name, rows.get(0).columns().get(0)
+  firm flag, rows.get(0).get-number(column-name).unwrap-or(0)
+  back is-above(flag, 0)
+
+# Insert a new note into SQLite with parameterized bindings and return
+# the persisted `note-record`.
+task insert-note, mark roam
+  take store, like note-sqlite-store
+  take title, like text
+  take priority, like text
+    fall 'medium'
+  take created-at, like text
+    fall '2026-12-15T00:00:00Z'
+  like note-record
+
+  firm note-id, next-note-id(store)
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-number(note-id))
+  params.push(sql-text(title))
+  params.push(sql-number(0))
+  params.push(sql-text(priority))
+  params.push(sql-text(created-at))
+
+  firm insert-sql
+    text
+      INSERT INTO notes (id, title, completed, priority, created_at)
+      VALUES (?, ?, ?, ?, ?)
+
+  store.database.run(insert-sql, params)
+
+  back
+    make note-record
+      bind id, note-id
+      bind title, title
+      bind completed, false
+      bind priority, priority
+      bind created-at, created-at
+
+# List notes with forward-cursor pagination (`@tree/call/page`) and
+# optional priority / completion filters compiled via `find-list`.
+task list-notes, mark roam
+  take store, like note-sqlite-store
+  take limit, like number
+    fall 24
+  take cursor, like maybe, like text
+    fall make none
+  take priority-filter, like maybe, like text
+    fall make none
+  take completed-filter, like maybe, like boolean
+    fall make none
+  like page-reply, like note-record
+
+  firm page-size, clamp-page-limit(limit, 100)
+
+  flex holds, like list, like sql-hold
+    make list
+
+  save holds, append-cursor-hold(holds, cursor)
+  save holds, append-priority-hold(holds, priority-filter)
+  save holds, append-completed-hold(holds, completed-filter)
+
+  flex sorts, like list, like sql-sort
+    make list
+
+  sorts.push
+    make sql-sort
+      bind column-path, 'id'
+      bind direction, make rise
+
+  firm probe-limit, add(page-size, 1)
+
+  firm limit-literal, make number-literal, bind value, probe-limit
+
+  firm query
+    build-note-find
+      bind kind, make find-list
+      bind name, 'list-notes'
+      bind views, note-select-views()
+      bind holds, holds
+      bind sorts, sorts
+      bind limit, make some, bind value, limit-literal
+
+  firm compiled, compile-sql-find(query, make sqlite)
+  firm params, to-sqlite-parameters(compiled.parameters)
+  firm rows, store.database.query-all(compiled.sql, params)
+
+  flex items, like list, like note-record
+    make list
+
+  firm has-more, is-above(rows.length, page-size)
+  flex take-count, rows.length
+
+  fork test, has-more
+    hold
+      save take-count, page-size
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, take-count)
+    hook hold
+      items.push(decode-note-row(rows.get(index)))
+      save index, add(index, 1)
+
+  flex next-cursor, like maybe, like text
+    make none
+
+  fork test, and(has-more, is-above(items.length, 0))
+    hold
+      firm last-note, items.get(subtract(items.length, 1))
+      firm last-id, last-note.id
+      save next-cursor, make some, bind value, '{last-id}'
+
+  back
+    make-page-reply
+      bind size, items.length
+      bind next, next-cursor
+      bind items, items
+
+# Toggle the `completed` flag on a note by identifier and return the
+# updated `note-record` if found.
+task toggle-note, mark roam
+  take store, like note-sqlite-store
+  take note-id, like number
+  like maybe, like note-record
+
+  firm existing, find-note-by-id(store, note-id)
+
+  sift existing
+    case none
+      back make none
+    case some
+      link current
+      firm next-completed, not(current.completed)
+      flex next-flag, 0
+
+      fork test, next-completed
+        hold
+          save next-flag, 1
+
+      flex params, like list, like sql-param
+        make list
+
+      params.push(sql-number(next-flag))
+      params.push(sql-number(note-id))
+
+      firm update-sql, 'UPDATE notes SET completed = ? WHERE id = ?'
+      store.database.run(update-sql, params)
+
+      back
+        make some
+          bind value
+            make note-record
+              bind id, current.id
+              bind title, current.title
+              bind completed, next-completed
+              bind priority, current.priority
+              bind created-at, current.created-at
+
+# Delete a note by identifier, returning `true` when a row was removed.
+task delete-note, mark roam
+  take store, like note-sqlite-store
+  take note-id, like number
+  like boolean
+
+  fork test, not(has-note-by-id(store, note-id))
+    hold back false
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-number(note-id))
+
+  firm delete-sql, 'DELETE FROM notes WHERE id = ?'
+  store.database.run(delete-sql, params)
+  back true
+
+# Count completed notes using a compiled `find-list` query.
+task count-completed-notes, mark roam
+  take store, like note-sqlite-store
+  like number
+
+  flex views, like list, like sql-view
+    make list
+
+  views.push(note-column-view('id'))
+
+  flex holds, like list, like sql-hold
+    make list
+
+  holds.push
+    note-number-hold
+      bind column-name, 'completed'
+      bind operator, make is-equal
+      bind value, 1
+
+  flex sorts, like list, like sql-sort
+    make list
+
+  firm query
+    build-note-find
+      bind kind, make find-list
+      bind name, 'count-completed-notes'
+      bind views, views
+      bind holds, holds
+      bind sorts, sorts
+      bind limit, make none
+
+  firm compiled, compile-sql-find(query, make sqlite)
+  firm params, to-sqlite-parameters(compiled.parameters)
+  firm rows, store.database.query-all(compiled.sql, params)
+  back rows.length
+
+# Roll back `steps` migrations on the live note store for schema tests.
+task rollback-note-migrations
+  take store, like note-sqlite-store
+  take steps, like number
+    fall 1
+  like migration-run-report
+
+  back migrate-fall(build-note-migrations(), store.driver, steps)
