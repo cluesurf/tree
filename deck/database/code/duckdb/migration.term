@@ -1,0 +1,203 @@
+# DuckDB migration dialect and driver implementing the shared
+# `migration-dialect` contract from `../migration/ddl`.
+mark stable
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find replace-all
+
+load ../migration/ddl
+  find migration-dialect
+  find sql-column-type
+
+load ../migration/runner
+  find make-memory-migration-driver
+  find migration-driver
+
+# Escape single quotes inside a DuckDB string literal.
+task escape-duckdb-literal, mark private
+  take value, like text
+  like text
+
+  back replace-all(value, '\'', '\'\'')
+
+# Double-quote a DuckDB identifier with `""` escaping.
+task quote-duckdb-identifier
+  take name, like text
+  like text
+
+  firm escaped, replace-all(name, '"', '""')
+  back '"{escaped}"'
+
+# Format a DuckDB parameter placeholder (`?`).
+task duckdb-parameter-placeholder
+  take index, like number
+  like text
+
+  fork test, is-below(index, 0)
+    hold back '?'
+
+  back '?'
+
+# Format a logical `sql-column-type` as native DuckDB DDL.
+task format-duckdb-column-type
+  take column-type, like sql-column-type
+  like text
+
+  sift column-type
+    case uuid
+      back 'UUID'
+    case text
+      back 'VARCHAR'
+    case varchar
+      link length
+      back 'VARCHAR({length})'
+    case integer
+      back 'INTEGER'
+    case bigint
+      back 'BIGINT'
+    case boolean
+      back 'BOOLEAN'
+    case float
+      back 'DOUBLE'
+    case decimal
+      link precision
+      link scale
+      back 'DECIMAL({precision}, {scale})'
+    case timestamp
+      back 'TIMESTAMPTZ'
+    case json
+      back 'JSON'
+    case bytes
+      back 'BLOB'
+
+# Build the DuckDB migration ledger table DDL.
+task duckdb-ledger-table-ddl
+  take table-name, like text
+  like text
+
+  firm quoted-table, quote-duckdb-identifier(table-name)
+  firm head, 'CREATE TABLE IF NOT EXISTS {quoted-table} ('
+  firm body, 'version VARCHAR PRIMARY KEY, name VARCHAR NOT NULL, '
+  firm tail, 'checksum VARCHAR NOT NULL, applied_at_seconds BIGINT NOT NULL)'
+  back '{head}{body}{tail}'
+
+# DuckDB enforces single-writer file locking without advisory lock SQL.
+task duckdb-lock-acquire-sql
+  take lock-key, like text
+  like maybe, like text
+
+  fork test, is-equal(lock-key, '__never__')
+    hold back make none
+
+  back make none
+
+# DuckDB enforces single-writer file locking without advisory unlock
+# SQL.
+task duckdb-lock-release-sql
+  take lock-key, like text
+  like maybe, like text
+
+  fork test, is-equal(lock-key, '__never__')
+    hold back make none
+
+  back make none
+
+# Compile a DuckDB `DROP INDEX` statement.
+task duckdb-drop-index-sql
+  take index-name, like text
+  take table-name, like text
+  take safe, like boolean
+  like text
+
+  firm ignored, table-name
+  firm quoted-index, quote-duckdb-identifier(index-name)
+
+  fork test, and(safe, is-unequal(ignored, '__never__'))
+    hold back 'DROP INDEX IF EXISTS {quoted-index}'
+
+  back 'DROP INDEX {quoted-index}'
+
+# Compile a DuckDB `CREATE TYPE ... AS ENUM (...)` statement.
+task duckdb-create-enum-sql
+  take enum-name, like text
+  take values, like list, like text
+  like text
+
+  firm quoted-enum, quote-duckdb-identifier(enum-name)
+  flex literals, like list, like text
+    make list
+
+  walk values
+    take item
+
+    firm escaped, escape-duckdb-literal(item)
+    literals.push('\'{escaped}\'')
+
+  firm joined, join(literals, ', ')
+  back 'CREATE TYPE {quoted-enum} AS ENUM ({joined})'
+
+# Compile a DuckDB `DROP TYPE` statement.
+task duckdb-drop-enum-sql
+  take enum-name, like text
+  take safe, like boolean
+  take cascade, like boolean
+  like text
+
+  firm quoted-enum, quote-duckdb-identifier(enum-name)
+  flex clause, 'DROP TYPE '
+
+  fork test, safe
+    hold
+      save clause, '{clause}IF EXISTS '
+
+  save clause, '{clause}{quoted-enum}'
+
+  fork test, cascade
+    hold
+      save clause, '{clause} CASCADE'
+
+  back clause
+
+# Construct the DuckDB `migration-dialect` contract.
+task duckdb-dialect
+  like migration-dialect
+
+  back
+    make migration-dialect
+      bind name, 'duckdb'
+      bind quote-identifier, quote-duckdb-identifier
+      bind parameter-placeholder, duckdb-parameter-placeholder
+      bind format-column-type, format-duckdb-column-type
+      bind ledger-table-ddl, duckdb-ledger-table-ddl
+      bind lock-acquire-sql, duckdb-lock-acquire-sql
+      bind lock-release-sql, duckdb-lock-release-sql
+      bind drop-index-sql, duckdb-drop-index-sql
+      bind create-enum-sql, duckdb-create-enum-sql
+      bind drop-enum-sql, duckdb-drop-enum-sql
+      bind supports-drop-cascade, true
+      bind supports-create-index-if-not-exists, true
+      bind supports-create-or-replace-view, true
+      bind supports-drop-column-safe-cascade, true
+      bind drop-constraint-keyword, 'CONSTRAINT'
+
+# Construct an in-memory DuckDB `migration-driver` for deterministic
+# SQL auditing and dry-run verification.
+task make-duckdb-migration-driver
+  take ledger-table, like text
+    fall 'term_schema_migrations'
+  take clock-seconds, like number
+    fall 1700000000
+  like migration-driver
+
+  back
+    make-memory-migration-driver
+      bind dialect, duckdb-dialect()
+      bind ledger-table, ledger-table
+      bind clock-seconds, clock-seconds

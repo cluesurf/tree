@@ -1,0 +1,379 @@
+# Reversible MongoDB schema, index, and document-backfill
+# migration runner with SHA-256 checksum drift detection stored
+# in the `_term_schema_migrations` collection.
+mark stable
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find join
+  find list
+
+load ./base
+  find format-mongo-filter-json
+  find mongo-filter
+  find mongo-index-spec
+  find mongo-set-field
+  find mongo-unset-field
+  find mongo-update
+  find mongodb-database
+
+# Declarative MongoDB migration operation.
+form mongodb-migration-operation
+  case create-collection
+    link name, like text
+  case drop-collection
+    link name, like text
+  case create-index
+    link collection, like text
+    link spec, like mongo-index-spec
+  case drop-index
+    link collection, like text
+    link index-name, like text
+  case backfill-field
+    link collection, like text
+    link filter, like mongo-filter
+    link field, like text
+    link value, like text
+  case unset-field
+    link collection, like text
+    link filter, like mongo-filter
+    link field, like text
+
+# Reversible MongoDB migration pairing forward `rise-operations`
+# with inverse `fall-operations`.
+form mongodb-migration
+  link version, like text
+  link name, like text
+  link rise-operations, like list, like mongodb-migration-operation
+  link fall-operations, like list, like mongodb-migration-operation
+
+# Outcome report returned by `mongodb-migrate-rise` and
+# `mongodb-migrate-fall`.
+form mongodb-migration-report
+  link succeeded, like boolean
+  link applied-versions, like list, like text
+  link skipped-versions, like list, like text
+  link reverted-versions, like list, like text
+  link error-message, like text
+  link drifted-version, like text
+
+# Canonical serialization of one `mongodb-migration-operation`
+# for checksum hashing.
+task describe-mongodb-operation, mark private
+  take operation, like mongodb-migration-operation
+  like text
+
+  sift operation
+    case create-collection
+      link name
+      back 'CREATE_COLLECTION:{name}'
+    case drop-collection
+      link name
+      back 'DROP_COLLECTION:{name}'
+
+    case create-index
+      link collection
+      link spec
+      firm fields-part, join(spec.fields, ',')
+      flex unique-part, 'false'
+
+      fork test, spec.unique
+        hold
+          save unique-part, 'true'
+
+      back 'CREATE_INDEX:{collection}:{spec.name}:{fields-part}:{unique-part}'
+
+    case drop-index
+      link collection
+      link index-name
+      back 'DROP_INDEX:{collection}:{index-name}'
+
+    case backfill-field
+      link collection
+      link filter
+      link field
+      link value
+      firm filter-json, format-mongo-filter-json(filter)
+
+      back 'BACKFILL:{collection}:{filter-json}:{field}={value}'
+
+    case unset-field
+      link collection
+      link filter
+      link field
+      firm filter-json, format-mongo-filter-json(filter)
+
+      back 'UNSET:{collection}:{filter-json}:{field}'
+
+# Compute the deterministic SHA-256 checksum of a
+# `mongodb-migration`.
+task compute-mongodb-migration-checksum
+  take migration, like mongodb-migration
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  walk migration.rise-operations
+    take operation
+    lines.push(describe-mongodb-operation(operation))
+
+  firm body, join(lines, ';')
+  back digest-sha256-text('mongodb-v1|{migration.version}|{migration.name}|{body}')
+
+# Execute one `mongodb-migration-operation` against `database`.
+task execute-mongodb-operation, mark private
+  take database, like mongodb-database
+  take operation, like mongodb-migration-operation
+
+  sift operation
+    case create-collection
+      link name
+      database.create-collection(name)
+    case drop-collection
+      link name
+      database.drop-collection(name)
+    case create-index
+      link collection
+      link spec
+      database.create-index(collection, spec)
+    case drop-index
+      link collection
+      link index-name
+      database.drop-index(collection, index-name)
+
+    case backfill-field
+      link collection
+      link filter
+      link field
+      link value
+      flex updates, like list, like mongo-update
+        make list
+
+      updates.push(mongo-set-field(field, value))
+      database.update-documents(collection, filter, updates)
+
+    case unset-field
+      link collection
+      link filter
+      link field
+      flex updates, like list, like mongo-update
+        make list
+
+      updates.push(mongo-unset-field(field))
+      database.update-documents(collection, filter, updates)
+
+# Apply all pending MongoDB migrations in order. Verifies every
+# already-applied version's checksum in
+# `_term_schema_migrations` first and fails closed with zero
+# writes on any checksum drift.
+task mongodb-migrate-rise
+  take migrations, like list, like mongodb-migration
+  take database, like mongodb-database
+  like mongodb-migration-report
+
+  firm ledger-collection, '_term_schema_migrations'
+  firm recorded, database.find-documents(ledger-collection, make match-all)
+  flex lookup
+    like hash
+      like text
+      like text
+    make hash
+
+  walk recorded
+    take entry
+
+    fork test
+      hook test, and(entry.has('version'), entry.has('checksum'))
+      hold
+        lookup.set(entry.get('version'), entry.get('checksum'))
+
+  flex pending, like list, like mongodb-migration
+    make list
+  flex applied-versions, like list, like text
+    make list
+  flex skipped-versions, like list, like text
+    make list
+  flex reverted-versions, like list, like text
+    make list
+
+  walk migrations
+    take migration
+    firm expected, compute-mongodb-migration-checksum(migration)
+    fork test, lookup.has(migration.version)
+      hold
+        firm existing-checksum, lookup.get(migration.version)
+
+        fork test, is-unequal(existing-checksum, expected)
+          hold
+            firm message
+              'Checksum drift detected for MongoDB migration {migration.version}'
+
+            back
+              make mongodb-migration-report
+                bind succeeded, false
+                bind applied-versions, applied-versions
+                bind skipped-versions, skipped-versions
+                bind reverted-versions, reverted-versions
+                bind error-message, message
+                bind drifted-version, migration.version
+
+        skipped-versions.push(migration.version)
+      miss
+        pending.push(migration)
+
+  fork test, is-above(pending.length, 0)
+    hold
+      database.create-collection(ledger-collection)
+
+      walk pending
+        take migration
+
+        walk migration.rise-operations
+          take operation
+          execute-mongodb-operation(database, operation)
+
+        firm checksum, compute-mongodb-migration-checksum(migration)
+        flex ledger-document
+          like hash
+            like text
+            like text
+          make hash
+
+        ledger-document.set('version', migration.version)
+        ledger-document.set('name', migration.name)
+        ledger-document.set('checksum', checksum)
+        database.insert-document(ledger-collection, ledger-document)
+        applied-versions.push(migration.version)
+
+  back
+    make mongodb-migration-report
+      bind succeeded, true
+      bind applied-versions, applied-versions
+      bind skipped-versions, skipped-versions
+      bind reverted-versions, reverted-versions
+      bind error-message, ''
+      bind drifted-version, ''
+
+# Revert the last `step-count` applied MongoDB migrations in
+# strict reverse order using `fall-operations`, failing closed
+# with zero writes if any target migration is missing or has no
+# fall operations.
+task mongodb-migrate-fall
+  take migrations, like list, like mongodb-migration
+  take database, like mongodb-database
+  take step-count, like number
+  like mongodb-migration-report
+
+  firm ledger-collection, '_term_schema_migrations'
+
+  flex applied-versions, like list, like text
+    make list
+  flex skipped-versions, like list, like text
+    make list
+  flex reverted-versions, like list, like text
+    make list
+  firm recorded, database.find-documents(ledger-collection, make match-all)
+
+  fork test
+    hook test
+      or
+        is-maximum(step-count, 0)
+        is-equal(recorded.length, 0)
+    hold
+      back
+        make mongodb-migration-report
+          bind succeeded, true
+          bind applied-versions, applied-versions
+          bind skipped-versions, skipped-versions
+          bind reverted-versions, reverted-versions
+          bind error-message, ''
+          bind drifted-version, ''
+
+  flex by-version
+    like hash
+      like text
+      like mongodb-migration
+    make hash
+
+  walk migrations
+    take migration
+    by-version.set(migration.version, migration)
+
+  flex targets, like list, like mongodb-migration
+    make list
+  flex cursor, subtract(recorded.length, 1)
+  flex remaining, step-count
+
+  walk test
+    hook test
+      and
+        is-minimum(cursor, 0)
+        is-above(remaining, 0)
+    hook hold
+      firm entry, get(recorded, cursor)
+      firm version, entry.get('version')
+
+      fork test, not(by-version.has(version))
+        hold
+          firm message, 'MongoDB migration {version} not found for rollback'
+
+          back
+            make mongodb-migration-report
+              bind succeeded, false
+              bind applied-versions, applied-versions
+              bind skipped-versions, skipped-versions
+              bind reverted-versions, reverted-versions
+              bind error-message, message
+              bind drifted-version, ''
+
+      firm target, by-version.get(version)
+
+      fork test, is-equal(target.fall-operations.length, 0)
+        hold
+          firm head, 'MongoDB migration {version} has no '
+          firm message, '{head}fall operations for rollback'
+
+          back
+            make mongodb-migration-report
+              bind succeeded, false
+              bind applied-versions, applied-versions
+              bind skipped-versions, skipped-versions
+              bind reverted-versions, reverted-versions
+              bind error-message, message
+              bind drifted-version, ''
+
+      targets.push(target)
+
+      save cursor, subtract(cursor, 1)
+      save remaining, subtract(remaining, 1)
+
+  walk targets
+    take target
+
+    walk target.fall-operations
+      take operation
+      execute-mongodb-operation(database, operation)
+
+    firm delete-filter
+      make equals
+        bind field, 'version'
+        bind value, target.version
+
+    database.delete-documents(ledger-collection, delete-filter)
+    reverted-versions.push(target.version)
+
+  back
+    make mongodb-migration-report
+      bind succeeded, true
+      bind applied-versions, applied-versions
+      bind skipped-versions, skipped-versions
+      bind reverted-versions, reverted-versions
+      bind error-message, ''
+      bind drifted-version, ''

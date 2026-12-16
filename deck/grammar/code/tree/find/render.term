@@ -1,0 +1,681 @@
+# Strictly parameterized SQL compiler for the `find` SQL query DSL.
+#
+# Security invariants:
+# - Every user input and literal value is bound as a dialect placeholder
+#   (`$N` for PostgreSQL/CockroachDB, `?` for SQLite/MySQL/D1) and stored
+#   in `parameters`; raw values are NEVER interpolated into `sql`.
+# - Every table, column, and alias identifier is stripped of control
+#   characters and quoted for the target dialect.
+# - Every `function-call` name is checked against a strict SQL allowlist.
+mark stable
+
+load @term/base/exception
+  find defect
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find replace-all
+  find rune-at
+  find rune-code-at
+  find rune-count
+  find to-upper-case
+  find trim
+
+load ./form
+  find sql-bond
+  find sql-bond-kind
+  find sql-find
+  find sql-find-kind
+  find sql-hold
+  find sql-meet-kind
+  find sql-mesh-kind
+  find sql-operator
+  find sql-sort
+  find sql-sort-direction
+  find sql-target-dialect
+  find sql-term
+  find sql-view
+
+# Raised when a SQL identifier is empty after stripping control characters.
+mold invalid-sql-identifier, like defect
+  bind note, 'Invalid SQL identifier'
+  bind mark, 400
+  link raw-identifier, like text
+
+# Raised when a `function-call` requests a function outside the safe allowlist.
+mold unsafe-sql-function, like defect
+  bind note, 'Disallowed SQL function name'
+  bind mark, 400
+  link function-name, like text
+
+# One bound query parameter emitted in placeholder order.
+form compiled-parameter
+  link index, like number
+  link name, like text
+  link literal-text, like maybe, like text
+  link literal-number, like maybe, like number
+  link literal-boolean, like maybe, like boolean
+
+# Parameterized SQL string paired with its ordered bound parameters.
+form compiled-sql
+  link sql, like text
+  link parameters, like list, like compiled-parameter
+
+# Lower a nested DSL column path (such as `content/hash` or `first-name`)
+# to its physical database column name (`content__hash`, `first_name`).
+task normalize-column-path
+  take path, like text
+  like text
+
+  firm with-underscores, replace-all(path, '/', '__')
+  back replace-all(with-underscores, '-', '_')
+
+# Strip NUL and ASCII control characters and quote an identifier for `dialect`.
+task quote-sql-identifier
+  take raw, like text
+  take dialect, like sql-target-dialect
+  like text
+
+  flex pieces, like list, like text
+    make list
+
+  firm total, rune-count(raw)
+  flex position, 0
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code, rune-code-at(raw, position)
+
+      fork test, and(is-minimum(code, 32), is-unequal(code, 127))
+        hold pieces.push(rune-at(raw, position))
+
+      save position, add(position, 1)
+
+  firm cleaned, pieces.join('')
+
+  fork test, is-equal(rune-count(cleaned), 0)
+    hold
+      halt invalid-sql-identifier
+        bind raw-identifier, raw
+
+  sift dialect
+    case mysql
+      firm escaped-mysql, replace-all(cleaned, '`', '``')
+      back '`{escaped-mysql}`'
+    miss
+      firm escaped-standard, replace-all(cleaned, '"', '""')
+      back '"{escaped-standard}"'
+
+# Check whether `name` is in the strict SQL function allowlist.
+task is-safe-function-name
+  take name, like text
+  like boolean
+
+  firm canonical, to-upper-case(trim(name))
+
+  sift canonical
+    case 'COUNT'
+      back true
+    case 'SUM'
+      back true
+    case 'AVG'
+      back true
+    case 'MIN'
+      back true
+    case 'MAX'
+      back true
+    case 'COALESCE'
+      back true
+    case 'LOWER'
+      back true
+    case 'UPPER'
+      back true
+    case 'LENGTH'
+      back true
+    case 'NOW'
+      back true
+    case 'ABS'
+      back true
+    case 'ROUND'
+      back true
+    case 'TRIM'
+      back true
+    miss
+      back false
+
+# Allowlist safe SQL functions so arbitrary SQL cannot be smuggled via calls.
+task validate-function-name
+  take name, like text
+  like text
+
+  fork test, is-safe-function-name(name)
+    hold back to-upper-case(trim(name))
+    miss
+      halt unsafe-sql-function
+        bind function-name, name
+
+# Format a 1-based positional parameter placeholder for `dialect`.
+task format-placeholder
+  mark private
+  take index, like number
+  take dialect, like sql-target-dialect
+  like text
+
+  sift dialect
+    case postgres
+      back '${index}'
+    case cockroachdb
+      back '${index}'
+    miss
+      back '?'
+
+# Append one parameter to `parameters` and return its dialect placeholder.
+task bind-parameter
+  mark private
+  take dialect, like sql-target-dialect
+  take parameters, like list, like compiled-parameter
+  take name, like text
+  take literal-text, like maybe, like text
+  take literal-number, like maybe, like number
+  take literal-boolean, like maybe, like boolean
+  like text
+
+  firm index, add(parameters.length, 1)
+  parameters.push
+    make compiled-parameter
+      bind index, index
+      bind name, name
+      bind literal-text, literal-text
+      bind literal-number, literal-number
+      bind literal-boolean, literal-boolean
+
+  back format-placeholder(index, dialect)
+
+# Compile a `sql-term` expression without ever interpolating raw values.
+task compile-sql-term
+  mark private
+  take term, like sql-term
+  take dialect, like sql-target-dialect
+  take parameters, like list, like compiled-parameter
+  like text
+
+  sift term
+    case column-reference
+      link table-alias
+      link column-path
+      firm normalized-column, normalize-column-path(column-path)
+      firm quoted-column, quote-sql-identifier(normalized-column, dialect)
+
+      fork test, is-above(rune-count(table-alias), 0)
+        hold
+          firm normalized-alias, normalize-column-path(table-alias)
+          firm quoted-alias, quote-sql-identifier(normalized-alias, dialect)
+          back '{quoted-alias}.{quoted-column}'
+        miss back quoted-column
+    case input-parameter
+      link name
+      firm placeholder
+        bind-parameter
+          bind dialect, dialect
+          bind parameters, parameters
+          bind name, name
+          bind literal-text, make none
+          bind literal-number, make none
+          bind literal-boolean, make none
+      back placeholder
+    case text-literal
+      link value
+      firm placeholder
+        bind-parameter
+          bind dialect, dialect
+          bind parameters, parameters
+          bind name, ''
+          bind literal-text
+            make some
+              bind value, value
+          bind literal-number, make none
+          bind literal-boolean, make none
+      back placeholder
+    case number-literal
+      link value
+      firm placeholder
+        bind-parameter
+          bind dialect, dialect
+          bind parameters, parameters
+          bind name, ''
+          bind literal-text, make none
+          bind literal-number
+            make some
+              bind value, value
+          bind literal-boolean, make none
+      back placeholder
+    case boolean-literal
+      link value
+      firm placeholder
+        bind-parameter
+          bind dialect, dialect
+          bind parameters, parameters
+          bind name, ''
+          bind literal-text, make none
+          bind literal-number, make none
+          bind literal-boolean
+            make some
+              bind value, value
+      back placeholder
+    case null-literal
+      back 'NULL'
+    case function-call
+      link function-name
+      link arguments
+      firm safe-name, validate-function-name(function-name)
+      firm count, arguments.length
+
+      fork test, and(is-equal(safe-name, 'COUNT'), is-equal(count, 0))
+        hold back 'COUNT(*)'
+
+      flex rendered-arguments, like list, like text
+        make list
+
+      flex position, 0
+
+      walk test
+        hook test, is-below(position, count)
+        hook hold
+          firm argument, arguments.get(position)
+          rendered-arguments.push(compile-sql-term(argument, dialect, parameters))
+          save position, add(position, 1)
+
+      firm joined-arguments, rendered-arguments.join(', ')
+      back '{safe-name}({joined-arguments})'
+
+# Render the SQL keyword for a `sql-bond-kind`.
+task compile-bond-kind
+  mark private
+  take kind, like sql-bond-kind
+  like text
+
+  sift kind
+    case inner
+      back 'INNER JOIN'
+    case left
+      back 'LEFT JOIN'
+    case right
+      back 'RIGHT JOIN'
+    case full
+      back 'FULL JOIN'
+    case cross
+      back 'CROSS JOIN'
+
+# Render the SQL keyword for a `sql-mesh-kind`.
+task compile-mesh-kind
+  mark private
+  take kind, like sql-mesh-kind
+  like text
+
+  sift kind
+    case union
+      back 'UNION'
+    case union-all
+      back 'UNION ALL'
+    case intersect
+      back 'INTERSECT'
+    case except
+      back 'EXCEPT'
+
+# Compile a binary comparison operator symbol for `dialect`.
+task compile-operator-symbol
+  mark private
+  take operator, like sql-operator
+  take dialect, like sql-target-dialect
+  like text
+
+  sift operator
+    case is-equal
+      back '='
+    case is-unequal
+      back '<>'
+    case is-below
+      back '<'
+    case is-maximum
+      back '<='
+    case is-above
+      back '>'
+    case is-minimum
+      back '>='
+    case is-like
+      back 'LIKE'
+    case is-ilike
+      sift dialect
+        case postgres
+          back 'ILIKE'
+        case cockroachdb
+          back 'ILIKE'
+        miss
+          back 'LIKE'
+    case is-in
+      back 'IN'
+    miss
+      back '='
+
+# Compile a `sql-hold` filter predicate into parameterized SQL.
+task compile-sql-hold
+  mark private
+  take hold-node, like sql-hold
+  take dialect, like sql-target-dialect
+  take parameters, like list, like compiled-parameter
+  like text
+
+  sift hold-node
+    case hold-test
+      link operator
+      link left
+      link right
+      firm left-sql, compile-sql-term(left, dialect, parameters)
+
+      sift operator
+        case is-null
+          back '{left-sql} IS NULL'
+        case is-present
+          back '{left-sql} IS NOT NULL'
+        case is-in
+          sift right
+            case some
+              link value
+              firm right-sql, compile-sql-term(value, dialect, parameters)
+              back '{left-sql} IN ({right-sql})'
+            case none
+              back '{left-sql} IS NULL'
+        miss
+          firm symbol, compile-operator-symbol(operator, dialect)
+          sift right
+            case some
+              link value
+              firm right-sql, compile-sql-term(value, dialect, parameters)
+              back '{left-sql} {symbol} {right-sql}'
+            case none
+              back '{left-sql} IS NULL'
+    case hold-meet
+      link kind
+      link items
+      firm count, items.length
+
+      fork test, is-equal(count, 0)
+        hold back '1 = 1'
+
+      flex rendered-items, like list, like text
+        make list
+
+      flex position, 0
+
+      walk test
+        hook test, is-below(position, count)
+        hook hold
+          firm item, items.get(position)
+          rendered-items.push(compile-sql-hold(item, dialect, parameters))
+          save position, add(position, 1)
+
+      flex glue, ' AND '
+
+      sift kind
+        case all-of
+          save glue, ' AND '
+        case any-of
+          save glue, ' OR '
+
+      firm body, rendered-items.join(glue)
+      back '({body})'
+    case hold-negate
+      link inner
+      firm inner-sql, compile-sql-hold(inner, dialect, parameters)
+      back 'NOT ({inner-sql})'
+    case hold-exists
+      link subquery
+      firm subquery-sql, compile-sql-find-inner(subquery, dialect, parameters)
+      back 'EXISTS ({subquery-sql})'
+
+# Compile a `sql-find` query using a shared parameter list (for CTEs, EXISTS,
+# and set operations).
+task compile-sql-find-inner
+  mark private
+  take query, like sql-find
+  take dialect, like sql-target-dialect
+  take parameters, like list, like compiled-parameter
+  like text
+
+  flex segments, like list, like text
+    make list
+
+  # Common Table Expressions (`WITH`).
+  firm cte-count, query.ctes.length
+
+  fork test, is-above(cte-count, 0)
+    hold
+      flex cte-parts, like list, like text
+        make list
+
+      flex cte-index, 0
+
+      walk test
+        hook test, is-below(cte-index, cte-count)
+        hook hold
+          firm cte-query, query.ctes.get(cte-index)
+          firm cte-name, quote-sql-identifier(normalize-column-path(cte-query.name), dialect)
+          firm cte-sql, compile-sql-find-inner(cte-query, dialect, parameters)
+          cte-parts.push('{cte-name} AS ({cte-sql})')
+          save cte-index, add(cte-index, 1)
+
+      firm joined-ctes, cte-parts.join(', ')
+      segments.push('WITH {joined-ctes}')
+
+  # `SELECT` projection.
+  flex is-have, false
+
+  sift query.kind
+    case find-have
+      save is-have, true
+    miss
+      save is-have, false
+
+  flex projection, '*'
+  firm view-count, query.views.length
+
+  fork test, is-have
+    hold save projection, '1'
+    miss
+      fork test, is-above(view-count, 0)
+        hold
+          flex view-parts, like list, like text
+            make list
+
+          flex view-index, 0
+
+          walk test
+            hook test, is-below(view-index, view-count)
+            hook hold
+              firm view-item, query.views.get(view-index)
+              firm expression-sql, compile-sql-term(view-item.expression, dialect, parameters)
+
+              fork test, is-above(rune-count(view-item.alias), 0)
+                hold
+                  firm quoted-view-alias, quote-sql-identifier(normalize-column-path(view-item.alias), dialect)
+                  view-parts.push('{expression-sql} AS {quoted-view-alias}')
+                miss view-parts.push(expression-sql)
+
+              save view-index, add(view-index, 1)
+
+          save projection, view-parts.join(', ')
+
+  fork test, and(query.distinct, not(is-have))
+    hold segments.push('SELECT DISTINCT {projection}')
+    miss segments.push('SELECT {projection}')
+
+  # `FROM` table and optional alias.
+  firm quoted-table, quote-sql-identifier(normalize-column-path(query.table-name), dialect)
+
+  fork test, is-above(rune-count(query.table-alias), 0)
+    hold
+      firm quoted-table-alias, quote-sql-identifier(normalize-column-path(query.table-alias), dialect)
+      segments.push('FROM {quoted-table} AS {quoted-table-alias}')
+    miss segments.push('FROM {quoted-table}')
+
+  # `JOIN` clauses (`bonds`).
+  firm bond-count, query.bonds.length
+  flex bond-index, 0
+
+  walk test
+    hook test, is-below(bond-index, bond-count)
+    hook hold
+      firm bond-item, query.bonds.get(bond-index)
+      firm join-keyword, compile-bond-kind(bond-item.kind)
+      firm join-table, quote-sql-identifier(normalize-column-path(bond-item.table-name), dialect)
+
+      flex join-target, join-table
+
+      fork test, is-above(rune-count(bond-item.alias), 0)
+        hold
+          firm join-alias, quote-sql-identifier(normalize-column-path(bond-item.alias), dialect)
+          save join-target, '{join-table} AS {join-alias}'
+
+      sift bond-item.kind
+        case cross
+          segments.push('{join-keyword} {join-target}')
+        miss
+          firm on-sql, compile-sql-hold(bond-item.condition, dialect, parameters)
+          segments.push('{join-keyword} {join-target} ON {on-sql}')
+
+      save bond-index, add(bond-index, 1)
+
+  # `WHERE` clauses (`holds`).
+  firm hold-count, query.holds.length
+
+  fork test, is-above(hold-count, 0)
+    hold
+      flex where-parts, like list, like text
+        make list
+
+      flex hold-index, 0
+
+      walk test
+        hook test, is-below(hold-index, hold-count)
+        hook hold
+          firm hold-item, query.holds.get(hold-index)
+          where-parts.push(compile-sql-hold(hold-item, dialect, parameters))
+          save hold-index, add(hold-index, 1)
+
+      firm joined-where, where-parts.join(' AND ')
+      segments.push('WHERE {joined-where}')
+
+  # `GROUP BY`.
+  firm group-count, query.group-by.length
+
+  fork test, is-above(group-count, 0)
+    hold
+      flex group-parts, like list, like text
+        make list
+
+      flex group-index, 0
+
+      walk test
+        hook test, is-below(group-index, group-count)
+        hook hold
+          firm group-column, query.group-by.get(group-index)
+          group-parts.push(quote-sql-identifier(normalize-column-path(group-column), dialect))
+          save group-index, add(group-index, 1)
+
+      firm joined-group, group-parts.join(', ')
+      segments.push('GROUP BY {joined-group}')
+
+  # `ORDER BY`.
+  firm sort-count, query.sorts.length
+
+  fork test, is-above(sort-count, 0)
+    hold
+      flex sort-parts, like list, like text
+        make list
+
+      flex sort-index, 0
+
+      walk test
+        hook test, is-below(sort-index, sort-count)
+        hook hold
+          firm sort-item, query.sorts.get(sort-index)
+          firm sort-column, quote-sql-identifier(normalize-column-path(sort-item.column-path), dialect)
+
+          flex direction-sql, 'ASC'
+
+          sift sort-item.direction
+            case rise
+              save direction-sql, 'ASC'
+            case fall
+              save direction-sql, 'DESC'
+
+          sort-parts.push('{sort-column} {direction-sql}')
+          save sort-index, add(sort-index, 1)
+
+      firm joined-sort, sort-parts.join(', ')
+      segments.push('ORDER BY {joined-sort}')
+
+  # `LIMIT` (with automatic `LIMIT 1` for `find sole`).
+  sift query.limit
+    case some
+      link value
+      firm limit-sql, compile-sql-term(value, dialect, parameters)
+      segments.push('LIMIT {limit-sql}')
+    case none
+      sift query.kind
+        case find-sole
+          segments.push('LIMIT 1')
+        miss
+          # no implicit limit
+
+  # `OFFSET`.
+  sift query.offset
+    case some
+      link value
+      firm offset-sql, compile-sql-term(value, dialect, parameters)
+      segments.push('OFFSET {offset-sql}')
+    case none
+      # no offset
+
+  # Set operations (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`).
+  sift query.mesh-kind
+    case some
+      link mesh-operator
+      sift query.mesh-right
+        case some
+          link right-query
+          firm mesh-keyword, compile-mesh-kind(mesh-operator)
+          firm right-sql, compile-sql-find-inner(right-query, dialect, parameters)
+          segments.push('{mesh-keyword} {right-sql}')
+        case none
+          # no right branch
+    case none
+      # no set operation
+
+  firm body-sql, segments.join(' ')
+
+  fork test, is-have
+    hold back 'SELECT EXISTS ({body-sql})'
+    miss back body-sql
+
+# Compile a `sql-find` query for `dialect` with zero raw value interpolation.
+task compile-sql-find
+  take query, like sql-find
+  take dialect, like sql-target-dialect
+  like compiled-sql
+
+  flex parameters, like list, like compiled-parameter
+    make list
+
+  firm sql, compile-sql-find-inner(query, dialect, parameters)
+
+  back
+    make compiled-sql
+      bind sql, sql
+      bind parameters, parameters

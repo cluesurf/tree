@@ -1,0 +1,562 @@
+# Unit and integration tests for Neo4j graph and Cassandra / ScyllaDB
+# wide-column drivers, query/DDL compilers, BFS shortest path, and
+# reversible checksummed `rise`/`fall` migrations.
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/text
+  find contains
+
+load ../../deck/database/code/neo4j/base
+  find build-neo4j-url
+  find cypher-create-index
+  find cypher-create-node
+  find cypher-create-relationship
+  find cypher-create-unique-constraint
+  find cypher-drop-constraint
+  find cypher-drop-index
+  find cypher-match-node
+  find make-neo4j-store
+  find neo4j-connection
+  find quote-cypher-identifier
+
+load ../../deck/database/code/neo4j/migration
+  find compile-neo4j-operation
+  find compute-neo4j-migration-checksum
+  find neo4j-migrate-fall
+  find neo4j-migrate-rise
+  find neo4j-migration
+  find neo4j-migration-operation
+
+load ../../deck/database/code/cassandra/base
+  find cassandra-connection
+  find compile-cql-operation
+  find cql-column-spec
+  find cql-column-type
+  find cql-consistency-level
+  find cql-ddl-operation
+  find format-cql-consistency-level
+  find format-cql-type
+  find quote-cql-identifier
+
+load ../../deck/database/code/cassandra/migration
+  find cassandra-migrate-fall
+  find cassandra-migrate-rise
+  find cassandra-migration
+  find compute-cassandra-migration-checksum
+  find make-cassandra-store
+
+test 'neo4j: Bolt URI builder and parameterized Cypher query and schema builders'
+  firm default-connection, make neo4j-connection
+  want hold
+    is-equal(build-neo4j-url(default-connection), 'bolt://127.0.0.1:7687/neo4j')
+
+  firm tls-connection
+    make neo4j-connection
+      bind host, 'graph.example.com'
+      bind port, 7688
+      bind database, 'social'
+      bind username, 'admin'
+      bind password, 'secret'
+      bind use-tls, true
+  want hold
+    is-equal(build-neo4j-url(tls-connection), 'bolt+s://graph.example.com:7688/social')
+
+  firm bare-connection, make neo4j-connection, bind database, ''
+  want hold, is-equal(build-neo4j-url(bare-connection), 'bolt://127.0.0.1:7687')
+
+  want hold, is-equal(quote-cypher-identifier('user`name'), '`user``name`')
+
+  firm create-query, cypher-create-node('person', 'Person', 'email', 'email')
+  want hold
+    is-equal(create-query, 'CREATE (person:`Person` \{`email`: $email\}) RETURN person')
+
+  firm match-query, cypher-match-node('person', 'Person', 'id', 'personId')
+  want hold
+    is-equal(match-query, 'MATCH (person:`Person` \{`id`: $personId\}) RETURN person')
+
+  firm relationship-query
+    cypher-create-relationship('Person', 'id', 'FOLLOWS', 'Person', 'id')
+  want hold
+    contains relationship-query
+      'MATCH (source:`Person` \{`id`: $fromKey\}), (target:`Person` \{`id`: $toKey\})'
+  want hold
+    contains relationship-query
+      'CREATE (source)-[relation:`FOLLOWS`]->(target) RETURN relation'
+
+  firm safe-constraint
+    cypher-create-unique-constraint('person_email_unique', 'Person', 'email', true)
+  firm safe-head, 'CREATE CONSTRAINT `person_email_unique` IF NOT EXISTS '
+  firm safe-tail, 'FOR (node:`Person`) REQUIRE node.`email` IS UNIQUE'
+  want hold, is-equal(safe-constraint, '{safe-head}{safe-tail}')
+
+  firm strict-constraint
+    cypher-create-unique-constraint('person_email_unique', 'Person', 'email', false)
+  firm strict-head, 'CREATE CONSTRAINT `person_email_unique` '
+  want hold, is-equal(strict-constraint, '{strict-head}{safe-tail}')
+
+  want hold
+    is-equal cypher-drop-constraint('person_email_unique', true)
+      'DROP CONSTRAINT `person_email_unique` IF EXISTS'
+  want hold
+    is-equal cypher-drop-constraint('person_email_unique', false)
+      'DROP CONSTRAINT `person_email_unique`'
+
+  firm index-head, 'CREATE INDEX `person_city_index` IF NOT EXISTS '
+  firm index-tail, 'FOR (node:`Person`) ON (node.`city`)'
+  want hold
+    is-equal cypher-create-index('person_city_index', 'Person', 'city', true)
+      '{index-head}{index-tail}'
+  want hold
+    is-equal cypher-create-index('person_city_index', 'Person', 'city', false)
+      'CREATE INDEX `person_city_index` {index-tail}'
+
+  want hold
+    is-equal cypher-drop-index('person_city_index', true)
+      'DROP INDEX `person_city_index` IF EXISTS'
+  want hold
+    is-equal cypher-drop-index('person_city_index', false)
+      'DROP INDEX `person_city_index`'
+
+test 'neo4j: in-memory property graph neighbors, BFS shortest path, and schema tracking'
+  firm store, make-neo4j-store()
+
+  flex empty-properties
+    like hash
+      like text
+      like text
+    make hash
+  store.create-node('a', 'Station', empty-properties)
+  store.create-node('b', 'Station', empty-properties)
+  store.create-node('c', 'Station', empty-properties)
+  store.create-node('d', 'Station', empty-properties)
+  store.create-node('e', 'Station', empty-properties)
+  store.create-node('island', 'Hub', empty-properties)
+
+  firm stations, store.find-nodes-by-label('Station')
+  want hold, is-equal(stations.length, 5)
+  want hold, is-equal(get(stations, 0).identifier, 'a')
+  want hold, is-equal(get(stations, 4).identifier, 'e')
+
+  # Build a graph with two routes from a -> e:
+  # longer route: a -> b -> c -> e (3 hops)
+  # shorter route: a -> d -> e (2 hops), plus a cycle e -> a.
+  store.create-edge('a', 'b', 'RAIL', empty-properties)
+  store.create-edge('b', 'c', 'RAIL', empty-properties)
+  store.create-edge('c', 'e', 'RAIL', empty-properties)
+  store.create-edge('a', 'd', 'BUS', empty-properties)
+  store.create-edge('d', 'e', 'BUS', empty-properties)
+  store.create-edge('e', 'a', 'RAIL', empty-properties)
+
+  firm all-neighbors, store.neighbors('a', '')
+  want hold, is-equal(all-neighbors.length, 2)
+
+  firm bus-neighbors, store.neighbors('a', 'BUS')
+  want hold, is-equal(bus-neighbors.length, 1)
+  want hold, is-equal(get(bus-neighbors, 0).identifier, 'd')
+
+  firm shortest, store.shortest-path('a', 'e')
+  want hold, is-equal(shortest.length, 3)
+  want hold, is-equal(get(shortest, 0), 'a')
+  want hold, is-equal(get(shortest, 1), 'd')
+  want hold, is-equal(get(shortest, 2), 'e')
+
+  firm self-path, store.shortest-path('a', 'a')
+  want hold, is-equal(self-path.length, 1)
+  want hold, is-equal(get(self-path, 0), 'a')
+
+  firm unreachable, store.shortest-path('a', 'island')
+  want hold, is-equal(unreachable.length, 0)
+
+  store.add-constraint('station_id_unique', 'Station', 'id', true)
+  store.add-index('station_name_index', 'Station', 'name', true)
+  want hold, store.constraints.has('station_id_unique')
+  want hold, store.indexes.has('station_name_index')
+
+  store.drop-constraint('station_id_unique', true)
+  store.drop-index('station_name_index', true)
+  want hold, not(store.constraints.has('station_id_unique'))
+  want hold, not(store.indexes.has('station_name_index'))
+  want hold, is-above(store.executed-cypher.length, 10)
+
+test 'neo4j: reversible rise/fall migrations and fail-closed SHA-256 drift detection'
+  firm store, make-neo4j-store()
+
+  flex rise-1, like list, like neo4j-migration-operation
+    make list
+  rise-1.push
+    make create-unique-constraint
+      bind name, 'user_email_unique'
+      bind label, 'User'
+      bind property, 'email'
+      bind safe, true
+  flex fall-1, like list, like neo4j-migration-operation
+    make list
+  fall-1.push
+    make drop-constraint
+      bind name, 'user_email_unique'
+      bind safe, true
+  firm migration-1
+    make neo4j-migration
+      bind version, '0001'
+      bind name, 'user-email-unique'
+      bind rise-operations, rise-1
+      bind fall-operations, fall-1
+
+  flex rise-2, like list, like neo4j-migration-operation
+    make list
+  rise-2.push
+    make create-index
+      bind name, 'user_region_index'
+      bind label, 'User'
+      bind property, 'region'
+      bind safe, true
+  rise-2.push make raw-cypher, bind statement, 'MATCH (u:User) SET u.indexed = true'
+  flex fall-2, like list, like neo4j-migration-operation
+    make list
+  fall-2.push
+    make drop-index
+      bind name, 'user_region_index'
+      bind safe, true
+  firm migration-2
+    make neo4j-migration
+      bind version, '0002'
+      bind name, 'user-region-index'
+      bind rise-operations, rise-2
+      bind fall-operations, fall-2
+
+  firm expected-head, 'CREATE CONSTRAINT `user_email_unique` IF NOT EXISTS '
+  firm expected-tail, 'FOR (node:`User`) REQUIRE node.`email` IS UNIQUE'
+  want hold
+    is-equal compile-neo4j-operation(get(rise-1, 0)), '{expected-head}{expected-tail}'
+  want hold, is-equal(compute-neo4j-migration-checksum(migration-1).length, 64)
+
+  flex plan, like list, like neo4j-migration
+    make list
+  plan.push(migration-1)
+  plan.push(migration-2)
+
+  # Apply both migrations.
+  firm first-run, neo4j-migrate-rise(plan, store)
+  want hold, first-run.succeeded
+  want hold, is-equal(first-run.applied-versions.length, 2)
+  want hold, is-equal(first-run.skipped-versions.length, 0)
+  want hold, store.constraints.has('user_email_unique')
+  want hold, store.indexes.has('user_region_index')
+  want hold, is-equal(store.find-nodes-by-label('TermSchemaMigration').length, 2)
+
+  # Idempotent second run skips both.
+  firm second-run, neo4j-migrate-rise(plan, store)
+  want hold, second-run.succeeded
+  want hold, is-equal(second-run.applied-versions.length, 0)
+  want hold, is-equal(second-run.skipped-versions.length, 2)
+
+  # Checksum drift on migration 0001 fails closed with zero writes.
+  flex drifted-rise-1, like list, like neo4j-migration-operation
+    make list
+  drifted-rise-1.push
+    make create-unique-constraint
+      bind name, 'user_email_unique'
+      bind label, 'User'
+      bind property, 'handle'
+      bind safe, true
+  firm drifted-migration-1
+    make neo4j-migration
+      bind version, '0001'
+      bind name, 'user-email-unique'
+      bind rise-operations, drifted-rise-1
+      bind fall-operations, fall-1
+  flex drifted-plan, like list, like neo4j-migration
+    make list
+  drifted-plan.push(drifted-migration-1)
+  drifted-plan.push(migration-2)
+
+  firm cypher-count-before-drift, store.executed-cypher.length
+  firm drift-report, neo4j-migrate-rise(drifted-plan, store)
+  want hold, not(drift-report.succeeded)
+  want hold, is-equal(drift-report.drifted-version, '0001')
+  want hold, is-equal(store.executed-cypher.length, cypher-count-before-drift)
+
+  # Roll back 1 step (reverts 0002, preserves 0001).
+  firm fall-report, neo4j-migrate-fall(plan, store, 1)
+  want hold, fall-report.succeeded
+  want hold, is-equal(fall-report.reverted-versions.length, 1)
+  want hold, is-equal(get(fall-report.reverted-versions, 0), '0002')
+  want hold, store.constraints.has('user_email_unique')
+  want hold, not(store.indexes.has('user_region_index'))
+  want hold, is-equal(store.find-nodes-by-label('TermSchemaMigration').length, 1)
+
+test 'cassandra: connection, consistency, CQL types, and composite-key DDL'
+  flex contact-points, like list, like text
+    make list
+  contact-points.push('10.0.0.1')
+  contact-points.push('10.0.0.2')
+  firm connection
+    make cassandra-connection
+      bind contact-points, contact-points
+      bind keyspace, 'telemetry'
+  want hold, is-equal(connection.port, 9042)
+  want hold, is-equal(connection.datacenter, 'datacenter1')
+  want hold, is-equal(connection.contact-points.length, 2)
+
+  want hold, is-equal(format-cql-consistency-level(make one), 'ONE')
+  want hold, is-equal(format-cql-consistency-level(make quorum), 'QUORUM')
+  want hold, is-equal(format-cql-consistency-level(make local-quorum), 'LOCAL_QUORUM')
+  want hold, is-equal(format-cql-consistency-level(make all), 'ALL')
+
+  want hold, is-equal(format-cql-type(make uuid), 'uuid')
+  want hold, is-equal(format-cql-type(make timeuuid), 'timeuuid')
+  want hold, is-equal(format-cql-type(make text), 'text')
+  want hold, is-equal(format-cql-type(make int), 'int')
+  want hold, is-equal(format-cql-type(make bigint), 'bigint')
+  want hold, is-equal(format-cql-type(make boolean), 'boolean')
+  want hold, is-equal(format-cql-type(make double), 'double')
+  want hold, is-equal(format-cql-type(make decimal), 'decimal')
+  want hold, is-equal(format-cql-type(make timestamp), 'timestamp')
+  want hold, is-equal(format-cql-type(make blob), 'blob')
+  want hold, is-equal(quote-cql-identifier('event"log'), '"event""log"')
+
+  firm create-keyspace-cql
+    compile-cql-operation
+      make create-keyspace
+        bind name, 'telemetry'
+        bind replication-factor, 3
+        bind safe, true
+  firm keyspace-head, 'CREATE KEYSPACE IF NOT EXISTS "telemetry" WITH replication = '
+  firm keyspace-tail, '\{\'class\': \'SimpleStrategy\', \'replication_factor\': 3\}'
+  want hold, is-equal(create-keyspace-cql, '{keyspace-head}{keyspace-tail}')
+
+  firm drop-keyspace-cql
+    compile-cql-operation
+      make drop-keyspace
+        bind name, 'telemetry'
+        bind safe, true
+  want hold, is-equal(drop-keyspace-cql, 'DROP KEYSPACE IF EXISTS "telemetry"')
+
+  flex columns, like list, like cql-column-spec
+    make list
+  columns.push
+    make cql-column-spec
+      bind name, 'tenant_id'
+      bind column-type, make uuid
+  columns.push
+    make cql-column-spec
+      bind name, 'bucket_day'
+      bind column-type, make text
+  columns.push
+    make cql-column-spec
+      bind name, 'recorded_at'
+      bind column-type, make timeuuid
+  columns.push
+    make cql-column-spec
+      bind name, 'value'
+      bind column-type, make double
+
+  flex partition-keys, like list, like text
+    make list
+  partition-keys.push('tenant_id')
+  partition-keys.push('bucket_day')
+
+  flex clustering-keys, like list, like text
+    make list
+  clustering-keys.push('recorded_at')
+
+  firm create-table-cql
+    compile-cql-operation
+      make create-table
+        bind keyspace, 'telemetry'
+        bind table-name, 'sensor_readings'
+        bind columns, columns
+        bind partition-keys, partition-keys
+        bind clustering-keys, clustering-keys
+        bind safe, true
+  firm table-head, 'CREATE TABLE IF NOT EXISTS "telemetry"."sensor_readings" ('
+  firm table-cols
+    '"tenant_id" uuid, "bucket_day" text, "recorded_at" timeuuid, "value" double, '
+  firm table-key, 'PRIMARY KEY (("tenant_id", "bucket_day"), "recorded_at"))'
+  want hold, is-equal(create-table-cql, '{table-head}{table-cols}{table-key}')
+
+  firm add-column-cql
+    compile-cql-operation
+      make add-column
+        bind keyspace, 'telemetry'
+        bind table-name, 'sensor_readings'
+        bind column
+          make cql-column-spec
+            bind name, 'unit'
+            bind column-type, make text
+  want hold
+    is-equal add-column-cql, 'ALTER TABLE "telemetry"."sensor_readings" ADD "unit" text'
+
+  firm drop-column-cql
+    compile-cql-operation
+      make drop-column
+        bind keyspace, 'telemetry'
+        bind table-name, 'sensor_readings'
+        bind column-name, 'unit'
+  want hold
+    is-equal(drop-column-cql, 'ALTER TABLE "telemetry"."sensor_readings" DROP "unit"')
+
+  firm create-index-cql
+    compile-cql-operation
+      make create-index
+        bind index-name, 'sensor_readings_unit_idx'
+        bind keyspace, 'telemetry'
+        bind table-name, 'sensor_readings'
+        bind column-name, 'unit'
+        bind safe, true
+  firm cql-index-head, 'CREATE INDEX IF NOT EXISTS "sensor_readings_unit_idx" '
+  firm cql-index-tail, 'ON "telemetry"."sensor_readings" ("unit")'
+  want hold, is-equal(create-index-cql, '{cql-index-head}{cql-index-tail}')
+
+  firm drop-index-cql
+    compile-cql-operation
+      make drop-index
+        bind index-name, 'sensor_readings_unit_idx'
+        bind keyspace, 'telemetry'
+        bind safe, true
+  want hold
+    is-equal drop-index-cql
+      'DROP INDEX IF EXISTS "telemetry"."sensor_readings_unit_idx"'
+
+  firm drop-table-cql
+    compile-cql-operation
+      make drop-table
+        bind keyspace, 'telemetry'
+        bind table-name, 'sensor_readings'
+        bind safe, false
+  want hold, is-equal(drop-table-cql, 'DROP TABLE "telemetry"."sensor_readings"')
+
+test 'cassandra: reversible rise/fall migrations and SHA-256 drift detection'
+  firm store, make-cassandra-store('telemetry', 1700000100)
+
+  flex rise-1, like list, like cql-ddl-operation
+    make list
+  rise-1.push
+    make create-keyspace
+      bind name, 'telemetry'
+      bind replication-factor, 3
+      bind safe, true
+  flex fall-1, like list, like cql-ddl-operation
+    make list
+  fall-1.push
+    make drop-keyspace
+      bind name, 'telemetry'
+      bind safe, true
+  firm migration-1
+    make cassandra-migration
+      bind version, '0001'
+      bind name, 'create-telemetry-keyspace'
+      bind rise-operations, rise-1
+      bind fall-operations, fall-1
+
+  flex table-columns, like list, like cql-column-spec
+    make list
+  table-columns.push
+    make cql-column-spec
+      bind name, 'device_id'
+      bind column-type, make uuid
+  table-columns.push
+    make cql-column-spec
+      bind name, 'payload'
+      bind column-type, make blob
+  flex single-partition, like list, like text
+    make list
+  single-partition.push('device_id')
+  flex no-clustering, like list, like text
+    make list
+
+  flex rise-2, like list, like cql-ddl-operation
+    make list
+  rise-2.push
+    make create-table
+      bind keyspace, 'telemetry'
+      bind table-name, 'devices'
+      bind columns, table-columns
+      bind partition-keys, single-partition
+      bind clustering-keys, no-clustering
+      bind safe, true
+  rise-2.push
+    make raw-cql
+      bind statement
+        'ALTER TABLE "telemetry"."devices" WITH default_time_to_live = 86400'
+  flex fall-2, like list, like cql-ddl-operation
+    make list
+  fall-2.push
+    make drop-table
+      bind keyspace, 'telemetry'
+      bind table-name, 'devices'
+      bind safe, true
+  firm migration-2
+    make cassandra-migration
+      bind version, '0002'
+      bind name, 'create-devices-table'
+      bind rise-operations, rise-2
+      bind fall-operations, fall-2
+
+  want hold, is-equal(compute-cassandra-migration-checksum(migration-1).length, 64)
+
+  flex plan, like list, like cassandra-migration
+    make list
+  plan.push(migration-1)
+  plan.push(migration-2)
+
+  # Apply both migrations.
+  firm first-run, cassandra-migrate-rise(plan, store)
+  want hold, first-run.succeeded
+  want hold, is-equal(first-run.applied-versions.length, 2)
+  want hold, is-equal(first-run.skipped-versions.length, 0)
+  want hold, is-equal(store.list-ledger().length, 2)
+  want hold, is-equal(store.executed-cql.length, 5)
+  want hold
+    contains get(store.executed-cql, 1)
+      'INSERT INTO "telemetry"."term_schema_migrations"'
+
+  # Idempotent second run skips both without extra CQL.
+  firm second-run, cassandra-migrate-rise(plan, store)
+  want hold, second-run.succeeded
+  want hold, is-equal(second-run.applied-versions.length, 0)
+  want hold, is-equal(second-run.skipped-versions.length, 2)
+  want hold, is-equal(store.executed-cql.length, 5)
+
+  # Checksum drift fails closed with zero writes.
+  flex drifted-rise-1, like list, like cql-ddl-operation
+    make list
+  drifted-rise-1.push
+    make create-keyspace
+      bind name, 'telemetry'
+      bind replication-factor, 5
+      bind safe, true
+  firm drifted-migration-1
+    make cassandra-migration
+      bind version, '0001'
+      bind name, 'create-telemetry-keyspace'
+      bind rise-operations, drifted-rise-1
+      bind fall-operations, fall-1
+  flex drifted-plan, like list, like cassandra-migration
+    make list
+  drifted-plan.push(drifted-migration-1)
+  drifted-plan.push(migration-2)
+
+  firm drift-report, cassandra-migrate-rise(drifted-plan, store)
+  want hold, not(drift-report.succeeded)
+  want hold, is-equal(drift-report.drifted-version, '0001')
+  want hold, is-equal(store.executed-cql.length, 5)
+
+  # Roll back 1 step (reverts 0002, preserves 0001).
+  firm fall-report, cassandra-migrate-fall(plan, store, 1)
+  want hold, fall-report.succeeded
+  want hold, is-equal(fall-report.reverted-versions.length, 1)
+  want hold, is-equal(get(fall-report.reverted-versions, 0), '0002')
+  want hold, is-equal(store.list-ledger().length, 1)
+  want hold, is-equal(get(store.list-ledger(), 0).version, '0001')
+  want hold
+    contains(get(store.executed-cql, 5), 'DROP TABLE IF EXISTS "telemetry"."devices"')
+  want hold
+    contains get(store.executed-cql, 6)
+      'DELETE FROM "telemetry"."term_schema_migrations" WHERE version = \'0002\''

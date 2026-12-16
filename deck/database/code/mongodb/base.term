@@ -1,0 +1,619 @@
+# MongoDB connection URL builder, typed filter/update algebra
+# with JSON formatting and document evaluation, index
+# specifications, and deterministic in-memory document database.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find join
+  find list
+
+load @term/base/text
+  find replace-all
+
+# Connection parameters for a MongoDB server or Atlas SRV
+# cluster.
+form mongodb-connection
+  link host, like text
+    fall '127.0.0.1'
+  link port, like number
+    fall 27017
+  link database, like text
+  link username, like text
+    fall ''
+  link password, like text
+    fall ''
+  link use-srv, like boolean
+    fall false
+
+# Format a `mongodb-connection` as a `mongodb://` or
+# `mongodb+srv://` connection URL. SRV URLs omit the port per
+# the MongoDB URI spec.
+task build-mongodb-url
+  take connection, like mongodb-connection
+  like text
+
+  flex scheme, 'mongodb://'
+  flex authority, '{connection.host}:{connection.port}'
+
+  fork test, connection.use-srv
+    hold
+      save scheme, 'mongodb+srv://'
+      save authority, connection.host
+
+  flex credentials, ''
+
+  fork test
+    hook test
+      and
+        is-unequal(connection.username, '')
+        is-unequal(connection.password, '')
+    hold
+      save credentials, '{connection.username}:{connection.password}@'
+    hook test, is-unequal(connection.username, '')
+    hold
+      save credentials, '{connection.username}@'
+
+  back '{scheme}{credentials}{authority}/{connection.database}'
+
+# Declarative MongoDB document filter AST.
+form mongo-filter
+  case match-all
+  case equals
+    link field, like text
+    link value, like text
+  case not-equals
+    link field, like text
+    link value, like text
+  case in-values
+    link field, like text
+    link values, like list, like text
+  case exists
+    link field, like text
+    link present, like boolean
+  case and-filters
+    link filters, like list, like mongo-filter
+  case or-filters
+    link filters, like list, like mongo-filter
+
+# Declarative MongoDB document update operation.
+form mongo-update
+  case set-field
+    link field, like text
+    link value, like text
+  case unset-field
+    link field, like text
+
+# Helper constructor for a `mongo-update` `set-field` operation.
+task mongo-set-field
+  take field, like text
+  take value, like text
+  like mongo-update
+
+  back
+    make set-field
+      bind field, field
+      bind value, value
+
+# Helper constructor for a `mongo-update` `unset-field`
+# operation.
+task mongo-unset-field
+  take field, like text
+  like mongo-update
+
+  back make unset-field, bind field, field
+
+# Index specification for a MongoDB collection.
+form mongo-index-spec
+  link name, like text
+  link fields, like list, like text
+  link unique, like boolean
+    fall false
+
+# Escape a text value for safe embedding inside a JSON string
+# literal.
+task escape-json-text, mark private
+  take input, like text
+  like text
+
+  flex escaped, replace-all(input, '\\', '\\\\')
+  save escaped, replace-all(escaped, '"', '\\"')
+  save escaped, replace-all(escaped, '\n', '\\n')
+  save escaped, replace-all(escaped, '\r', '\\r')
+  save escaped, replace-all(escaped, '\t', '\\t')
+
+  back '"{escaped}"'
+
+# Format a `mongo-filter` as a canonical MongoDB extended JSON
+# filter document.
+task format-mongo-filter-json
+  take filter, like mongo-filter
+  like text
+
+  firm open, '\{'
+  firm close, '\}'
+
+  sift filter
+    case match-all
+      back '{open}{close}'
+
+    case equals
+      link field
+      link value
+      firm key-json, escape-json-text(field)
+      firm value-json, escape-json-text(value)
+
+      back '{open}{key-json}: {value-json}{close}'
+
+    case not-equals
+      link field
+      link value
+      firm key-json, escape-json-text(field)
+      firm value-json, escape-json-text(value)
+      firm inner, '{open}"$ne": {value-json}{close}'
+
+      back '{open}{key-json}: {inner}{close}'
+
+    case in-values
+      link field
+      link values
+      firm key-json, escape-json-text(field)
+      flex parts, like list, like text
+        make list
+
+      walk values
+        take item
+        parts.push(escape-json-text(item))
+
+      firm list-json, join(parts, ', ')
+      firm inner, '{open}"$in": [{list-json}]{close}'
+
+      back '{open}{key-json}: {inner}{close}'
+
+    case exists
+      link field
+      link present
+      firm key-json, escape-json-text(field)
+      flex flag-json, 'false'
+
+      fork test, present
+        hold
+          save flag-json, 'true'
+
+      firm inner, '{open}"$exists": {flag-json}{close}'
+      back '{open}{key-json}: {inner}{close}'
+
+    case and-filters
+      link filters
+      flex parts, like list, like text
+        make list
+
+      walk filters
+        take child
+        parts.push(format-mongo-filter-json(child))
+
+      firm joined, join(parts, ', ')
+      back '{open}"$and": [{joined}]{close}'
+
+    case or-filters
+      link filters
+      flex parts, like list, like text
+        make list
+
+      walk filters
+        take child
+        parts.push(format-mongo-filter-json(child))
+
+      firm joined, join(parts, ', ')
+      back '{open}"$or": [{joined}]{close}'
+
+# Evaluate whether `document` satisfies `filter`.
+task matches-document
+  take document
+    like hash
+      like text
+      like text
+  take filter, like mongo-filter
+  like boolean
+
+  sift filter
+    case match-all
+      back true
+
+    case equals
+      link field
+      link value
+
+      fork test, not(document.has(field))
+        hold back false
+
+      back is-equal(document.get(field), value)
+
+    case not-equals
+      link field
+      link value
+
+      fork test, not(document.has(field))
+        hold back true
+
+      back is-unequal(document.get(field), value)
+
+    case in-values
+      link field
+      link values
+
+      fork test, not(document.has(field))
+        hold back false
+
+      firm actual, document.get(field)
+
+      walk values
+        take candidate
+
+        fork test, is-equal(actual, candidate)
+          hold back true
+
+      back false
+
+    case exists
+      link field
+      link present
+      back is-equal(document.has(field), present)
+
+    case and-filters
+      link filters
+
+      walk filters
+        take child
+
+        fork test, not(matches-document(document, child))
+          hold back false
+
+      back true
+
+    case or-filters
+      link filters
+
+      walk filters
+        take child
+
+        fork test, matches-document(document, child)
+          hold back true
+
+      back false
+
+# Produce a shallow copy of a string-keyed document hash.
+task clone-document, mark private
+  take source
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  flex copy
+    like hash
+      like text
+      like text
+    make hash
+  firm field-names, source.keys()
+
+  walk field-names
+    take field-name
+    copy.set(field-name, source.get(field-name))
+
+  back copy
+
+# Check whether two documents share identical values on every
+# field listed in `fields` (ignoring documents missing any
+# indexed field).
+task conflicts-on-unique-index, mark private
+  take existing
+    like hash
+      like text
+      like text
+  take candidate
+    like hash
+      like text
+      like text
+  take fields, like list, like text
+  like boolean
+
+  fork test, is-equal(fields.length, 0)
+    hold back false
+
+  walk fields
+    take field-name
+
+    fork test
+      hook test
+        or
+          not(existing.has(field-name))
+          not(candidate.has(field-name))
+      hold back false
+    fork test, is-unequal(existing.get(field-name), candidate.get(field-name))
+      hold back false
+
+  back true
+
+# Deterministic in-memory MongoDB database supporting
+# collections, unique and non-unique indexes, and document CRUD
+# operations.
+form mongodb-database, mark shared
+  link collections
+    like hash
+      like text
+      like list
+        like hash
+          like text
+          like text
+  link indexes
+    like hash
+      like text
+      like hash
+        like text
+        like mongo-index-spec
+
+  # Create a collection if it does not already exist. Returns
+  # `true` when the collection was newly created.
+  task create-collection
+    take self
+    take name, like text
+    like boolean
+
+    fork test, self.collections.has(name)
+      hold back false
+
+    flex empty-documents
+      like list
+        like hash
+          like text
+          like text
+      make list
+    flex empty-indexes
+      like hash
+        like text
+        like mongo-index-spec
+      make hash
+
+    self.collections.set(name, empty-documents)
+    self.indexes.set(name, empty-indexes)
+
+    back true
+
+  # Drop a collection and all of its indexes. Returns `true`
+  # when the collection existed.
+  task drop-collection
+    take self
+    take name, like text
+    like boolean
+
+    fork test, not(self.collections.has(name))
+      hold back false
+
+    self.collections.delete(name)
+    self.indexes.delete(name)
+
+    back true
+
+  # Return `true` when collection `name` exists.
+  task has-collection
+    take self
+    take name, like text
+    like boolean
+
+    back self.collections.has(name)
+
+  # Register an index specification on `collection`, creating
+  # the collection if needed.
+  task create-index
+    take self
+    take collection, like text
+    take spec, like mongo-index-spec
+    like boolean
+
+    self.create-collection(collection)
+
+    firm collection-indexes, self.indexes.get(collection)
+    firm existed, collection-indexes.has(spec.name)
+
+    collection-indexes.set(spec.name, spec)
+    back not(existed)
+
+  # Remove an index by `index-name` from `collection`.
+  task drop-index
+    take self
+    take collection, like text
+    take index-name, like text
+    like boolean
+
+    fork test, not(self.indexes.has(collection))
+      hold back false
+
+    firm collection-indexes, self.indexes.get(collection)
+
+    fork test, not(collection-indexes.has(index-name))
+      hold back false
+
+    collection-indexes.delete(index-name)
+    back true
+
+  # Return `true` when `index-name` exists on `collection`.
+  task has-index
+    take self
+    take collection, like text
+    take index-name, like text
+    like boolean
+
+    fork test, not(self.indexes.has(collection))
+      hold back false
+
+    firm collection-indexes, self.indexes.get(collection)
+    back collection-indexes.has(index-name)
+
+  # Insert a copy of `document` into `collection`, creating the
+  # collection if absent. Enforces unique indexes and returns
+  # `false` on a duplicate key violation.
+  task insert-document
+    take self
+    take collection, like text
+    take document
+      like hash
+        like text
+        like text
+    like boolean
+
+    self.create-collection(collection)
+
+    firm documents, self.collections.get(collection)
+    firm collection-indexes, self.indexes.get(collection)
+    firm index-names, collection-indexes.keys()
+
+    walk index-names
+      take index-name
+      firm spec, collection-indexes.get(index-name)
+      fork test, spec.unique
+        hold
+          walk documents
+            take existing
+            firm has-conflict
+              conflicts-on-unique-index
+                bind existing, existing
+                bind candidate, document
+                bind fields, spec.fields
+
+            fork test, has-conflict
+              hold back false
+
+    documents.push(clone-document(document))
+    back true
+
+  # Find all documents in `collection` matching `filter`,
+  # returned as shallow copies in insertion order.
+  task find-documents
+    take self
+    take collection, like text
+    take filter, like mongo-filter
+    like list
+      like hash
+        like text
+        like text
+
+    flex matched
+      like list
+        like hash
+          like text
+          like text
+      make list
+
+    fork test, not(self.collections.has(collection))
+      hold back matched
+
+    firm documents, self.collections.get(collection)
+
+    walk documents
+      take document
+
+      fork test, matches-document(document, filter)
+        hold
+          matched.push(clone-document(document))
+
+    back matched
+
+  # Apply `updates` to every document in `collection` matching
+  # `filter`. Returns the number of matched documents updated.
+  task update-documents
+    take self
+    take collection, like text
+    take filter, like mongo-filter
+    take updates, like list, like mongo-update
+    like number
+
+    fork test, not(self.collections.has(collection))
+      hold back 0
+
+    firm documents, self.collections.get(collection)
+    flex updated-count, 0
+
+    walk documents
+      take document
+
+      fork test, matches-document(document, filter)
+        hold
+          walk updates
+            take update
+
+            sift update
+              case set-field
+                link field
+                link value
+                document.set(field, value)
+              case unset-field
+                link field
+                document.delete(field)
+
+          save updated-count, add(updated-count, 1)
+
+    back updated-count
+
+  # Delete every document in `collection` matching `filter`.
+  # Returns the number of deleted documents.
+  task delete-documents
+    take self
+    take collection, like text
+    take filter, like mongo-filter
+    like number
+
+    fork test, not(self.collections.has(collection))
+      hold back 0
+
+    firm documents, self.collections.get(collection)
+
+    flex remaining
+      like list
+        like hash
+          like text
+          like text
+      make list
+    flex deleted-count, 0
+
+    walk documents
+      take document
+
+      fork test, matches-document(document, filter)
+        hold
+          save deleted-count, add(deleted-count, 1)
+        miss
+          remaining.push(document)
+
+    self.collections.set(collection, remaining)
+    back deleted-count
+
+# Construct a fresh deterministic in-memory `mongodb-database`.
+task make-mongodb-database
+  like mongodb-database
+
+  flex collections
+    like hash
+      like text
+      like list
+        like hash
+          like text
+          like text
+    make hash
+  flex indexes
+    like hash
+      like text
+      like hash
+        like text
+        like mongo-index-spec
+    make hash
+
+  back
+    make mongodb-database
+      bind collections, collections
+      bind indexes, indexes

@@ -1,0 +1,553 @@
+# Permanent test suite for extended SQL dialects: CockroachDB,
+# DuckDB, and ClickHouse (`cockroachdb/*`, `duckdb/*`, `clickhouse/*`).
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/text
+  find contains
+
+load ../../deck/database/code/migration/ddl
+  find compile-ddl-batch
+  find compile-ddl-operation
+  find sql-column-spec
+  find sql-column-type
+  find sql-ddl-operation
+
+load ../../deck/database/code/migration/runner
+  find compute-reversible-checksum
+  find inspect-migration-status
+  find migrate-fall
+  find migrate-fall-to
+  find migrate-rise
+  find migration-driver
+  find migration-state
+  find preview-migration-sql
+  find reversible-migration
+
+load ../../deck/database/code/cockroachdb/base
+  find build-cockroachdb-url
+  find cockroachdb-connection
+  find is-retryable-serialization-error
+
+load ../../deck/database/code/cockroachdb/migration
+  find cockroachdb-dialect
+  find make-cockroachdb-migration-driver
+
+load ../../deck/database/code/duckdb/base
+  find copy-to-parquet-sql
+  find duckdb-connection
+  find parquet-read-sql
+
+load ../../deck/database/code/duckdb/migration
+  find duckdb-dialect
+  find make-duckdb-migration-driver
+
+load ../../deck/database/code/clickhouse/base
+  find build-clickhouse-http-url
+  find clickhouse-connection
+  find merge-tree-table-sql
+
+load ../../deck/database/code/clickhouse/migration
+  find clickhouse-dialect
+  find make-clickhouse-migration-driver
+
+# Format a `migration-state` case as a plain text label for assertions.
+task state-label, mark private
+  take state, like migration-state
+  like text
+
+  sift state
+    case pending
+      back 'pending'
+    case applied
+      back 'applied'
+    case drifted
+      back 'drifted'
+
+# Build a 3-migration analytical/OLTP schema history for reversible
+# migration tests.
+task build-extended-migrations, mark private
+  like list, like reversible-migration
+
+  flex event-columns, like list, like sql-column-spec
+    make list
+  event-columns.push
+    make sql-column-spec
+      bind name, 'id'
+      bind column-type, make uuid
+      bind primary-key, true
+      bind not-null, true
+  event-columns.push
+    make sql-column-spec
+      bind name, 'kind'
+      bind column-type, make text
+      bind not-null, true
+  event-columns.push
+    make sql-column-spec
+      bind name, 'payload'
+      bind column-type, make json
+      bind not-null, true
+  event-columns.push
+    make sql-column-spec
+      bind name, 'recorded_at'
+      bind column-type, make timestamp
+      bind not-null, true
+
+  flex rise-one, like list, like sql-ddl-operation
+    make list
+  rise-one.push
+    make create-table
+      bind table-name, 'events'
+      bind columns, event-columns
+      bind safe, true
+
+  flex fall-one, like list, like sql-ddl-operation
+    make list
+  fall-one.push
+    make drop-table
+      bind table-name, 'events'
+      bind safe, true
+      bind cascade, true
+
+  firm migration-one
+    make reversible-migration
+      bind version, '001'
+      bind name, 'create_events'
+      bind rise-operations, rise-one
+      bind fall-operations, fall-one
+
+  flex metric-columns, like list, like sql-column-spec
+    make list
+  metric-columns.push
+    make sql-column-spec
+      bind name, 'id'
+      bind column-type, make uuid
+      bind primary-key, true
+      bind not-null, true
+  metric-columns.push
+    make sql-column-spec
+      bind name, 'count'
+      bind column-type, make bigint
+      bind not-null, true
+  metric-columns.push
+    make sql-column-spec
+      bind name, 'ratio'
+      bind column-type, make float
+      bind not-null, true
+
+  flex index-columns, like list, like text
+    make list
+  index-columns.push('count')
+
+  flex rise-two, like list, like sql-ddl-operation
+    make list
+  rise-two.push
+    make create-table
+      bind table-name, 'metrics'
+      bind columns, metric-columns
+      bind safe, true
+  rise-two.push
+    make create-index
+      bind index-name, 'metrics_count_index'
+      bind table-name, 'metrics'
+      bind columns, index-columns
+      bind unique, false
+      bind safe, true
+
+  flex fall-two, like list, like sql-ddl-operation
+    make list
+  fall-two.push
+    make drop-index
+      bind index-name, 'metrics_count_index'
+      bind table-name, 'metrics'
+      bind safe, true
+  fall-two.push
+    make drop-table
+      bind table-name, 'metrics'
+      bind safe, true
+      bind cascade, false
+
+  firm migration-two
+    make reversible-migration
+      bind version, '002'
+      bind name, 'create_metrics'
+      bind rise-operations, rise-two
+      bind fall-operations, fall-two
+
+  flex rise-three, like list, like sql-ddl-operation
+    make list
+  rise-three.push
+    make add-column
+      bind table-name, 'metrics'
+      bind column
+        make sql-column-spec
+          bind name, 'amount'
+          bind column-type
+            make decimal
+              bind precision, 12
+              bind scale, 4
+          bind not-null, false
+
+  flex fall-three, like list, like sql-ddl-operation
+    make list
+  fall-three.push
+    make drop-column
+      bind table-name, 'metrics'
+      bind column-name, 'amount'
+      bind safe, true
+      bind cascade, false
+
+  firm migration-three
+    make reversible-migration
+      bind version, '003'
+      bind name, 'add_metric_amount'
+      bind rise-operations, rise-three
+      bind fall-operations, fall-three
+
+  flex migrations, like list, like reversible-migration
+    make list
+  migrations.push(migration-one)
+  migrations.push(migration-two)
+  migrations.push(migration-three)
+  back migrations
+
+test 'CockroachDB URL builder, 40001 retryable detection, and DDL dialect'
+  firm default-connection
+    make cockroachdb-connection
+  want equal, default-connection.port, 26257
+  want equal, default-connection.ssl-mode, 'verify-full'
+  firm default-url, build-cockroachdb-url(default-connection)
+  firm expected-default-url
+    'postgresql://root@127.0.0.1:26257/defaultdb?sslmode=verify-full'
+  want equal, default-url, expected-default-url
+
+  firm serverless-connection
+    make cockroachdb-connection
+      bind host, 'free-tier.aws-us-east-1.cockroachlabs.cloud'
+      bind port, 26257
+      bind database, 'ledger'
+      bind username, 'app'
+      bind password, 'secret'
+      bind ssl-mode, 'verify-full'
+      bind cluster, 'prod-42'
+  firm serverless-url, build-cockroachdb-url(serverless-connection)
+  firm url-head, 'postgresql://app:secret@'
+  firm url-host, 'free-tier.aws-us-east-1.cockroachlabs.cloud:26257/ledger'
+  firm url-query, '?sslmode=verify-full&options=--cluster%3Dprod-42'
+  firm expected-serverless-url, '{url-head}{url-host}{url-query}'
+  want equal, serverless-url, expected-serverless-url
+
+  want hold, is-retryable-serialization-error('40001')
+  want hold, not(is-retryable-serialization-error('23505'))
+  want hold, not(is-retryable-serialization-error('00000'))
+
+  firm dialect, cockroachdb-dialect()
+  want equal, dialect.name, 'cockroachdb'
+  want equal, dialect.quote-identifier('order"items'), '"order""items"'
+  want equal, dialect.parameter-placeholder(1), '$1'
+  want equal, dialect.parameter-placeholder(3), '$3'
+  want equal, dialect.format-column-type(make uuid), 'UUID'
+  want equal, dialect.format-column-type(make text), 'STRING'
+  firm varchar-type, make varchar, bind length, 128
+  want equal, dialect.format-column-type(varchar-type), 'VARCHAR(128)'
+  want equal, dialect.format-column-type(make integer), 'INT4'
+  want equal, dialect.format-column-type(make bigint), 'INT8'
+  want equal, dialect.format-column-type(make boolean), 'BOOL'
+  want equal, dialect.format-column-type(make float), 'FLOAT8'
+  firm decimal-type
+    make decimal
+      bind precision, 12
+      bind scale, 4
+  want equal, dialect.format-column-type(decimal-type), 'DECIMAL(12, 4)'
+  want equal, dialect.format-column-type(make timestamp), 'TIMESTAMPTZ'
+  want equal, dialect.format-column-type(make json), 'JSONB'
+  want equal, dialect.format-column-type(make bytes), 'BYTES'
+
+  firm ledger-ddl, dialect.ledger-table-ddl('term_schema_migrations')
+  firm expected-table, 'CREATE TABLE IF NOT EXISTS "term_schema_migrations"'
+  want hold, contains(ledger-ddl, expected-table)
+  want hold, contains(ledger-ddl, 'version STRING PRIMARY KEY')
+  want hold, contains(ledger-ddl, 'applied_at_seconds INT8 NOT NULL')
+
+  firm migrations, build-extended-migrations()
+  firm batch, compile-ddl-batch(get(migrations, 0).rise-operations, dialect)
+  want hold, contains(get(batch, 0), '"id" UUID PRIMARY KEY NOT NULL')
+  want hold, contains(get(batch, 0), '"kind" STRING NOT NULL')
+  want hold, contains(get(batch, 0), '"payload" JSONB NOT NULL')
+
+  flex enum-values, like list, like text
+    make list
+  enum-values.push('active')
+  enum-values.push('archived')
+  firm enum-operation
+    make create-enum
+      bind enum-name, 'record_state'
+      bind values, enum-values
+  firm enum-sql, compile-ddl-operation(enum-operation, dialect)
+  firm expected-enum
+    'CREATE TYPE "record_state" AS ENUM (\'active\', \'archived\')'
+  want equal, enum-sql, expected-enum
+
+test 'DuckDB Parquet SQL helpers and DDL dialect'
+  firm default-connection
+    make duckdb-connection
+  want equal, default-connection.file-path, ':memory:'
+  want hold, not(default-connection.read-only)
+  want equal, default-connection.threads, 0
+
+  firm read-basic, parquet-read-sql('/data/events.parquet')
+  firm expected-read, 'SELECT * FROM read_parquet(\'/data/events.parquet\')'
+  want equal, read-basic, expected-read
+  firm read-escaped, parquet-read-sql('/data/o\'hare.parquet')
+  firm expected-escaped
+    'SELECT * FROM read_parquet(\'/data/o\'\'hare.parquet\')'
+  want equal, read-escaped, expected-escaped
+
+  firm copy-zstd
+    copy-to-parquet-sql
+      bind select-sql, 'SELECT id, kind FROM events'
+      bind file-path, '/tmp/out.parquet'
+  firm zstd-head, 'COPY (SELECT id, kind FROM events) TO \'/tmp/out.parquet\''
+  firm expected-zstd, '{zstd-head} (FORMAT PARQUET, COMPRESSION ZSTD)'
+  want equal, copy-zstd, expected-zstd
+
+  firm copy-snappy
+    copy-to-parquet-sql
+      bind select-sql, 'SELECT * FROM metrics'
+      bind file-path, '/tmp/metrics.parquet'
+      bind compression, 'SNAPPY'
+  firm snappy-head
+    'COPY (SELECT * FROM metrics) TO \'/tmp/metrics.parquet\''
+  firm expected-snappy, '{snappy-head} (FORMAT PARQUET, COMPRESSION SNAPPY)'
+  want equal, copy-snappy, expected-snappy
+
+  firm copy-plain
+    copy-to-parquet-sql
+      bind select-sql, 'SELECT 1'
+      bind file-path, '/tmp/plain.parquet'
+      bind compression, ''
+  firm expected-plain
+    'COPY (SELECT 1) TO \'/tmp/plain.parquet\' (FORMAT PARQUET)'
+  want equal, copy-plain, expected-plain
+
+  firm dialect, duckdb-dialect()
+  want equal, dialect.name, 'duckdb'
+  want equal, dialect.quote-identifier('metric"row'), '"metric""row"'
+  want equal, dialect.parameter-placeholder(1), '?'
+  want equal, dialect.parameter-placeholder(5), '?'
+  want equal, dialect.format-column-type(make uuid), 'UUID'
+  want equal, dialect.format-column-type(make text), 'VARCHAR'
+  firm varchar-type, make varchar, bind length, 64
+  want equal, dialect.format-column-type(varchar-type), 'VARCHAR(64)'
+  want equal, dialect.format-column-type(make integer), 'INTEGER'
+  want equal, dialect.format-column-type(make bigint), 'BIGINT'
+  want equal, dialect.format-column-type(make boolean), 'BOOLEAN'
+  want equal, dialect.format-column-type(make float), 'DOUBLE'
+  firm decimal-type
+    make decimal
+      bind precision, 10
+      bind scale, 2
+  want equal, dialect.format-column-type(decimal-type), 'DECIMAL(10, 2)'
+  want equal, dialect.format-column-type(make timestamp), 'TIMESTAMPTZ'
+  want equal, dialect.format-column-type(make json), 'JSON'
+  want equal, dialect.format-column-type(make bytes), 'BLOB'
+
+  firm ledger-ddl, dialect.ledger-table-ddl('term_schema_migrations')
+  want hold, contains(ledger-ddl, 'version VARCHAR PRIMARY KEY')
+  want hold, contains(ledger-ddl, 'applied_at_seconds BIGINT NOT NULL')
+
+  firm migrations, build-extended-migrations()
+  firm batch, compile-ddl-batch(get(migrations, 1).rise-operations, dialect)
+  want hold, contains(get(batch, 0), '"count" BIGINT NOT NULL')
+  want hold, contains(get(batch, 0), '"ratio" DOUBLE NOT NULL')
+
+test 'ClickHouse HTTP URL builder, MergeTree DDL, and migration dialect'
+  firm local-connection
+    make clickhouse-connection
+  want equal, local-connection.port, 8123
+  want equal, local-connection.database, 'default'
+  want equal, local-connection.username, 'default'
+  firm local-url, build-clickhouse-http-url(local-connection)
+  want equal, local-url, 'http://127.0.0.1:8123/?database=default'
+
+  firm cloud-connection
+    make clickhouse-connection
+      bind host, 'analytics.clickhouse.cloud'
+      bind port, 8443
+      bind database, 'telemetry'
+      bind username, 'ingest'
+      bind password, 'token'
+      bind use-tls, true
+  firm cloud-url, build-clickhouse-http-url(cloud-connection)
+  firm expected-cloud-url
+    'https://analytics.clickhouse.cloud:8443/?database=telemetry'
+  want equal, cloud-url, expected-cloud-url
+
+  flex order-columns, like list, like text
+    make list
+  order-columns.push('tenant_id')
+  order-columns.push('recorded_at')
+  firm columns-sql
+    'tenant_id UUID, recorded_at DateTime64(6), kind String'
+  firm merge-tree-sql
+    merge-tree-table-sql
+      bind table-name, 'events'
+      bind columns-sql, columns-sql
+      bind order-by-columns, order-columns
+      bind partition-by, 'toYYYYMM(recorded_at)'
+  firm merge-tree-head
+    'CREATE TABLE IF NOT EXISTS `events` ({columns-sql})'
+  firm merge-tree-engine
+    ' ENGINE = MergeTree() PARTITION BY toYYYYMM(recorded_at)'
+  firm merge-tree-order, ' ORDER BY (`tenant_id`, `recorded_at`)'
+  firm expected-merge-tree
+    '{merge-tree-head}{merge-tree-engine}{merge-tree-order}'
+  want equal, merge-tree-sql, expected-merge-tree
+
+  flex empty-order, like list, like text
+    make list
+  firm tuple-order-sql
+    merge-tree-table-sql
+      bind table-name, 'scratch'
+      bind columns-sql, 'id UUID'
+      bind order-by-columns, empty-order
+  firm tuple-head, 'CREATE TABLE IF NOT EXISTS `scratch` (id UUID)'
+  firm expected-tuple-order, '{tuple-head} ENGINE = MergeTree() ORDER BY tuple()'
+  want equal, tuple-order-sql, expected-tuple-order
+
+  firm dialect, clickhouse-dialect()
+  want equal, dialect.name, 'clickhouse'
+  want equal, dialect.quote-identifier('raw`events'), '`raw``events`'
+  want equal, dialect.parameter-placeholder(1), '?'
+  want equal, dialect.format-column-type(make uuid), 'UUID'
+  want equal, dialect.format-column-type(make text), 'String'
+  firm varchar-type, make varchar, bind length, 32
+  want equal, dialect.format-column-type(varchar-type), 'String'
+  want equal, dialect.format-column-type(make integer), 'Int32'
+  want equal, dialect.format-column-type(make bigint), 'Int64'
+  want equal, dialect.format-column-type(make boolean), 'Bool'
+  want equal, dialect.format-column-type(make float), 'Float64'
+  firm decimal-type
+    make decimal
+      bind precision, 18
+      bind scale, 6
+  want equal, dialect.format-column-type(decimal-type), 'Decimal(18, 6)'
+  want equal, dialect.format-column-type(make timestamp), 'DateTime64(6)'
+  want equal, dialect.format-column-type(make json), 'JSON'
+  want equal, dialect.format-column-type(make bytes), 'String'
+
+  firm ledger-ddl, dialect.ledger-table-ddl('term_schema_migrations')
+  firm expected-clickhouse-table
+    'CREATE TABLE IF NOT EXISTS `term_schema_migrations`'
+  want hold, contains(ledger-ddl, expected-clickhouse-table)
+  want hold, contains(ledger-ddl, 'ENGINE = MergeTree() ORDER BY (version)')
+
+  firm drop-index-operation
+    make drop-index
+      bind index-name, 'metrics_count_index'
+      bind table-name, 'metrics'
+      bind safe, true
+  firm drop-index-sql, compile-ddl-operation(drop-index-operation, dialect)
+  firm expected-drop-index
+    'ALTER TABLE `metrics` DROP INDEX IF EXISTS `metrics_count_index`'
+  want equal, drop-index-sql, expected-drop-index
+
+  firm drop-table-operation
+    make drop-table
+      bind table-name, 'events'
+      bind safe, true
+      bind cascade, true
+  firm drop-table-sql, compile-ddl-operation(drop-table-operation, dialect)
+  want equal, drop-table-sql, 'DROP TABLE IF EXISTS `events`'
+
+test 'reversible migrations and drift refusal for extended dialects'
+  firm migrations, build-extended-migrations()
+  flex drivers, like list, like migration-driver
+    make list
+  drivers.push(make-cockroachdb-migration-driver())
+  drivers.push(make-duckdb-migration-driver())
+  drivers.push(make-clickhouse-migration-driver())
+
+  walk drivers
+    take driver
+
+    firm initial-preview, preview-migration-sql(migrations, driver)
+    want equal, initial-preview.length, 4
+    want equal, driver.executed-sql.length, 0
+
+    firm initial-status, inspect-migration-status(migrations, driver)
+    want equal, initial-status.length, 3
+    want equal, state-label(get(initial-status, 0).state), 'pending'
+
+    firm first-rise, migrate-rise(migrations, driver)
+    want hold, first-rise.succeeded
+    want equal, first-rise.applied-versions.length, 3
+    want equal, first-rise.skipped-versions.length, 0
+    want equal, get(first-rise.applied-versions, 0), '001'
+    want equal, get(first-rise.applied-versions, 2), '003'
+
+    firm count-after-rise, driver.executed-sql.length
+    firm second-rise, migrate-rise(migrations, driver)
+    want hold, second-rise.succeeded
+    want equal, second-rise.applied-versions.length, 0
+    want equal, second-rise.skipped-versions.length, 3
+    want equal, driver.executed-sql.length, count-after-rise
+
+    firm fall-one
+      migrate-fall
+        bind migrations, migrations
+        bind driver, driver
+        bind step-count, 1
+    want hold, fall-one.succeeded
+    want equal, fall-one.reverted-versions.length, 1
+    want equal, get(fall-one.reverted-versions, 0), '003'
+
+    firm fall-target
+      migrate-fall-to
+        bind migrations, migrations
+        bind driver, driver
+        bind target-version, '001'
+    want hold, fall-target.succeeded
+    want equal, fall-target.reverted-versions.length, 1
+    want equal, get(fall-target.reverted-versions, 0), '002'
+
+    firm mid-status, inspect-migration-status(migrations, driver)
+    want equal, state-label(get(mid-status, 0).state), 'applied'
+    want equal, state-label(get(mid-status, 1).state), 'pending'
+
+    firm reapply, migrate-rise(migrations, driver)
+    want hold, reapply.succeeded
+    want equal, reapply.applied-versions.length, 2
+    want equal, reapply.skipped-versions.length, 1
+
+    flex tampered-rise, like list, like sql-ddl-operation
+      make list
+    tampered-rise.push
+      make raw-sql, bind statement, 'CREATE TABLE events (id UUID)'
+    firm tampered-one
+      make reversible-migration
+        bind version, '001'
+        bind name, 'create_events'
+        bind rise-operations, tampered-rise
+        bind fall-operations, get(migrations, 0).fall-operations
+
+    flex tampered-list, like list, like reversible-migration
+      make list
+    tampered-list.push(tampered-one)
+    tampered-list.push(get(migrations, 1))
+    tampered-list.push(get(migrations, 2))
+
+    firm original-sum, compute-reversible-checksum(get(migrations, 0), driver.dialect)
+    firm tampered-sum, compute-reversible-checksum(tampered-one, driver.dialect)
+    want hold, is-unequal(original-sum, tampered-sum)
+
+    firm drifted-status, inspect-migration-status(tampered-list, driver)
+    want equal, state-label(get(drifted-status, 0).state), 'drifted'
+
+    firm executed-before, driver.executed-sql.length
+    firm drift-report, migrate-rise(tampered-list, driver)
+    want hold, not(drift-report.succeeded)
+    want equal, drift-report.drifted-version, '001'
+    want equal, driver.executed-sql.length, executed-before

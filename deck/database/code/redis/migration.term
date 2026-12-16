@@ -1,0 +1,309 @@
+# Reversible Redis/Valkey schema and keyspace migration runner
+# with SHA-256 checksum drift detection stored in
+# `_term:schema_migrations`.
+mark stable
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find join
+  find list
+
+load ./base
+  find redis-store
+
+# Declarative keyspace operation executed during Redis
+# migrations.
+form redis-migration-operation
+  case set-key
+    link key, like text
+    link value, like text
+    link ttl-seconds, like number
+      fall 0
+  case delete-key
+    link key, like text
+  case rename-key
+    link from-key, like text
+    link to-key, like text
+  case hash-set-field
+    link key, like text
+    link field, like text
+    link value, like text
+  case hash-delete-field
+    link key, like text
+    link field, like text
+
+# Reversible Redis migration pairing forward `rise-operations`
+# with inverse `fall-operations`.
+form redis-migration
+  link version, like text
+  link name, like text
+  link rise-operations, like list, like redis-migration-operation
+  link fall-operations, like list, like redis-migration-operation
+
+# Outcome report returned by `redis-migrate-rise` and
+# `redis-migrate-fall`.
+form redis-migration-report
+  link succeeded, like boolean
+  link applied-versions, like list, like text
+  link skipped-versions, like list, like text
+  link reverted-versions, like list, like text
+  link error-message, like text
+  link drifted-version, like text
+
+# Canonical serialization of one `redis-migration-operation` for
+# checksum hashing.
+task describe-redis-operation, mark private
+  take operation, like redis-migration-operation
+  like text
+
+  sift operation
+    case set-key
+      link key
+      link value
+      link ttl-seconds
+      back 'SET:{key}={value}:TTL={ttl-seconds}'
+    case delete-key
+      link key
+      back 'DEL:{key}'
+    case rename-key
+      link from-key
+      link to-key
+      back 'RENAME:{from-key}->{to-key}'
+    case hash-set-field
+      link key
+      link field
+      link value
+      back 'HSET:{key}.{field}={value}'
+    case hash-delete-field
+      link key
+      link field
+      back 'HDEL:{key}.{field}'
+
+# Compute the deterministic SHA-256 checksum of a
+# `redis-migration`.
+task compute-redis-migration-checksum
+  take migration, like redis-migration
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  walk migration.rise-operations
+    take operation
+    lines.push(describe-redis-operation(operation))
+
+  firm body, join(lines, ';')
+  back digest-sha256-text('redis-v1|{migration.version}|{migration.name}|{body}')
+
+# Execute one `redis-migration-operation` against `store`.
+task execute-redis-operation, mark private
+  take store, like redis-store
+  take operation, like redis-migration-operation
+
+  sift operation
+    case set-key
+      link key
+      link value
+      link ttl-seconds
+      store.set-key(key, value, ttl-seconds)
+    case delete-key
+      link key
+      store.delete-key(key)
+    case rename-key
+      link from-key
+      link to-key
+      store.rename-key(from-key, to-key)
+    case hash-set-field
+      link key
+      link field
+      link value
+      store.hash-set(key, field, value)
+    case hash-delete-field
+      link key
+      link field
+      store.hash-delete(key, field)
+
+# Apply all pending Redis migrations in order. Verifies every
+# already-applied version's checksum in
+# `_term:schema_migrations` first and fails closed with zero
+# writes on any checksum drift.
+task redis-migrate-rise
+  take migrations, like list, like redis-migration
+  take store, like redis-store
+  like redis-migration-report
+
+  firm ledger-key, '_term:schema_migrations'
+
+  flex pending, like list, like redis-migration
+    make list
+  flex applied-versions, like list, like text
+    make list
+  flex skipped-versions, like list, like text
+    make list
+  flex reverted-versions, like list, like text
+    make list
+
+  walk migrations
+    take migration
+    firm expected, compute-redis-migration-checksum(migration)
+
+    sift store.hash-get(ledger-key, migration.version)
+      case some
+        link existing-checksum
+
+        fork test, is-unequal(existing-checksum, expected)
+          hold
+            firm message
+              'Checksum drift detected for Redis migration {migration.version}'
+
+            back
+              make redis-migration-report
+                bind succeeded, false
+                bind applied-versions, applied-versions
+                bind skipped-versions, skipped-versions
+                bind reverted-versions, reverted-versions
+                bind error-message, message
+                bind drifted-version, migration.version
+
+        skipped-versions.push(migration.version)
+
+      case none
+        pending.push(migration)
+
+  walk pending
+    take migration
+
+    walk migration.rise-operations
+      take operation
+      execute-redis-operation(store, operation)
+
+    firm checksum, compute-redis-migration-checksum(migration)
+
+    store.hash-set(ledger-key, migration.version, checksum)
+    applied-versions.push(migration.version)
+
+  back
+    make redis-migration-report
+      bind succeeded, true
+      bind applied-versions, applied-versions
+      bind skipped-versions, skipped-versions
+      bind reverted-versions, reverted-versions
+      bind error-message, ''
+      bind drifted-version, ''
+
+# Revert the last `step-count` applied Redis migrations in
+# strict reverse order using `fall-operations`, failing closed
+# with zero writes if any target migration is missing or has no
+# fall operations.
+task redis-migrate-fall
+  take migrations, like list, like redis-migration
+  take store, like redis-store
+  take step-count, like number
+  like redis-migration-report
+
+  firm ledger-key, '_term:schema_migrations'
+
+  flex applied-versions, like list, like text
+    make list
+  flex skipped-versions, like list, like text
+    make list
+  flex reverted-versions, like list, like text
+    make list
+  firm recorded, store.hash-keys(ledger-key)
+
+  fork test
+    hook test
+      or
+        is-maximum(step-count, 0)
+        is-equal(recorded.length, 0)
+    hold
+      back
+        make redis-migration-report
+          bind succeeded, true
+          bind applied-versions, applied-versions
+          bind skipped-versions, skipped-versions
+          bind reverted-versions, reverted-versions
+          bind error-message, ''
+          bind drifted-version, ''
+
+  flex by-version
+    like hash
+      like text
+      like redis-migration
+    make hash
+
+  walk migrations
+    take migration
+    by-version.set(migration.version, migration)
+
+  flex targets, like list, like redis-migration
+    make list
+  flex cursor, subtract(recorded.length, 1)
+  flex remaining, step-count
+
+  walk test
+    hook test
+      and
+        is-minimum(cursor, 0)
+        is-above(remaining, 0)
+    hook hold
+      firm version, get(recorded, cursor)
+
+      fork test, not(by-version.has(version))
+        hold
+          firm message, 'Redis migration {version} not found for rollback'
+
+          back
+            make redis-migration-report
+              bind succeeded, false
+              bind applied-versions, applied-versions
+              bind skipped-versions, skipped-versions
+              bind reverted-versions, reverted-versions
+              bind error-message, message
+              bind drifted-version, ''
+
+      firm target, by-version.get(version)
+
+      fork test, is-equal(target.fall-operations.length, 0)
+        hold
+          firm head, 'Redis migration {version} has no '
+          firm message, '{head}fall operations for rollback'
+
+          back
+            make redis-migration-report
+              bind succeeded, false
+              bind applied-versions, applied-versions
+              bind skipped-versions, skipped-versions
+              bind reverted-versions, reverted-versions
+              bind error-message, message
+              bind drifted-version, ''
+
+      targets.push(target)
+
+      save cursor, subtract(cursor, 1)
+      save remaining, subtract(remaining, 1)
+
+  walk targets
+    take target
+
+    walk target.fall-operations
+      take operation
+      execute-redis-operation(store, operation)
+
+    store.hash-delete(ledger-key, target.version)
+    reverted-versions.push(target.version)
+
+  back
+    make redis-migration-report
+      bind succeeded, true
+      bind applied-versions, applied-versions
+      bind skipped-versions, skipped-versions
+      bind reverted-versions, reverted-versions
+      bind error-message, ''
+      bind drifted-version, ''

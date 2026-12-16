@@ -1,0 +1,322 @@
+# Reversible Cassandra / ScyllaDB CQL schema migrations (`rise` and
+# `fall`) with SHA-256 checksum drift verification and an in-memory
+# `cassandra-store` ledger and CQL execution recorder.
+mark stable
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find join
+  find list
+
+load @term/base/text
+  find replace-all
+
+load ./base
+  find compile-cql-operation
+  find cql-ddl-operation
+  find quote-cql-identifier
+
+# Reversible Cassandra / ScyllaDB migration pairing `rise-operations`
+# with inverse `fall-operations`.
+form cassandra-migration
+  link version, like text
+  link name, like text
+  link rise-operations, like list, like cql-ddl-operation
+  link fall-operations, like list, like cql-ddl-operation
+
+# One persisted row in the Cassandra schema migration ledger.
+form cassandra-ledger-entry
+  link version, like text
+  link name, like text
+  link checksum, like text
+  link applied-at-seconds, like number
+
+# Outcome report returned by `cassandra-migrate-rise` and
+# `cassandra-migrate-fall`.
+form cassandra-migration-report
+  link succeeded, like boolean
+  link applied-versions, like list, like text
+  link skipped-versions, like list, like text
+  link reverted-versions, like list, like text
+  link error-message, like text
+  link drifted-version, like text
+
+# Escape single quotes inside a CQL string literal.
+task escape-cql-literal, mark private
+  take value, like text
+  like text
+
+  back replace-all(value, '\'', '\'\'')
+
+# Deterministic in-memory Cassandra CQL ledger and executed-statement
+# recorder.
+form cassandra-store, mark shared
+  link keyspace, like text
+  link ledger, like list, like cassandra-ledger-entry
+  link executed-cql, like list, like text
+  link clock-seconds, like number
+
+  # Record one executed CQL statement in `executed-cql`.
+  task execute-cql
+    take self
+    take statement, like text
+
+    self.executed-cql.push(statement)
+
+  # Insert a newly applied migration entry into the ledger.
+  task record-ledger
+    take self
+    take entry, like cassandra-ledger-entry
+
+    self.ledger.push(entry)
+    firm quoted-keyspace, quote-cql-identifier(self.keyspace)
+    firm escaped-version, escape-cql-literal(entry.version)
+    firm escaped-name, escape-cql-literal(entry.name)
+    firm escaped-checksum, escape-cql-literal(entry.checksum)
+    firm head, 'INSERT INTO {quoted-keyspace}."term_schema_migrations" '
+    firm columns, '(version, name, checksum, applied_at_seconds) '
+    firm values-head, 'VALUES (\'{escaped-version}\', \'{escaped-name}\', '
+    firm values-tail, '\'{escaped-checksum}\', {entry.applied-at-seconds})'
+    self.executed-cql.push('{head}{columns}{values-head}{values-tail}')
+
+  # Remove a reverted migration version from the ledger.
+  task remove-ledger
+    take self
+    take version, like text
+
+    flex remaining, like list, like cassandra-ledger-entry
+      make list
+
+    walk self.ledger
+      take entry
+
+      fork test, is-unequal(entry.version, version)
+        hold
+          remaining.push(entry)
+
+    save self.ledger, remaining
+    firm quoted-keyspace, quote-cql-identifier(self.keyspace)
+    firm escaped-version, escape-cql-literal(version)
+    firm delete-head, 'DELETE FROM {quoted-keyspace}."term_schema_migrations" '
+    firm delete-where, 'WHERE version = \'{escaped-version}\''
+    self.executed-cql.push('{delete-head}{delete-where}')
+
+  # Return a snapshot of all currently applied ledger entries.
+  task list-ledger
+    take self
+    like list, like cassandra-ledger-entry
+
+    flex snapshot, like list, like cassandra-ledger-entry
+      make list
+
+    walk self.ledger
+      take entry
+
+      snapshot.push(entry)
+
+    back snapshot
+
+# Construct an empty in-memory `cassandra-store`.
+task make-cassandra-store
+  take keyspace, like text
+  take clock-seconds, like number
+    fall 1700000000
+  like cassandra-store
+
+  flex ledger, like list, like cassandra-ledger-entry
+    make list
+  flex executed-cql, like list, like text
+    make list
+
+  back
+    make cassandra-store
+      bind keyspace, keyspace
+      bind ledger, ledger
+      bind executed-cql, executed-cql
+      bind clock-seconds, clock-seconds
+
+# Compute the deterministic SHA-256 checksum for a
+# `cassandra-migration`.
+task compute-cassandra-migration-checksum
+  take migration, like cassandra-migration
+  like text
+
+  flex statements, like list, like text
+    make list
+
+  walk migration.rise-operations
+    take operation
+
+    statements.push(compile-cql-operation(operation))
+
+  firm body, join(statements, '; ')
+  back digest-sha256-text('cql-v1|{migration.version}|{migration.name}|{body}')
+
+# Build a lookup map from version to `cassandra-ledger-entry`.
+task index-cassandra-ledger, mark private
+  take entries, like list, like cassandra-ledger-entry
+  like hash
+    like text
+    like cassandra-ledger-entry
+
+  flex lookup
+    like hash
+      like text
+      like cassandra-ledger-entry
+    make hash
+
+  walk entries
+    take entry
+
+    lookup.set(entry.version, entry)
+
+  back lookup
+
+# Apply all pending Cassandra migrations in order. Verifies every
+# already-applied migration's SHA-256 checksum first and aborts
+# fail-closed with zero writes on any checksum drift.
+task cassandra-migrate-rise
+  take migrations, like list, like cassandra-migration
+  take store, like cassandra-store
+  like cassandra-migration-report
+
+  firm applied, store.list-ledger()
+  firm lookup, index-cassandra-ledger(applied)
+  flex pending, like list, like cassandra-migration
+    make list
+  flex applied-versions, like list, like text
+    make list
+  flex skipped-versions, like list, like text
+    make list
+  flex reverted-versions, like list, like text
+    make list
+
+  walk migrations
+    take migration
+
+    firm expected, compute-cassandra-migration-checksum(migration)
+
+    fork test, lookup.has(migration.version)
+      hold
+        firm existing, lookup.get(migration.version)
+
+        fork test, is-unequal(existing.checksum, expected)
+          hold
+            back
+              make cassandra-migration-report
+                bind succeeded, false
+                bind applied-versions, applied-versions
+                bind skipped-versions, skipped-versions
+                bind reverted-versions, reverted-versions
+                bind error-message
+                  'Checksum drift detected for Cassandra migration {migration.version}'
+                bind drifted-version, migration.version
+
+        skipped-versions.push(migration.version)
+      miss
+        pending.push(migration)
+
+  walk pending
+    take migration
+
+    walk migration.rise-operations
+      take operation
+
+      store.execute-cql(compile-cql-operation(operation))
+
+    firm checksum, compute-cassandra-migration-checksum(migration)
+    store.record-ledger
+      make cassandra-ledger-entry
+        bind version, migration.version
+        bind name, migration.name
+        bind checksum, checksum
+        bind applied-at-seconds, store.clock-seconds
+    applied-versions.push(migration.version)
+
+  back
+    make cassandra-migration-report
+      bind succeeded, true
+      bind applied-versions, applied-versions
+      bind skipped-versions, skipped-versions
+      bind reverted-versions, reverted-versions
+      bind error-message, ''
+      bind drifted-version, ''
+
+# Revert up to `steps` applied Cassandra migrations in reverse order.
+# Verifies checksums of applied migrations first and aborts fail-closed
+# on any checksum drift.
+task cassandra-migrate-fall
+  take migrations, like list, like cassandra-migration
+  take store, like cassandra-store
+  take steps, like number
+    fall 1
+  like cassandra-migration-report
+
+  firm applied, store.list-ledger()
+  firm lookup, index-cassandra-ledger(applied)
+  flex applied-versions, like list, like text
+    make list
+  flex skipped-versions, like list, like text
+    make list
+  flex reverted-versions, like list, like text
+    make list
+
+  walk migrations
+    take migration
+
+    fork test, lookup.has(migration.version)
+      hold
+        firm expected, compute-cassandra-migration-checksum(migration)
+        firm existing, lookup.get(migration.version)
+
+        fork test, is-unequal(existing.checksum, expected)
+          hold
+            back
+              make cassandra-migration-report
+                bind succeeded, false
+                bind applied-versions, applied-versions
+                bind skipped-versions, skipped-versions
+                bind reverted-versions, reverted-versions
+                bind error-message
+                  'Checksum drift detected for Cassandra migration {migration.version}'
+                bind drifted-version, migration.version
+
+  flex remaining-steps, steps
+  firm total, migrations.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm position, subtract(subtract(total, 1), index)
+      save index, add(index, 1)
+
+      fork test, is-above(remaining-steps, 0)
+        hold
+          firm migration, get(migrations, position)
+
+          fork test, lookup.has(migration.version)
+            hold
+              walk migration.fall-operations
+                take operation
+
+                store.execute-cql(compile-cql-operation(operation))
+
+              store.remove-ledger(migration.version)
+              reverted-versions.push(migration.version)
+              save remaining-steps, subtract(remaining-steps, 1)
+
+  back
+    make cassandra-migration-report
+      bind succeeded, true
+      bind applied-versions, applied-versions
+      bind skipped-versions, skipped-versions
+      bind reverted-versions, reverted-versions
+      bind error-message, ''
+      bind drifted-version, ''

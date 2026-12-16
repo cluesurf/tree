@@ -1,5 +1,6 @@
-# Declarative SQL DDL AST and 4-dialect SQL compiler (`postgres`,
-# `sqlite`, `mysql`, `d1`) aligned with `note/project/term/sql-dsl.md`.
+# Dialect-agnostic SQL DDL AST, `migration-dialect` contract, and
+# declarative DDL-to-SQL compiler aligned with
+# `note/project/term/sql-dsl.md`.
 mark stable
 
 load @term/base/list
@@ -9,14 +10,23 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
-load @term/base/text
-  find replace-all
-
-load ./dialect
-  find format-column-type
-  find quote-identifier
-  find sql-column-type
-  find sql-dialect
+# Portable logical column types compiled by each dialect's
+# `format-column-type` callback.
+form sql-column-type
+  case uuid
+  case text
+  case varchar
+    link length, like number
+  case integer
+  case bigint
+  case boolean
+  case float
+  case decimal
+    link precision, like number
+    link scale, like number
+  case timestamp
+  case json
+  case bytes
 
 # Foreign key reference clause attached to a `sql-column-spec`.
 form sql-foreign-key
@@ -110,24 +120,96 @@ form sql-ddl-operation
   case raw-sql
     link statement, like text
 
-# Escape single quotes inside a SQL string literal.
-task escape-literal, mark private
-  take value, like text
+# Dialect contract implemented independently by each SQL dialect
+# module (`postgres/migration`, `sqlite/migration`, `mysql/migration`,
+# `d1/migration`).
+form migration-dialect
+  link name, like text
+  link quote-identifier
+    like task
+      take name, like text
+      like text
+  link parameter-placeholder
+    like task
+      take index, like number
+      like text
+  link format-column-type
+    like task
+      take column-type, like sql-column-type
+      like text
+  link ledger-table-ddl
+    like task
+      take table-name, like text
+      like text
+  link lock-acquire-sql
+    like task
+      take lock-key, like text
+      like maybe, like text
+  link lock-release-sql
+    like task
+      take lock-key, like text
+      like maybe, like text
+  link drop-index-sql
+    like task
+      take index-name, like text
+      take table-name, like text
+      take safe, like boolean
+      like text
+  link create-enum-sql
+    like task
+      take enum-name, like text
+      take values, like list, like text
+      like text
+  link drop-enum-sql
+    like task
+      take enum-name, like text
+      take safe, like boolean
+      take cascade, like boolean
+      like text
+  link supports-drop-cascade, like boolean
+    fall false
+  link supports-create-index-if-not-exists, like boolean
+    fall true
+  link supports-create-or-replace-view, like boolean
+    fall false
+  link supports-drop-column-safe-cascade, like boolean
+    fall false
+  link drop-constraint-keyword, like text
+    fall 'CONSTRAINT'
+
+# Format an optional foreign key clause, returning `''` when absent.
+task format-foreign-key-clause, mark private
+  take foreign-key, like maybe, like sql-foreign-key
+  take dialect, like migration-dialect
   like text
 
-  back replace-all(value, '\'', '\'\'')
+  sift foreign-key
+    case some
+      link reference
+      firm target-table, dialect.quote-identifier(reference.reference-table)
+      firm target-column, dialect.quote-identifier(reference.reference-column)
+      firm base-clause, 'REFERENCES {target-table} ({target-column})'
+
+      fork test, is-unequal(reference.on-delete, '')
+        hold
+          firm suffix, reference.on-delete
+          back '{base-clause} ON DELETE {suffix}'
+
+      back base-clause
+    case none
+      back ''
 
 # Format a single `sql-column-spec` into dialect-native column DDL.
 task format-column-spec, mark private
   take column, like sql-column-spec
-  take dialect, like sql-dialect
+  take dialect, like migration-dialect
   like text
 
   flex parts, like list, like text
     make list
 
-  parts.push(quote-identifier(column.name, dialect))
-  parts.push(format-column-type(column.column-type, dialect))
+  parts.push(dialect.quote-identifier(column.name))
+  parts.push(dialect.format-column-type(column.column-type))
 
   fork test, column.primary-key
     hold
@@ -145,40 +227,19 @@ task format-column-spec, mark private
     hold
       parts.push('DEFAULT {column.default-sql}')
 
-  sift column.foreign-key
-    case some
-      link reference
-      firm target-table, quote-identifier(reference.reference-table, dialect)
-      firm target-column, quote-identifier(reference.reference-column, dialect)
-      parts.push('REFERENCES {target-table} ({target-column})')
+  firm foreign-clause, format-foreign-key-clause(column.foreign-key, dialect)
 
-      fork test, is-unequal(reference.on-delete, '')
-        hold
-          parts.push('ON DELETE {reference.on-delete}')
-
-    case none
+  fork test, is-unequal(foreign-clause, '')
+    hold
+      parts.push(foreign-clause)
 
   back join(parts, ' ')
 
-# Whether the target dialect accepts `CASCADE` on `DROP TABLE` and
-# `DROP VIEW`.
-task supports-drop-cascade, mark private
-  take dialect, like sql-dialect
-  like boolean
-
-  sift dialect
-    case postgres
-      back true
-    case mysql
-      back true
-    miss
-      back false
-
 # Compile one declarative `sql-ddl-operation` into a dialect-native
-# SQL statement.
+# SQL statement using the supplied `migration-dialect` callbacks.
 task compile-ddl-operation
   take operation, like sql-ddl-operation
-  take dialect, like sql-dialect
+  take dialect, like migration-dialect
   like text
 
   sift operation
@@ -186,7 +247,7 @@ task compile-ddl-operation
       link table-name
       link columns
       link safe
-      firm quoted-table, quote-identifier(table-name, dialect)
+      firm quoted-table, dialect.quote-identifier(table-name)
       flex definitions, like list, like text
         make list
 
@@ -199,15 +260,16 @@ task compile-ddl-operation
 
       fork test, safe
         hold
-          back 'CREATE TABLE IF NOT EXISTS {quoted-table} ({joined})'
-        miss
-          back 'CREATE TABLE {quoted-table} ({joined})'
+          firm clause, 'CREATE TABLE IF NOT EXISTS {quoted-table}'
+          back '{clause} ({joined})'
+
+      back 'CREATE TABLE {quoted-table} ({joined})'
 
     case drop-table
       link table-name
       link safe
       link cascade
-      firm quoted-table, quote-identifier(table-name, dialect)
+      firm quoted-table, dialect.quote-identifier(table-name)
       flex clause, 'DROP TABLE '
 
       fork test, safe
@@ -216,7 +278,7 @@ task compile-ddl-operation
 
       save clause, '{clause}{quoted-table}'
 
-      fork test, and(cascade, supports-drop-cascade(dialect))
+      fork test, and(cascade, dialect.supports-drop-cascade)
         hold
           save clause, '{clause} CASCADE'
 
@@ -225,7 +287,7 @@ task compile-ddl-operation
     case add-column
       link table-name
       link column
-      firm quoted-table, quote-identifier(table-name, dialect)
+      firm quoted-table, dialect.quote-identifier(table-name)
       firm definition, format-column-spec(column, dialect)
       back 'ALTER TABLE {quoted-table} ADD COLUMN {definition}'
 
@@ -234,11 +296,11 @@ task compile-ddl-operation
       link column-name
       link safe
       link cascade
-      firm quoted-table, quote-identifier(table-name, dialect)
-      firm quoted-column, quote-identifier(column-name, dialect)
+      firm quoted-table, dialect.quote-identifier(table-name)
+      firm quoted-column, dialect.quote-identifier(column-name)
 
-      sift dialect
-        case postgres
+      fork test, dialect.supports-drop-column-safe-cascade
+        hold
           flex clause, 'ALTER TABLE {quoted-table} DROP COLUMN '
 
           fork test, safe
@@ -253,8 +315,7 @@ task compile-ddl-operation
 
           back clause
 
-        miss
-          back 'ALTER TABLE {quoted-table} DROP COLUMN {quoted-column}'
+      back 'ALTER TABLE {quoted-table} DROP COLUMN {quoted-column}'
 
     case create-index
       link index-name
@@ -262,15 +323,15 @@ task compile-ddl-operation
       link columns
       link unique
       link safe
-      firm quoted-index, quote-identifier(index-name, dialect)
-      firm quoted-table, quote-identifier(table-name, dialect)
+      firm quoted-index, dialect.quote-identifier(index-name)
+      firm quoted-table, dialect.quote-identifier(table-name)
       flex quoted-columns, like list, like text
         make list
 
       walk columns
         take column-name
 
-        quoted-columns.push(quote-identifier(column-name, dialect))
+        quoted-columns.push(dialect.quote-identifier(column-name))
 
       firm column-list, join(quoted-columns, ', ')
       flex head, 'CREATE '
@@ -281,93 +342,74 @@ task compile-ddl-operation
 
       save head, '{head}INDEX '
 
-      sift dialect
-        case mysql
-          back '{head}{quoted-index} ON {quoted-table} ({column-list})'
-        miss
-          fork test, safe
-            hold
-              save head, '{head}IF NOT EXISTS '
+      fork test
+        and
+          safe
+          dialect.supports-create-index-if-not-exists
+        hold
+          save head, '{head}IF NOT EXISTS '
 
-          back '{head}{quoted-index} ON {quoted-table} ({column-list})'
+      back '{head}{quoted-index} ON {quoted-table} ({column-list})'
 
     case drop-index
       link index-name
       link table-name
       link safe
-      firm quoted-index, quote-identifier(index-name, dialect)
-
-      sift dialect
-        case mysql
-          firm quoted-table, quote-identifier(table-name, dialect)
-          back 'DROP INDEX {quoted-index} ON {quoted-table}'
-
-        miss
-          fork test, safe
-            hold
-              back 'DROP INDEX IF EXISTS {quoted-index}'
-            miss
-              back 'DROP INDEX {quoted-index}'
+      back
+        call dialect.drop-index-sql
+          bind index-name, index-name
+          bind table-name, table-name
+          bind safe, safe
 
     case add-constraint
       link table-name
       link constraint-name
       link check-sql
-      firm quoted-table, quote-identifier(table-name, dialect)
-      firm quoted-constraint, quote-identifier(constraint-name, dialect)
-      back 'ALTER TABLE {quoted-table} ADD CONSTRAINT {quoted-constraint} CHECK ({check-sql})'
+      firm quoted-table, dialect.quote-identifier(table-name)
+      firm quoted-constraint, dialect.quote-identifier(constraint-name)
+      firm head, 'ALTER TABLE {quoted-table} ADD CONSTRAINT '
+      back '{head}{quoted-constraint} CHECK ({check-sql})'
 
     case drop-constraint
       link table-name
       link constraint-name
       link safe
-      firm quoted-table, quote-identifier(table-name, dialect)
-      firm quoted-constraint, quote-identifier(constraint-name, dialect)
+      firm quoted-table, dialect.quote-identifier(table-name)
+      firm quoted-constraint, dialect.quote-identifier(constraint-name)
+      firm keyword, dialect.drop-constraint-keyword
+      firm head, 'ALTER TABLE {quoted-table} DROP {keyword} '
 
-      sift dialect
-        case mysql
-          back 'ALTER TABLE {quoted-table} DROP CHECK {quoted-constraint}'
+      fork test, and(safe, is-equal(keyword, 'CONSTRAINT'))
+        hold back '{head}IF EXISTS {quoted-constraint}'
 
-        miss
-          fork test, safe
-            hold
-              back 'ALTER TABLE {quoted-table} DROP CONSTRAINT IF EXISTS {quoted-constraint}'
-            miss
-              back 'ALTER TABLE {quoted-table} DROP CONSTRAINT {quoted-constraint}'
+      back '{head}{quoted-constraint}'
 
     case create-view
       link view-name
       link select-sql
       link replace
-      firm quoted-view, quote-identifier(view-name, dialect)
+      firm quoted-view, dialect.quote-identifier(view-name)
 
-      sift dialect
-        case postgres
-          fork test, replace
-            hold
-              back 'CREATE OR REPLACE VIEW {quoted-view} AS {select-sql}'
-            miss
-              back 'CREATE VIEW {quoted-view} AS {select-sql}'
+      fork test
+        and
+          replace
+          dialect.supports-create-or-replace-view
+        hold
+          firm clause, 'CREATE OR REPLACE VIEW {quoted-view}'
+          back '{clause} AS {select-sql}'
 
-        case mysql
-          fork test, replace
-            hold
-              back 'CREATE OR REPLACE VIEW {quoted-view} AS {select-sql}'
-            miss
-              back 'CREATE VIEW {quoted-view} AS {select-sql}'
+      fork test, replace
+        hold
+          firm clause, 'CREATE VIEW IF NOT EXISTS {quoted-view}'
+          back '{clause} AS {select-sql}'
 
-        miss
-          fork test, replace
-            hold
-              back 'CREATE VIEW IF NOT EXISTS {quoted-view} AS {select-sql}'
-            miss
-              back 'CREATE VIEW {quoted-view} AS {select-sql}'
+      back 'CREATE VIEW {quoted-view} AS {select-sql}'
 
     case drop-view
       link view-name
       link safe
       link cascade
-      firm quoted-view, quote-identifier(view-name, dialect)
+      firm quoted-view, dialect.quote-identifier(view-name)
       flex clause, 'DROP VIEW '
 
       fork test, safe
@@ -376,7 +418,7 @@ task compile-ddl-operation
 
       save clause, '{clause}{quoted-view}'
 
-      fork test, and(cascade, supports-drop-cascade(dialect))
+      fork test, and(cascade, dialect.supports-drop-cascade)
         hold
           save clause, '{clause} CASCADE'
 
@@ -385,48 +427,20 @@ task compile-ddl-operation
     case create-enum
       link enum-name
       link values
-      firm quoted-enum, quote-identifier(enum-name, dialect)
-      flex literals, like list, like text
-        make list
-
-      walk values
-        take item
-
-        firm escaped, escape-literal(item)
-        literals.push('\'{escaped}\'')
-
-      firm joined, join(literals, ', ')
-
-      sift dialect
-        case postgres
-          back 'CREATE TYPE {quoted-enum} AS ENUM ({joined})'
-        miss
-          back '-- enum {quoted-enum} ({joined})'
+      back
+        call dialect.create-enum-sql
+          bind enum-name, enum-name
+          bind values, values
 
     case drop-enum
       link enum-name
       link safe
       link cascade
-      firm quoted-enum, quote-identifier(enum-name, dialect)
-
-      sift dialect
-        case postgres
-          flex clause, 'DROP TYPE '
-
-          fork test, safe
-            hold
-              save clause, '{clause}IF EXISTS '
-
-          save clause, '{clause}{quoted-enum}'
-
-          fork test, cascade
-            hold
-              save clause, '{clause} CASCADE'
-
-          back clause
-
-        miss
-          back '-- drop enum {quoted-enum}'
+      back
+        call dialect.drop-enum-sql
+          bind enum-name, enum-name
+          bind safe, safe
+          bind cascade, cascade
 
     case raw-sql
       link statement
@@ -436,7 +450,7 @@ task compile-ddl-operation
 # into dialect-native SQL statements.
 task compile-ddl-batch
   take operations, like list, like sql-ddl-operation
-  take dialect, like sql-dialect
+  take dialect, like migration-dialect
   like list, like text
 
   flex statements, like list, like text

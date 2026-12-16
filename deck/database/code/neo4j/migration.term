@@ -1,0 +1,333 @@
+# Reversible Neo4j schema migrations (`rise` and `fall`) with SHA-256
+# checksum drift verification persisted in `TermSchemaMigration` nodes.
+mark stable
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find join
+  find list
+
+load ./base
+  find cypher-create-index
+  find cypher-create-unique-constraint
+  find cypher-drop-constraint
+  find cypher-drop-index
+  find graph-node
+  find neo4j-store
+
+# Declarative Neo4j schema migration operation.
+form neo4j-migration-operation
+  case create-unique-constraint
+    link name, like text
+    link label, like text
+    link property, like text
+    link safe, like boolean
+      fall true
+  case drop-constraint
+    link name, like text
+    link safe, like boolean
+      fall true
+  case create-index
+    link name, like text
+    link label, like text
+    link property, like text
+    link safe, like boolean
+      fall true
+  case drop-index
+    link name, like text
+    link safe, like boolean
+      fall true
+  case raw-cypher
+    link statement, like text
+
+# Reversible Neo4j schema migration pairing `rise-operations` with
+# inverse `fall-operations`.
+form neo4j-migration
+  link version, like text
+  link name, like text
+  link rise-operations, like list, like neo4j-migration-operation
+  link fall-operations, like list, like neo4j-migration-operation
+
+# Outcome report returned by `neo4j-migrate-rise` and
+# `neo4j-migrate-fall`.
+form neo4j-migration-report
+  link succeeded, like boolean
+  link applied-versions, like list, like text
+  link skipped-versions, like list, like text
+  link reverted-versions, like list, like text
+  link error-message, like text
+  link drifted-version, like text
+
+# Compile one `neo4j-migration-operation` into its Cypher statement.
+task compile-neo4j-operation
+  take operation, like neo4j-migration-operation
+  like text
+
+  sift operation
+    case create-unique-constraint
+      link name
+      link label
+      link property
+      link safe
+      back
+        cypher-create-unique-constraint
+          bind constraint-name, name
+          bind label, label
+          bind property, property
+          bind safe, safe
+    case drop-constraint
+      link name
+      link safe
+      back
+        cypher-drop-constraint
+          bind constraint-name, name
+          bind safe, safe
+
+    case create-index
+      link name
+      link label
+      link property
+      link safe
+      back
+        cypher-create-index
+          bind index-name, name
+          bind label, label
+          bind property, property
+          bind safe, safe
+
+    case drop-index
+      link name
+      link safe
+      back
+        cypher-drop-index
+          bind index-name, name
+          bind safe, safe
+    case raw-cypher
+      link statement
+      back statement
+
+# Compute the deterministic SHA-256 checksum for a `neo4j-migration`.
+task compute-neo4j-migration-checksum
+  take migration, like neo4j-migration
+  like text
+
+  flex statements, like list, like text
+    make list
+
+  walk migration.rise-operations
+    take operation
+
+    statements.push(compile-neo4j-operation(operation))
+
+  firm body, join(statements, '; ')
+  back digest-sha256-text('neo4j-v1|{migration.version}|{migration.name}|{body}')
+
+# Apply one `neo4j-migration-operation` against an in-memory
+# `neo4j-store`.
+task apply-neo4j-operation, mark private
+  take operation, like neo4j-migration-operation
+  take store, like neo4j-store
+
+  sift operation
+    case create-unique-constraint
+      link name
+      link label
+      link property
+      link safe
+      store.add-constraint(name, label, property, safe)
+    case drop-constraint
+      link name
+      link safe
+      store.drop-constraint(name, safe)
+    case create-index
+      link name
+      link label
+      link property
+      link safe
+      store.add-index(name, label, property, safe)
+    case drop-index
+      link name
+      link safe
+      store.drop-index(name, safe)
+    case raw-cypher
+      link statement
+      store.record-cypher(statement)
+
+# Index all `TermSchemaMigration` nodes inside `store` by `version`.
+task index-neo4j-migrations, mark private
+  take store, like neo4j-store
+  like hash
+    like text
+    like graph-node
+
+  firm nodes, store.find-nodes-by-label('TermSchemaMigration')
+  flex lookup
+    like hash
+      like text
+      like graph-node
+    make hash
+
+  walk nodes
+    take node
+
+    fork test, node.properties.has('version')
+      hold
+        lookup.set(node.properties.get('version'), node)
+
+  back lookup
+
+# Apply all pending Neo4j migrations in order. Verifies every
+# already-applied `TermSchemaMigration` node checksum first and aborts
+# fail-closed with zero writes on any checksum drift.
+task neo4j-migrate-rise
+  take migrations, like list, like neo4j-migration
+  take store, like neo4j-store
+  like neo4j-migration-report
+
+  firm lookup, index-neo4j-migrations(store)
+  flex pending, like list, like neo4j-migration
+    make list
+  flex applied-versions, like list, like text
+    make list
+  flex skipped-versions, like list, like text
+    make list
+  flex reverted-versions, like list, like text
+    make list
+
+  walk migrations
+    take migration
+
+    firm expected, compute-neo4j-migration-checksum(migration)
+
+    fork test, lookup.has(migration.version)
+      hold
+        firm node, lookup.get(migration.version)
+        firm stored-checksum, node.properties.get('checksum')
+
+        fork test, is-unequal(stored-checksum, expected)
+          hold
+            back
+              make neo4j-migration-report
+                bind succeeded, false
+                bind applied-versions, applied-versions
+                bind skipped-versions, skipped-versions
+                bind reverted-versions, reverted-versions
+                bind error-message
+                  'Checksum drift detected for Neo4j migration {migration.version}'
+                bind drifted-version, migration.version
+
+        skipped-versions.push(migration.version)
+      miss
+        pending.push(migration)
+
+  walk pending
+    take migration
+
+    walk migration.rise-operations
+      take operation
+
+      apply-neo4j-operation(operation, store)
+
+    firm checksum, compute-neo4j-migration-checksum(migration)
+    flex properties
+      like hash
+        like text
+        like text
+      make hash
+    properties.set('version', migration.version)
+    properties.set('name', migration.name)
+    properties.set('checksum', checksum)
+    store.create-node 'migration:{migration.version}', 'TermSchemaMigration', properties
+    applied-versions.push(migration.version)
+
+  back
+    make neo4j-migration-report
+      bind succeeded, true
+      bind applied-versions, applied-versions
+      bind skipped-versions, skipped-versions
+      bind reverted-versions, reverted-versions
+      bind error-message, ''
+      bind drifted-version, ''
+
+# Revert up to `steps` applied Neo4j migrations in reverse order.
+# Verifies checksums of applied migrations first and aborts fail-closed
+# on any checksum drift.
+task neo4j-migrate-fall
+  take migrations, like list, like neo4j-migration
+  take store, like neo4j-store
+  take steps, like number
+    fall 1
+  like neo4j-migration-report
+
+  firm lookup, index-neo4j-migrations(store)
+  flex applied-versions, like list, like text
+    make list
+  flex skipped-versions, like list, like text
+    make list
+  flex reverted-versions, like list, like text
+    make list
+
+  walk migrations
+    take migration
+
+    fork test, lookup.has(migration.version)
+      hold
+        firm expected, compute-neo4j-migration-checksum(migration)
+        firm node, lookup.get(migration.version)
+        firm stored-checksum, node.properties.get('checksum')
+
+        fork test, is-unequal(stored-checksum, expected)
+          hold
+            back
+              make neo4j-migration-report
+                bind succeeded, false
+                bind applied-versions, applied-versions
+                bind skipped-versions, skipped-versions
+                bind reverted-versions, reverted-versions
+                bind error-message
+                  'Checksum drift detected for Neo4j migration {migration.version}'
+                bind drifted-version, migration.version
+
+  flex remaining-steps, steps
+  firm total, migrations.length
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm position, subtract(subtract(total, 1), index)
+      save index, add(index, 1)
+
+      fork test, is-above(remaining-steps, 0)
+        hold
+          firm migration, get(migrations, position)
+
+          fork test, lookup.has(migration.version)
+            hold
+              walk migration.fall-operations
+                take operation
+
+                apply-neo4j-operation(operation, store)
+
+              store.delete-node('migration:{migration.version}')
+              firm match-clause, 'MATCH (migration:TermSchemaMigration '
+              firm filter-clause
+                '\{version: \'{migration.version}\'\}) DELETE migration'
+              store.record-cypher('{match-clause}{filter-clause}')
+              reverted-versions.push(migration.version)
+              save remaining-steps, subtract(remaining-steps, 1)
+
+  back
+    make neo4j-migration-report
+      bind succeeded, true
+      bind applied-versions, applied-versions
+      bind skipped-versions, skipped-versions
+      bind reverted-versions, reverted-versions
+      bind error-message, ''
+      bind drifted-version, ''

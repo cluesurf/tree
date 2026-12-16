@@ -1,21 +1,14 @@
-# Unified 4-dialect reversible SQL migration runner supporting
+# Dialect-agnostic reversible SQL migration runner supporting SHA-256
 # checksum drift verification, dry-run SQL previews, status
 # inspection, stepped rollbacks (`migrate-fall`), targeted rollbacks
-# (`migrate-fall-to`), in-memory auditing across all 4 dialects, and
-# live SQLite execution via `@term/base/database/sqlite`.
+# (`migrate-fall-to`), and in-memory execution auditing.
 mark stable
 
 load @term/base/cryptography/digest
   find digest-sha256-text
 
-load @term/base/database/sqlite
-  find sqlite-db
-
-load @term/base/database/value
-  find sql-number
-  find sql-param
-  find sql-row
-  find sql-text
+load @term/base/exception
+  find failure
 
 load @term/base/hash
   find hash
@@ -25,17 +18,10 @@ load @term/base/list
   find join
   find list
 
-load @term/base/maybe
-  find maybe
-
 load ./ddl
   find compile-ddl-batch
+  find migration-dialect
   find sql-ddl-operation
-
-load ./dialect
-  find dialect-name
-  find ledger-table-ddl
-  find sql-dialect
 
 # Reversible schema migration pairing declarative `rise-operations`
 # with inverse `fall-operations`.
@@ -46,15 +32,15 @@ form reversible-migration
   link fall-operations, like list, like sql-ddl-operation
 
 # Compute the deterministic SHA-256 checksum for a reversible
-# migration compiled for the target SQL dialect.
+# migration compiled for the target `migration-dialect`.
 task compute-reversible-checksum
   take migration, like reversible-migration
-  take dialect, like sql-dialect
+  take dialect, like migration-dialect
   like text
 
   firm statements, compile-ddl-batch(migration.rise-operations, dialect)
-  firm body, join(statements, '\n;\n')
-  firm label, dialect-name(dialect)
+  firm body, join(statements, '; ')
+  firm label, dialect.name
   back digest-sha256-text('v1|{label}|{migration.version}|{migration.name}|{body}')
 
 # One persisted row in the schema migration ledger table.
@@ -88,125 +74,59 @@ form migration-run-report
   link error-message, like text
   link drifted-version, like text
 
-# Decode SQLite ledger rows into typed `migration-ledger-entry` values.
-task decode-ledger-rows, mark private
-  take rows, like list, like sql-row
-  like list, like migration-ledger-entry
-
-  flex entries, like list, like migration-ledger-entry
-    make list
-
-  walk rows
-    take row
-
-    entries.push
-      make migration-ledger-entry
-        bind version, row.get-text('version').unwrap-or('')
-        bind name, row.get-text('name').unwrap-or('')
-        bind checksum, row.get-text('checksum').unwrap-or('')
-        bind applied-at-seconds, row.get-number('applied_at_seconds').unwrap-or(0)
-
-  back entries
-
-# Dialect-agnostic migration driver supporting deterministic in-memory
-# execution across all 4 SQL dialects and live SQLite execution.
+# Dialect-agnostic migration driver delegating execution and ledger
+# persistence to pluggable callbacks while recording every executed
+# SQL statement in `executed-sql`.
 form migration-driver, mark shared
-  link dialect, like sql-dialect
+  link dialect, like migration-dialect
   link ledger-table, like text
   link executed-sql, like list, like text
-  link memory-ledger, like list, like migration-ledger-entry
-  link sqlite-database, like maybe, like sqlite-db
+  link run-statement
+    like task
+      take statement, like text
+      halt failure
+  link load-ledger
+    like task
+      like list, like migration-ledger-entry
+      halt failure
+  link save-ledger
+    like task
+      take entry, like migration-ledger-entry
+      halt failure
+  link delete-ledger
+    like task
+      take version, like text
+      halt failure
   link clock-seconds, like number
 
-  # Execute one SQL statement and append it to `executed-sql`.
+  # Execute one SQL statement and record it in `executed-sql`.
   task execute-sql
     take self
     take statement, like text
 
     self.executed-sql.push(statement)
-
-    sift self.sqlite-database
-      case some
-        link database
-        flex empty, like list, like sql-param
-          make list
-        database.run(statement, empty)
-      case none
+    self.run-statement(statement)
 
   # Read all currently applied migrations ordered by version.
   task read-ledger
     take self
     like list, like migration-ledger-entry
 
-    sift self.sqlite-database
-      case some
-        link database
-        flex empty, like list, like sql-param
-          make list
-        database.run 'CREATE TABLE IF NOT EXISTS term_schema_migrations (version TEXT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at_seconds INTEGER NOT NULL)'
-          empty
-        firm rows
-          database.query-all 'SELECT version, name, checksum, applied_at_seconds FROM term_schema_migrations ORDER BY version ASC'
-            empty
-        back decode-ledger-rows(rows)
-
-      case none
-        flex snapshot, like list, like migration-ledger-entry
-          make list
-
-        walk self.memory-ledger
-          take entry
-
-          snapshot.push(entry)
-
-        back snapshot
+    back self.load-ledger()
 
   # Insert a newly applied migration into the ledger.
   task record-ledger
     take self
     take entry, like migration-ledger-entry
 
-    sift self.sqlite-database
-      case some
-        link database
-        flex parameters, like list, like sql-param
-          make list
-        parameters.push(sql-text(entry.version))
-        parameters.push(sql-text(entry.name))
-        parameters.push(sql-text(entry.checksum))
-        parameters.push(sql-number(entry.applied-at-seconds))
-        database.run 'INSERT INTO term_schema_migrations (version, name, checksum, applied_at_seconds) VALUES (?, ?, ?, ?)'
-          parameters
-
-      case none
-        self.memory-ledger.push(entry)
+    self.save-ledger(entry)
 
   # Remove a reverted migration version from the ledger.
   task remove-ledger
     take self
     take version, like text
 
-    sift self.sqlite-database
-      case some
-        link database
-        flex parameters, like list, like sql-param
-          make list
-        parameters.push(sql-text(version))
-        database.run 'DELETE FROM term_schema_migrations WHERE version = ?'
-          parameters
-
-      case none
-        flex remaining, like list, like migration-ledger-entry
-          make list
-
-        walk self.memory-ledger
-          take entry
-
-          fork test, is-unequal(entry.version, version)
-            hold
-              remaining.push(entry)
-
-        save self.memory-ledger, remaining
+    self.delete-ledger(version)
 
   # Return the deterministic timestamp in epoch seconds for ledger rows.
   task now-seconds
@@ -215,11 +135,25 @@ form migration-driver, mark shared
 
     back self.clock-seconds
 
-# Create an in-memory `migration-driver` for any of the 4 SQL dialects
-# (`postgres`, `sqlite`, `mysql`, `d1`), recording every executed SQL
-# statement in `executed-sql`.
-task make-memory-migration-driver
-  take dialect, like sql-dialect
+# Construct a `migration-driver` backed by explicit dialect callbacks.
+task make-migration-driver
+  take dialect, like migration-dialect
+  take run-statement
+    like task
+      take statement, like text
+      halt failure
+  take load-ledger
+    like task
+      like list, like migration-ledger-entry
+      halt failure
+  take save-ledger
+    like task
+      take entry, like migration-ledger-entry
+      halt failure
+  take delete-ledger
+    like task
+      take version, like text
+      halt failure
   take ledger-table, like text
     fall 'term_schema_migrations'
   take clock-seconds, like number
@@ -228,42 +162,83 @@ task make-memory-migration-driver
 
   flex executed, like list, like text
     make list
-  flex ledger, like list, like migration-ledger-entry
-    make list
-  flex database-slot, like maybe, like sqlite-db
-    make none
 
   back
     make migration-driver
       bind dialect, dialect
       bind ledger-table, ledger-table
       bind executed-sql, executed
-      bind memory-ledger, ledger
-      bind sqlite-database, database-slot
+      bind run-statement, run-statement
+      bind load-ledger, load-ledger
+      bind save-ledger, save-ledger
+      bind delete-ledger, delete-ledger
       bind clock-seconds, clock-seconds
 
-# Create a live SQLite `migration-driver` backed by an open
-# `@term/base/database/sqlite` `sqlite-db`.
-task make-sqlite-migration-driver
-  take database, like sqlite-db
+# Create an in-memory `migration-driver` for any `migration-dialect`,
+# recording every executed SQL statement in `executed-sql`.
+task make-memory-migration-driver
+  take dialect, like migration-dialect
   take ledger-table, like text
     fall 'term_schema_migrations'
   take clock-seconds, like number
     fall 1700000000
   like migration-driver
 
-  flex executed, like list, like text
-    make list
   flex ledger, like list, like migration-ledger-entry
     make list
 
+  firm run-statement
+    task
+      take statement, like text
+
+      firm ignored, statement
+      fork test, is-equal(ignored, '__never__')
+        hold back
+
+  firm load-ledger
+    task
+      like list, like migration-ledger-entry
+
+      flex snapshot, like list, like migration-ledger-entry
+        make list
+
+      walk ledger
+        take entry
+
+        snapshot.push(entry)
+
+      back snapshot
+
+  firm save-ledger
+    task
+      take entry, like migration-ledger-entry
+
+      ledger.push(entry)
+
+  firm delete-ledger
+    task
+      take version, like text
+
+      flex remaining, like list, like migration-ledger-entry
+        make list
+
+      walk ledger
+        take entry
+
+        fork test, is-unequal(entry.version, version)
+          hold
+            remaining.push(entry)
+
+      save ledger, remaining
+
   back
-    make migration-driver
-      bind dialect, make sqlite
+    make-migration-driver
+      bind dialect, dialect
+      bind run-statement, run-statement
+      bind load-ledger, load-ledger
+      bind save-ledger, save-ledger
+      bind delete-ledger, delete-ledger
       bind ledger-table, ledger-table
-      bind executed-sql, executed
-      bind memory-ledger, ledger
-      bind sqlite-database, make some, bind value, database
       bind clock-seconds, clock-seconds
 
 # Build a lookup map from version to ledger entry.
@@ -391,13 +366,14 @@ task migrate-rise
 
         fork test, is-unequal(existing.checksum, expected)
           hold
+            firm message, 'Checksum drift detected for migration {migration.version}'
             back
               make migration-run-report
                 bind succeeded, false
                 bind applied-versions, applied-versions
                 bind skipped-versions, skipped-versions
                 bind reverted-versions, reverted-versions
-                bind error-message, 'Checksum drift detected for migration {migration.version}'
+                bind error-message, message
                 bind drifted-version, migration.version
 
         skipped-versions.push(migration.version)
@@ -406,7 +382,8 @@ task migrate-rise
 
   fork test, is-above(pending.length, 0)
     hold
-      driver.execute-sql(ledger-table-ddl(driver.ledger-table, driver.dialect))
+      firm ledger-ddl, driver.dialect.ledger-table-ddl(driver.ledger-table)
+      driver.execute-sql(ledger-ddl)
 
       walk pending
         take migration
@@ -496,26 +473,29 @@ task migrate-fall
 
       fork test, not(by-version.has(entry.version))
         hold
+          firm message, 'Migration {entry.version} not found for rollback'
           back
             make migration-run-report
               bind succeeded, false
               bind applied-versions, applied-versions
               bind skipped-versions, skipped-versions
               bind reverted-versions, reverted-versions
-              bind error-message, 'Migration {entry.version} not found for rollback'
+              bind error-message, message
               bind drifted-version, ''
 
       firm target, by-version.get(entry.version)
 
       fork test, is-equal(target.fall-operations.length, 0)
         hold
+          firm head, 'Migration {entry.version} has no '
+          firm message, '{head}fall operations for rollback'
           back
             make migration-run-report
               bind succeeded, false
               bind applied-versions, applied-versions
               bind skipped-versions, skipped-versions
               bind reverted-versions, reverted-versions
-              bind error-message, 'Migration {entry.version} has no fall operations for rollback'
+              bind error-message, message
               bind drifted-version, ''
 
       targets.push(target)
@@ -556,7 +536,11 @@ task migrate-fall-to
 
   fork test, is-equal(target-version, '')
     hold
-      back migrate-fall(migrations, driver, applied.length)
+      back
+        migrate-fall
+          bind migrations, migrations
+          bind driver, driver
+          bind step-count, applied.length
 
   flex found-index, -1
   flex index, 0
@@ -580,14 +564,19 @@ task migrate-fall-to
         make list
       flex empty-reverted, like list, like text
         make list
+      firm message, 'Target version {target-version} is not currently applied'
       back
         make migration-run-report
           bind succeeded, false
           bind applied-versions, empty-applied
           bind skipped-versions, empty-skipped
           bind reverted-versions, empty-reverted
-          bind error-message, 'Target version {target-version} is not currently applied'
+          bind error-message, message
           bind drifted-version, ''
 
   firm step-count, subtract(subtract(applied.length, 1), found-index)
-  back migrate-fall(migrations, driver, step-count)
+  back
+    migrate-fall
+      bind migrations, migrations
+      bind driver, driver
+      bind step-count, step-count
