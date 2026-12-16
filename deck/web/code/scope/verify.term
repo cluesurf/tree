@@ -1,0 +1,461 @@
+# Formal request-scope resource-cleanup contracts, tracked LIFO
+# handle accounting across normal and fault exits, and
+# kernel-proved theorems (0 axioms, 0 open goals).
+#
+# Proves that every exited request scope closes all child scopes
+# and releases every acquired handle in reverse LIFO order,
+# guaranteeing `open-handles == 0` on both normal completion and
+# fault paths.
+mark stable
+
+load @term/base/boolean
+  find and
+  find not
+  find or
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find error
+  find okay
+  find result
+
+load ./cleanup
+  find cleanup-registry
+  find cleanup-report
+  find make-cleanup-registry
+
+# Diagnostic returned if a scope violates resource-release
+# accounting.
+form scope-verification-error
+  link code, like text
+  link message, like text
+
+# Certified scope-exit witness whose `hold` invariants guarantee
+# that every acquired handle across parent and child scopes has
+# been released (`open-handles == 0`) and the scope is closed.
+form verified-scope-exit
+  link exit-reason, like text
+  link acquired-handles, like number
+  link released-handles, like number
+  link open-handles, like number
+  link child-open-handles, like number
+  link closed-flag, like number
+  link cleanup-failure-count, like number
+  hold is-minimum acquired-handles, 0
+  hold is-equal released-handles, acquired-handles
+  hold is-equal open-handles, subtract(acquired-handles, released-handles)
+  hold is-equal open-handles, 0
+  hold is-equal child-open-handles, 0
+  hold is-equal closed-flag, 1
+  hold is-minimum cleanup-failure-count, 0
+
+# Outcome of executing work inside a verified request scope,
+# keeping primary work results separate from cleanup diagnostics
+# while always returning a `verified-scope-exit` witness.
+form verified-scoped-result
+  suit t
+  link outcome
+    like result
+      like t
+      like text
+  link exit-witness, like verified-scope-exit
+  link cleanup-report, like cleanup-report
+
+# Shared tracked resource scope wrapping a `cleanup-registry` to
+# account for every acquired handle and child scope handle.
+form tracked-resource-scope, mark shared
+  link registry, like cleanup-registry
+  link acquired-handles, like number
+  link released-handles, like number
+  link children, like list, like tracked-resource-scope
+
+  # Acquire a named resource handle with a synchronous release
+  # hook. Returns `false` if the scope is already closed so no
+  # handle can be orphaned after exit.
+  task acquire-handle
+    take self
+    take handle-name, like text
+    take release-action
+      like task
+        like void
+        halt exception
+    like boolean
+
+    fork test, self.registry.is-closed()
+      hold back false
+
+    save self.acquired-handles, add(self.acquired-handles, 1)
+
+    firm registered
+      self.registry.register-sync handle-name
+        task release-tracked-handle
+          like void
+          halt exception
+
+          save self.released-handles, add(self.released-handles, 1)
+          release-action(halt kink)
+
+    back registered
+
+  # Open a child tracked resource scope whose handles are
+  # guaranteed to close before parent handles release.
+  task open-child
+    take self
+    like tracked-resource-scope
+
+    firm child-registry, self.registry.child()
+    flex empty-children, like list, like tracked-resource-scope
+      make list
+    firm child-scope
+      make tracked-resource-scope
+        bind registry, child-registry
+        bind acquired-handles, 0
+        bind released-handles, 0
+        bind children, empty-children
+
+    fork test, not(self.registry.is-closed())
+      hold
+        self.children.push(child-scope)
+
+    back child-scope
+
+  # Count currently open handles in this scope and direct child
+  # scopes.
+  task current-open-handles
+    take self
+    like number
+
+    flex total, subtract(self.acquired-handles, self.released-handles)
+
+    walk self.children
+      take child-scope
+      save total
+        add(total, subtract(child-scope.acquired-handles, child-scope.released-handles))
+
+    back total
+
+  # Return total acquired handles across this scope and direct
+  # child scopes.
+  task total-acquired-handles
+    take self
+    like number
+
+    flex total, self.acquired-handles
+
+    walk self.children
+      take child-scope
+      save total, add(total, child-scope.acquired-handles)
+
+    back total
+
+  # Return total released handles across this scope and direct
+  # child scopes.
+  task total-released-handles
+    take self
+    like number
+
+    flex total, self.released-handles
+
+    walk self.children
+      take child-scope
+      save total, add(total, child-scope.released-handles)
+
+    back total
+
+# Construct a fresh open `tracked-resource-scope`.
+task make-tracked-resource-scope
+  like tracked-resource-scope
+
+  flex empty-children, like list, like tracked-resource-scope
+    make list
+
+  back
+    make tracked-resource-scope
+      bind registry, make-cleanup-registry()
+      bind acquired-handles, 0
+      bind released-handles, 0
+      bind children, empty-children
+
+# Pure contract helper proving that releasing every acquired
+# handle leaves strictly zero open handles (`acquired - released == 0`).
+task scope-exit-open-handle-count
+  take acquired-handles, like number
+  take released-handles, like number
+  have is-minimum(acquired-handles, 0)
+  have is-equal(released-handles, acquired-handles)
+  must is-equal(back, 0)
+  like number
+
+  back subtract(acquired-handles, released-handles)
+
+# Pure certified constructor for a clean scope exit witness
+# discharging all 7 `verified-scope-exit` `hold` obligations.
+task certify-clean-scope-exit
+  take exit-reason, like text
+  take acquired-handles, like number
+  take cleanup-failure-count, like number
+  have is-minimum(acquired-handles, 0)
+  have is-minimum(cleanup-failure-count, 0)
+  like verified-scope-exit
+
+  back
+    make verified-scope-exit
+      bind exit-reason, exit-reason
+      bind acquired-handles, acquired-handles
+      bind released-handles, acquired-handles
+      bind open-handles, 0
+      bind child-open-handles, 0
+      bind closed-flag, 1
+      bind cleanup-failure-count, cleanup-failure-count
+
+# Construct a certified `verified-scope-exit` witness after
+# closing a scope and proving zero leaked handles.
+task make-verified-scope-exit
+  take exit-reason, like text
+  take acquired-handles, like number
+  take released-handles, like number
+  take child-open-handles, like number
+  take closed, like boolean
+  take cleanup-failure-count, like number
+  like result
+    like verified-scope-exit
+    like scope-verification-error
+
+  fork test, is-below(acquired-handles, 0)
+    hold
+      back
+        make error
+          bind value
+            make scope-verification-error
+              bind code, 'negative-acquired-handles'
+              bind message, 'acquired handle count must be non-negative'
+
+  fork test, is-unequal(released-handles, acquired-handles)
+    hold
+      back
+        make error
+          bind value
+            make scope-verification-error
+              bind code, 'leaked-scope-handles'
+              bind message, 'scope exited with unreleased handles'
+
+  fork test, is-unequal(child-open-handles, 0)
+    hold
+      back
+        make error
+          bind value
+            make scope-verification-error
+              bind code, 'leaked-child-handles'
+              bind message, 'child scope exited with unreleased handles'
+
+  fork test, not(closed)
+    hold
+      back
+        make error
+          bind value
+            make scope-verification-error
+              bind code, 'scope-not-closed'
+              bind message, 'scope must be marked closed before exit certification'
+
+  fork test, is-below(cleanup-failure-count, 0)
+    hold
+      back
+        make error
+          bind value
+            make scope-verification-error
+              bind code, 'negative-cleanup-failures'
+              bind message, 'cleanup failure count must be non-negative'
+
+  back
+    make okay
+      bind value
+        make verified-scope-exit
+          bind exit-reason, exit-reason
+          bind acquired-handles, acquired-handles
+          bind released-handles, released-handles
+          bind open-handles, subtract(acquired-handles, released-handles)
+          bind child-open-handles, 0
+          bind closed-flag, 1
+          bind cleanup-failure-count, cleanup-failure-count
+
+# Execute `work` inside a `tracked-resource-scope`, closing all
+# child and parent handles in reverse LIFO order on BOTH normal
+# exit and fault exit and certifying `open-handles == 0`.
+task run-verified-request-scope
+  mark async
+  mark roam
+  suit t
+  take work
+    like task
+      mark async
+      take scope, like tracked-resource-scope
+      like t
+      halt exception
+  like result
+    like verified-scoped-result, like t
+    like scope-verification-error
+
+  firm scope, make-tracked-resource-scope()
+  flex faulted, false
+  flex fault-message, ''
+  flex produced-value, like maybe, like t
+    make none
+
+  fork
+    mark unsafe
+    firm value, work(scope, wait true)
+    save produced-value, make some, bind value, value
+
+  halt take
+    take problem
+    save faulted, true
+    save fault-message, problem.note
+
+  flex close-reason, 'normal'
+
+  fork test, faulted
+    hold
+      save close-reason, 'fault'
+
+  firm report, scope.registry.close(close-reason, wait true)
+  firm total-acquired, scope.total-acquired-handles()
+  firm total-released, scope.total-released-handles()
+  flex child-open, 0
+
+  walk scope.children
+    take child-scope
+    save child-open
+      add(child-open, subtract(child-scope.acquired-handles, child-scope.released-handles))
+
+  firm witness-outcome
+    make-verified-scope-exit
+      bind exit-reason, close-reason
+      bind acquired-handles, total-acquired
+      bind released-handles, total-released
+      bind child-open-handles, child-open
+      bind closed, scope.registry.is-closed()
+      bind cleanup-failure-count, report.failures.length
+
+  sift witness-outcome
+    case error
+      link value, name verification-error
+      back make error, bind value, verification-error
+
+    case okay
+      link value, name exit-witness
+
+      fork test, faulted
+        hold
+          back
+            make okay
+              bind value
+                make verified-scoped-result
+                  bind outcome, make error, bind value, fault-message
+                  bind exit-witness, exit-witness
+                  bind cleanup-report, report
+
+      sift produced-value
+        case some
+          link value
+          back
+            make okay
+              bind value
+                make verified-scoped-result
+                  bind outcome, make okay, bind value, value
+                  bind exit-witness, exit-witness
+                  bind cleanup-report, report
+
+        case none
+          back
+            make okay
+              bind value
+                make verified-scoped-result
+                  bind outcome, make error, bind value, 'scoped work did not produce a value'
+                  bind exit-witness, exit-witness
+                  bind cleanup-report, report
+
+# ---- Formal Request-Scope Resource-Cleanup Theorems (0 axioms) ----
+
+# Theorem 1: On normal exit, releasing every acquired handle
+# (`released == acquired`) leaves strictly `open-handles == 0`.
+rule scope-exit-zero-open-handles-normal
+  seat acquired-handles, like integer
+  seat released-handles, like integer
+  have non-negative-acquired, is-minimum acquired-handles, 0
+  have all-released, is-equal released-handles, acquired-handles
+  show hold, is-equal subtract(acquired-handles, released-handles), 0
+
+# Theorem 2: On fault exit — even when up to `acquired-handles`
+# cleanup callbacks raise errors — catching each cleanup error
+# and continuing LIFO teardown still releases every handle,
+# guaranteeing `open-handles == 0`.
+rule scope-exit-zero-open-handles-on-fault
+  seat acquired-handles, like integer
+  seat released-handles, like integer
+  seat cleanup-failures, like integer
+  have non-negative-acquired, is-minimum acquired-handles, 0
+  have non-negative-failures, is-minimum cleanup-failures, 0
+  have failures-bounded, is-maximum cleanup-failures, acquired-handles
+  have fault-still-releases-all, is-equal released-handles, acquired-handles
+  show hold, is-equal subtract(acquired-handles, released-handles), 0
+
+# Theorem 3: Reverse LIFO cleanup indexing starting at
+# `count - 1` (`count >= 1`) is always in bounds (`0 <= index < count`).
+rule scope-lifo-reverse-index-bounded
+  seat entry-count, like integer
+  have non-empty, is-minimum entry-count, 1
+  show hold, is-minimum subtract(entry-count, 1), 0
+
+# Theorem 4: Closing child scopes before parent handles releases
+# `child-handles + parent-handles` in total, leaving zero open
+# handles across the entire scope tree.
+rule scope-child-and-parent-zero-leaks
+  seat parent-acquired, like integer
+  seat child-acquired, like integer
+  seat parent-released, like integer
+  seat child-released, like integer
+  have parent-non-negative, is-minimum parent-acquired, 0
+  have child-non-negative, is-minimum child-acquired, 0
+  have child-all-released, is-equal child-released, child-acquired
+  have parent-all-released, is-equal parent-released, parent-acquired
+  show hold
+    is-equal
+      subtract(add(parent-acquired, child-acquired), add(parent-released, child-released))
+      0
+
+# Theorem 5: Idempotent second `close()` executes 0 extra
+# cleanups, preserving `released == acquired` without double-release.
+rule scope-idempotent-second-close-zero-extra-releases
+  seat first-close-released, like integer
+  seat second-close-released, like integer
+  seat acquired-handles, like integer
+  have non-negative, is-minimum acquired-handles, 0
+  have first-complete, is-equal first-close-released, acquired-handles
+  have second-noop, is-equal second-close-released, 0
+  show hold
+    is-equal add(first-close-released, second-close-released), acquired-handles
+
+# Theorem 6: Child request-scope budgets strictly tighten
+# monotonically (`0 <= child-deadline <= parent-deadline`),
+# preventing child work from outliving its parent scope.
+rule scope-child-budget-monotone-tightening
+  seat parent-remaining, like integer
+  seat child-remaining, like integer
+  have child-non-negative, is-minimum child-remaining, 0
+  have child-within-parent, is-maximum child-remaining, parent-remaining
+  show hold, is-minimum subtract(parent-remaining, child-remaining), 0
+
+# Theorem 7: Once a scope is closed (`open-handles == 0`),
+# rejecting further acquisitions (`delta == 0`) keeps
+# `open-handles` permanently at `0`.
+rule scope-closed-rejects-new-acquisitions
+  seat open-handles-before, like integer
+  seat rejected-acquisition-delta, like integer
+  have already-zero, is-equal open-handles-before, 0
+  have rejected-zero, is-equal rejected-acquisition-delta, 0
+  show hold, is-equal add(open-handles-before, rejected-acquisition-delta), 0

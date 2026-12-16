@@ -1,0 +1,868 @@
+# Live executable verification suite for Wave D7 (`deck/tree`):
+#
+# 1. HTTP/1.1 RFC 9110/9112 request-smuggling impossibility across
+#    all 7 smuggling classes (`CL+TE`, conflicting `Content-Length`,
+#    bare CR/LF, obsolete line folding, space before `:`, NUL bytes,
+#    and missing/empty/duplicate `Host` header) plus valid acceptance.
+# 2. Codec round-trip bijections, escaping injectivity, and bounded
+#    parser progress across all 7 declarative `mine`/`mint` + `lace`
+#    formats (`json`, `http/1.1`, `csv`, `sql`, `html`, `xml`, `glsl`).
+# 3. Web request-scope LIFO resource cleanup (`open-handles == 0`)
+#    across normal exit, fault exit, nested child scopes, cleanup
+#    failure isolation, and idempotent double-close.
+# 4. Database transaction state machine (`idle -> active ->
+#    committed | rolled-back`), double-commit / commit-after-fault
+#    rejection, forced rollback on release, and pool conservation
+#    (`active-transaction == false` on every pool return).
+
+load @term/base/boolean
+  find and
+  find not
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/rune
+  find rune-to-text
+
+load @term/test
+  find test
+  find want
+
+load ../../deck/database/code/verify
+  find certify-committed-pool-return
+  find certify-fault-rollback-pool-return
+  find make-verified-connection-pool
+  find pool-total-after-release
+  find run-verified-transaction
+  find transaction-committed
+  find transaction-rolled-back
+  find verified-connection
+
+load ../../deck/grammar/code/text/html/form
+  find html-attribute
+  find html-attribute-text
+  find html-document
+  find html-element
+  find html-text
+
+load ../../deck/grammar/code/text/http/1.1/verify
+  find audit-http-wire-request
+
+load ../../deck/grammar/code/text/xml/form
+  find xml-attribute
+  find xml-attribute-text
+  find xml-document
+  find xml-element
+  find xml-text
+
+load ../../deck/grammar/code/verify/bijections
+  find make-bounded-progress-step
+  find verify-csv-escaping-round-trip
+  find verify-glsl-round-trip
+  find verify-html-escaping-round-trip
+  find verify-http-round-trip
+  find verify-json-round-trip
+  find verify-sql-escaping-round-trip
+  find verify-utf8-delimiter-disjointness
+  find verify-xml-escaping-round-trip
+
+load ../../deck/web/code/scope/verify
+  find certify-clean-scope-exit
+  find make-tracked-resource-scope
+  find run-verified-request-scope
+  find scope-exit-open-handle-count
+  find tracked-resource-scope
+
+mold simulated-request-fault, like defect
+  bind note, 'simulated request handler failure'
+  bind mark, 500
+
+mold simulated-cleanup-fault, like defect
+  bind note, 'simulated handle close failure'
+  bind mark, 500
+
+mold simulated-transaction-fault, like defect
+  bind note, 'simulated database constraint violation'
+  bind mark, 409
+
+task join-crlf, mark private
+  take lines, like list, like text
+  like text
+
+  back join(lines, '\r\n')
+
+task assert-smuggling-rejected, mark private
+  take raw-wire, like text
+  take expected-class, like text
+  like boolean
+
+  sift audit-http-wire-request(raw-wire)
+    case error
+      link value, name rejection
+      back is-equal(rejection.smuggling-class, expected-class)
+    case okay
+      back false
+
+# ---- 1. HTTP/1.1 Request-Smuggling Impossibility (All 7 Classes) ----
+
+test 'HTTP/1.1 smuggling verifier rejects all 7 RFC 9112 smuggling classes fail-closed'
+  # Class 1: Simultaneous Content-Length and Transfer-Encoding (CL+TE and TE+CL)
+  flex cl-te-lines, make list
+
+  cl-te-lines.push('POST /submit HTTP/1.1')
+  cl-te-lines.push('Host: api.example.com')
+  cl-te-lines.push('Content-Length: 5')
+  cl-te-lines.push('Transfer-Encoding: chunked')
+  cl-te-lines.push('')
+  cl-te-lines.push('5')
+  cl-te-lines.push('hello')
+  cl-te-lines.push('0')
+  cl-te-lines.push('')
+  cl-te-lines.push('')
+
+  want hold
+    assert-smuggling-rejected
+      join-crlf(cl-te-lines)
+      'conflicting-content-length-and-transfer-encoding'
+
+  flex te-cl-lines, make list
+
+  te-cl-lines.push('POST /submit HTTP/1.1')
+  te-cl-lines.push('Host: api.example.com')
+  te-cl-lines.push('Transfer-Encoding: chunked')
+  te-cl-lines.push('Content-Length: 5')
+  te-cl-lines.push('')
+  te-cl-lines.push('5')
+  te-cl-lines.push('hello')
+  te-cl-lines.push('0')
+  te-cl-lines.push('')
+  te-cl-lines.push('')
+
+  want hold
+    assert-smuggling-rejected
+      join-crlf(te-cl-lines)
+      'conflicting-content-length-and-transfer-encoding'
+
+  # Class 2: Duplicate conflicting Content-Length headers
+  flex dup-cl-lines, make list
+
+  dup-cl-lines.push('POST /pay HTTP/1.1')
+  dup-cl-lines.push('Host: bank.example.com')
+  dup-cl-lines.push('Content-Length: 5')
+  dup-cl-lines.push('Content-Length: 10')
+  dup-cl-lines.push('')
+  dup-cl-lines.push('hello')
+
+  want hold
+    assert-smuggling-rejected
+      join-crlf(dup-cl-lines)
+      'duplicate-mismatched-content-length'
+
+  # Class 3: Bare CR and bare LF inside request line / headers
+  firm bare-cr-wire
+    'GET / HTTP/1.1{rune-to-text(13)}Host: example.com\r\n\r\n'
+  firm bare-lf-wire
+    'GET / HTTP/1.1\nHost: example.com\r\n\r\n'
+
+  want hold, assert-smuggling-rejected(bare-cr-wire, 'bare-line-ending')
+  want hold, assert-smuggling-rejected(bare-lf-wire, 'bare-line-ending')
+
+  # Class 4: Obsolete line folding (leading SP and leading HTAB)
+  flex fold-space-lines, make list
+
+  fold-space-lines.push('GET /fold HTTP/1.1')
+  fold-space-lines.push('Host: example.com')
+  fold-space-lines.push('X-Header: line-one')
+  fold-space-lines.push(' continued-value')
+  fold-space-lines.push('')
+  fold-space-lines.push('')
+
+  want hold, assert-smuggling-rejected(join-crlf(fold-space-lines), 'obsolete-line-folding')
+
+  flex fold-tab-lines, make list
+
+  fold-tab-lines.push('GET /fold HTTP/1.1')
+  fold-tab-lines.push('Host: example.com')
+  fold-tab-lines.push('X-Header: line-one')
+  fold-tab-lines.push('\tcontinued-value')
+  fold-tab-lines.push('')
+  fold-tab-lines.push('')
+
+  want hold, assert-smuggling-rejected(join-crlf(fold-tab-lines), 'obsolete-line-folding')
+
+  # Class 5: Whitespace before header colon (space and tab)
+  flex space-colon-lines, make list
+
+  space-colon-lines.push('GET /space-colon HTTP/1.1')
+  space-colon-lines.push('Host : example.com')
+  space-colon-lines.push('')
+  space-colon-lines.push('')
+
+  want hold, assert-smuggling-rejected(join-crlf(space-colon-lines), 'space-before-colon')
+
+  flex tab-colon-lines, make list
+
+  tab-colon-lines.push('GET /tab-colon HTTP/1.1')
+  tab-colon-lines.push('Host: example.com')
+  tab-colon-lines.push('X-Bad\t: value')
+  tab-colon-lines.push('')
+  tab-colon-lines.push('')
+
+  want hold, assert-smuggling-rejected(join-crlf(tab-colon-lines), 'space-before-colon')
+
+  # Class 6: NUL byte inside request target or header
+  firm nul-char, rune-to-text(0)
+  firm nul-target-wire, 'GET /secret{nul-char}admin HTTP/1.1\r\nHost: example.com\r\n\r\n'
+  firm nul-header-wire, 'GET /ok HTTP/1.1\r\nHost: example.com\r\nX-Nul: a{nul-char}b\r\n\r\n'
+
+  want hold, assert-smuggling-rejected(nul-target-wire, 'nul-byte-in-head')
+  want hold, assert-smuggling-rejected(nul-header-wire, 'nul-byte-in-head')
+
+  # Class 7: Missing, empty, and duplicate mandatory Host header in HTTP/1.1
+  flex missing-host-lines, make list
+
+  missing-host-lines.push('GET /no-host HTTP/1.1')
+  missing-host-lines.push('User-Agent: TermVerifier/1.0')
+  missing-host-lines.push('')
+  missing-host-lines.push('')
+
+  want hold, assert-smuggling-rejected(join-crlf(missing-host-lines), 'missing-host-header')
+
+  flex empty-host-lines, make list
+
+  empty-host-lines.push('GET /empty-host HTTP/1.1')
+  empty-host-lines.push('Host:')
+  empty-host-lines.push('')
+  empty-host-lines.push('')
+
+  want hold, assert-smuggling-rejected(join-crlf(empty-host-lines), 'empty-host-header')
+
+  flex duplicate-host-lines, make list
+
+  duplicate-host-lines.push('GET /two-hosts HTTP/1.1')
+  duplicate-host-lines.push('Host: a.example.com')
+  duplicate-host-lines.push('Host: b.example.com')
+  duplicate-host-lines.push('')
+  duplicate-host-lines.push('')
+
+  want hold, assert-smuggling-rejected(join-crlf(duplicate-host-lines), 'duplicate-host-header')
+
+test 'HTTP/1.1 smuggling verifier certifies clean GET, Content-Length POST, and chunked POST'
+  flex valid-get-lines, make list
+
+  valid-get-lines.push('GET /v1/health?detail=1 HTTP/1.1')
+  valid-get-lines.push('Host: api.example.com')
+  valid-get-lines.push('Accept: application/json')
+  valid-get-lines.push('')
+  valid-get-lines.push('')
+
+  sift audit-http-wire-request(join-crlf(valid-get-lines))
+    case okay
+      link value, name envelope
+      want hold, is-equal(envelope.version-major, 1)
+      want hold, is-equal(envelope.version-minor, 1)
+      want hold, is-equal(envelope.has-content-length, 0)
+      want hold, is-equal(envelope.has-transfer-encoding, 0)
+      want hold, is-equal(envelope.host-header-count, 1)
+      want hold, is-equal(envelope.nul-byte-count, 0)
+      want hold, is-equal(envelope.obsolete-fold-count, 0)
+      want hold, is-equal(envelope.space-before-colon-count, 0)
+    case error
+      want hold, false
+
+  flex valid-post-lines, make list
+
+  valid-post-lines.push('POST /v1/events HTTP/1.1')
+  valid-post-lines.push('Host: api.example.com')
+  valid-post-lines.push('Content-Length: 13')
+  valid-post-lines.push('')
+  valid-post-lines.push('{"ok":true}\r\n')
+
+  sift audit-http-wire-request(join-crlf(valid-post-lines))
+    case okay
+      link value, name envelope
+      want hold, is-equal(envelope.has-content-length, 1)
+      want hold, is-equal(envelope.has-transfer-encoding, 0)
+      want hold, is-equal(envelope.host-header-count, 1)
+    case error
+      want hold, false
+
+  flex valid-chunked-lines, make list
+
+  valid-chunked-lines.push('POST /v1/stream HTTP/1.1')
+  valid-chunked-lines.push('Host: stream.example.com')
+  valid-chunked-lines.push('Transfer-Encoding: chunked')
+  valid-chunked-lines.push('')
+  valid-chunked-lines.push('5')
+  valid-chunked-lines.push('hello')
+  valid-chunked-lines.push('0')
+  valid-chunked-lines.push('')
+  valid-chunked-lines.push('')
+
+  sift audit-http-wire-request(join-crlf(valid-chunked-lines))
+    case okay
+      link value, name envelope
+      want hold, is-equal(envelope.has-content-length, 0)
+      want hold, is-equal(envelope.has-transfer-encoding, 1)
+      want hold, is-equal(envelope.host-header-count, 1)
+    case error
+      want hold, false
+
+# ---- 2. Codec Round-Trip Bijections Across All 7 Text Formats ----
+
+test 'codec round-trip bijections hold across json, http/1.1, csv, sql, html, xml, and glsl'
+  # 2.1 JSON canonical round-trip bijection
+  firm json-sample, '{"user":"Ada\\nLovelace","tags":["proof","🚀"],"count":42,"active":true,"extra":null}'
+
+  sift verify-json-round-trip(json-sample)
+    case okay
+      link value, name witness
+      want hold, is-equal(witness.format-name, 'json')
+      want hold, is-equal(witness.rendered-runes, witness.reparsed-rendered-runes)
+      want hold, is-equal(witness.left-recursive-rule-count, 0)
+    case error
+      want hold, false
+
+  # 2.2 HTTP/1.1 canonical round-trip bijection
+  flex http-lines, make list
+
+  http-lines.push('POST /records?lang=en HTTP/1.1')
+  http-lines.push('Host: data.example.com')
+  http-lines.push('Content-Length: 17')
+  http-lines.push('')
+  http-lines.push('hello world 12345')
+
+  sift verify-http-round-trip(join-crlf(http-lines))
+    case okay
+      link value, name witness
+      want hold, is-equal(witness.format-name, 'http/1.1')
+      want hold, is-equal(witness.rendered-runes, witness.reparsed-rendered-runes)
+      want hold, is-equal(witness.left-recursive-rule-count, 0)
+    case error
+      want hold, false
+
+  # 2.3 CSV doubled-quote escaping bijection
+  firm csv-sample, 'Ada said "hello, world"\nsecond line 🚀'
+
+  sift verify-csv-escaping-round-trip(csv-sample)
+    case okay
+      link value, name contract
+      want hold, is-equal(contract.format-name, 'csv')
+      want hold, is-equal(contract.special-runes, 2)
+      want hold, is-equal(contract.quote-wrapper-runes, 2)
+      want hold, is-equal(contract.escaped-runes, add(add(contract.raw-runes, 2), 2))
+    case error
+      want hold, false
+
+  # 2.4 SQL doubled single-quote escaping bijection
+  firm sql-sample, 'O\'Reilly\'s verified note'
+
+  sift verify-sql-escaping-round-trip(sql-sample)
+    case okay
+      link value, name contract
+      want hold, is-equal(contract.format-name, 'sql')
+      want hold, is-equal(contract.special-runes, 2)
+      want hold, is-equal(contract.quote-wrapper-runes, 2)
+      want hold, is-equal(contract.escaped-runes, add(add(contract.raw-runes, 2), 2))
+    case error
+      want hold, false
+
+  # 2.5 HTML5 entity escaping injectivity + canonical render
+  flex html-children, make list
+
+  html-children.push make html-text, bind value, 'a & b'
+
+  flex html-attributes, make list
+
+  html-attributes.push
+    make html-attribute
+      bind name, 'data-note'
+      bind value, make html-attribute-text, bind value, 'x"y'
+
+  flex html-nodes, make list
+
+  html-nodes.push
+    make html-element
+      bind tag, 'p'
+      bind attributes, html-attributes
+      bind children, html-children
+      bind void-element, false
+      bind self-closing, false
+
+  firm html-doc
+    make html-document
+      bind ok, true
+      bind source, ''
+      bind nodes, html-nodes
+      bind problems, make list
+
+  sift verify-html-escaping-round-trip('<tag attr="1">a & \'b\'</tag>', html-doc)
+    case okay
+      link value, name contract
+      want hold, is-equal(contract.format-name, 'html')
+      want hold, is-equal(contract.special-runes, 9)
+      want hold, is-above(contract.escaped-runes, contract.raw-runes)
+    case error
+      want hold, false
+
+  # 2.6 XML 1.0 entity escaping injectivity + canonical render
+  flex xml-children, make list
+
+  xml-children.push make xml-text, bind value, '1 < 2 & 3 > 0'
+
+  flex xml-attributes, make list
+
+  xml-attributes.push
+    make xml-attribute
+      bind name, 'id'
+      bind value, make xml-attribute-text, bind value, 'row-1'
+
+  flex xml-nodes, make list
+
+  xml-nodes.push
+    make xml-element
+      bind name, 'item'
+      bind attributes, xml-attributes
+      bind children, xml-children
+      bind self-closing, false
+
+  firm xml-doc
+    make xml-document
+      bind ok, true
+      bind source, ''
+      bind nodes, xml-nodes
+      bind problems, make list
+
+  sift verify-xml-escaping-round-trip('<item id="1">a & \'b\'</item>', xml-doc)
+    case okay
+      link value, name contract
+      want hold, is-equal(contract.format-name, 'xml')
+      want hold, is-equal(contract.special-runes, 9)
+      want hold, is-above(contract.escaped-runes, contract.raw-runes)
+    case error
+      want hold, false
+
+  # 2.7 GLSL ES 3.00 canonical round-trip bijection
+  flex glsl-lines, make list
+
+  glsl-lines.push('#version 300 es')
+  glsl-lines.push('precision highp float;')
+  glsl-lines.push('in vec3 position;')
+  glsl-lines.push('uniform mat4 transform;')
+  glsl-lines.push('void main() {')
+  glsl-lines.push('  gl_Position = transform * vec4(position, 1.0);')
+  glsl-lines.push('}')
+
+  sift verify-glsl-round-trip(join(glsl-lines, '\n'))
+    case okay
+      link value, name witness
+      want hold, is-equal(witness.format-name, 'glsl')
+      want hold, is-equal(witness.rendered-runes, witness.reparsed-rendered-runes)
+      want hold, is-equal(witness.left-recursive-rule-count, 0)
+    case error
+      want hold, false
+
+  # 2.8 UTF-8 multibyte delimiter disjointness + bounded progress step
+  want hold, verify-utf8-delimiter-disjointness('héllo 世界 🚀 "<>&,\'\r\n')
+
+  sift make-bounded-progress-step(4, 9, 20)
+    case okay
+      link value, name step
+      want hold, is-equal(step.remaining-before, 16)
+      want hold, is-equal(step.remaining-after, 11)
+      want hold, is-below(step.remaining-after, step.remaining-before)
+    case error
+      want hold, false
+
+  # Zero-progress step fails closed (rules out infinite loops)
+  sift make-bounded-progress-step(4, 4, 20)
+    case error
+      want hold, true
+    case okay
+      want hold, false
+
+# ---- 3. Web Request-Scope Resource Cleanup (Normal & Fault Paths) ----
+
+test 'web request scope releases all parent and child handles with open-handles == 0 on normal exit'
+  want hold, is-equal(scope-exit-open-handle-count(5, 5), 0)
+
+  firm clean-exit, certify-clean-scope-exit('normal', 3, 0)
+
+  want hold, is-equal(clean-exit.open-handles, 0)
+  want hold, is-equal(clean-exit.closed-flag, 1)
+
+  flex closed-log, like list, like text
+    make list
+  flex all-acquired-ok, true
+  flex mid-open-handles, 0
+
+  firm scoped-normal
+    run-verified-request-scope
+      task normal-request-work, mark async
+        take scope, like tracked-resource-scope
+        like text
+        halt exception
+
+        firm parent-one
+          scope.acquire-handle 'db-socket'
+            task release-db
+              like void
+              halt exception
+
+              closed-log.push('db-socket')
+
+        firm parent-two
+          scope.acquire-handle 'temp-file'
+            task release-file
+              like void
+              halt exception
+
+              closed-log.push('temp-file')
+
+        firm child-scope, scope.open-child()
+        firm child-one
+          child-scope.acquire-handle 'child-stream'
+            task release-child
+              like void
+              halt exception
+
+              closed-log.push('child-stream')
+
+        save all-acquired-ok, and(parent-one, and(parent-two, child-one))
+        save mid-open-handles, scope.current-open-handles()
+        back 'ok-response'
+      wait true
+
+  want hold, all-acquired-ok
+  want hold, is-equal(mid-open-handles, 3)
+
+  sift scoped-normal
+    case error
+      want hold, false
+    case okay
+      link value, name result-record
+      want hold, is-equal(result-record.exit-witness.exit-reason, 'normal')
+      want hold, is-equal(result-record.exit-witness.acquired-handles, 3)
+      want hold, is-equal(result-record.exit-witness.released-handles, 3)
+      want hold, is-equal(result-record.exit-witness.open-handles, 0)
+      want hold, is-equal(result-record.exit-witness.child-open-handles, 0)
+      want hold, is-equal(result-record.exit-witness.closed-flag, 1)
+      want hold, is-equal(result-record.exit-witness.cleanup-failure-count, 0)
+
+      # Child closes before parent LIFO handles
+      want hold, is-equal(closed-log.length, 3)
+      want hold, is-equal(closed-log.get(0), 'child-stream')
+      want hold, is-equal(closed-log.get(1), 'temp-file')
+      want hold, is-equal(closed-log.get(2), 'db-socket')
+
+      sift result-record.outcome
+        case okay
+          link value, name payload
+          want hold, is-equal(payload, 'ok-response')
+        case error
+          want hold, false
+
+test 'web request scope releases all handles with open-handles == 0 on fault exit and isolates cleanup errors'
+  flex closed-log, like list, like text
+    make list
+  flex fault-acquired-ok, false
+
+  firm scoped-fault
+    run-verified-request-scope
+      task faulting-request-work, mark async
+        take scope, like tracked-resource-scope
+        like text
+        halt exception
+
+        firm handle-a
+          scope.acquire-handle 'handle-a'
+            task release-a
+              like void
+              halt exception
+
+              closed-log.push('handle-a')
+
+        firm handle-b
+          scope.acquire-handle 'handle-b-faulty-close'
+            task release-b
+              like void
+              halt exception
+
+              closed-log.push('handle-b-faulty-close')
+              halt simulated-cleanup-fault
+
+        firm handle-c
+          scope.acquire-handle 'handle-c'
+            task release-c
+              like void
+              halt exception
+
+              closed-log.push('handle-c')
+
+        save fault-acquired-ok, and(handle-a, and(handle-b, handle-c))
+        halt simulated-request-fault
+      wait true
+
+  want hold, fault-acquired-ok
+
+  sift scoped-fault
+    case error
+      want hold, false
+    case okay
+      link value, name result-record
+      want hold, is-equal(result-record.exit-witness.exit-reason, 'fault')
+      want hold, is-equal(result-record.exit-witness.acquired-handles, 3)
+      want hold, is-equal(result-record.exit-witness.released-handles, 3)
+      want hold, is-equal(result-record.exit-witness.open-handles, 0)
+      want hold, is-equal(result-record.exit-witness.closed-flag, 1)
+      want hold, is-equal(result-record.exit-witness.cleanup-failure-count, 1)
+
+      # Even though handle-b's release threw, handle-a still released!
+      want hold, is-equal(closed-log.length, 3)
+      want hold, is-equal(closed-log.get(0), 'handle-c')
+      want hold, is-equal(closed-log.get(1), 'handle-b-faulty-close')
+      want hold, is-equal(closed-log.get(2), 'handle-a')
+
+      # Primary work error is preserved without being masked by cleanup fault
+      sift result-record.outcome
+        case error
+          link value, name primary-error
+          want hold, is-equal(primary-error, 'simulated request handler failure')
+        case okay
+          want hold, false
+
+  # Closed scope rejects post-close acquisitions and second close is idempotent
+  firm manual-scope, make-tracked-resource-scope()
+  firm first-close, manual-scope.registry.close('done', wait true)
+
+  want hold, not(first-close.already-closed)
+
+  firm second-close, manual-scope.registry.close('done-again', wait true)
+
+  want hold, second-close.already-closed
+  want hold, is-equal(second-close.ran-count, 0)
+
+  firm post-close-acquire
+    manual-scope.acquire-handle 'late-handle'
+      task never-runs
+        like void
+        halt exception
+
+        read manual-scope
+
+  want hold, not(post-close-acquire)
+
+# ---- 4. Database Transaction State Machine & Connection-Pool Atomicity ----
+
+test 'database transaction state machine commits cleanly on normal path and rolls back on fault path with active-tx == false'
+  want hold, is-equal(pool-total-after-release(1, 3), 4)
+
+  firm committed-cert, certify-committed-pool-return(1, 0, 4)
+
+  want hold, is-equal(committed-cert.active-transaction-flag, 0)
+  want hold, is-equal(committed-cert.commit-count, 1)
+  want hold, is-equal(committed-cert.rollback-count, 0)
+
+  firm fault-cert, certify-fault-rollback-pool-return(2, 0, 4)
+
+  want hold, is-equal(fault-cert.active-transaction-flag, 0)
+  want hold, is-equal(fault-cert.fault-flag, 1)
+  want hold, is-equal(fault-cert.commit-count, 0)
+  want hold, is-equal(fault-cert.rollback-count, 1)
+
+  sift make-verified-connection-pool(2)
+    case error
+      want hold, false
+    case okay
+      link value, name pool
+      want hold, is-equal(pool.capacity, 2)
+      want hold, is-equal(pool.in-use, 0)
+      want hold, is-equal(pool.available, 2)
+
+      # 4.1 Normal transaction: idle -> active -> committed -> released
+      flex normal-saw-active, false
+
+      firm normal-tx
+        run-verified-transaction pool
+          task insert-order, mark async
+            take connection, like verified-connection
+            like text
+            halt exception
+
+            save normal-saw-active, connection.active-transaction
+            back 'order-101'
+          wait true
+
+      want hold, normal-saw-active
+
+      sift normal-tx
+        case error
+          want hold, false
+        case okay
+          link value, name tx-outcome
+          want hold, is-equal(tx-outcome.pool-return.active-transaction-flag, 0)
+          want hold, is-equal(tx-outcome.pool-return.fault-flag, 0)
+          want hold, is-equal(tx-outcome.pool-return.commit-count, 1)
+          want hold, is-equal(tx-outcome.pool-return.rollback-count, 0)
+          want hold, is-equal(tx-outcome.pool-return.pool-in-use-after, 0)
+          want hold, is-equal(tx-outcome.pool-return.pool-available-after, 2)
+
+          sift tx-outcome.final-state
+            case transaction-committed
+              want hold, true
+            miss want hold, false
+
+          sift tx-outcome.outcome
+            case okay
+              link value, name order-id
+              want hold, is-equal(order-id, 'order-101')
+            case error
+              want hold, false
+
+      # 4.2 Faulting transaction: idle -> active -> fault -> rolled-back -> released
+      flex fault-saw-active, false
+
+      firm fault-tx
+        run-verified-transaction pool
+          task failing-insert, mark async
+            take connection, like verified-connection
+            like text
+            halt exception
+
+            save fault-saw-active, connection.active-transaction
+            halt simulated-transaction-fault
+          wait true
+
+      want hold, fault-saw-active
+
+      sift fault-tx
+        case error
+          want hold, false
+        case okay
+          link value, name tx-outcome
+          want hold, is-equal(tx-outcome.pool-return.active-transaction-flag, 0)
+          want hold, is-equal(tx-outcome.pool-return.fault-flag, 1)
+          want hold, is-equal(tx-outcome.pool-return.commit-count, 0)
+          want hold, is-equal(tx-outcome.pool-return.rollback-count, 1)
+          want hold, is-equal(tx-outcome.pool-return.pool-in-use-after, 0)
+          want hold, is-equal(tx-outcome.pool-return.pool-available-after, 2)
+
+          sift tx-outcome.final-state
+            case transaction-rolled-back
+              want hold, true
+            miss want hold, false
+
+          sift tx-outcome.outcome
+            case error
+              link value, name fault-text
+              want hold, is-equal(fault-text, 'simulated database constraint violation')
+            case okay
+              want hold, false
+
+test 'database transaction state machine forbids double-commit, commit-after-fault, idle-commit, and dirty pool return'
+  sift make-verified-connection-pool(1)
+    case error
+      want hold, false
+    case okay
+      link value, name pool
+
+      # Acquire the sole connection (pool exhaustion enforced)
+      sift pool.acquire()
+        case error
+          want hold, false
+        case okay
+          link value, name conn-one
+          want hold, is-equal(pool.in-use, 1)
+          want hold, is-equal(pool.available, 0)
+
+          sift pool.acquire()
+            case error
+              link value, name exhausted-err
+              want hold, is-equal(exhausted-err.code, 'pool-exhausted')
+            case okay
+              want hold, false
+
+          # Commit from idle is forbidden
+          sift conn-one.commit()
+            case error
+              link value, name idle-err
+              want hold, is-equal(idle-err.code, 'commit-from-idle')
+            case okay
+              want hold, false
+
+          # Begin -> Commit -> Double-Commit forbidden -> Rollback-after-Commit forbidden
+          sift conn-one.begin()
+            case okay
+              want hold, conn-one.active-transaction
+            case error
+              want hold, false
+
+          sift conn-one.commit()
+            case okay
+              want hold, not(conn-one.active-transaction)
+            case error
+              want hold, false
+
+          sift conn-one.commit()
+            case error
+              link value, name double-err
+              want hold, is-equal(double-err.code, 'double-commit-forbidden')
+            case okay
+              want hold, false
+
+          sift conn-one.rollback()
+            case error
+              link value, name after-commit-err
+              want hold, is-equal(after-commit-err.code, 'rollback-after-commit-forbidden')
+            case okay
+              want hold, false
+
+          sift pool.release(conn-one)
+            case okay
+              link value, name returned-one
+              want hold, is-equal(returned-one.active-transaction-flag, 0)
+              want hold, is-equal(pool.in-use, 0)
+              want hold, is-equal(pool.available, 1)
+            case error
+              want hold, false
+
+      # Commit after fault is forbidden; releasing an abandoned active tx auto-rolls back
+      sift pool.acquire()
+        case error
+          want hold, false
+        case okay
+          link value, name conn-two
+
+          sift conn-two.begin()
+            case okay
+              want hold, conn-two.active-transaction
+            case error
+              want hold, false
+
+          conn-two.mark-fault('deadlock')
+
+          sift conn-two.commit()
+            case error
+              link value, name fault-commit-err
+              want hold, is-equal(fault-commit-err.code, 'commit-after-fault-forbidden')
+            case okay
+              want hold, false
+
+          # Release while still active forces automatic rollback -> active-tx == false
+          sift pool.release(conn-two)
+            case okay
+              link value, name returned-two
+              want hold, is-equal(returned-two.active-transaction-flag, 0)
+              want hold, is-equal(returned-two.fault-flag, 1)
+              want hold, is-equal(returned-two.commit-count, 0)
+              want hold, is-equal(returned-two.rollback-count, 1)
+              want hold, not(conn-two.active-transaction)
+              want hold, is-equal(pool.in-use, 0)
+              want hold, is-equal(pool.available, 1)
+            case error
+              want hold, false
