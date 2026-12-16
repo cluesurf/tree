@@ -1,0 +1,377 @@
+# The real, compiling reader and writer for the OTF cmap table
+# directory and its format 4 / format 12 subtables. The hardest
+# structural shape in the package: `mine at` (offset relative to
+# the cmap table's own start, not the file's — the one real
+# `take` in this package) composed with a format-discriminated
+# union composed with count-directed repetition. See
+# note/project/term/feed/04-otf-case-study.md.
+#
+# The writer is the reverse of the offset problem: a record's
+# subtable offset has to be known before that subtable is
+# written, so every subtable is serialized first (to know its
+# byte length), then the directory is written with a running
+# offset total, then the subtable bytes follow in order — two
+# passes, not one.
+load @term/base/list
+  find push
+  find get
+  find length
+
+load @term/grammar/feed
+  find feed-cursor
+  find feed-writer
+  find seek
+  find get-cursor-position
+  find make-writer
+  find write-bytes
+  find to-bytes
+
+load ../shared/code
+  find read-u16
+  find read-i16
+  find read-u32
+  find write-u16
+  find write-u32
+
+load ./form
+  find otf-cmap-table
+  find otf-cmap-encoding-record
+  find otf-cmap-subtable
+  find otf-cmap-segment
+  find otf-cmap-group
+
+task read-otf-cmap-segments, mark private
+  take cursor, like feed-cursor
+  take count, like number
+  like list, like number
+
+  flex result, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      push(result, read-u16(cursor))
+
+      save index, add(index, 1)
+
+  back result
+
+task read-otf-cmap-signed-segments, mark private
+  take cursor, like feed-cursor
+  take count, like number
+  like list, like number
+
+  flex result, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      push(result, read-i16(cursor))
+
+      save index, add(index, 1)
+
+  back result
+
+task read-otf-cmap-subtable-format-4
+  take cursor, like feed-cursor
+  like otf-cmap-subtable
+
+  firm length, read-u16(cursor)
+  firm language, read-u16(cursor)
+  firm seg-count-x2, read-u16(cursor)
+  firm seg-count, divide(seg-count-x2, 2)
+  firm fixed-header-bytes, add(16, multiply(seg-count, 8))
+
+  fork test
+    hook test, is-below(length, fixed-header-bytes)
+    hold halt 'invalid OTF cmap format 4 subtable length: smaller than segment arrays'
+
+  read-u16(cursor)
+  read-u16(cursor)
+  read-u16(cursor)
+
+  firm end-codes, read-otf-cmap-segments(cursor, seg-count)
+
+  read-u16(cursor)
+
+  firm start-codes, read-otf-cmap-segments(cursor, seg-count)
+  firm id-deltas, read-otf-cmap-signed-segments(cursor, seg-count)
+  firm id-range-offsets, read-otf-cmap-segments(cursor, seg-count)
+
+  flex segments, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, seg-count)
+    hook hold
+      push segments
+        make otf-cmap-segment
+          bind end-code, get(end-codes, index)
+          bind start-code, get(start-codes, index)
+          bind id-delta, get(id-deltas, index)
+          bind id-range-offset, get(id-range-offsets, index)
+
+      save index, add(index, 1)
+
+  firm glyph-id-array-count
+    divide(subtract(length, fixed-header-bytes), 2)
+  firm glyph-id-array, read-otf-cmap-segments(cursor, glyph-id-array-count)
+
+  back
+    make otf-cmap-format-4
+      bind language, language
+      bind segments, segments
+      bind glyph-id-array, glyph-id-array
+
+task read-otf-cmap-groups
+  take cursor, like feed-cursor
+  take count, like number
+  like list, like otf-cmap-group
+
+  flex result, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      push result
+        make otf-cmap-group
+          bind start-char-code, read-u32(cursor)
+          bind end-char-code, read-u32(cursor)
+          bind start-glyph-id, read-u32(cursor)
+
+      save index, add(index, 1)
+
+  back result
+
+task read-otf-cmap-subtable-format-12
+  take cursor, like feed-cursor
+  like otf-cmap-subtable
+
+  read-u16(cursor)
+
+  firm length, read-u32(cursor)
+  firm language, read-u32(cursor)
+  firm num-groups, read-u32(cursor)
+  firm groups, read-otf-cmap-groups(cursor, num-groups)
+
+  back
+    make otf-cmap-format-12
+      bind language, language
+      bind groups, groups
+
+task read-otf-cmap-subtable
+  take cursor, like feed-cursor
+  like otf-cmap-subtable
+
+  firm format, read-u16(cursor)
+
+  fork test
+    hook test, is-equal(format, 4)
+    hold back read-otf-cmap-subtable-format-4(cursor)
+    hook test, is-equal(format, 12)
+    hold back read-otf-cmap-subtable-format-12(cursor)
+
+  back make otf-cmap-format-unsupported, bind format, format
+
+task read-otf-cmap-encoding-record
+  take cursor, like feed-cursor
+  take table-start, like number
+  like otf-cmap-encoding-record
+
+  firm platform-id, read-u16(cursor)
+  firm encoding-id, read-u16(cursor)
+  firm subtable-offset, read-u32(cursor)
+  firm prior, call seek, cursor, subtable-offset, table-start
+  firm subtable, read-otf-cmap-subtable(cursor)
+
+  call seek, cursor, prior
+
+  back
+    make otf-cmap-encoding-record
+      bind platform-id, platform-id
+      bind encoding-id, encoding-id
+      bind subtable-offset, subtable-offset
+      bind subtable, subtable
+
+task read-otf-cmap-table
+  take cursor, like feed-cursor
+  like otf-cmap-table
+
+  firm table-start, get-cursor-position(cursor)
+  firm version, read-u16(cursor)
+  firm table-count, read-u16(cursor)
+
+  flex records, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, table-count)
+    hook hold
+      push(records, read-otf-cmap-encoding-record(cursor, table-start))
+
+      save index, add(index, 1)
+
+  back
+    make otf-cmap-table
+      bind version, version
+      bind records, records
+
+# the largest power of two at most `value`, and how many
+# doublings it took to get there (the binary-search hint fields
+# format 4's header carries: search-range is twice the power,
+# entry-selector the doubling count, range-shift the remainder).
+# Computed, not left as 0 — a reader that trusts the hint fields
+# to binary-search would get a wrong answer from a lazily-zeroed
+# header.
+task otf-cmap-search-hint-power
+  take value, like number
+  like number
+
+  flex power, 1
+
+  walk test
+    hook test, is-maximum(multiply(power, 2), value)
+    hook hold
+      save power, multiply(power, 2)
+
+  back power
+
+task otf-cmap-search-hint-selector
+  take value, like number
+  like number
+
+  flex power, 1
+  flex selector, 0
+
+  walk test
+    hook test, is-maximum(multiply(power, 2), value)
+    hook hold
+      save power, multiply(power, 2)
+      save selector, add(selector, 1)
+
+  back selector
+
+task write-otf-cmap-format-4-bytes
+  take language, like number
+  take segments, like list, like otf-cmap-segment
+  take glyph-id-array, like list, like number
+  like list, like u8
+
+  firm seg-count, length(segments)
+  firm seg-count-x2, multiply(seg-count, 2)
+  firm length, add(add(16, multiply(seg-count, 8)), multiply(length(glyph-id-array), 2))
+  firm search-power, otf-cmap-search-hint-power(seg-count)
+  firm search-range, multiply(search-power, 2)
+  firm writer, make-writer()
+
+  write-u16(writer, 4)
+  write-u16(writer, length)
+  write-u16(writer, language)
+  write-u16(writer, seg-count-x2)
+  write-u16(writer, search-range)
+  write-u16(writer, otf-cmap-search-hint-selector(seg-count))
+  write-u16(writer, subtract(seg-count-x2, search-range))
+
+  walk segments
+    take site, name segment
+    write-u16(writer, segment.end-code)
+
+  write-u16(writer, 0)
+
+  walk segments
+    take site, name segment
+    write-u16(writer, segment.start-code)
+
+  walk segments
+    take site, name segment
+    write-u16(writer, segment.id-delta)
+
+  walk segments
+    take site, name segment
+    write-u16(writer, segment.id-range-offset)
+
+  walk glyph-id-array
+    take site, name value
+    write-u16(writer, value)
+
+  back to-bytes(writer)
+
+task write-otf-cmap-format-12-bytes
+  take language, like number
+  take groups, like list, like otf-cmap-group
+  like list, like u8
+
+  firm num-groups, length(groups)
+  firm length, add(16, multiply(num-groups, 12))
+  firm writer, make-writer()
+
+  write-u16(writer, 12)
+  write-u16(writer, 0)
+  write-u32(writer, length)
+  write-u32(writer, language)
+  write-u32(writer, num-groups)
+
+  walk groups
+    take site, name group
+    write-u32(writer, group.start-char-code)
+    write-u32(writer, group.end-char-code)
+    write-u32(writer, group.start-glyph-id)
+
+  back to-bytes(writer)
+
+task write-otf-cmap-subtable-bytes
+  take subtable, like otf-cmap-subtable
+  like list, like u8
+
+  sift subtable
+    case otf-cmap-format-4
+      link language
+      link segments
+      link glyph-id-array
+      back write-otf-cmap-format-4-bytes(language, segments, glyph-id-array)
+    case otf-cmap-format-12
+      link language
+      link groups
+      back write-otf-cmap-format-12-bytes(language, groups)
+    case otf-cmap-format-unsupported
+      halt 'cannot write an unsupported cmap subtable format'
+
+task write-otf-cmap-table
+  take table, like otf-cmap-table
+  like list, like u8
+
+  firm record-count, length(table.records)
+  flex subtable-bytes-list, make list
+  walk table.records
+    take site, name record
+    push(subtable-bytes-list, write-otf-cmap-subtable-bytes(record.subtable))
+
+  firm writer, make-writer()
+
+  write-u16(writer, table.version)
+  write-u16(writer, record-count)
+
+  flex offset, add(4, multiply(record-count, 8))
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, record-count)
+    hook hold
+      firm record, get(table.records, index)
+      firm subtable-bytes, get(subtable-bytes-list, index)
+
+      write-u16(writer, record.platform-id)
+      write-u16(writer, record.encoding-id)
+      write-u32(writer, offset)
+
+      save offset, add(offset, length(subtable-bytes))
+      save index, add(index, 1)
+
+  walk subtable-bytes-list
+    take site, name subtable-bytes
+    write-bytes(writer, subtable-bytes)
+
+  back to-bytes(writer)

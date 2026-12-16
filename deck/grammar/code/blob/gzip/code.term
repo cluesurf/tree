@@ -1,0 +1,306 @@
+# The real, compiling gzip header/trailer codec (RFC 1952).
+# `compressed-data` stays an opaque block — no DEFLATE here,
+# matching note/project/term/feed/07-implementation.md's step 5
+# scope. Matches the spec sketch in
+# note/project/term/feed/03-worked-examples.md field for field:
+# the flags-byte bitwise tests, the NUL-terminated latin1
+# name/comment fields, the trailer.
+load @term/base/boolean
+  find and
+  find not
+
+load @term/base/list
+  find push
+  find length
+  find join
+
+load @term/base/text
+  find rune-at
+  find rune-code-at
+
+load @term/base/rune
+  find rune-to-text
+
+load @term/base/bit
+  find bitwise-and
+
+load @term/base/integer/unsigned
+  find to-u8
+
+load @term/base/maybe
+  find maybe
+  find some
+  find none
+
+load @term/grammar/feed
+  find feed-cursor
+  find feed-writer
+  find make-cursor
+  find read-byte
+  find read-int
+  find read-bytes
+  find remaining
+  find make-writer
+  find write-byte
+  find write-int
+  find write-bytes
+  find to-bytes
+
+load ./form
+  find gzip-file
+
+# whether a bit is set in a flags byte
+task flag-set, mark private
+  take flags, like number
+  take mask, like number
+  like boolean
+
+  back is-above(bitwise-and(flags, read mask), 0)
+
+task read-gzip-extra, mark private
+  take cursor, like feed-cursor
+  take flags, like number
+  like maybe, like list, like u8
+
+  fork test
+    hook test, flag-set(flags, 0x04)
+    hold
+      firm length
+        read-int cursor
+          2
+          make little
+          make unsigned
+
+      back make some, bind value, read-bytes(cursor, length)
+
+  back make none
+
+# a NUL-terminated latin1 string: the code point of every byte
+# up to (not including) the terminator, joined
+task read-latin1-string, mark private
+  take cursor, like feed-cursor
+  like text
+
+  flex chars, make list
+  flex continue, true
+
+  walk test
+    hook test, continue
+    hook hold
+      fork test
+        hook test, is-equal(remaining(cursor), 0)
+        hold halt 'unterminated gzip latin1 header string'
+
+      firm value, read-byte(cursor)
+
+      fork test
+        hook test, is-equal(value, 0)
+        hold
+          save continue, false
+        miss
+          push(chars, rune-to-text(value))
+
+  back join(chars, '')
+
+# a latin-1 field's bytes as text, the code point of every byte
+# joined: how ./mine.tree's generated reader decodes FNAME and
+# FCOMMENT, since its `mine until` hands back the bytes before
+# the terminator
+task latin1-text
+  take bytes, like maybe, like list, like u8
+  like maybe, like text
+
+  sift bytes
+    case some
+      link value
+      flex chars, make list
+      walk value
+        take site, name one
+        push(chars, rune-to-text(one))
+
+      back make some, bind value, join(chars, '')
+
+    case none
+
+  back make none
+
+task read-gzip-name, mark private
+  take cursor, like feed-cursor
+  take flags, like number
+  like maybe, like text
+
+  fork test
+    hook test, flag-set(flags, 0x08)
+    hold back make some, bind value, read-latin1-string(cursor)
+
+  back make none
+
+task read-gzip-comment, mark private
+  take cursor, like feed-cursor
+  take flags, like number
+  like maybe, like text
+
+  fork test
+    hook test, flag-set(flags, 0x10)
+    hold back make some, bind value, read-latin1-string(cursor)
+
+  back make none
+
+task read-gzip-header-crc16, mark private
+  take cursor, like feed-cursor
+  take flags, like number
+  like maybe, like number
+
+  fork test
+    hook test, flag-set(flags, 0x02)
+    hold
+      back
+        make some
+          bind value
+            read-int cursor
+              2
+              make little
+              make unsigned
+
+  back make none
+
+task read-gzip
+  take input, like list, like u8
+  like gzip-file
+
+  firm cursor, make-cursor(input)
+  firm magic-1, read-byte(cursor)
+  firm magic-2, read-byte(cursor)
+
+  fork test
+    hook test, not(and(is-equal(magic-1, 0x1f), is-equal(magic-2, 0x8b)))
+    hold halt 'not a gzip file'
+
+  firm method, read-byte(cursor)
+  firm flags, read-byte(cursor)
+  firm modified-time
+    read-int cursor
+      4
+      make little
+      make unsigned
+  firm extra-flags, read-byte(cursor)
+  firm os, read-byte(cursor)
+  firm extra, read-gzip-extra(cursor, flags)
+  firm name, read-gzip-name(cursor, flags)
+  firm comment, read-gzip-comment(cursor, flags)
+  firm header-crc16, read-gzip-header-crc16(cursor, flags)
+  firm rest-bytes, remaining(cursor)
+
+  fork test
+    hook test, is-below(rest-bytes, 8)
+    hold halt 'truncated gzip stream: missing 8-byte trailer'
+
+  firm compressed-length, subtract(rest-bytes, 8)
+  firm compressed-data, read-bytes(cursor, compressed-length)
+  firm crc32
+    read-int cursor
+      4
+      make little
+      make unsigned
+  firm input-size
+    read-int cursor
+      4
+      make little
+      make unsigned
+
+  back
+    make gzip-file
+      bind method, method
+      bind flags, flags
+      bind modified-time, modified-time
+      bind extra-flags, extra-flags
+      bind os, os
+      bind extra, extra
+      bind name, read name
+      bind comment, comment
+      bind header-crc16, header-crc16
+      bind compressed-data, compressed-data
+      bind crc32, crc32
+      bind input-size, input-size
+
+# Walks to wherever `char-at` reads empty rather than for
+# `char-count` steps, and takes each code from the one-character
+# string `char-at` returned rather than indexing again with
+# `char-code-at`. Those are three different index spaces across
+# the four backends (the table on `form text-cursor` in
+# ../base.tree), and mixing them here truncated the field AND
+# could write a lone surrogate's value, which is not a byte at
+# all. gzip spells FNAME and FCOMMENT as latin-1, so a
+# well-formed name never exercises the difference; a name that
+# came from somewhere else should fail the `is-above` check
+# below, not silently write half a character.
+task write-latin1-string
+  take writer, like feed-writer
+  take value, like text
+
+  flex index, 0
+
+  walk test
+    hook test, not(is-equal(rune-at(value, index), ''))
+    hook hold
+      firm code, rune-code-at(rune-at(value, index), 0)
+
+      fork test
+        hook test, is-above(read(code), 0xff)
+        hold
+          halt 'a gzip name or comment field is latin-1, and this text holds a character outside it'
+
+      # through `to-u8`, which checks at run time: a code is
+      # never below 0, but `char-code-at` is a host call, so
+      # nothing here proves it, and the check above says why a
+      # code too large is refused
+      write-byte(writer, to-u8(read code))
+
+      save index, add(index, 1)
+
+  write-byte(writer, 0)
+
+task write-gzip
+  take file, like gzip-file
+  like list, like u8
+
+  firm writer, make-writer()
+
+  write-byte(writer, 0x1f)
+  write-byte(writer, 0x8b)
+  write-byte(writer, file.method)
+  write-byte(writer, file.flags)
+  write-int(writer, file.modified-time, 4, make little)
+  write-byte(writer, file.extra-flags)
+  write-byte(writer, file.os)
+
+  sift file.extra
+    case some
+      link value
+      write-int(writer, length(value), 2, make little)
+      write-bytes(writer, value)
+    case none
+
+  sift file.name
+    case some
+      link value
+      write-latin1-string(writer, value)
+    case none
+
+  sift file.comment
+    case some
+      link value
+      write-latin1-string(writer, value)
+    case none
+
+  sift file.header-crc16
+    case some
+      link value
+      write-int(writer, value, 2, make little)
+    case none
+
+  write-bytes(writer, file.compressed-data)
+  write-int(writer, file.crc32, 4, make little)
+  write-int(writer, file.input-size, 4, make little)
+
+  back to-bytes(writer)

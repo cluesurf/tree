@@ -1,0 +1,396 @@
+# The real, compiling reader and writer for a simple-glyph entry
+# in the OTF glyf table. `read-otf-glyph` takes the byte span
+# `loca` already gave a caller (`loca[i]` to `loca[i+1]`) as
+# `byte-length`, so a zero-length span — a real, common case,
+# any glyph with no outline (space, control characters) — is
+# `otf-glyph-empty` without reading a header at all, matching
+# the spec: an empty glyph has no bytes, not a zeroed one.
+#
+# The flag/coordinate encoding is the one genuinely two-pass
+# shape in this package: every point's flag byte comes first
+# (with its own run-length repeat encoding), then every x-delta,
+# then every y-delta — three separate sequential arrays over the
+# SAME point order, not one interleaved pass.
+# `glyf-flatten-points` exists only to give the writer that same
+# flat, contour-boundary-forgetting order to write in.
+#
+# The writer always emits the long (2-byte signed delta, no
+# run-length repeat) coordinate encoding, never the short form:
+# correct per spec either way (short-vector encoding is a size
+# optimization, not a requirement), and it means the writer
+# needs no flag/coordinate-choice heuristics to be correct,
+# matching how `write-int` always uses one representation
+# regardless of what a real font tool might pick to save space.
+load @term/base/list
+  find push
+  find get
+  find length
+
+load @term/base/boolean
+  find and
+
+load @term/base/bit
+  find bitwise-and
+
+load @term/grammar/feed
+  find feed-cursor
+  find feed-writer
+  find make-writer
+  find read-byte
+  find read-bytes
+  find read-int
+  find write-int
+  find write-byte
+  find write-bytes
+  find to-bytes
+
+load ../shared/code
+  find read-u16
+  find write-u16
+
+load ./form
+  find otf-glyph
+  find otf-glyph-point
+
+task read-glyf-end-points
+  take cursor, like feed-cursor
+  take contour-count, like number
+  like list, like number
+
+  flex result, make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, contour-count)
+    hook hold
+      push(result, read-u16(cursor))
+
+      save index, add(index, 1)
+
+  back result
+
+# how many points a simple glyph's flags/coordinate arrays hold:
+# one past the last contour's end-point index, or zero for a
+# glyph with no contours at all (legal, if unusual — an
+# outline-less glyph that still has a header, unlike the true
+# zero-byte `otf-glyph-empty` case above).
+task glyf-point-count
+  take end-points, like list, like number
+  take contour-count, like number
+  like number
+
+  fork test
+    hook test, is-above(contour-count, 0)
+    hold
+      back add(get(end-points, subtract(contour-count, 1)), 1)
+
+  back 0
+
+# one flag byte per point, expanded from the format's own
+# run-length repeat encoding: bit 3 set means the byte right
+# after this one is a repeat COUNT, so the same flag value
+# applies to that many more points beyond this one.
+task read-glyf-flags
+  take cursor, like feed-cursor
+  take point-count, like number
+  like list, like u8
+
+  flex result, like list, like u8
+    make list
+
+  walk test
+    hook test, is-below(length(result), point-count)
+    hook hold
+      firm flag, read-byte(cursor)
+
+      push(result, flag)
+
+      fork test
+        hook test, is-above(bitwise-and(flag, 0x08), 0)
+        hold
+          firm repeat-count, read-byte(cursor)
+          flex copied, 0
+
+          walk test
+            hook test
+              and(is-below(copied, repeat-count), is-below(length(result), point-count))
+            hook hold
+              push(result, flag)
+
+              save copied, add(copied, 1)
+
+  back result
+
+# one coordinate axis's delta for one point, from its own flag
+# byte and the axis's own short/same-or-positive bit pair
+# (0x02/0x10 for x, 0x04/0x20 for y — see
+# read-glyf-coordinates). Reads 0 or 1 or 2 bytes from the
+# cursor as a side effect depending on which case applies, so
+# this has to be its own task with a `send back` per branch — a
+# bare `save` inside a `fork test` arm is scoped to that arm,
+# not the caller (feedback_term_fork_case_param_ shadow's
+# sibling finding, the same reason gzip's and os2's
+# version-gated fields are each their own task too).
+task glyf-coordinate-delta
+  take cursor, like feed-cursor
+  take flag, like number
+  take short-bit, like number
+  take same-bit, like number
+  like number
+
+  fork test
+    hook test, is-above(bitwise-and(flag, short-bit), 0)
+    hold
+      firm magnitude, read-byte(cursor)
+
+      fork test
+        hook test, is-above(bitwise-and(flag, same-bit), 0)
+        hold back magnitude
+
+      back multiply(magnitude, -1)
+
+  fork test
+    hook test, is-above(bitwise-and(flag, same-bit), 0)
+    hold back 0
+
+  back
+    read-int cursor
+      2
+      make big
+      make signed
+
+# every point's running coordinate on one axis, delta-decoded
+# against the flags list already read. `short-bit`/ `same-bit`
+# select which pair of flag bits this axis reads (x: 0x02 short,
+# 0x10 same-or-positive; y: 0x04/0x20), so this one task serves
+# both passes.
+task read-glyf-coordinates
+  take cursor, like feed-cursor
+  take flags, like list, like u8
+  take short-bit, like number
+  take same-bit, like number
+  like list, like number
+
+  flex result, make list
+  flex running, 0
+
+  walk flags
+    take site, name flag
+    save running, add(running, glyf-coordinate-delta(cursor, flag, short-bit, same-bit))
+
+    push(result, running)
+
+  back result
+
+task glyf-point-on-curve
+  take flag, like number
+  like boolean
+
+  back is-above(bitwise-and(flag, 0x01), 0)
+
+# groups the flat per-point flag/x/y arrays back into one point
+# list per contour, using each contour's own end-point index as
+# the boundary.
+task glyf-build-contours
+  take end-points, like list, like number
+  take x-coords, like list, like number
+  take y-coords, like list, like number
+  take flags, like list, like u8
+  like list, like list, like otf-glyph-point
+
+  flex contours, make list
+  flex start, 0
+
+  walk end-points
+    take site, name end
+    flex points, make list
+    flex index, start
+
+    walk test
+      hook test, is-maximum(index, end)
+      hook hold
+        push points
+          make otf-glyph-point
+            bind x, get(x-coords, index)
+            bind y, get(y-coords, index)
+            bind on-curve, glyf-point-on-curve(get(flags, index))
+
+        save index, add(index, 1)
+
+    push(contours, points)
+
+    save start, add(end, 1)
+
+  back contours
+
+task read-otf-glyph
+  take cursor, like feed-cursor
+  take byte-length, like number
+  like otf-glyph
+
+  fork test
+    hook test, is-equal(byte-length, 0)
+    hold back make otf-glyph-empty
+
+  firm number-of-contours
+    read-int cursor
+      2
+      make big
+      make signed
+  firm x-min
+    read-int cursor
+      2
+      make big
+      make signed
+  firm y-min
+    read-int cursor
+      2
+      make big
+      make signed
+  firm x-max
+    read-int cursor
+      2
+      make big
+      make signed
+  firm y-max
+    read-int cursor
+      2
+      make big
+      make signed
+
+  fork test
+    hook test, is-below(number-of-contours, 0)
+    hold
+      back
+        make otf-glyph-composite-unsupported
+          bind x-min, x-min
+          bind y-min, y-min
+          bind x-max, x-max
+          bind y-max, y-max
+
+  firm end-points, read-glyf-end-points(cursor, number-of-contours)
+  firm point-count, glyf-point-count(end-points, number-of-contours)
+  firm instruction-length, read-u16(cursor)
+  firm instructions, read-bytes(cursor, instruction-length)
+  firm flags, read-glyf-flags(cursor, point-count)
+  firm x-coords, read-glyf-coordinates(cursor, flags, 0x02, 0x10)
+  firm y-coords, read-glyf-coordinates(cursor, flags, 0x04, 0x20)
+  firm contours, glyf-build-contours(end-points, x-coords, y-coords, flags)
+
+  back
+    make otf-glyph-simple
+      bind x-min, x-min
+      bind y-min, y-min
+      bind x-max, x-max
+      bind y-max, y-max
+      bind contours, contours
+      bind instructions, instructions
+
+task glyf-end-points-from-contours
+  take contours, like list, like list, like otf-glyph-point
+  like list, like number
+
+  flex result, make list
+  flex total, -1
+
+  walk contours
+    take site, name contour
+    save total, add(total, length(contour))
+
+    push(result, total)
+
+  back result
+
+task glyf-flatten-points
+  take contours, like list, like list, like otf-glyph-point
+  like list, like otf-glyph-point
+
+  flex result, make list
+
+  walk contours
+    take site, name contour
+
+    walk contour
+      take site, name point
+      push(result, point)
+
+  back result
+
+task glyf-flag-byte
+  take on-curve, like boolean
+  like u8
+
+  fork test
+    hook test, on-curve
+    hold back 0x01
+
+  back 0
+
+task write-otf-glyph-simple-bytes
+  take x-min, like number
+  take y-min, like number
+  take x-max, like number
+  take y-max, like number
+  take contours, like list, like list, like otf-glyph-point
+  take instructions, like list, like u8
+  like list, like u8
+
+  firm end-points, glyf-end-points-from-contours(contours)
+  firm writer, make-writer()
+
+  write-int(writer, length(contours), 2, make big)
+  write-int(writer, x-min, 2, make big)
+  write-int(writer, y-min, 2, make big)
+  write-int(writer, x-max, 2, make big)
+  write-int(writer, y-max, 2, make big)
+
+  walk end-points
+    take site, name end
+    write-int(writer, end, 2, make big)
+
+  write-int(writer, length(instructions), 2, make big)
+  write-bytes(writer, instructions)
+
+  firm points, glyf-flatten-points(contours)
+
+  walk points
+    take site, name point
+    write-byte(writer, glyf-flag-byte(point.on-curve))
+
+  flex running-x, 0
+
+  walk points
+    take site, name point
+    write-int(writer, subtract(point.x, running-x), 2, make big)
+
+    save running-x, point.x
+
+  flex running-y, 0
+
+  walk points
+    take site, name point
+    write-int(writer, subtract(point.y, running-y), 2, make big)
+
+    save running-y, point.y
+
+  back to-bytes(writer)
+
+task write-otf-glyph
+  take glyph, like otf-glyph
+  like list, like u8
+
+  sift glyph
+    case otf-glyph-empty
+      back make list
+    case otf-glyph-composite-unsupported
+      halt 'cannot write an unsupported composite glyph'
+
+    case otf-glyph-simple
+      link x-min
+      link y-min
+      link x-max
+      link y-max
+      link contours
+      link instructions
+      back
+        write-otf-glyph-simple-bytes(x-min, y-min, x-max, y-max, contours, instructions)
