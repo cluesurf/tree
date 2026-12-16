@@ -13,6 +13,7 @@ Tree holds domain decks that plug into `@term/base` without inflating the core l
 - [`@tree/intelligence`](deck/intelligence/deck.term) holds classical ML, GBDT, clustering, anomaly detection, tensors, autograd, quantization, ONNX, LLM inference, RAG, structured outputs, evals, guardrails, agents, MCP client and server, NLP, computer vision, reinforcement learning, and ML operations.
 - [`@tree/interface`](deck/interface/deck.term) holds declarative UI components, styling, fonts, layouts, and interactive interface logic.
 - [`@tree/media/base`](deck/media/deck.term) holds image transforms, PNG/PPM codecs, Open Graph SVG rendering, PDF generation, WAV audio, and DSP filters.
+- [`@tree/provider`](deck/provider/deck.term) holds thin third-party API connectors starting with live OpenAI, Anthropic, Gemini, local `llama.cpp`, and `vllm` streaming intelligence clients.
 - [`@tree/robotics`](deck/robotics/deck.term) holds deterministic robotics foundations, safety invariants, simulation, hardware buses, sensors, actuators, controllers, estimation, SLAM, URDF/SDF robot descriptions, perception, voxel worlds, motion planning, missions, fleet dispatch, MCAP recording, and bridge adapters.
 
 ## Layout

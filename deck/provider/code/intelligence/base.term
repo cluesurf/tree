@@ -1,0 +1,397 @@
+# Shared provider-neutral types, error classification, retry
+# backoff, and incremental Server-Sent Events (SSE) wire parser
+# for `@tree/provider/intelligence`.
+mark stable
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find index-of
+  find replace-all
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+
+# Supported frontier and local language-model provider
+# protocols.
+form provider-kind
+  case openai
+  case anthropic
+  case gemini
+  case llama-cpp
+  case vllm
+  case openai-compatible
+
+# Endpoint connection target and authentication credentials.
+form provider-endpoint
+  link kind, like provider-kind
+  link base-url, like text
+  link api-key, like text
+  link model, like text
+  link organization, like maybe, like text
+    fall make none
+  link timeout-milliseconds, like number
+    fall 60000
+  link maximum-retries, like number
+    fall 2
+
+# Speaker role inside a provider-neutral chat conversation.
+form turn-role
+  case system
+  case user
+  case assistant
+  case tool
+
+# Single conversation turn with optional tool call metadata.
+form turn-message
+  link role, like turn-role
+  link content, like text
+  link tool-call-id, like maybe, like text
+    fall make none
+  link name, like maybe, like text
+    fall make none
+
+# JSON-Schema-backed function tool advertised to a language
+# model.
+form tool-declaration
+  link name, like text
+  link description, like text
+  link parameters-json, like text
+
+# Model-requested tool invocation returned in a completion or
+# stream.
+form tool-invocation
+  link identifier, like text
+  link name, like text
+  link arguments-json, like text
+
+# Structured JSON output mode requested from a provider.
+form response-format
+  case plain-text
+  case json-object
+  case json-schema
+    link schema-name, like text
+    link schema-json, like text
+
+# Unified generation request across OpenAI, Anthropic, Gemini,
+# local `llama.cpp`, and `vllm`.
+form completion-request
+  link messages, like list, like turn-message
+  link tools, like list, like tool-declaration
+  link response-format, like response-format
+    fall make response-format.plain-text
+  link temperature, like float
+    fall 0.2
+  link top-p, like float
+    fall 1.0
+  link maximum-tokens, like number
+    fall 1024
+  link stop-sequences, like list, like text
+  link thinking-budget-tokens, like number
+    fall 0
+
+# Token usage accounting normalized across all providers.
+form usage-summary
+  link input-tokens, like number
+  link output-tokens, like number
+  link cached-tokens, like number
+    fall 0
+  link total-tokens, like number
+
+# Unified non-streaming generation response.
+form completion-response
+  link identifier, like text
+  link model, like text
+  link content, like text
+  link thinking, like text
+  link tool-calls, like list, like tool-invocation
+  link finish-reason, like text
+  link usage, like usage-summary
+
+# Unified real-time streaming event emitted from SSE chunks.
+form stream-event
+  case text-delta
+    link text, like text
+  case thinking-delta
+    link text, like text
+  case tool-call-delta
+    link index, like number
+    link identifier, like text
+    link name, like text
+    link arguments-delta, like text
+  case usage-update
+    link usage, like usage-summary
+  case completed
+    link finish-reason, like text
+  case failed
+    link message, like text
+
+# Unified embedding request for dense vector generation.
+form embedding-request
+  link inputs, like list, like text
+  link dimensions, like number
+    fall 0
+
+# Unified dense embedding response.
+form embedding-response
+  link model, like text
+  link vectors, like list, like list, like float
+  link total-tokens, like number
+
+# Normalized provider error categories.
+form error-kind
+  case unauthorized
+  case rate-limited
+  case context-length
+  case bad-request
+  case server-error
+  case network-error
+  case parse-error
+
+# Structured provider failure carrying HTTP status and
+# retryability.
+form provider-error
+  link kind, like error-kind
+  link status-code, like number
+  link message, like text
+  link retryable, like boolean
+
+# Single parsed Server-Sent Events (SSE) frame.
+form sse-frame
+  link event-type, like text
+  link data, like text
+
+# Incremental UTF-8 Server-Sent Events (SSE) frame buffer that
+# handles arbitrary TCP/HTTP chunk boundaries safely.
+form sse-parser, mark shared
+  link buffer, like text
+
+  # Push a newly arrived text chunk and return all complete SSE
+  # frames delimited by blank lines (`\n\n`).
+  task push
+    take self
+    take chunk, like text
+    like list, like sse-frame
+
+    firm normalized, replace-all(replace-all(chunk, '\r\n', '\n'), '\r', '\n')
+
+    save self.buffer, '{self.buffer}{normalized}'
+    flex frames, like list, like sse-frame
+      make list
+    firm max-steps, add(rune-count(self.buffer), 1)
+
+    flex step, 0
+    flex done, false
+
+    walk test
+      hook test, and(not(done), is-below(step, max-steps))
+      hook hold
+        firm split-at, index-of(self.buffer, '\n\n')
+
+        fork test, is-below(split-at, 0)
+          hold
+            save done, true
+          miss
+            firm raw-block, substring(self.buffer, 0, split-at)
+            save self.buffer, substring(self.buffer, add(split-at, 2))
+            firm parsed, decode-sse-block(raw-block)
+
+            fork test
+              hook test
+                or
+                  is-unequal(parsed.data, '')
+                  is-unequal(parsed.event-type, '')
+              hold
+                frames.push(parsed)
+
+        save step, add(step, 1)
+
+    back frames
+
+  # Flush any trailing buffered SSE block at end-of-stream.
+  task finish
+    take self
+    like list, like sse-frame
+
+    flex frames, like list, like sse-frame
+      make list
+    firm remaining, trim(self.buffer)
+    save self.buffer, ''
+
+    fork test, is-unequal(remaining, '')
+      hold
+        firm parsed, decode-sse-block(remaining)
+
+        fork test
+          hook test
+            or
+              is-unequal(parsed.data, '')
+              is-unequal(parsed.event-type, '')
+          hold
+            frames.push(parsed)
+
+    back frames
+
+# Decode one raw SSE block (lines between blank-line
+# separators).
+task decode-sse-block, mark private
+  take block, like text
+  like sse-frame
+
+  firm lines, split(block, '\n')
+
+  flex event-name, ''
+  flex data-acc, ''
+  firm count, lines.length
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      firm line, get(lines, idx)
+
+      fork test, starts-with(line, 'event:')
+        hold
+          save event-name, trim(substring(line, 6))
+        miss
+          fork test, starts-with(line, 'data:')
+            hold
+              firm payload, trim(substring(line, 5))
+
+              fork test, is-equal(data-acc, '')
+                hold
+                  save data-acc, payload
+                miss
+                  save data-acc, '{data-acc}\n{payload}'
+
+      save idx, add(idx, 1)
+
+  back
+    make sse-frame
+      bind event-type, event-name
+      bind data, data-acc
+
+# Create an empty incremental `sse-parser`.
+task make-sse-parser
+  like sse-parser
+
+  back make sse-parser, bind buffer, ''
+
+# Classify an HTTP status code and response body into a
+# structured `provider-error`.
+task classify-status
+  take status-code, like number
+  take body, like text
+  like provider-error
+
+  fork test
+    hook test
+      or
+        is-equal(status-code, 401)
+        is-equal(status-code, 403)
+    hold
+      back
+        make provider-error
+          bind kind, make error-kind.unauthorized
+          bind status-code, status-code
+          bind message, body
+          bind retryable, false
+  fork test, is-equal(status-code, 429)
+    hold
+      back
+        make provider-error
+          bind kind, make error-kind.rate-limited
+          bind status-code, status-code
+          bind message, body
+          bind retryable, true
+  fork test, is-minimum(status-code, 500)
+    hold
+      back
+        make provider-error
+          bind kind, make error-kind.server-error
+          bind status-code, status-code
+          bind message, body
+          bind retryable, true
+
+  back
+    make provider-error
+      bind kind, make error-kind.bad-request
+      bind status-code, status-code
+      bind message, body
+      bind retryable, false
+
+# Compute capped exponential retry backoff in milliseconds for
+# zero-indexed `attempt`.
+task backoff-milliseconds
+  take attempt, like number
+  take base-milliseconds, like number
+    fall 250
+  like number
+
+  flex delay, base-milliseconds
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, attempt)
+    hook hold
+      save delay, multiply(delay, 2)
+
+      fork test, is-above(delay, 16000)
+        hold
+          save delay, 16000
+
+      save step, add(step, 1)
+
+  back delay
+
+# Create a minimal user-only `completion-request` with sensible
+# defaults.
+task simple-request
+  take prompt, like text
+  take system-prompt, like text
+    fall ''
+  like completion-request
+
+  flex messages, like list, like turn-message
+    make list
+  firm no-text, like maybe, like text
+    make none
+
+  fork test, is-unequal(trim(system-prompt), '')
+    hold
+      messages.push
+        make turn-message
+          bind role, make turn-role.system
+          bind content, system-prompt
+          bind tool-call-id, no-text
+          bind name, no-text
+
+  messages.push
+    make turn-message
+      bind role, make turn-role.user
+      bind content, prompt
+      bind tool-call-id, no-text
+      bind name, no-text
+
+  flex no-tools, like list, like tool-declaration
+    make list
+  flex no-stops, like list, like text
+    make list
+
+  back
+    make completion-request
+      bind messages, messages
+      bind tools, no-tools
+      bind response-format, make response-format.plain-text
+      bind temperature, 0.2
+      bind top-p, 1.0
+      bind maximum-tokens, 1024
+      bind stop-sequences, no-stops
+      bind thinking-budget-tokens, 0

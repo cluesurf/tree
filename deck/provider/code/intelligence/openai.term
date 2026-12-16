@@ -1,0 +1,713 @@
+# OpenAI, local `llama.cpp`, `vllm`, and OpenAI-compatible wire
+# protocol codecs for `@tree/provider/intelligence`:
+#
+# - Preset endpoints (`openai-endpoint`, `llama-cpp-endpoint`,
+#   `vllm-endpoint`, `compatible-endpoint`)
+# - Chat Completions JSON request/response encoder & decoder
+#   (messages, tool schemas, JSON Schema `response_format`,
+#   `reasoning_content`, token usage)
+# - Live SSE stream frame decoder (`decode-chat-stream-frame`)
+# - `/v1/embeddings` request & response codec
+mark stable
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-number
+  find as-text
+  find format, name json-format
+  find from-boolean
+  find from-number
+  find from-text
+  find get-field
+  find is-array
+  find is-null
+  find is-object
+  find is-text
+  find make-array
+  find make-object
+  find parse, name json-parse
+  find push-item
+  find set-field
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find ends-with
+  find rune-count
+  find substring
+  find trim
+
+load ./base
+  find completion-request
+  find completion-response
+  find embedding-request
+  find embedding-response
+  find error-kind
+  find provider-endpoint
+  find provider-error
+  find provider-kind
+  find response-format
+  find sse-frame
+  find stream-event
+  find tool-declaration
+  find tool-invocation
+  find turn-message
+  find turn-role
+  find usage-summary
+
+# Strip trailing slash from a base URL.
+task strip-slash, mark private
+  take url, like text
+  like text
+
+  firm cleaned, trim(url)
+
+  fork test, ends-with(cleaned, '/')
+    hold
+      back substring(cleaned, 0, subtract(rune-count(cleaned), 1))
+
+  back cleaned
+
+# Build a preset OpenAI cloud API endpoint.
+task cloud-endpoint
+  take api-key, like text
+  take model, like text
+    fall 'gpt-4o-mini'
+  like provider-endpoint
+
+  firm no-org, like maybe, like text
+    make none
+
+  back
+    make provider-endpoint
+      bind kind, make provider-kind.openai
+      bind base-url, 'https://api.openai.com/v1'
+      bind api-key, api-key
+      bind model, model
+      bind organization, no-org
+      bind timeout-milliseconds, 60000
+      bind maximum-retries, 2
+
+# Build a preset local `llama.cpp` server endpoint
+# (`http://127.0.0.1:8080/v1` by default).
+task llama-cpp-endpoint
+  take model, like text
+  take base-url, like text
+    fall 'http://127.0.0.1:8080/v1'
+  like provider-endpoint
+
+  firm no-org, like maybe, like text
+    make none
+
+  back
+    make provider-endpoint
+      bind kind, make provider-kind.llama-cpp
+      bind base-url, strip-slash(base-url)
+      bind api-key, 'local-llama-cpp'
+      bind model, model
+      bind organization, no-org
+      bind timeout-milliseconds, 120000
+      bind maximum-retries, 1
+
+# Build a preset local `vllm` OpenAI-compatible server endpoint
+# (`http://127.0.0.1:8000/v1` by default).
+task vllm-endpoint
+  take model, like text
+  take base-url, like text
+    fall 'http://127.0.0.1:8000/v1'
+  take api-key, like text
+    fall 'EMPTY'
+  like provider-endpoint
+
+  firm no-org, like maybe, like text
+    make none
+
+  back
+    make provider-endpoint
+      bind kind, make provider-kind.vllm
+      bind base-url, strip-slash(base-url)
+      bind api-key, api-key
+      bind model, model
+      bind organization, no-org
+      bind timeout-milliseconds, 120000
+      bind maximum-retries, 2
+
+# Build a custom OpenAI-compatible gateway endpoint.
+task compatible-endpoint
+  take base-url, like text
+  take api-key, like text
+  take model, like text
+  like provider-endpoint
+
+  firm no-org, like maybe, like text
+    make none
+
+  back
+    make provider-endpoint
+      bind kind, make provider-kind.openai-compatible
+      bind base-url, strip-slash(base-url)
+      bind api-key, api-key
+      bind model, model
+      bind organization, no-org
+      bind timeout-milliseconds, 60000
+      bind maximum-retries, 2
+
+# Build HTTP headers for OpenAI / llama.cpp / vllm requests.
+task chat-headers
+  take endpoint, like provider-endpoint
+  like hash
+    like text
+    like text
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('content-type', 'application/json')
+
+  fork test, is-unequal(trim(endpoint.api-key), '')
+    hold
+      headers.set('authorization', 'Bearer {endpoint.api-key}')
+
+  sift endpoint.organization
+    case none
+    case some
+      link value, name org-id
+      headers.set('openai-organization', org-id)
+
+  back headers
+
+# Resolve the `/chat/completions` URL for `endpoint`.
+task chat-url
+  take endpoint, like provider-endpoint
+  like text
+
+  firm root, strip-slash(endpoint.base-url)
+  back '{root}/chat/completions'
+
+# Resolve the `/embeddings` URL for `endpoint`.
+task embeddings-url
+  take endpoint, like provider-endpoint
+  like text
+
+  firm root, strip-slash(endpoint.base-url)
+  back '{root}/embeddings'
+
+# Map `turn-role` to OpenAI role string.
+task role-text, mark private
+  take role, like turn-role
+  like text
+
+  sift role
+    case system
+      back 'system'
+    case user
+      back 'user'
+    case assistant
+      back 'assistant'
+    case tool
+      back 'tool'
+
+# Encode a `completion-request` into an OpenAI Chat Completions
+# JSON body (`stream = true` enables SSE streaming with usage).
+task encode-chat-body
+  take endpoint, like provider-endpoint
+  take request, like completion-request
+  take stream, like boolean
+    fall false
+  like text
+
+  firm root, make-object()
+
+  set-field(root, 'model', from-text(endpoint.model))
+  set-field(root, 'temperature', from-number(request.temperature))
+  set-field(root, 'top_p', from-number(request.top-p))
+  set-field(root, 'max_tokens', from-number(to-decimal(request.maximum-tokens)))
+  set-field(root, 'stream', from-boolean(stream))
+
+  fork test, stream
+    hold
+      firm stream-opts, make-object()
+
+      set-field(stream-opts, 'include_usage', from-boolean(true))
+      set-field(root, 'stream_options', stream-opts)
+
+  firm messages-arr, make-array()
+  firm msg-count, request.messages.length
+  flex m-idx, 0
+
+  walk test
+    hook test, is-below(m-idx, msg-count)
+    hook hold
+      firm msg, get(request.messages, m-idx)
+      firm item, make-object()
+
+      set-field(item, 'role', from-text(role-text(msg.role)))
+      set-field(item, 'content', from-text(msg.content))
+
+      sift msg.tool-call-id
+        case none
+        case some
+          link value, name call-id
+          set-field(item, 'tool_call_id', from-text(call-id))
+
+      sift msg.name
+        case none
+        case some
+          link value, name speaker
+          set-field(item, 'name', from-text(speaker))
+
+      push-item(messages-arr, item)
+
+      save m-idx, add(m-idx, 1)
+
+  set-field(root, 'messages', messages-arr)
+
+  fork test, is-above(request.tools.length, 0)
+    hold
+      firm tools-arr, make-array()
+      firm tool-count, request.tools.length
+      flex t-idx, 0
+
+      walk test
+        hook test, is-below(t-idx, tool-count)
+        hook hold
+          firm tool, get(request.tools, t-idx)
+          firm fn-obj, make-object()
+
+          set-field(fn-obj, 'name', from-text(tool.name))
+          set-field(fn-obj, 'description', from-text(tool.description))
+          set-field(fn-obj, 'parameters', json-parse(tool.parameters-json))
+
+          firm wrap, make-object()
+
+          set-field(wrap, 'type', from-text('function'))
+          set-field(wrap, 'function', fn-obj)
+          push-item(tools-arr, wrap)
+
+          save t-idx, add(t-idx, 1)
+
+      set-field(root, 'tools', tools-arr)
+
+  fork test, is-above(request.stop-sequences.length, 0)
+    hold
+      firm stops-arr, make-array()
+      firm stop-count, request.stop-sequences.length
+      flex s-idx, 0
+
+      walk test
+        hook test, is-below(s-idx, stop-count)
+        hook hold
+          push-item(stops-arr, from-text(get(request.stop-sequences, s-idx)))
+
+          save s-idx, add(s-idx, 1)
+
+      set-field(root, 'stop', stops-arr)
+
+  sift request.response-format
+    case plain-text
+    case json-object
+      firm fmt, make-object()
+
+      set-field(fmt, 'type', from-text('json_object'))
+      set-field(root, 'response_format', fmt)
+
+    case json-schema
+      link schema-name, name s-name
+      link schema-json, name s-json
+      firm fmt, make-object()
+
+      set-field(fmt, 'type', from-text('json_schema'))
+
+      firm js-obj, make-object()
+
+      set-field(js-obj, 'name', from-text(s-name))
+      set-field(js-obj, 'strict', from-boolean(true))
+      set-field(js-obj, 'schema', json-parse(s-json))
+      set-field(fmt, 'json_schema', js-obj)
+      set-field(root, 'response_format', fmt)
+
+  back json-format(root)
+
+# Safe integer extraction from a JSON field with fallback 0.
+task json-int-or, mark private
+  take obj, like dynamic
+  take field-name, like text
+  like number
+
+  fork test, not(is-object(obj))
+    hold back 0
+
+  firm raw, get-field(obj, field-name)
+
+  fork test
+    hook test
+      or
+        is-null(raw)
+        is-text(raw)
+        is-array(raw)
+        is-object(raw)
+    hold back 0
+
+  back to-number(as-number(raw))
+
+# Decode a non-streaming OpenAI / llama.cpp / vllm Chat
+# Completions JSON response into `completion-response`.
+task decode-chat-response
+  take raw-body, like text
+  like result
+    like completion-response
+    like provider-error
+
+  firm parsed, json-parse(raw-body)
+
+  fork test, not(is-object(parsed))
+    hold
+      back
+        make error
+          bind value
+            make provider-error
+              bind kind, make error-kind.parse-error
+              bind status-code, 0
+              bind message, 'chat completion response is not a JSON object'
+              bind retryable, false
+
+  firm id-val, get-field(parsed, 'id')
+  firm identifier
+    fork test, is-text(id-val)
+      hold
+        as-text(id-val)
+      miss
+        ''
+  firm model-val, get-field(parsed, 'model')
+  firm model-name
+    fork test, is-text(model-val)
+      hold
+        as-text(model-val)
+      miss
+        ''
+
+  flex content, ''
+  flex thinking, ''
+  flex finish-reason, ''
+  flex tool-calls, like list, like tool-invocation
+    make list
+  firm choices, get-field(parsed, 'choices')
+
+  fork test
+    hook test
+      and
+        is-array(choices)
+        is-above(array-size(choices), 0)
+    hold
+      firm first, array-item(choices, 0)
+      firm finish-val, get-field(first, 'finish_reason')
+
+      fork test, is-text(finish-val)
+        hold
+          save finish-reason, as-text(finish-val)
+
+      firm msg, get-field(first, 'message')
+
+      fork test, is-object(msg)
+        hold
+          firm text-val, get-field(msg, 'content')
+
+          fork test, is-text(text-val)
+            hold
+              save content, as-text(text-val)
+
+          firm reason-val, get-field(msg, 'reasoning_content')
+
+          fork test, is-text(reason-val)
+            hold
+              save thinking, as-text(reason-val)
+
+          firm calls-val, get-field(msg, 'tool_calls')
+
+          fork test, is-array(calls-val)
+            hold
+              firm call-count, array-size(calls-val)
+              flex c-idx, 0
+
+              walk test
+                hook test, is-below(c-idx, call-count)
+                hook hold
+                  firm entry, array-item(calls-val, c-idx)
+                  firm cid, as-text(get-field(entry, 'id'))
+                  firm fn-obj, get-field(entry, 'function')
+                  firm fname, as-text(get-field(fn-obj, 'name'))
+                  firm fargs, as-text(get-field(fn-obj, 'arguments'))
+
+                  tool-calls.push
+                    make tool-invocation
+                      bind identifier, cid
+                      bind name, fname
+                      bind arguments-json, fargs
+
+                  save c-idx, add(c-idx, 1)
+
+  firm usage-obj, get-field(parsed, 'usage')
+  firm in-toks, json-int-or(usage-obj, 'prompt_tokens')
+  firm out-toks, json-int-or(usage-obj, 'completion_tokens')
+  firm total-toks, json-int-or(usage-obj, 'total_tokens')
+  firm details, get-field(usage-obj, 'prompt_tokens_details')
+  firm cached-toks, json-int-or(details, 'cached_tokens')
+
+  back
+    make okay
+      bind value
+        make completion-response
+          bind identifier, identifier
+          bind model, model-name
+          bind content, content
+          bind thinking, thinking
+          bind tool-calls, tool-calls
+          bind finish-reason, finish-reason
+          bind usage
+            make usage-summary
+              bind input-tokens, in-toks
+              bind output-tokens, out-toks
+              bind cached-tokens, cached-toks
+              bind total-tokens, total-toks
+
+# Decode one SSE frame from an OpenAI / llama.cpp / vllm stream
+# into zero or more normalized `stream-event` items.
+task decode-chat-frame
+  take frame, like sse-frame
+  like list, like stream-event
+
+  flex events, like list, like stream-event
+    make list
+  firm payload, trim(frame.data)
+
+  fork test, is-equal(payload, '')
+    hold back events
+
+  fork test, is-equal(payload, '[DONE]')
+    hold
+      events.push make stream-event.completed, bind finish-reason, 'stop'
+      back events
+
+  firm parsed, json-parse(payload)
+
+  fork test, not(is-object(parsed))
+    hold back events
+
+  firm choices, get-field(parsed, 'choices')
+
+  fork test
+    hook test
+      and
+        is-array(choices)
+        is-above(array-size(choices), 0)
+    hold
+      firm first, array-item(choices, 0)
+      firm delta, get-field(first, 'delta')
+
+      fork test, is-object(delta)
+        hold
+          firm r-val, get-field(delta, 'reasoning_content')
+
+          fork test
+            hook test
+              and
+                is-text(r-val)
+                is-unequal(as-text(r-val), '')
+            hold
+              events.push make stream-event.thinking-delta, bind text, as-text(r-val)
+
+          firm c-val, get-field(delta, 'content')
+
+          fork test
+            hook test
+              and
+                is-text(c-val)
+                is-unequal(as-text(c-val), '')
+            hold
+              events.push make stream-event.text-delta, bind text, as-text(c-val)
+
+          firm tc-arr, get-field(delta, 'tool_calls')
+
+          fork test, is-array(tc-arr)
+            hold
+              firm tc-count, array-size(tc-arr)
+              flex ti, 0
+
+              walk test
+                hook test, is-below(ti, tc-count)
+                hook hold
+                  firm entry, array-item(tc-arr, ti)
+                  firm idx, json-int-or(entry, 'index')
+                  firm cid-v, get-field(entry, 'id')
+                  firm cid
+                    fork test, is-text(cid-v)
+                      hold
+                        as-text(cid-v)
+                      miss
+                        ''
+                  firm fn-obj, get-field(entry, 'function')
+                  firm fn-name-v, get-field(fn-obj, 'name')
+                  firm fn-name
+                    fork test, is-text(fn-name-v)
+                      hold
+                        as-text(fn-name-v)
+                      miss
+                        ''
+                  firm fn-args-v, get-field(fn-obj, 'arguments')
+                  firm fn-args
+                    fork test, is-text(fn-args-v)
+                      hold
+                        as-text(fn-args-v)
+                      miss
+                        ''
+
+                  events.push
+                    make stream-event.tool-call-delta
+                      bind index, idx
+                      bind identifier, cid
+                      bind name, fn-name
+                      bind arguments-delta, fn-args
+
+                  save ti, add(ti, 1)
+
+      firm fin, get-field(first, 'finish_reason')
+
+      fork test
+        hook test, and(is-text(fin), is-unequal(as-text(fin), ''))
+        hold
+          events.push make stream-event.completed, bind finish-reason, as-text(fin)
+
+  firm usage-obj, get-field(parsed, 'usage')
+
+  fork test, is-object(usage-obj)
+    hold
+      events.push
+        make stream-event.usage-update
+          bind usage
+            make usage-summary
+              bind input-tokens, json-int-or(usage-obj, 'prompt_tokens')
+              bind output-tokens, json-int-or(usage-obj, 'completion_tokens')
+              bind cached-tokens, 0
+              bind total-tokens, json-int-or(usage-obj, 'total_tokens')
+
+  back events
+
+# Encode an OpenAI / llama.cpp / vllm `/v1/embeddings` JSON
+# body.
+task encode-embeddings-body
+  take endpoint, like provider-endpoint
+  take request, like embedding-request
+  like text
+
+  firm root, make-object()
+
+  set-field(root, 'model', from-text(endpoint.model))
+
+  firm arr, make-array()
+  firm count, request.inputs.length
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, count)
+    hook hold
+      push-item(arr, from-text(get(request.inputs, idx)))
+
+      save idx, add(idx, 1)
+
+  set-field(root, 'input', arr)
+
+  fork test, is-above(request.dimensions, 0)
+    hold
+      set-field(root, 'dimensions', from-number(to-decimal(request.dimensions)))
+
+  back json-format(root)
+
+# Decode an OpenAI / llama.cpp / vllm `/v1/embeddings` JSON
+# response.
+task decode-embeddings-response
+  take raw-body, like text
+  like result
+    like embedding-response
+    like provider-error
+
+  firm parsed, json-parse(raw-body)
+
+  fork test, not(is-object(parsed))
+    hold
+      back
+        make error
+          bind value
+            make provider-error
+              bind kind, make error-kind.parse-error
+              bind status-code, 0
+              bind message, 'embeddings response is not a JSON object'
+              bind retryable, false
+
+  firm model-v, get-field(parsed, 'model')
+  firm model-name
+    fork test, is-text(model-v)
+      hold
+        as-text(model-v)
+      miss
+        ''
+  flex vectors, like list, like list, like float
+    make list
+  firm data-arr, get-field(parsed, 'data')
+
+  fork test, is-array(data-arr)
+    hold
+      firm count, array-size(data-arr)
+      flex idx, 0
+
+      walk test
+        hook test, is-below(idx, count)
+        hook hold
+          firm item, array-item(data-arr, idx)
+          firm emb, get-field(item, 'embedding')
+          flex vec, like list, like float
+            make list
+
+          fork test, is-array(emb)
+            hold
+              firm dim, array-size(emb)
+              flex d, 0
+
+              walk test
+                hook test, is-below(d, dim)
+                hook hold
+                  vec.push(as-number(array-item(emb, d)))
+
+                  save d, add(d, 1)
+
+          vectors.push(vec)
+
+          save idx, add(idx, 1)
+
+  firm usage-obj, get-field(parsed, 'usage')
+
+  back
+    make okay
+      bind value
+        make embedding-response
+          bind model, model-name
+          bind vectors, vectors
+          bind total-tokens, json-int-or(usage-obj, 'total_tokens')

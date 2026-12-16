@@ -1,0 +1,923 @@
+# Binary HuggingFace `.safetensors` reader, writer, validator,
+# and live Transformer serializer for `@tree/intelligence`:
+#
+# - Exact wire layout: `[u64 LE header_length][UTF-8 JSON header]
+#   [contiguous raw tensor payload bytes]`
+# - Strict header validation rejecting out-of-bounds, negative,
+#   reversed, or overlapping tensor byte ranges
+# - Native decoding for `F32`, `F16`, `BF16`, `I8`, and `U8`
+# - Live round-trip `write-safe-model` and `load-safe-model` using standard
+#   HuggingFace Llama/Qwen tensor names (`model.embed_tokens.weight`,
+#   `model.layers.{i}.self_attn.{q,k,v,o}_proj.weight`,
+#   `model.layers.{i}.mlp.{gate,up,down}_proj.weight`,
+#   `model.norm.weight`, `lm_head.weight`)
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-number
+  find as-text
+  find format, name json-format
+  find from-number
+  find from-text, name json-from-text
+  find get-field
+  find is-array
+  find is-object
+  find is-text
+  find make-array
+  find make-object
+  find object-keys
+  find parse, name json-parse
+  find push-item
+  find set-field
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/result
+  find result
+
+load ../base/fault
+  find fault-code
+  find intelligence-fault
+  find issue, name make-fault
+
+load ./gguf
+  find decode-bfloat16
+  find decode-float16
+
+load ./native/accelerator
+  find bits-to-float32
+  find float32-to-bits
+
+load ./transformer
+  find decoder-layer-weights
+  find linear-weights
+  find model-configuration
+  find swiglu-weights
+  find transformer-model
+
+# Supported `.safetensors` tensor element dtypes.
+form safe-dtype
+  case f32
+  case f16
+  case bf16
+  case i8
+  case u8
+  case unknown
+
+# Single tensor header entry in a `.safetensors` file.
+form safe-tensor-entry
+  link name, like text
+  link dtype, like safe-dtype
+  link shape, like list, like number
+  link start-offset, like number
+  link end-offset, like number
+
+# Parsed binary `.safetensors` archive with validated offsets,
+# `__metadata__` map, and raw byte payload.
+form safetensors-archive
+  link header-length, like number
+  link data-offset, like number
+  link metadata
+    like hash
+      like text
+      like text
+  link tensors
+    like hash
+      like text
+      like safe-tensor-entry
+  link tensor-names, like list, like text
+  link raw-bytes, like bytes
+
+# Internal staged tensor used during `.safetensors` encoding.
+form staged-safe-tensor, mark hide
+  link name, like text
+  link shape, like list, like number
+  link values, like list, like float
+
+# Write a 32-bit unsigned little-endian integer.
+task write-u32-le, mark private
+  take builder, like byte-builder
+  take value, like number
+  like number
+
+  builder.append-byte(bitwise-and(value, 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 16), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 24), 255))
+
+  back 4
+
+# Write a 64-bit unsigned little-endian integer.
+task write-u64-le, mark private
+  take builder, like byte-builder
+  take value, like number
+  like number
+
+  firm low, modulo(value, 4294967296)
+  firm high, divide(subtract(value, low), 4294967296)
+
+  write-u32-le(builder, low)
+  write-u32-le(builder, high)
+
+  back 8
+
+# Read a 16-bit unsigned little-endian integer.
+task read-u16-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm b0, byte-at-or(data, offset, 0)
+  firm b1, byte-at-or(data, add(offset, 1), 0)
+
+  back add(b0, multiply(b1, 256))
+
+# Read a 32-bit unsigned little-endian integer.
+task read-u32-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm b0, byte-at-or(data, offset, 0)
+  firm b1, byte-at-or(data, add(offset, 1), 0)
+  firm b2, byte-at-or(data, add(offset, 2), 0)
+  firm b3, byte-at-or(data, add(offset, 3), 0)
+
+  back add(add(b0, multiply(b1, 256)), add(multiply(b2, 65536), multiply(b3, 16777216)))
+
+# Read a 64-bit unsigned little-endian integer.
+task read-u64-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm low, read-u32-le(data, offset)
+  firm high, read-u32-le(data, add(offset, 4))
+
+  back add(low, multiply(high, 4294967296))
+
+# Decode a `.safetensors` dtype string into `safe-dtype`.
+task parse-dtype, mark private
+  take label, like text
+  like safe-dtype
+
+  fork test, is-equal(label, 'F32')
+    hold back make safe-dtype.f32
+  fork test, is-equal(label, 'F16')
+    hold back make safe-dtype.f16
+  fork test, is-equal(label, 'BF16')
+    hold back make safe-dtype.bf16
+  fork test, is-equal(label, 'I8')
+    hold back make safe-dtype.i8
+  fork test, is-equal(label, 'U8')
+    hold back make safe-dtype.u8
+
+  back make safe-dtype.unknown
+
+# Byte width per element for a `safe-dtype`.
+task dtype-bytes, mark private
+  take dtype, like safe-dtype
+  like number
+
+  sift dtype
+    case f32
+      back 4
+    case f16
+      back 2
+    case bf16
+      back 2
+    case i8
+      back 1
+    case u8
+      back 1
+    case unknown
+      back 0
+
+# Parse and validate a binary `.safetensors` buffer, rejecting
+# truncated headers, out-of-bounds spans, size mismatches, or
+# overlapping tensor ranges.
+task parse-safe-archive
+  take data, like bytes
+  like result
+    like safetensors-archive
+    like intelligence-fault
+
+  firm total-bytes, bytes-length(data)
+
+  fork test, is-below(total-bytes, 8)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'safetensors buffer shorter than 8-byte header size prefix'
+
+  firm header-len, read-u64-le(data, 0)
+  firm data-start, add(8, header-len)
+
+  fork test
+    hook test
+      or
+        is-equal(header-len, 0)
+        is-above(data-start, total-bytes)
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'safetensors header length exceeds buffer size'
+
+  firm payload-size, subtract(total-bytes, data-start)
+  firm header-text, to-text(bytes-slice(data, 8, data-start))
+  firm header-obj, json-parse(header-text)
+
+  fork test, not(is-object(header-obj))
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.invalid
+              bind detail, 'safetensors header must be a JSON object'
+
+  flex metadata
+    like hash
+      like text
+      like text
+    make hash
+  flex tensors
+    like hash
+      like text
+      like safe-tensor-entry
+    make hash
+  flex tensor-names, like list, like text
+    make list
+  flex starts, like list, like number
+    make list
+  flex ends, like list, like number
+    make list
+  firm all-keys, object-keys(header-obj)
+  firm key-count, all-keys.length
+  flex k-idx, 0
+
+  walk test
+    hook test, is-below(k-idx, key-count)
+    hook hold
+      firm key, get(all-keys, k-idx)
+      firm entry-obj, get-field(header-obj, key)
+
+      fork test, is-equal(key, '__metadata__')
+        hold
+          fork test, is-object(entry-obj)
+            hold
+              firm m-keys, object-keys(entry-obj)
+              firm m-count, m-keys.length
+              flex mi, 0
+
+              walk test
+                hook test, is-below(mi, m-count)
+                hook hold
+                  firm mk, get(m-keys, mi)
+                  firm mv, get-field(entry-obj, mk)
+
+                  fork test, is-text(mv)
+                    hold
+                      metadata.set(mk, as-text(mv))
+
+                  save mi, add(mi, 1)
+        miss
+          fork test, not(is-object(entry-obj))
+            hold
+              back
+                make error
+                  bind value
+                    make-fault
+                      bind code, make fault-code.invalid
+                      bind detail, 'safetensors entry "{key}" must be an object'
+
+          firm dtype-val, get-field(entry-obj, 'dtype')
+          firm shape-val, get-field(entry-obj, 'shape')
+          firm offsets-val, get-field(entry-obj, 'data_offsets')
+
+          fork test
+            hook test
+              or
+                not(is-text(dtype-val))
+                not(is-array(shape-val))
+                not(is-array(offsets-val))
+                is-unequal(array-size(offsets-val), 2)
+            hold
+              back
+                make error
+                  bind value
+                    make-fault
+                      bind code, make fault-code.invalid
+                      bind detail, 'malformed safetensors tensor descriptor for "{key}"'
+
+          firm dtype, parse-dtype(as-text(dtype-val))
+          firm elem-bytes, dtype-bytes(dtype)
+
+          fork test, is-equal(elem-bytes, 0)
+            hold
+              back
+                make error
+                  bind value
+                    make-fault
+                      bind code, make fault-code.unsupported
+                      bind detail, 'unsupported safetensors dtype on "{key}"'
+
+          flex shape, like list, like number
+            make list
+          flex elem-count, 1
+          firm rank, array-size(shape-val)
+          flex d-idx, 0
+
+          walk test
+            hook test, is-below(d-idx, rank)
+            hook hold
+              firm dim, to-number(as-number(array-item(shape-val, d-idx)))
+
+              shape.push(dim)
+
+              save elem-count, multiply(elem-count, dim)
+              save d-idx, add(d-idx, 1)
+
+          firm start-off, to-number(as-number(array-item(offsets-val, 0)))
+          firm end-off, to-number(as-number(array-item(offsets-val, 1)))
+          firm expected-span, multiply(elem-count, elem-bytes)
+
+          fork test
+            hook test
+              or
+                is-below(start-off, 0)
+                is-below(end-off, start-off)
+                is-above(end-off, payload-size)
+                is-unequal(subtract(end-off, start-off), expected-span)
+            hold
+              back
+                make error
+                  bind value
+                    make-fault
+                      bind code, make fault-code.invalid
+                      bind detail, 'invalid byte offsets on safetensors tensor "{key}"'
+
+          # Verify non-overlapping ranges against previously
+          # parsed tensors.
+          firm prior-count, starts.length
+          flex p-idx, 0
+
+          walk test
+            hook test, is-below(p-idx, prior-count)
+            hook hold
+              firm ps, get(starts, p-idx)
+              firm pe, get(ends, p-idx)
+
+              fork test
+                hook test
+                  and
+                    is-below(start-off, pe)
+                    is-below(ps, end-off)
+                hold
+                  back
+                    make error
+                      bind value
+                        make-fault
+                          bind code, make fault-code.conflict
+                          bind detail
+                            'overlapping byte range on safetensors tensor "{key}"'
+
+              save p-idx, add(p-idx, 1)
+
+          starts.push(start-off)
+          ends.push(end-off)
+          tensor-names.push(key)
+          tensors.set key
+            make safe-tensor-entry
+              bind name, key
+              bind dtype, dtype
+              bind shape, shape
+              bind start-offset, start-off
+              bind end-offset, end-off
+
+      save k-idx, add(k-idx, 1)
+
+  back
+    make okay
+      bind value
+        make safetensors-archive
+          bind header-length, header-len
+          bind data-offset, data-start
+          bind metadata, metadata
+          bind tensors, tensors
+          bind tensor-names, tensor-names
+          bind raw-bytes, data
+
+# Decode a tensor's flat float values from a
+# `safetensors-archive`.
+task read-safe-floats
+  take archive, like safetensors-archive
+  take tensor-name, like text
+  like result
+    like list, like float
+    like intelligence-fault
+
+  fork test, not(archive.tensors.has(tensor-name))
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.missing
+              bind detail, 'tensor not found in safetensors archive: {tensor-name}'
+
+  firm rec, archive.tensors.get(tensor-name)
+  firm abs-start, add(archive.data-offset, rec.start-offset)
+  firm byte-span, subtract(rec.end-offset, rec.start-offset)
+  flex values, like list, like float
+    make list
+
+  sift rec.dtype
+    case f32
+      firm count, divide(byte-span, 4)
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, count)
+        hook hold
+          values.push
+            bits-to-float32(read-u32-le(archive.raw-bytes, add(abs-start, multiply(i, 4))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case f16
+      firm count, divide(byte-span, 2)
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, count)
+        hook hold
+          values.push
+            decode-float16(read-u16-le(archive.raw-bytes, add(abs-start, multiply(i, 2))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case bf16
+      firm count, divide(byte-span, 2)
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, count)
+        hook hold
+          values.push
+            decode-bfloat16(read-u16-le(archive.raw-bytes, add(abs-start, multiply(i, 2))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case i8
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, byte-span)
+        hook hold
+          firm raw, byte-at-or(archive.raw-bytes, add(abs-start, i), 0)
+          firm signed
+            fork test, is-minimum(raw, 128)
+              hold
+                subtract(raw, 256)
+              miss
+                raw
+
+          values.push(to-decimal(signed))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case u8
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, byte-span)
+        hook hold
+          values.push(to-decimal(byte-at-or(archive.raw-bytes, add(abs-start, i), 0)))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case unknown
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.unsupported
+              bind detail, 'unsupported safetensors dtype'
+
+# Stage a 1D tensor for `.safetensors` encoding.
+task stage-vector, mark private
+  take list-out, like list, like staged-safe-tensor
+  take name, like text
+  take values, like list, like float
+  like number
+
+  flex shape, like list, like number
+    make list
+
+  shape.push(values.length)
+  list-out.push
+    make staged-safe-tensor
+      bind name, name
+      bind shape, shape
+      bind values, values
+
+  back 1
+
+# Stage a 2D `linear-weights` matrix for `.safetensors`
+# encoding.
+task stage-matrix, mark private
+  take list-out, like list, like staged-safe-tensor
+  take name, like text
+  take mat, like linear-weights
+  like number
+
+  flex shape, like list, like number
+    make list
+
+  shape.push(mat.output-dimension)
+  shape.push(mat.input-dimension)
+  list-out.push
+    make staged-safe-tensor
+      bind name, name
+      bind shape, shape
+      bind values, mat.values
+
+  back 1
+
+# Serialize a live `transformer-model` into valid binary
+# `.safetensors` bytes using HuggingFace Llama/Qwen tensor
+# names.
+task write-safe-model
+  take model, like transformer-model
+  take model-name, like text
+  like bytes
+
+  firm cfg, model.configuration
+  flex staged, like list, like staged-safe-tensor
+    make list
+
+  stage-matrix(staged, 'model.embed_tokens.weight', model.token-embeddings)
+  stage-vector(staged, 'model.norm.weight', model.final-norm-scale)
+  stage-matrix(staged, 'lm_head.weight', model.output-head)
+
+  firm layer-count, model.layers.length
+  flex l-idx, 0
+
+  walk test
+    hook test, is-below(l-idx, layer-count)
+    hook hold
+      firm layer, get(model.layers, l-idx)
+
+      stage-vector staged
+        'model.layers.{l-idx}.input_layernorm.weight'
+        layer.attention-norm-scale
+      stage-matrix staged
+        'model.layers.{l-idx}.self_attn.q_proj.weight'
+        layer.query-projection
+      stage-matrix staged
+        'model.layers.{l-idx}.self_attn.k_proj.weight'
+        layer.key-projection
+      stage-matrix staged
+        'model.layers.{l-idx}.self_attn.v_proj.weight'
+        layer.value-projection
+      stage-matrix staged
+        'model.layers.{l-idx}.self_attn.o_proj.weight'
+        layer.output-projection
+      stage-vector staged
+        'model.layers.{l-idx}.self_attn.q_norm.weight'
+        layer.query-norm-scale
+      stage-vector staged
+        'model.layers.{l-idx}.self_attn.k_norm.weight'
+        layer.key-norm-scale
+      stage-vector staged
+        'model.layers.{l-idx}.post_attention_layernorm.weight'
+        layer.feedforward-norm-scale
+      stage-matrix staged
+        'model.layers.{l-idx}.mlp.gate_proj.weight'
+        layer.feedforward.gate-projection
+      stage-matrix staged
+        'model.layers.{l-idx}.mlp.up_proj.weight'
+        layer.feedforward.up-projection
+      stage-matrix staged
+        'model.layers.{l-idx}.mlp.down_proj.weight'
+        layer.feedforward.down-projection
+
+      save l-idx, add(l-idx, 1)
+
+  # Build JSON header with __metadata__ and contiguous F32 byte
+  # spans.
+  firm header, make-object()
+  firm meta, make-object()
+
+  set-field(meta, 'format', json-from-text('pt'))
+  set-field(meta, 'model_name', json-from-text(model-name))
+  set-field(meta, 'vocab_size', json-from-text('{cfg.vocabulary-size}'))
+  set-field(meta, 'hidden_size', json-from-text('{cfg.hidden-dimension}'))
+  set-field(meta, 'num_hidden_layers', json-from-text('{cfg.layer-count}'))
+  set-field(meta, 'num_attention_heads', json-from-text('{cfg.query-head-count}'))
+  set-field(meta, 'num_key_value_heads', json-from-text('{cfg.key-value-head-count}'))
+  set-field(meta, 'head_dim', json-from-text('{cfg.head-dimension}'))
+  set-field(meta, 'intermediate_size', json-from-text('{cfg.feedforward-dimension}'))
+  set-field meta
+    'max_position_embeddings'
+    json-from-text('{cfg.maximum-context-length}')
+  set-field(meta, 'rope_theta', json-from-text('{cfg.rope-theta}'))
+  set-field(meta, 'rms_norm_eps', json-from-text('{cfg.rms-epsilon}'))
+
+  firm qk-flag
+    fork test, cfg.use-qk-norm
+      hold
+        'true'
+      miss
+        'false'
+
+  set-field(meta, 'use_qk_norm', json-from-text(qk-flag))
+  set-field(header, '__metadata__', meta)
+
+  flex cursor, 0
+  firm staged-count, staged.length
+  flex s-idx, 0
+
+  walk test
+    hook test, is-below(s-idx, staged-count)
+    hook hold
+      firm item, get(staged, s-idx)
+      firm byte-len, multiply(item.values.length, 4)
+      firm entry, make-object()
+
+      set-field(entry, 'dtype', json-from-text('F32'))
+
+      firm shape-arr, make-array()
+      flex d, 0
+      firm rank, item.shape.length
+
+      walk test
+        hook test, is-below(d, rank)
+        hook hold
+          push-item(shape-arr, from-number(to-decimal(get(item.shape, d))))
+
+          save d, add(d, 1)
+
+      set-field(entry, 'shape', shape-arr)
+
+      firm offs, make-array()
+
+      push-item(offs, from-number(to-decimal(cursor)))
+      push-item(offs, from-number(to-decimal(add(cursor, byte-len))))
+      set-field(entry, 'data_offsets', offs)
+      set-field(header, item.name, entry)
+
+      save cursor, add(cursor, byte-len)
+      save s-idx, add(s-idx, 1)
+
+  firm header-bytes, from-text(json-format(header))
+  firm builder, make-byte-builder()
+
+  write-u64-le(builder, bytes-length(header-bytes))
+  builder.append(header-bytes)
+
+  flex w-idx, 0
+
+  walk test
+    hook test, is-below(w-idx, staged-count)
+    hook hold
+      firm item, get(staged, w-idx)
+      firm count, item.values.length
+      flex vi, 0
+
+      walk test
+        hook test, is-below(vi, count)
+        hook hold
+          write-u32-le(builder, float32-to-bits(get(item.values, vi)))
+
+          save vi, add(vi, 1)
+
+      save w-idx, add(w-idx, 1)
+
+  back builder.finish()
+
+# Parse integer string metadata entry with fallback.
+task parse-meta-int, mark private
+  take archive, like safetensors-archive
+  take key, like text
+  take fallback, like number
+  like number
+
+  fork test, not(archive.metadata.has(key))
+    hold back fallback
+
+  back to-number(as-number(json-parse(archive.metadata.get(key))))
+
+# Parse float string metadata entry with fallback.
+task parse-meta-float, mark private
+  take archive, like safetensors-archive
+  take key, like text
+  take fallback, like float
+  like float
+
+  fork test, not(archive.metadata.has(key))
+    hold back fallback
+
+  back as-number(json-parse(archive.metadata.get(key)))
+
+# Load a 2D `linear-weights` matrix from a
+# `safetensors-archive`.
+task load-safe-linear, mark private
+  take archive, like safetensors-archive
+  take name, like text
+  like result
+    like linear-weights
+    like intelligence-fault
+
+  firm floats-res, read-safe-floats(archive, name)
+
+  sift floats-res
+    case error
+      link value, name err
+      back make error, bind value, err
+
+    case okay
+      link value, name vals
+      firm rec, archive.tensors.get(name)
+
+      back
+        make okay
+          bind value
+            make linear-weights
+              bind output-dimension, get(rec.shape, 0)
+              bind input-dimension, get(rec.shape, 1)
+              bind values, vals
+
+# Load a binary `.safetensors` archive into a live executable
+# `transformer-model`.
+task load-safe-model
+  take data, like bytes
+  like result
+    like transformer-model
+    like intelligence-fault
+
+  firm parsed-res, parse-safe-archive(data)
+
+  sift parsed-res
+    case error
+      link value, name parse-err
+      back make error, bind value, parse-err
+    case okay
+
+  firm archive, parsed-res.unwrap()
+  firm use-qk
+    fork test, archive.metadata.has('use_qk_norm')
+      hold
+        is-equal(archive.metadata.get('use_qk_norm'), 'true')
+      miss
+        true
+  firm cfg
+    make model-configuration
+      bind vocabulary-size, parse-meta-int(archive, 'vocab_size', 16)
+      bind hidden-dimension, parse-meta-int(archive, 'hidden_size', 8)
+      bind layer-count, parse-meta-int(archive, 'num_hidden_layers', 1)
+      bind query-head-count, parse-meta-int(archive, 'num_attention_heads', 4)
+      bind key-value-head-count, parse-meta-int(archive, 'num_key_value_heads', 2)
+      bind head-dimension, parse-meta-int(archive, 'head_dim', 2)
+      bind feedforward-dimension, parse-meta-int(archive, 'intermediate_size', 16)
+      bind maximum-context-length
+        parse-meta-int(archive, 'max_position_embeddings', 64)
+      bind rope-theta, parse-meta-float(archive, 'rope_theta', 500000.0)
+      bind rope-scale, 1.0
+      bind rms-epsilon, parse-meta-float(archive, 'rms_norm_eps', 0.00001)
+      bind sliding-window-size, 0
+      bind use-qk-norm, use-qk
+      bind attention-softcap, 0.0
+      bind logit-softcap, 0.0
+  firm emb-res, load-safe-linear(archive, 'model.embed_tokens.weight')
+  firm norm-res, read-safe-floats(archive, 'model.norm.weight')
+  firm head-res, load-safe-linear(archive, 'lm_head.weight')
+
+  fork test
+    hook test
+      or
+        emb-res.is-error()
+        norm-res.is-error()
+        head-res.is-error()
+    hold
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.missing
+              bind detail, 'missing required root tensors in safetensors archive'
+
+  flex layers, like list, like decoder-layer-weights
+    make list
+  firm count, cfg.layer-count
+  flex l-idx, 0
+
+  walk test
+    hook test, is-below(l-idx, count)
+    hook hold
+      firm an, read-safe-floats(archive, 'model.layers.{l-idx}.input_layernorm.weight')
+      firm wq, load-safe-linear(archive, 'model.layers.{l-idx}.self_attn.q_proj.weight')
+      firm wk, load-safe-linear(archive, 'model.layers.{l-idx}.self_attn.k_proj.weight')
+      firm wv, load-safe-linear(archive, 'model.layers.{l-idx}.self_attn.v_proj.weight')
+      firm wo, load-safe-linear(archive, 'model.layers.{l-idx}.self_attn.o_proj.weight')
+      firm qn, read-safe-floats(archive, 'model.layers.{l-idx}.self_attn.q_norm.weight')
+      firm kn, read-safe-floats(archive, 'model.layers.{l-idx}.self_attn.k_norm.weight')
+      firm fn
+        read-safe-floats archive, 'model.layers.{l-idx}.post_attention_layernorm.weight'
+      firm fg, load-safe-linear(archive, 'model.layers.{l-idx}.mlp.gate_proj.weight')
+      firm fu, load-safe-linear(archive, 'model.layers.{l-idx}.mlp.up_proj.weight')
+      firm fd, load-safe-linear(archive, 'model.layers.{l-idx}.mlp.down_proj.weight')
+
+      fork test
+        hook test
+          or
+            an.is-error()
+            wq.is-error()
+            wk.is-error()
+            wv.is-error()
+            wo.is-error()
+            qn.is-error()
+            kn.is-error()
+            fn.is-error()
+            fg.is-error()
+            fu.is-error()
+            fd.is-error()
+        hold
+          back
+            make error
+              bind value
+                make-fault
+                  bind code, make fault-code.missing
+                  bind detail
+                    'missing required layer {l-idx} tensor in safetensors archive'
+
+      layers.push
+        make decoder-layer-weights
+          bind attention-norm-scale, an.unwrap()
+          bind query-projection, wq.unwrap()
+          bind key-projection, wk.unwrap()
+          bind value-projection, wv.unwrap()
+          bind output-projection, wo.unwrap()
+          bind query-norm-scale, qn.unwrap()
+          bind key-norm-scale, kn.unwrap()
+          bind feedforward-norm-scale, fn.unwrap()
+          bind feedforward
+            make swiglu-weights
+              bind gate-projection, fg.unwrap()
+              bind up-projection, fu.unwrap()
+              bind down-projection, fd.unwrap()
+
+      save l-idx, add(l-idx, 1)
+
+  back
+    make okay
+      bind value
+        make transformer-model
+          bind configuration, cfg
+          bind token-embeddings, emb-res.unwrap()
+          bind layers, layers
+          bind final-norm-scale, norm-res.unwrap()
+          bind output-head, head-res.unwrap()

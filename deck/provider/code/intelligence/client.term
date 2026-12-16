@@ -1,0 +1,574 @@
+# Unified live async HTTP + incremental SSE streaming
+# intelligence client for `@tree/provider/intelligence`.
+#
+# Dispatches identically over `@term/base/network/http` across:
+#
+# - OpenAI (`/v1/chat/completions`, `/v1/embeddings`)
+# - Local `llama.cpp` server (`/v1/chat/completions`, `/v1/embeddings`)
+# - Local `vllm` server (`/v1/chat/completions`, `/v1/embeddings`)
+# - Custom OpenAI-compatible gateways
+# - Anthropic (`/v1/messages`)
+# - Google Gemini (`:generateContent`, `:streamGenerateContent?alt=sse`,
+#   `:embedContent`)
+mark stable
+
+load @term/base/clock
+  find sleep
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/network/http
+  find cancel-text-stream
+  find default-http-stream-options
+  find http-stream-options
+  find open-text-stream
+  find post
+  find read-text-stream-chunk
+
+load @term/base/result
+  find result
+
+load ./anthropic
+  find decode-messages-frame
+  find decode-messages-response
+  find encode-messages-body
+  find messages-headers
+  find messages-url
+
+load ./base
+  find backoff-milliseconds
+  find classify-status
+  find completion-request
+  find completion-response
+  find embedding-request
+  find embedding-response
+  find error-kind
+  find make-sse-parser
+  find provider-endpoint
+  find provider-error
+  find provider-kind
+  find sse-frame
+  find stream-event
+  find tool-invocation
+  find usage-summary
+
+load ./gemini
+  find decode-embed-response
+  find decode-generate-frame
+  find decode-generate-response
+  find embed-url
+  find encode-embed-body
+  find encode-generate-body
+  find generate-headers
+  find generate-url
+
+load ./openai
+  find chat-headers
+  find chat-url
+  find decode-chat-frame
+  find decode-chat-response
+  find decode-embeddings-response
+  find embeddings-url
+  find encode-chat-body
+  find encode-embeddings-body
+
+# Build resolved URL, headers, and JSON body for any provider.
+form prepared-call, mark hide
+  link url, like text
+  link headers
+    like hash
+      like text
+      like text
+  link body, like text
+
+# Prepare an HTTP request envelope for `endpoint` + `request`.
+task prepare-call, mark private
+  take endpoint, like provider-endpoint
+  take request, like completion-request
+  take is-streaming, like boolean
+  like prepared-call
+
+  sift endpoint.kind
+    case anthropic
+      back
+        make prepared-call
+          bind url, messages-url(endpoint)
+          bind headers, messages-headers(endpoint)
+          bind body, encode-messages-body(endpoint, request, is-streaming)
+
+    case gemini
+      back
+        make prepared-call
+          bind url, generate-url(endpoint, is-streaming)
+          bind headers, generate-headers(endpoint)
+          bind body, encode-generate-body(request)
+
+    case openai
+      back
+        make prepared-call
+          bind url, chat-url(endpoint)
+          bind headers, chat-headers(endpoint)
+          bind body, encode-chat-body(endpoint, request, is-streaming)
+
+    case llama-cpp
+      back
+        make prepared-call
+          bind url, chat-url(endpoint)
+          bind headers, chat-headers(endpoint)
+          bind body, encode-chat-body(endpoint, request, is-streaming)
+
+    case vllm
+      back
+        make prepared-call
+          bind url, chat-url(endpoint)
+          bind headers, chat-headers(endpoint)
+          bind body, encode-chat-body(endpoint, request, is-streaming)
+
+    case openai-compatible
+      back
+        make prepared-call
+          bind url, chat-url(endpoint)
+          bind headers, chat-headers(endpoint)
+          bind body, encode-chat-body(endpoint, request, is-streaming)
+
+# Decode a raw SSE frame according to `kind`.
+task decode-provider-frame, mark private
+  take kind, like provider-kind
+  take frame, like sse-frame
+  like list, like stream-event
+
+  sift kind
+    case anthropic
+      back decode-messages-frame(frame)
+    case gemini
+      back decode-generate-frame(frame)
+    case openai
+      back decode-chat-frame(frame)
+    case llama-cpp
+      back decode-chat-frame(frame)
+    case vllm
+      back decode-chat-frame(frame)
+    case openai-compatible
+      back decode-chat-frame(frame)
+
+# Execute a live non-streaming completion request against any
+# supported provider with automatic retry/backoff on 429/5xx.
+task complete, mark async
+  take endpoint, like provider-endpoint
+  take request, like completion-request
+  like result
+    like completion-response
+    like provider-error
+
+  firm prepared, prepare-call(endpoint, request, false)
+  firm max-attempts, add(endpoint.maximum-retries, 1)
+
+  flex attempt, 0
+  flex last-err
+    make provider-error
+      bind kind, make error-kind.network-error
+      bind status-code, 0
+      bind message, 'request did not execute'
+      bind retryable, false
+
+  walk test
+    hook test, is-below(attempt, max-attempts)
+    hook hold
+      firm resp
+        post prepared.url
+          prepared.body
+          prepared.headers
+          endpoint.timeout-milliseconds
+          wait true
+
+      fork test
+        hook test
+          and
+            is-minimum(resp.status, 200)
+            is-below(resp.status, 300)
+        hold
+          sift endpoint.kind
+            case anthropic
+              back decode-messages-response(resp.body)
+            case gemini
+              back decode-generate-response(resp.body, endpoint.model)
+            case openai
+              back decode-chat-response(resp.body)
+            case llama-cpp
+              back decode-chat-response(resp.body)
+            case vllm
+              back decode-chat-response(resp.body)
+            case openai-compatible
+              back decode-chat-response(resp.body)
+
+      save last-err, classify-status(resp.status, resp.body)
+
+      fork test
+        hook test
+          and
+            last-err.retryable
+            is-below(add(attempt, 1), max-attempts)
+        hold
+          sleep(backoff-milliseconds(attempt, 200), wait true)
+        miss back make error, bind value, last-err
+
+      save attempt, add(attempt, 1)
+
+  back make error, bind value, last-err
+
+# Execute a live incremental SSE streaming completion request
+# against OpenAI, Anthropic, Gemini, local `llama.cpp`, or
+# `vllm`. Invokes `on-event` for every delta as chunks arrive
+# and returns the accumulated final `completion-response`.
+task stream, mark async
+  take endpoint, like provider-endpoint
+  take request, like completion-request
+  take on-event
+    like task
+      take event, like stream-event
+      like boolean
+  like result
+    like completion-response
+    like provider-error
+
+  firm prepared, prepare-call(endpoint, request, true)
+  firm base-opts, default-http-stream-options()
+  firm stream-opts
+    make http-stream-options
+      bind high-water-mark, 4096
+      bind overall-timeout-milliseconds, endpoint.timeout-milliseconds
+      bind chunk-timeout-milliseconds, endpoint.timeout-milliseconds
+      bind strict-utf8, false
+      bind redirect, base-opts.redirect
+  firm opened
+    open-text-stream 'POST'
+      prepared.url
+      prepared.body
+      prepared.headers
+      stream-opts
+      wait true
+  firm status, opened.exchange.status
+
+  fork test
+    hook test
+      or
+        is-below(status, 200)
+        is-minimum(status, 300)
+    hold
+      flex err-body, ''
+      flex err-reads, 0
+
+      walk test
+        hook test, is-below(err-reads, 16)
+        hook hold
+          firm maybe-err, read-text-stream-chunk(opened, wait true)
+
+          sift maybe-err
+            case none
+              save err-reads, 16
+            case some
+              link value, name piece
+              save err-body, '{err-body}{piece}'
+              save err-reads, add(err-reads, 1)
+
+      cancel-text-stream(opened)
+      back make error, bind value, classify-status(status, err-body)
+
+  firm parser, make-sse-parser()
+
+  flex content, ''
+  flex thinking, ''
+  flex finish-reason, ''
+  flex in-toks, 0
+  flex out-toks, 0
+  flex cached-toks, 0
+  flex total-toks, 0
+  flex tool-calls, like list, like tool-invocation
+    make list
+  flex reading, true
+  flex pull-count, 0
+
+  walk test
+    hook test, and(reading, is-below(pull-count, 100000))
+    hook hold
+      firm maybe-chunk, read-text-stream-chunk(opened, wait true)
+
+      sift maybe-chunk
+        case none
+          save reading, false
+
+        case some
+          link value, name text-chunk
+          firm frames, parser.push(text-chunk)
+          firm frame-count, frames.length
+          flex fi, 0
+
+          walk test
+            hook test, is-below(fi, frame-count)
+            hook hold
+              firm evs, decode-provider-frame(endpoint.kind, get(frames, fi))
+              firm ev-count, evs.length
+              flex ei, 0
+
+              walk test
+                hook test, is-below(ei, ev-count)
+                hook hold
+                  firm ev, get(evs, ei)
+
+                  call on-event, ev
+
+                  sift ev
+                    case text-delta
+                      link text, name piece
+                      save content, '{content}{piece}'
+                    case thinking-delta
+                      link text, name piece
+                      save thinking, '{thinking}{piece}'
+
+                    case tool-call-delta
+                      link identifier, name cid
+                      link name, name fname
+                      link arguments-delta, name fargs
+
+                      fork test, is-unequal(fname, '')
+                        hold
+                          tool-calls.push
+                            make tool-invocation
+                              bind identifier, cid
+                              bind name, fname
+                              bind arguments-json, fargs
+                        miss
+                          fork test, is-above(tool-calls.length, 0)
+                            hold
+                              firm last-i, subtract(tool-calls.length, 1)
+                              firm prior, get(tool-calls, last-i)
+
+                              tool-calls.set last-i
+                                make tool-invocation
+                                  bind identifier, prior.identifier
+                                  bind name, prior.name
+                                  bind arguments-json, '{prior.arguments-json}{fargs}'
+
+                    case usage-update
+                      link usage, name u
+
+                      fork test, is-above(u.input-tokens, 0)
+                        hold
+                          save in-toks, u.input-tokens
+
+                      fork test, is-above(u.output-tokens, 0)
+                        hold
+                          save out-toks, u.output-tokens
+
+                      fork test, is-above(u.cached-tokens, 0)
+                        hold
+                          save cached-toks, u.cached-tokens
+
+                      fork test, is-above(u.total-tokens, 0)
+                        hold
+                          save total-toks, u.total-tokens
+
+                    case completed
+                      link finish-reason, name fr
+                      save finish-reason, fr
+
+                    case failed
+                      link message, name emsg
+                      cancel-text-stream(opened)
+
+                      back
+                        make error
+                          bind value
+                            make provider-error
+                              bind kind, make error-kind.server-error
+                              bind status-code, status
+                              bind message, emsg
+                              bind retryable, false
+
+                  save ei, add(ei, 1)
+
+              save fi, add(fi, 1)
+
+      save pull-count, add(pull-count, 1)
+
+  # Flush any trailing SSE frame after EOF.
+  firm tail-frames, parser.finish()
+  firm tail-count, tail-frames.length
+  flex ti, 0
+
+  walk test
+    hook test, is-below(ti, tail-count)
+    hook hold
+      firm evs, decode-provider-frame(endpoint.kind, get(tail-frames, ti))
+      firm ev-count, evs.length
+      flex ei, 0
+
+      walk test
+        hook test, is-below(ei, ev-count)
+        hook hold
+          firm ev, get(evs, ei)
+
+          call on-event, ev
+
+          sift ev
+            case text-delta
+              link text, name piece
+              save content, '{content}{piece}'
+            case thinking-delta
+              link text, name piece
+              save thinking, '{thinking}{piece}'
+            case completed
+              link finish-reason, name fr
+              save finish-reason, fr
+            case tool-call-delta
+            case usage-update
+            case failed
+
+          save ei, add(ei, 1)
+
+      save ti, add(ti, 1)
+
+  cancel-text-stream(opened)
+
+  fork test, is-equal(total-toks, 0)
+    hold
+      save total-toks, add(in-toks, out-toks)
+
+  back
+    make okay
+      bind value
+        make completion-response
+          bind identifier, ''
+          bind model, endpoint.model
+          bind content, content
+          bind thinking, thinking
+          bind tool-calls, tool-calls
+          bind finish-reason, finish-reason
+          bind usage
+            make usage-summary
+              bind input-tokens, in-toks
+              bind output-tokens, out-toks
+              bind cached-tokens, cached-toks
+              bind total-tokens, total-toks
+
+# Execute a live embedding request against OpenAI, local
+# `llama.cpp`, `vllm`, OpenAI-compatible, or Gemini endpoints.
+task embed, mark async
+  take endpoint, like provider-endpoint
+  take request, like embedding-request
+  like result
+    like embedding-response
+    like provider-error
+
+  sift endpoint.kind
+    case anthropic
+      back
+        make error
+          bind value
+            make provider-error
+              bind kind, make error-kind.bad-request
+              bind status-code, 400
+              bind message, 'anthropic does not expose a native embeddings endpoint'
+              bind retryable, false
+
+    case gemini
+      firm text-in
+        fork test, is-above(request.inputs.length, 0)
+          hold
+            get(request.inputs, 0)
+          miss
+            ''
+      firm url, embed-url(endpoint)
+      firm headers, generate-headers(endpoint)
+      firm body, encode-embed-body(endpoint.model, text-in)
+      firm resp, post(url, body, headers, endpoint.timeout-milliseconds, wait true)
+
+      fork test
+        hook test
+          or
+            is-below(resp.status, 200)
+            is-minimum(resp.status, 300)
+        hold
+          back make error, bind value, classify-status(resp.status, resp.body)
+
+      back decode-embed-response(resp.body, endpoint.model)
+
+    case openai
+      firm resp
+        post embeddings-url(endpoint)
+          encode-embeddings-body(endpoint, request)
+          chat-headers(endpoint)
+          endpoint.timeout-milliseconds
+          wait true
+
+      fork test
+        hook test
+          or
+            is-below(resp.status, 200)
+            is-minimum(resp.status, 300)
+        hold
+          back make error, bind value, classify-status(resp.status, resp.body)
+
+      back decode-embeddings-response(resp.body)
+
+    case llama-cpp
+      firm resp
+        post embeddings-url(endpoint)
+          encode-embeddings-body(endpoint, request)
+          chat-headers(endpoint)
+          endpoint.timeout-milliseconds
+          wait true
+
+      fork test
+        hook test
+          or
+            is-below(resp.status, 200)
+            is-minimum(resp.status, 300)
+        hold
+          back make error, bind value, classify-status(resp.status, resp.body)
+
+      back decode-embeddings-response(resp.body)
+
+    case vllm
+      firm resp
+        post embeddings-url(endpoint)
+          encode-embeddings-body(endpoint, request)
+          chat-headers(endpoint)
+          endpoint.timeout-milliseconds
+          wait true
+
+      fork test
+        hook test
+          or
+            is-below(resp.status, 200)
+            is-minimum(resp.status, 300)
+        hold
+          back make error, bind value, classify-status(resp.status, resp.body)
+
+      back decode-embeddings-response(resp.body)
+
+    case openai-compatible
+      firm resp
+        post embeddings-url(endpoint)
+          encode-embeddings-body(endpoint, request)
+          chat-headers(endpoint)
+          endpoint.timeout-milliseconds
+          wait true
+
+      fork test
+        hook test
+          or
+            is-below(resp.status, 200)
+            is-minimum(resp.status, 300)
+        hold
+          back make error, bind value, classify-status(resp.status, resp.body)
+
+      back decode-embeddings-response(resp.body)

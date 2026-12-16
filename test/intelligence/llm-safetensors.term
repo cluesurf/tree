@@ -1,0 +1,189 @@
+# Binary HuggingFace `.safetensors` verification suite for
+# `@tree/intelligence`:
+#
+# 1. Live Transformer `write-safe-model` -> `parse-safe-archive` ->
+#    `load-safe-model` roundtrip with exact logit parity
+# 2. Native F32, F16, BF16, I8, and U8 tensor decoding
+# 3. Strict validation rejecting truncated buffers, out-of-bounds
+#    spans, and overlapping tensor byte ranges
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find from-text
+  find length, name bytes-length
+
+load @term/base/float
+  find absolute
+
+load @term/base/list
+  find get
+  find list
+
+load ../../deck/intelligence/code/language-model/safetensors
+  find load-safe-model
+  find parse-safe-archive
+  find read-safe-floats
+  find write-safe-model
+
+load ../../deck/intelligence/code/language-model/transformer
+  find build-model
+  find make-kv-cache
+  find model-configuration
+  find prefill-tokens
+
+task tiny-safe-configuration
+  like model-configuration
+
+  back
+    make model-configuration
+      bind vocabulary-size, 16
+      bind hidden-dimension, 8
+      bind layer-count, 2
+      bind query-head-count, 4
+      bind key-value-head-count, 2
+      bind head-dimension, 2
+      bind feedforward-dimension, 16
+      bind maximum-context-length, 64
+      bind rope-theta, 10000.0
+      bind rope-scale, 1.0
+      bind rms-epsilon, 0.00001
+      bind sliding-window-size, 0
+      bind use-qk-norm, true
+      bind attention-softcap, 0.0
+      bind logit-softcap, 0.0
+
+task make-custom-safe-bytes
+  take header-json, like text
+  take payload-bytes, like list, like number
+  like bytes
+
+  firm header-raw, from-text(header-json)
+  firm header-len, bytes-length(header-raw)
+  firm builder, make-byte-builder()
+
+  builder.append-byte(modulo(header-len, 256))
+  builder.append-byte(modulo(divide(header-len, 256), 256))
+  builder.append-byte(0)
+  builder.append-byte(0)
+  builder.append-byte(0)
+  builder.append-byte(0)
+  builder.append-byte(0)
+  builder.append-byte(0)
+  builder.append(header-raw)
+
+  flex i, 0
+  firm count, payload-bytes.length
+
+  walk test
+    hook test, is-below(i, count)
+    hook hold
+      builder.append-byte(get(payload-bytes, i))
+
+      save i, add(i, 1)
+
+  back builder.finish()
+
+test 'Binary safetensors roundtrip preserves Transformer logits'
+  firm configuration, tiny-safe-configuration()
+  firm original, build-model(configuration, 23)
+  firm encoded, write-safe-model(original, 'tree-safe-tiny')
+
+  want hold, is-above(bytes-length(encoded), 1024)
+
+  firm parsed, parse-safe-archive(encoded)
+
+  want hold, parsed.is-okay()
+
+  firm archive, parsed.unwrap()
+
+  want equal, archive.metadata.get('model_name'), 'tree-safe-tiny'
+  want hold, archive.tensors.has('model.embed_tokens.weight')
+  want hold, archive.tensors.has('model.layers.0.self_attn.q_proj.weight')
+  want hold, archive.tensors.has('lm_head.weight')
+
+  firm reloaded-result, load-safe-model(encoded)
+
+  want hold, reloaded-result.is-okay()
+
+  firm reloaded, reloaded-result.unwrap()
+  flex prompt, like list, like number
+    make list
+
+  prompt.push(1)
+  prompt.push(4)
+  prompt.push(7)
+
+  firm cache-a, make-kv-cache(original.configuration.layer-count)
+  firm cache-b, make-kv-cache(reloaded.configuration.layer-count)
+  firm logits-a, prefill-tokens(original, prompt, cache-a)
+  firm logits-b, prefill-tokens(reloaded, prompt, cache-b)
+  flex max-diff, 0.0
+  flex idx, 0
+
+  walk test
+    hook test, is-below(idx, logits-a.length)
+    hook hold
+      firm diff, absolute(subtract(get(logits-a, idx), get(logits-b, idx)))
+
+      fork test, is-above(diff, max-diff)
+        hold
+          save max-diff, diff
+
+      save idx, add(idx, 1)
+
+  want hold, is-below(max-diff, 0.0001)
+
+test 'Safetensors decodes F16, BF16, I8, and U8 dtypes accurately'
+  # F16 1.0 = 0x3C00 -> LE [0x00, 0x3C] BF16 2.0 = 0x4000 -> LE
+  # [0x00, 0x40] I8 -5 = 251 (0xFB) U8 200 = 0xC8
+  firm header
+    '{"a":{"dtype":"F16","shape":[1],"data_offsets":[0,2]},"b":{"dtype":"BF16","shape":[1],"data_offsets":[2,4]},"c":{"dtype":"I8","shape":[1],"data_offsets":[4,5]},"d":{"dtype":"U8","shape":[1],"data_offsets":[5,6]}}'
+  flex payload, like list, like number
+    make list
+
+  payload.push(0)
+  payload.push(60)
+  payload.push(0)
+  payload.push(64)
+  payload.push(251)
+  payload.push(200)
+
+  firm raw, make-custom-safe-bytes(header, payload)
+  firm parsed, parse-safe-archive(raw)
+
+  want hold, parsed.is-okay()
+
+  firm archive, parsed.unwrap()
+  firm fa, read-safe-floats(archive, 'a').unwrap()
+  firm fb, read-safe-floats(archive, 'b').unwrap()
+  firm fc, read-safe-floats(archive, 'c').unwrap()
+  firm fd, read-safe-floats(archive, 'd').unwrap()
+
+  want hold, is-below(absolute(subtract(get(fa, 0), 1.0)), 0.001)
+  want hold, is-below(absolute(subtract(get(fb, 0), 2.0)), 0.001)
+  want hold, is-below(absolute(subtract(get(fc, 0), -5.0)), 0.001)
+  want hold, is-below(absolute(subtract(get(fd, 0), 200.0)), 0.001)
+
+test 'Safetensors rejects overlapping and out-of-bounds tensor spans'
+  firm overlap-header
+    '{"x":{"dtype":"U8","shape":[4],"data_offsets":[0,4]},"y":{"dtype":"U8","shape":[4],"data_offsets":[2,6]}}'
+  flex payload, like list, like number
+    make list
+
+  payload.push(1)
+  payload.push(2)
+  payload.push(3)
+  payload.push(4)
+  payload.push(5)
+  payload.push(6)
+
+  firm overlap-bytes, make-custom-safe-bytes(overlap-header, payload)
+
+  want hold, parse-safe-archive(overlap-bytes).is-error()
+
+  firm oob-header, '{"x":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}}'
+  firm oob-bytes, make-custom-safe-bytes(oob-header, payload)
+
+  want hold, parse-safe-archive(oob-bytes).is-error()

@@ -1,0 +1,514 @@
+# Anthropic Messages API (`/v1/messages`) wire protocol codecs
+# for `@tree/provider/intelligence`:
+#
+# - Preset cloud endpoint (`messages-endpoint`) and `x-api-key` +
+#   `anthropic-version: 2023-06-01` header builder
+# - Top-level `system` extraction, `tools` with `input_schema`,
+#   extended `thinking` budget support, `stop_sequences`
+# - Non-streaming response parser (`text`, `thinking`, `tool_use`,
+#   `cache_read_input_tokens`)
+# - Full Anthropic SSE event decoder (`message_start`,
+#   `content_block_start`, `content_block_delta`, `message_delta`,
+#   `message_stop`, `error`)
+mark stable
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-number
+  find as-text
+  find format, name json-format
+  find from-boolean
+  find from-number
+  find from-text
+  find get-field
+  find is-array
+  find is-null
+  find is-object
+  find is-text
+  find make-array
+  find make-object
+  find parse, name json-parse
+  find push-item
+  find set-field
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find ends-with
+  find rune-count
+  find substring
+  find trim
+
+load ./base
+  find completion-request
+  find completion-response
+  find error-kind
+  find provider-endpoint
+  find provider-error
+  find provider-kind
+  find sse-frame
+  find stream-event
+  find tool-declaration
+  find tool-invocation
+  find turn-message
+  find turn-role
+  find usage-summary
+
+# Strip trailing slash from URL.
+task clean-base-url, mark private
+  take url, like text
+  like text
+
+  firm trimmed, trim(url)
+
+  fork test, ends-with(trimmed, '/')
+    hold
+      back substring(trimmed, 0, subtract(rune-count(trimmed), 1))
+
+  back trimmed
+
+# Safe integer extraction from a JSON object field.
+task read-int-or, mark private
+  take obj, like dynamic
+  take key, like text
+  like number
+
+  fork test, not(is-object(obj))
+    hold back 0
+
+  firm val, get-field(obj, key)
+
+  fork test
+    hook test
+      or
+        is-null(val)
+        is-text(val)
+        is-array(val)
+        is-object(val)
+    hold back 0
+
+  back to-number(as-number(val))
+
+# Build a preset Anthropic Messages API endpoint.
+task messages-endpoint
+  take api-key, like text
+  take model, like text
+    fall 'claude-sonnet-4-20250514'
+  like provider-endpoint
+
+  firm no-org, like maybe, like text
+    make none
+
+  back
+    make provider-endpoint
+      bind kind, make provider-kind.anthropic
+      bind base-url, 'https://api.anthropic.com/v1'
+      bind api-key, api-key
+      bind model, model
+      bind organization, no-org
+      bind timeout-milliseconds, 60000
+      bind maximum-retries, 2
+
+# Build HTTP headers for Anthropic `/v1/messages`.
+task messages-headers
+  take endpoint, like provider-endpoint
+  like hash
+    like text
+    like text
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('content-type', 'application/json')
+  headers.set('anthropic-version', '2023-06-01')
+
+  fork test, is-unequal(trim(endpoint.api-key), '')
+    hold
+      headers.set('x-api-key', endpoint.api-key)
+
+  back headers
+
+# Resolve the `/messages` URL for `endpoint`.
+task messages-url
+  take endpoint, like provider-endpoint
+  like text
+
+  firm root, clean-base-url(endpoint.base-url)
+  back '{root}/messages'
+
+# Encode a `completion-request` into an Anthropic `/v1/messages`
+# JSON payload (extracting system messages to top-level
+# `system`).
+task encode-messages-body
+  take endpoint, like provider-endpoint
+  take request, like completion-request
+  take stream, like boolean
+    fall false
+  like text
+
+  firm root, make-object()
+
+  set-field(root, 'model', from-text(endpoint.model))
+  set-field(root, 'max_tokens', from-number(to-decimal(request.maximum-tokens)))
+  set-field(root, 'stream', from-boolean(stream))
+
+  fork test, is-above(request.thinking-budget-tokens, 0)
+    hold
+      firm think-obj, make-object()
+
+      set-field(think-obj, 'type', from-text('enabled'))
+      set-field think-obj
+        'budget_tokens'
+        from-number(to-decimal(request.thinking-budget-tokens))
+      set-field(root, 'thinking', think-obj)
+    miss
+      set-field(root, 'temperature', from-number(request.temperature))
+
+  flex system-text, ''
+  firm msg-arr, make-array()
+  firm msg-count, request.messages.length
+  flex m-idx, 0
+
+  walk test
+    hook test, is-below(m-idx, msg-count)
+    hook hold
+      firm msg, get(request.messages, m-idx)
+
+      sift msg.role
+        case system
+          fork test, is-equal(system-text, '')
+            hold
+              save system-text, msg.content
+            miss
+              save system-text, '{system-text}\n\n{msg.content}'
+
+        case user
+          firm item, make-object()
+
+          set-field(item, 'role', from-text('user'))
+          set-field(item, 'content', from-text(msg.content))
+          push-item(msg-arr, item)
+        case assistant
+          firm item, make-object()
+
+          set-field(item, 'role', from-text('assistant'))
+          set-field(item, 'content', from-text(msg.content))
+          push-item(msg-arr, item)
+
+        case tool
+          firm block, make-object()
+
+          set-field(block, 'type', from-text('tool_result'))
+
+          sift msg.tool-call-id
+            case none
+              set-field(block, 'tool_use_id', from-text(''))
+            case some
+              link value, name tid
+              set-field(block, 'tool_use_id', from-text(tid))
+
+          set-field(block, 'content', from-text(msg.content))
+
+          firm blocks, make-array()
+
+          push-item(blocks, block)
+
+          firm item, make-object()
+
+          set-field(item, 'role', from-text('user'))
+          set-field(item, 'content', blocks)
+          push-item(msg-arr, item)
+
+      save m-idx, add(m-idx, 1)
+
+  fork test, is-unequal(system-text, '')
+    hold
+      set-field(root, 'system', from-text(system-text))
+
+  set-field(root, 'messages', msg-arr)
+
+  fork test, is-above(request.tools.length, 0)
+    hold
+      firm tools-arr, make-array()
+      firm tool-count, request.tools.length
+      flex t-idx, 0
+
+      walk test
+        hook test, is-below(t-idx, tool-count)
+        hook hold
+          firm tool, get(request.tools, t-idx)
+          firm obj, make-object()
+
+          set-field(obj, 'name', from-text(tool.name))
+          set-field(obj, 'description', from-text(tool.description))
+          set-field(obj, 'input_schema', json-parse(tool.parameters-json))
+          push-item(tools-arr, obj)
+
+          save t-idx, add(t-idx, 1)
+
+      set-field(root, 'tools', tools-arr)
+
+  fork test, is-above(request.stop-sequences.length, 0)
+    hold
+      firm stops-arr, make-array()
+      firm stop-count, request.stop-sequences.length
+      flex s-idx, 0
+
+      walk test
+        hook test, is-below(s-idx, stop-count)
+        hook hold
+          push-item(stops-arr, from-text(get(request.stop-sequences, s-idx)))
+
+          save s-idx, add(s-idx, 1)
+
+      set-field(root, 'stop_sequences', stops-arr)
+
+  back json-format(root)
+
+# Decode a non-streaming Anthropic `/v1/messages` JSON response.
+task decode-messages-response
+  take raw-body, like text
+  like result
+    like completion-response
+    like provider-error
+
+  firm parsed, json-parse(raw-body)
+
+  fork test, not(is-object(parsed))
+    hold
+      back
+        make error
+          bind value
+            make provider-error
+              bind kind, make error-kind.parse-error
+              bind status-code, 0
+              bind message, 'anthropic response is not a JSON object'
+              bind retryable, false
+
+  firm id-v, get-field(parsed, 'id')
+  firm identifier
+    fork test, is-text(id-v)
+      hold
+        as-text(id-v)
+      miss
+        ''
+  firm model-v, get-field(parsed, 'model')
+  firm model-name
+    fork test, is-text(model-v)
+      hold
+        as-text(model-v)
+      miss
+        ''
+  firm stop-v, get-field(parsed, 'stop_reason')
+  firm finish-reason
+    fork test, is-text(stop-v)
+      hold
+        as-text(stop-v)
+      miss
+        ''
+
+  flex content, ''
+  flex thinking, ''
+  flex tool-calls, like list, like tool-invocation
+    make list
+  firm blocks, get-field(parsed, 'content')
+
+  fork test, is-array(blocks)
+    hold
+      firm b-count, array-size(blocks)
+      flex b-idx, 0
+
+      walk test
+        hook test, is-below(b-idx, b-count)
+        hook hold
+          firm blk, array-item(blocks, b-idx)
+          firm btype, as-text(get-field(blk, 'type'))
+
+          fork test, is-equal(btype, 'text')
+            hold
+              firm piece, as-text(get-field(blk, 'text'))
+              save content, '{content}{piece}'
+            miss
+              fork test, is-equal(btype, 'thinking')
+                hold
+                  firm piece, as-text(get-field(blk, 'thinking'))
+                  save thinking, '{thinking}{piece}'
+                miss
+                  fork test, is-equal(btype, 'tool_use')
+                    hold
+                      firm tid, as-text(get-field(blk, 'id'))
+                      firm tname, as-text(get-field(blk, 'name'))
+                      firm tinput, json-format(get-field(blk, 'input'))
+
+                      tool-calls.push
+                        make tool-invocation
+                          bind identifier, tid
+                          bind name, tname
+                          bind arguments-json, tinput
+
+          save b-idx, add(b-idx, 1)
+
+  firm usage-obj, get-field(parsed, 'usage')
+  firm in-toks, read-int-or(usage-obj, 'input_tokens')
+  firm out-toks, read-int-or(usage-obj, 'output_tokens')
+  firm cached-toks, read-int-or(usage-obj, 'cache_read_input_tokens')
+
+  back
+    make okay
+      bind value
+        make completion-response
+          bind identifier, identifier
+          bind model, model-name
+          bind content, content
+          bind thinking, thinking
+          bind tool-calls, tool-calls
+          bind finish-reason, finish-reason
+          bind usage
+            make usage-summary
+              bind input-tokens, in-toks
+              bind output-tokens, out-toks
+              bind cached-tokens, cached-toks
+              bind total-tokens, add(in-toks, out-toks)
+
+# Decode one Anthropic SSE frame into normalized
+# `stream-event`s.
+task decode-messages-frame
+  take frame, like sse-frame
+  like list, like stream-event
+
+  flex events, like list, like stream-event
+    make list
+  firm payload, trim(frame.data)
+
+  fork test, is-equal(payload, '')
+    hold back events
+
+  firm parsed, json-parse(payload)
+
+  fork test, not(is-object(parsed))
+    hold back events
+
+  firm ev-v, get-field(parsed, 'type')
+  firm ev-type
+    fork test, is-text(ev-v)
+      hold
+        as-text(ev-v)
+      miss
+        frame.event-type
+
+  fork test, is-equal(ev-type, 'content_block_start')
+    hold
+      firm blk, get-field(parsed, 'content_block')
+      firm idx, read-int-or(parsed, 'index')
+
+      fork test, is-object(blk)
+        hold
+          firm btype, as-text(get-field(blk, 'type'))
+
+          fork test, is-equal(btype, 'tool_use')
+            hold
+              events.push
+                make stream-event.tool-call-delta
+                  bind index, idx
+                  bind identifier, as-text(get-field(blk, 'id'))
+                  bind name, as-text(get-field(blk, 'name'))
+                  bind arguments-delta, ''
+
+      back events
+
+  fork test, is-equal(ev-type, 'content_block_delta')
+    hold
+      firm delta, get-field(parsed, 'delta')
+      firm idx, read-int-or(parsed, 'index')
+
+      fork test, is-object(delta)
+        hold
+          firm dtype, as-text(get-field(delta, 'type'))
+
+          fork test, is-equal(dtype, 'text_delta')
+            hold
+              events.push
+                make stream-event.text-delta
+                  bind text, as-text(get-field(delta, 'text'))
+            miss
+              fork test, is-equal(dtype, 'thinking_delta')
+                hold
+                  events.push
+                    make stream-event.thinking-delta
+                      bind text, as-text(get-field(delta, 'thinking'))
+                miss
+                  fork test, is-equal(dtype, 'input_json_delta')
+                    hold
+                      events.push
+                        make stream-event.tool-call-delta
+                          bind index, idx
+                          bind identifier, ''
+                          bind name, ''
+                          bind arguments-delta
+                            as-text(get-field(delta, 'partial_json'))
+
+      back events
+
+  fork test, is-equal(ev-type, 'message_delta')
+    hold
+      firm delta, get-field(parsed, 'delta')
+
+      fork test, is-object(delta)
+        hold
+          firm sr, get-field(delta, 'stop_reason')
+
+          fork test
+            hook test, and(is-text(sr), is-unequal(as-text(sr), ''))
+            hold
+              events.push make stream-event.completed, bind finish-reason, as-text(sr)
+
+      firm usage-obj, get-field(parsed, 'usage')
+
+      fork test, is-object(usage-obj)
+        hold
+          firm out-toks, read-int-or(usage-obj, 'output_tokens')
+
+          events.push
+            make stream-event.usage-update
+              bind usage
+                make usage-summary
+                  bind input-tokens, 0
+                  bind output-tokens, out-toks
+                  bind cached-tokens, 0
+                  bind total-tokens, out-toks
+
+      back events
+
+  fork test, is-equal(ev-type, 'error')
+    hold
+      firm err-obj, get-field(parsed, 'error')
+      firm msg
+        fork test, is-object(err-obj)
+          hold
+            as-text(get-field(err-obj, 'message'))
+          miss
+            payload
+
+      events.push make stream-event.failed, bind message, msg
+      back events
+
+  back events
