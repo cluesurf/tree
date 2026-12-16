@@ -1,0 +1,212 @@
+# Tamper-evident SHA-256 hash-chained security audit log with
+# automatic metadata redaction.
+mark stable
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/list
+  find list
+  find sort
+
+load @term/base/ordering
+  find from-texts
+
+load ./redact
+  find default-redaction-policy
+  find redact-record
+  find redaction-policy
+
+# Single tamper-evident audit log entry linked to its predecessor.
+form security-audit-event
+  link sequence, like number
+  link timestamp-seconds, like number
+  link actor-identifier, like text
+  link action, like text
+  link resource, like text
+  link outcome, like text
+
+  link metadata
+    like hash
+      like text
+      like text
+
+  link previous-hash, like text
+  link event-hash, like text
+
+# Verification report produced by `verify-audit-chain`.
+form audit-chain-verification
+  link valid, like boolean
+  link checked-count, like number
+  link first-invalid-index, like number
+  link reason, like text
+
+# Compute the deterministic SHA-256 hash for a security audit
+# event with lexicographically sorted metadata keys.
+task compute-audit-event-hash
+  take sequence, like number
+  take timestamp-seconds, like number
+  take actor-identifier, like text
+  take action, like text
+  take resource, like text
+  take outcome, like text
+  take metadata
+    like hash
+      like text
+      like text
+  take previous-hash, like text
+  like text
+
+  flex payload, '{previous-hash}|{sequence}|{timestamp-seconds}|{actor-identifier}|{action}|{resource}|{outcome}'
+  firm sorted-keys, sort(keys(metadata), from-texts)
+
+  walk sorted-keys
+    take key
+
+    firm value, metadata.get(key)
+    save payload, '{payload}|{key}={value}'
+
+  back digest-sha256-text(payload)
+
+# Append-only hash-chained security audit log.
+form security-audit-log, mark shared
+  link events, like list, like security-audit-event
+  link redaction-policy, like redaction-policy
+  link genesis-hash, like text
+
+  # Auto-redact `metadata`, link to the previous event hash, and
+  # append a new `security-audit-event`.
+  task append-event
+    take self
+    take timestamp-seconds, like number
+    take actor-identifier, like text
+    take action, like text
+    take resource, like text
+    take outcome, like text
+    take metadata
+      like hash
+        like text
+        like text
+    like security-audit-event
+
+    firm safe-metadata, redact-record(metadata, self.redaction-policy)
+    firm sequence, self.events.length
+    firm previous-hash
+      fork test, is-equal(sequence, 0)
+        hold self.genesis-hash
+        miss self.events.get(subtract(sequence, 1)).event-hash
+    firm event-hash
+      compute-audit-event-hash
+        bind sequence, sequence
+        bind timestamp-seconds, timestamp-seconds
+        bind actor-identifier, actor-identifier
+        bind action, action
+        bind resource, resource
+        bind outcome, outcome
+        bind metadata, safe-metadata
+        bind previous-hash, previous-hash
+    firm event
+      make security-audit-event
+        bind sequence, sequence
+        bind timestamp-seconds, timestamp-seconds
+        bind actor-identifier, actor-identifier
+        bind action, action
+        bind resource, resource
+        bind outcome, outcome
+        bind metadata, safe-metadata
+        bind previous-hash, previous-hash
+        bind event-hash, event-hash
+
+    self.events.push(event)
+    back event
+
+  # Return all recorded audit events in sequence order.
+  task all-events
+    take self
+    like list, like security-audit-event
+
+    back self.events
+
+# Create an empty `security-audit-log` with optional custom
+# redaction policy and genesis hash.
+task make-security-audit-log
+  take policy, like redaction-policy
+    fall default-redaction-policy()
+  take genesis-hash, like text
+    fall '0000000000000000000000000000000000000000000000000000000000000000'
+  like security-audit-log
+
+  flex events, like list, like security-audit-event
+    make list
+
+  back
+    make security-audit-log
+      bind events, events
+      bind redaction-policy, policy
+      bind genesis-hash, genesis-hash
+
+# Verify every sequence number, previous-hash link, and SHA-256
+# digest across `events` in O(N) time.
+task verify-audit-chain
+  take events, like list, like security-audit-event
+  take genesis-hash, like text
+    fall '0000000000000000000000000000000000000000000000000000000000000000'
+  like audit-chain-verification
+
+  flex expected-previous, genesis-hash
+  flex index, 0
+
+  walk events
+    take event
+
+    fork test, is-unequal(event.sequence, index)
+      hold
+        back
+          make audit-chain-verification
+            bind valid, false
+            bind checked-count, index
+            bind first-invalid-index, index
+            bind reason, 'Sequence number mismatch'
+
+    fork test, is-unequal(event.previous-hash, expected-previous)
+      hold
+        back
+          make audit-chain-verification
+            bind valid, false
+            bind checked-count, index
+            bind first-invalid-index, index
+            bind reason, 'Previous hash link broken'
+
+    firm computed
+      compute-audit-event-hash
+        bind sequence, event.sequence
+        bind timestamp-seconds, event.timestamp-seconds
+        bind actor-identifier, event.actor-identifier
+        bind action, event.action
+        bind resource, event.resource
+        bind outcome, event.outcome
+        bind metadata, event.metadata
+        bind previous-hash, event.previous-hash
+
+    fork test, is-unequal(event.event-hash, computed)
+      hold
+        back
+          make audit-chain-verification
+            bind valid, false
+            bind checked-count, index
+            bind first-invalid-index, index
+            bind reason, 'Event hash mismatch (tampered entry)'
+
+    save expected-previous, event.event-hash
+    save index, add(index, 1)
+
+  back
+    make audit-chain-verification
+      bind valid, true
+      bind checked-count, events.length
+      bind first-invalid-index, -1
+      bind reason, ''

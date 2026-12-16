@@ -1,0 +1,1070 @@
+# Linear-time PII and secret scanner and redactor (zero regex
+# backtracking) for logs, telemetry, and LLM prompts.
+mark stable
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/hash
+  find entries
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find index-of
+  find is-empty
+  find rune-at
+  find rune-code-at
+  find rune-count
+  find starts-with
+  find substring
+  find to-lower-case
+
+# Classification of a detected secret or personally identifiable
+# information span.
+form sensitive-kind
+  case secret-aws-key
+  case secret-github-token
+  case secret-stripe-key
+  case secret-ai-key
+  case secret-jwt
+  case secret-private-key
+  case secret-credential
+  case pii-email
+  case pii-credit-card
+  case pii-ssn
+  case pii-phone
+  case pii-ipv4
+
+# Replacement strategy applied to each detected sensitive span.
+form redaction-mode
+  case mask-tag
+  case partial-mask
+  case deterministic-hash
+
+# Single non-overlapping sensitive span discovered in text.
+form redaction-finding
+  link kind, like sensitive-kind
+  link start-index, like number
+  link end-index, like number
+  link replacement, like text
+
+# Output of redacting a text payload.
+form redaction-result
+  link text, like text
+  link findings, like list, like redaction-finding
+  link redacted-count, like number
+
+# Policy controlling which detectors run and how matches are
+# replaced.
+form redaction-policy
+  link redact-secrets, like boolean
+    fall true
+
+  link redact-emails, like boolean
+    fall true
+
+  link redact-credit-cards, like boolean
+    fall true
+
+  link redact-ssn, like boolean
+    fall true
+
+  link redact-ipv4, like boolean
+    fall false
+
+  link mode, like redaction-mode
+    fall make mask-tag
+
+  link hash-salt, like text
+    fall 'tree-security-default-salt'
+
+  link extra-sensitive-keys, like list, like text
+    fall make list
+
+  link allowlist, like list, like text
+    fall make list
+
+# Construct the default redaction policy (secrets, emails, Luhn
+# credit cards, and SSNs enabled; IPv4 disabled; `mask-tag` mode).
+task default-redaction-policy
+  like redaction-policy
+
+  back make redaction-policy
+
+# Canonical kebab-case label for a `sensitive-kind`.
+task sensitive-kind-label
+  take kind, like sensitive-kind
+  like text
+
+  sift kind
+    case secret-aws-key
+      back 'secret-aws-key'
+    case secret-github-token
+      back 'secret-github-token'
+    case secret-stripe-key
+      back 'secret-stripe-key'
+    case secret-ai-key
+      back 'secret-ai-key'
+    case secret-jwt
+      back 'secret-jwt'
+    case secret-private-key
+      back 'secret-private-key'
+    case secret-credential
+      back 'secret-credential'
+    case pii-email
+      back 'pii-email'
+    case pii-credit-card
+      back 'pii-credit-card'
+    case pii-ssn
+      back 'pii-ssn'
+    case pii-phone
+      back 'pii-phone'
+    case pii-ipv4
+      back 'pii-ipv4'
+
+task is-ascii-digit, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+task is-ascii-upper, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 65), is-maximum(code, 90))
+
+task is-ascii-lower, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 97), is-maximum(code, 122))
+
+task is-ascii-letter, mark private
+  take code, like number
+  like boolean
+
+  back or(is-ascii-upper(code), is-ascii-lower(code))
+
+task is-ascii-alnum, mark private
+  take code, like number
+  like boolean
+
+  back or(is-ascii-digit(code), is-ascii-letter(code))
+
+task is-token-char, mark private
+  take code, like number
+  like boolean
+
+  back or(is-ascii-alnum(code), is-equal(code, 95), is-equal(code, 45))
+
+task is-base64url-char, mark private
+  take code, like number
+  like boolean
+
+  back or(is-ascii-alnum(code), is-equal(code, 95), is-equal(code, 45))
+
+task is-email-local-char, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-ascii-alnum(code)
+      is-equal(code, 46)
+      is-equal(code, 95)
+      is-equal(code, 45)
+      is-equal(code, 43)
+
+task is-email-domain-char, mark private
+  take code, like number
+  like boolean
+
+  back or(is-ascii-alnum(code), is-equal(code, 46), is-equal(code, 45))
+
+task is-whitespace-or-delimiter, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-equal(code, 32)
+      is-equal(code, 9)
+      is-equal(code, 10)
+      is-equal(code, 13)
+      is-equal(code, 34)
+      is-equal(code, 39)
+      is-equal(code, 44)
+      is-equal(code, 59)
+      is-equal(code, 41)
+      is-equal(code, 93)
+      is-equal(code, 125)
+
+task is-boundary-before, mark private
+  take input, like text
+  take cursor, like number
+  like boolean
+
+  fork test, is-equal(cursor, 0)
+    hold back true
+
+  firm previous, rune-code-at(input, subtract(cursor, 1))
+  back not(or(is-ascii-alnum(previous), is-equal(previous, 95)))
+
+task is-boundary-after, mark private
+  take input, like text
+  take end-index, like number
+  take total, like number
+  like boolean
+
+  fork test, not(is-below(end-index, total))
+    hold back true
+
+  firm following, rune-code-at(input, end-index)
+  back not(or(is-ascii-alnum(following), is-equal(following, 95)))
+
+task text-matches-at, mark private
+  take input, like text
+  take cursor, like number
+  take total, like number
+  take literal, like text
+  like boolean
+
+  firm literal-length, rune-count(literal)
+
+  fork test, is-above(add(cursor, literal-length), total)
+    hold back false
+
+  back is-equal(substring(input, cursor, add(cursor, literal-length)), literal)
+
+task is-in-text-list, mark private
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+
+    fork test, is-equal(item, needle)
+      hold back true
+
+  back false
+
+# Validate a payment card number string using the Luhn mod-10
+# checksum (accepts optional spaces or hyphens; requires 13 to 19
+# digits).
+task passes-luhn-check
+  take digits, like text
+  like boolean
+
+  firm total, rune-count(digits)
+  flex cleaned, like list, like number
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(digits, index)
+
+      fork test, is-ascii-digit(code)
+        hold cleaned.push(subtract(code, 48))
+
+      save index, add(index, 1)
+
+  firm digit-count, cleaned.length
+
+  fork test, or(is-below(digit-count, 13), is-above(digit-count, 19))
+    hold back false
+
+  flex checksum, 0
+  flex should-double, false
+  flex reverse-index, subtract(digit-count, 1)
+
+  walk test
+    hook test, is-minimum(reverse-index, 0)
+    hook hold
+      flex digit, cleaned.get(reverse-index)
+
+      fork test, should-double
+        hold
+          save digit, multiply(digit, 2)
+
+          fork test, is-above(digit, 9)
+            hold save digit, subtract(digit, 9)
+
+      save checksum, add(checksum, digit)
+      save should-double, not(should-double)
+      save reverse-index, subtract(reverse-index, 1)
+
+  back is-equal(modulo(checksum, 10), 0)
+
+task extract-digits-only, mark private
+  take value, like text
+  like text
+
+  firm total, rune-count(value)
+  flex output, ''
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(value, index)
+
+      fork test, is-ascii-digit(code)
+        hold save output, '{output}{rune-at(value, index)}'
+
+      save index, add(index, 1)
+
+  back output
+
+# Format the replacement string for a single match according to
+# `policy.mode`.
+task format-redaction-replacement
+  take kind, like sensitive-kind
+  take matched-value, like text
+  take policy, like redaction-policy
+  like text
+
+  firm label, sensitive-kind-label(kind)
+
+  sift policy.mode
+    case mask-tag
+      back '[REDACTED:{label}]'
+    case deterministic-hash
+      firm digest, digest-sha256-text('{policy.hash-salt}:{label}:{matched-value}')
+      back '[HASH:{substring(digest, 0, 12)}]'
+    case partial-mask
+      sift kind
+        case pii-email
+          firm at-index, index-of(matched-value, '@', 0)
+
+          fork test, is-above(at-index, 0)
+            hold
+              firm first-rune, substring(matched-value, 0, 1)
+              firm domain-part, substring(matched-value, at-index, rune-count(matched-value))
+              back '{first-rune}***{domain-part}'
+
+          back '***@***'
+        case pii-credit-card
+          firm only-digits, extract-digits-only(matched-value)
+          firm digit-length, rune-count(only-digits)
+
+          fork test, is-minimum(digit-length, 4)
+            hold
+              firm last-four, substring(only-digits, subtract(digit-length, 4), digit-length)
+              back '****-{last-four}'
+
+          back '****'
+        case pii-ssn
+          firm length, rune-count(matched-value)
+
+          fork test, is-minimum(length, 4)
+            hold
+              firm last-four, substring(matched-value, subtract(length, 4), length)
+              back '***-**-{last-four}'
+
+          back '***-**-****'
+        miss
+          firm length, rune-count(matched-value)
+
+          fork test, is-minimum(length, 8)
+            hold
+              firm prefix, substring(matched-value, 0, 2)
+              firm suffix, substring(matched-value, subtract(length, 2), length)
+              back '{prefix}***{suffix}'
+
+          back '****'
+
+task match-pem-private-key, mark private
+  take input, like text
+  take cursor, like number
+  take total, like number
+  like number
+
+  fork test, not(text-matches-at(input, cursor, total, '-----BEGIN '))
+    hold back -1
+
+  firm header-end, index-of(input, 'PRIVATE KEY-----', cursor)
+
+  fork test, is-below(header-end, 0)
+    hold back -1
+
+  firm footer-start, index-of(input, '-----END ', header-end)
+
+  fork test, is-below(footer-start, 0)
+    hold back total
+
+  firm footer-end, index-of(input, 'PRIVATE KEY-----', footer-start)
+
+  fork test, is-below(footer-end, 0)
+    hold back total
+
+  back add(footer-end, 16)
+
+task match-aws-key, mark private
+  take input, like text
+  take cursor, like number
+  take total, like number
+  like number
+
+  fork test, not(is-boundary-before(input, cursor))
+    hold back -1
+
+  firm has-prefix
+    or
+      text-matches-at(input, cursor, total, 'AKIA')
+      text-matches-at(input, cursor, total, 'ASIA')
+
+  fork test, not(has-prefix)
+    hold back -1
+
+  firm end-index, add(cursor, 20)
+
+  fork test, is-above(end-index, total)
+    hold back -1
+
+  flex index, add(cursor, 4)
+
+  walk test
+    hook test, is-below(index, end-index)
+    hook hold
+      firm code, rune-code-at(input, index)
+
+      fork test, not(or(is-ascii-upper(code), is-ascii-digit(code)))
+        hold back -1
+
+      save index, add(index, 1)
+
+  fork test, not(is-boundary-after(input, end-index, total))
+    hold back -1
+
+  back end-index
+
+task match-prefixed-token, mark private
+  take input, like text
+  take cursor, like number
+  take total, like number
+  take prefix, like text
+  take minimum-suffix, like number
+  like number
+
+  fork test, not(is-boundary-before(input, cursor))
+    hold back -1
+
+  fork test, not(text-matches-at(input, cursor, total, prefix))
+    hold back -1
+
+  firm prefix-length, rune-count(prefix)
+  flex index, add(cursor, prefix-length)
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(input, index)
+
+      fork test, not(is-token-char(code))
+        hold save total, index
+        miss save index, add(index, 1)
+
+  firm suffix-length, subtract(index, add(cursor, prefix-length))
+
+  fork test, is-below(suffix-length, minimum-suffix)
+    hold back -1
+
+  back index
+
+task match-jwt, mark private
+  take input, like text
+  take cursor, like number
+  take total, like number
+  like number
+
+  fork test, not(is-boundary-before(input, cursor))
+    hold back -1
+
+  fork test, not(text-matches-at(input, cursor, total, 'eyJ'))
+    hold back -1
+
+  flex index, cursor
+  flex first-dot, -1
+  flex second-dot, -1
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(input, index)
+
+      fork test, is-equal(code, 46)
+        hold
+          fork test, is-below(first-dot, 0)
+            hold save first-dot, index
+            miss
+              fork test, is-below(second-dot, 0)
+                hold save second-dot, index
+                miss back -1
+
+          save index, add(index, 1)
+        miss
+          fork test, is-base64url-char(code)
+            hold save index, add(index, 1)
+            miss save total, index
+
+  fork test, or(is-below(first-dot, 0), is-below(second-dot, 0))
+    hold back -1
+
+  firm header-length, subtract(first-dot, cursor)
+  firm payload-length, subtract(subtract(second-dot, first-dot), 1)
+  firm signature-length, subtract(subtract(index, second-dot), 1)
+
+  fork test
+    hook test
+      or
+        is-below(header-length, 4)
+        is-below(payload-length, 4)
+        is-below(signature-length, 4)
+    hold back -1
+
+  back index
+
+task match-credential-assignment, mark private
+  take input, like text
+  take cursor, like number
+  take total, like number
+  like number
+
+  fork test, not(is-boundary-before(input, cursor))
+    hold back -1
+
+  firm slice-end
+    fork test, is-below(add(cursor, 16), total)
+      hold add(cursor, 16)
+      miss total
+  firm window, to-lower-case(substring(input, cursor, slice-end))
+  flex prefix-length, 0
+
+  fork test, starts-with(window, 'bearer ')
+    hold save prefix-length, 7
+    miss
+      fork test, starts-with(window, 'password=')
+        hold save prefix-length, 9
+        miss
+          fork test, starts-with(window, 'password:')
+            hold save prefix-length, 9
+            miss
+              fork test, starts-with(window, 'api_key=')
+                hold save prefix-length, 8
+                miss
+                  fork test, starts-with(window, 'api_key:')
+                    hold save prefix-length, 8
+                    miss
+                      fork test, starts-with(window, 'secret=')
+                        hold save prefix-length, 7
+                        miss
+                          fork test, starts-with(window, 'secret:')
+                            hold save prefix-length, 7
+
+  fork test, is-equal(prefix-length, 0)
+    hold back -1
+
+  flex index, add(cursor, prefix-length)
+
+  walk test
+    hook test, and(is-below(index, total), is-equal(rune-code-at(input, index), 32))
+    hook hold save index, add(index, 1)
+
+  firm value-start, index
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(input, index)
+
+      fork test, is-whitespace-or-delimiter(code)
+        hold save total, index
+        miss save index, add(index, 1)
+
+  fork test, is-below(subtract(index, value-start), 4)
+    hold back -1
+
+  back index
+
+task match-email, mark private
+  take input, like text
+  take cursor, like number
+  take total, like number
+  like number
+
+  fork test, not(is-boundary-before(input, cursor))
+    hold back -1
+
+  firm first-code, rune-code-at(input, cursor)
+
+  fork test, not(is-ascii-alnum(first-code))
+    hold back -1
+
+  flex index, cursor
+
+  walk test
+    hook test, and(is-below(index, total), is-email-local-char(rune-code-at(input, index)))
+    hook hold save index, add(index, 1)
+
+  fork test, or(not(is-below(index, total)), is-unequal(rune-code-at(input, index), 64))
+    hold back -1
+
+  firm at-index, index
+
+  save index, add(index, 1)
+
+  firm domain-start, index
+  flex last-dot, -1
+
+  walk test
+    hook test, and(is-below(index, total), is-email-domain-char(rune-code-at(input, index)))
+    hook hold
+      fork test, is-equal(rune-code-at(input, index), 46)
+        hold save last-dot, index
+
+      save index, add(index, 1)
+
+  fork test, is-equal(last-dot, subtract(index, 1))
+    hold save index, subtract(index, 1)
+
+  fork test, or(is-below(last-dot, add(domain-start, 1)), is-below(subtract(subtract(index, last-dot), 1), 2))
+    hold back -1
+
+  fork test, is-equal(at-index, cursor)
+    hold back -1
+
+  back index
+
+task match-ssn, mark private
+  take input, like text
+  take cursor, like number
+  take total, like number
+  like number
+
+  fork test, is-above(add(cursor, 11), total)
+    hold back -1
+
+  fork test, not(is-boundary-before(input, cursor))
+    hold back -1
+
+  fork test, not(is-boundary-after(input, add(cursor, 11), total))
+    hold back -1
+
+  fork test, or(is-unequal(rune-code-at(input, add(cursor, 3)), 45), is-unequal(rune-code-at(input, add(cursor, 6)), 45))
+    hold back -1
+
+  flex offset, 0
+
+  walk test
+    hook test, is-below(offset, 11)
+    hook hold
+      fork test, and(is-unequal(offset, 3), is-unequal(offset, 6))
+        hold
+          fork test, not(is-ascii-digit(rune-code-at(input, add(cursor, offset))))
+            hold back -1
+
+      save offset, add(offset, 1)
+
+  firm area, substring(input, cursor, add(cursor, 3))
+  firm group, substring(input, add(cursor, 4), add(cursor, 6))
+  firm serial, substring(input, add(cursor, 7), add(cursor, 11))
+
+  fork test
+    hook test
+      or
+        is-equal(area, '000')
+        is-equal(area, '666')
+        starts-with(area, '9')
+        is-equal(group, '00')
+        is-equal(serial, '0000')
+    hold back -1
+
+  back add(cursor, 11)
+
+task match-credit-card, mark private
+  take input, like text
+  take cursor, like number
+  take total, like number
+  like number
+
+  fork test, not(is-boundary-before(input, cursor))
+    hold back -1
+
+  fork test, not(is-ascii-digit(rune-code-at(input, cursor)))
+    hold back -1
+
+  flex index, cursor
+  flex digit-count, 0
+  flex last-digit-end, cursor
+  flex previous-was-separator, false
+
+  walk test
+    hook test, and(is-below(index, total), is-below(digit-count, 20))
+    hook hold
+      firm code, rune-code-at(input, index)
+
+      fork test, is-ascii-digit(code)
+        hold
+          save digit-count, add(digit-count, 1)
+          save last-digit-end, add(index, 1)
+          save previous-was-separator, false
+          save index, add(index, 1)
+        miss
+          fork test, and(not(previous-was-separator), or(is-equal(code, 45), is-equal(code, 32)))
+            hold
+              save previous-was-separator, true
+              save index, add(index, 1)
+            miss save total, index
+
+  fork test, or(is-below(digit-count, 13), is-above(digit-count, 19))
+    hold back -1
+
+  fork test, not(is-boundary-after(input, last-digit-end, total))
+    hold back -1
+
+  firm candidate, substring(input, cursor, last-digit-end)
+
+  fork test, not(passes-luhn-check(candidate))
+    hold back -1
+
+  back last-digit-end
+
+task parse-ipv4-octet, mark private
+  take input, like text
+  take cursor, like number
+  take total, like number
+  like number
+
+  flex index, cursor
+  flex value, 0
+  flex digits, 0
+
+  walk test
+    hook test, and(is-below(index, total), is-below(digits, 3), is-ascii-digit(rune-code-at(input, index)))
+    hook hold
+      save value, add(multiply(value, 10), subtract(rune-code-at(input, index), 48))
+      save digits, add(digits, 1)
+      save index, add(index, 1)
+
+  fork test, or(is-equal(digits, 0), is-above(value, 255))
+    hold back -1
+
+  back index
+
+task match-ipv4, mark private
+  take input, like text
+  take cursor, like number
+  take total, like number
+  like number
+
+  fork test, not(is-boundary-before(input, cursor))
+    hold back -1
+
+  fork test, not(is-ascii-digit(rune-code-at(input, cursor)))
+    hold back -1
+
+  flex index, cursor
+  flex octet, 0
+
+  walk test
+    hook test, is-below(octet, 4)
+    hook hold
+      firm next-index, parse-ipv4-octet(input, index, total)
+
+      fork test, is-below(next-index, 0)
+        hold back -1
+
+      save index, next-index
+
+      fork test, is-below(octet, 3)
+        hold
+          fork test, or(not(is-below(index, total)), is-unequal(rune-code-at(input, index), 46))
+            hold back -1
+
+          save index, add(index, 1)
+
+      save octet, add(octet, 1)
+
+  fork test, not(is-boundary-after(input, index, total))
+    hold back -1
+
+  back index
+
+# Scan `input` in a single linear pass and return all
+# non-overlapping sensitive findings permitted by `policy`.
+task scan-sensitive-text
+  take input, like text
+  take policy, like redaction-policy
+  like list, like redaction-finding
+
+  flex findings, like list, like redaction-finding
+    make list
+  firm total, rune-count(input)
+  flex cursor, 0
+
+  walk test
+    hook test, is-below(cursor, total)
+    hook hold
+      flex matched-end, -1
+      flex matched-kind, make secret-credential
+
+      fork test, policy.redact-secrets
+        hold
+          firm pem-end, match-pem-private-key(input, cursor, total)
+
+          fork test, is-above(pem-end, cursor)
+            hold
+              save matched-end, pem-end
+              save matched-kind, make secret-private-key
+            miss
+              firm aws-end, match-aws-key(input, cursor, total)
+
+              fork test, is-above(aws-end, cursor)
+                hold
+                  save matched-end, aws-end
+                  save matched-kind, make secret-aws-key
+                miss
+                  firm ghp-end, match-prefixed-token(input, cursor, total, 'ghp_', 20)
+
+                  fork test, is-above(ghp-end, cursor)
+                    hold
+                      save matched-end, ghp-end
+                      save matched-kind, make secret-github-token
+                    miss
+                      firm ghpat-end, match-prefixed-token(input, cursor, total, 'github_pat_', 20)
+
+                      fork test, is-above(ghpat-end, cursor)
+                        hold
+                          save matched-end, ghpat-end
+                          save matched-kind, make secret-github-token
+                        miss
+                          firm stripe-sk-end, match-prefixed-token(input, cursor, total, 'sk_live_', 16)
+
+                          fork test, is-above(stripe-sk-end, cursor)
+                            hold
+                              save matched-end, stripe-sk-end
+                              save matched-kind, make secret-stripe-key
+                            miss
+                              firm stripe-rk-end, match-prefixed-token(input, cursor, total, 'rk_live_', 16)
+
+                              fork test, is-above(stripe-rk-end, cursor)
+                                hold
+                                  save matched-end, stripe-rk-end
+                                  save matched-kind, make secret-stripe-key
+                                miss
+                                  firm ant-end, match-prefixed-token(input, cursor, total, 'sk-ant-', 16)
+
+                                  fork test, is-above(ant-end, cursor)
+                                    hold
+                                      save matched-end, ant-end
+                                      save matched-kind, make secret-ai-key
+                                    miss
+                                      firm proj-end, match-prefixed-token(input, cursor, total, 'sk-proj-', 16)
+
+                                      fork test, is-above(proj-end, cursor)
+                                        hold
+                                          save matched-end, proj-end
+                                          save matched-kind, make secret-ai-key
+                                        miss
+                                          firm jwt-end, match-jwt(input, cursor, total)
+
+                                          fork test, is-above(jwt-end, cursor)
+                                            hold
+                                              save matched-end, jwt-end
+                                              save matched-kind, make secret-jwt
+                                            miss
+                                              firm cred-end, match-credential-assignment(input, cursor, total)
+
+                                              fork test, is-above(cred-end, cursor)
+                                                hold
+                                                  save matched-end, cred-end
+                                                  save matched-kind, make secret-credential
+
+      fork test, and(is-below(matched-end, 0), policy.redact-emails)
+        hold
+          firm email-end, match-email(input, cursor, total)
+
+          fork test, is-above(email-end, cursor)
+            hold
+              save matched-end, email-end
+              save matched-kind, make pii-email
+
+      fork test, and(is-below(matched-end, 0), policy.redact-ssn)
+        hold
+          firm ssn-end, match-ssn(input, cursor, total)
+
+          fork test, is-above(ssn-end, cursor)
+            hold
+              save matched-end, ssn-end
+              save matched-kind, make pii-ssn
+
+      fork test, and(is-below(matched-end, 0), policy.redact-credit-cards)
+        hold
+          firm card-end, match-credit-card(input, cursor, total)
+
+          fork test, is-above(card-end, cursor)
+            hold
+              save matched-end, card-end
+              save matched-kind, make pii-credit-card
+
+      fork test, and(is-below(matched-end, 0), policy.redact-ipv4)
+        hold
+          firm ipv4-end, match-ipv4(input, cursor, total)
+
+          fork test, is-above(ipv4-end, cursor)
+            hold
+              save matched-end, ipv4-end
+              save matched-kind, make pii-ipv4
+
+      fork test, is-above(matched-end, cursor)
+        hold
+          firm matched-value, substring(input, cursor, matched-end)
+
+          fork test, not(is-in-text-list(policy.allowlist, matched-value))
+            hold
+              firm replacement, format-redaction-replacement(matched-kind, matched-value, policy)
+
+              findings.push
+                make redaction-finding
+                  bind kind, matched-kind
+                  bind start-index, cursor
+                  bind end-index, matched-end
+                  bind replacement, replacement
+
+          save cursor, matched-end
+        miss save cursor, add(cursor, 1)
+
+  back findings
+
+# Scan and replace all sensitive spans in `input` according to
+# `policy`.
+task redact-text
+  take input, like text
+  take policy, like redaction-policy
+  like redaction-result
+
+  firm findings, scan-sensitive-text(input, policy)
+
+  fork test, is-equal(findings.length, 0)
+    hold
+      back
+        make redaction-result
+          bind text, input
+          bind findings, findings
+          bind redacted-count, 0
+
+  firm total, rune-count(input)
+  flex output, ''
+  flex cursor, 0
+
+  walk findings
+    take finding
+
+    fork test, is-above(finding.start-index, cursor)
+      hold save output, '{output}{substring(input, cursor, finding.start-index)}'
+
+    save output, '{output}{finding.replacement}'
+    save cursor, finding.end-index
+
+  fork test, is-below(cursor, total)
+    hold save output, '{output}{substring(input, cursor, total)}'
+
+  back
+    make redaction-result
+      bind text, output
+      bind findings, findings
+      bind redacted-count, findings.length
+
+task is-sensitive-key-name, mark private
+  take key-name, like text
+  take extra-keys, like list, like text
+  like boolean
+
+  firm lowered, to-lower-case(key-name)
+
+  sift lowered
+    case 'password'
+      back true
+    case 'passwd'
+      back true
+    case 'token'
+      back true
+    case 'access_token'
+      back true
+    case 'refresh_token'
+      back true
+    case 'secret'
+      back true
+    case 'api_key'
+      back true
+    case 'apikey'
+      back true
+    case 'api-key'
+      back true
+    case 'authorization'
+      back true
+    case 'cookie'
+      back true
+    case 'set-cookie'
+      back true
+    case 'private_key'
+      back true
+    case 'private-key'
+      back true
+    case 'ssn'
+      back true
+    case 'credit_card'
+      back true
+    case 'credit-card'
+      back true
+    miss
+      walk extra-keys
+        take extra-key
+
+        fork test, is-equal(to-lower-case(extra-key), lowered)
+          hold back true
+
+      back false
+
+# Redact a key-value record, masking values under sensitive keys
+# directly and scanning all remaining values with `redact-text`.
+task redact-record
+  take fields
+    like hash
+      like text
+      like text
+  take policy, like redaction-policy
+  like hash
+    like text
+    like text
+
+  flex output
+    like hash
+      like text
+      like text
+    make hash
+  firm pairs, entries(fields)
+
+  walk pairs
+    take pair
+
+    fork test, is-sensitive-key-name(pair.first, policy.extra-sensitive-keys)
+      hold
+        fork test, or(is-empty(pair.second), is-in-text-list(policy.allowlist, pair.second))
+          hold output.set(pair.first, pair.second)
+          miss
+            firm credential-kind, make secret-credential
+            firm replacement, format-redaction-replacement(credential-kind, pair.second, policy)
+            output.set(pair.first, replacement)
+      miss
+        firm result, redact-text(pair.second, policy)
+        output.set(pair.first, result.text)
+
+  back output

@@ -1,0 +1,298 @@
+# Deploy and automatic rollback pipeline engine for progressive
+# infrastructure and application rollouts.
+mark stable
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+# Traffic cutover strategy for a release deployment.
+form deploy-strategy
+  case rolling
+  case blue-green
+  case canary
+    link initial-percent, like number
+
+# Immutable metadata snapshot for a single release attempt.
+form release-record
+  link release-identifier, like text
+  link artifact-digest, like text
+  link environment-name, like text
+  link strategy, like deploy-strategy
+  link deployed-at-seconds, like number
+  link active, like boolean
+
+# Result of an individual stage executed during a deploy or
+# rollback.
+form deploy-stage-result
+  link stage-name, like text
+  link succeeded, like boolean
+  link detail, like text
+
+# Final outcome returned by `deploy-release` or
+# `rollback-to-previous`.
+form deploy-outcome
+  link succeeded, like boolean
+  link rolled-back, like boolean
+  link active-release-identifier, like text
+  link previous-release-identifier, like text
+  link stages, like list, like deploy-stage-result
+
+# Clone a `release-record` with an updated `active` flag.
+task copy-release-active, mark private
+  take record, like release-record
+  take active, like boolean
+  like release-record
+
+  back
+    make release-record
+      bind release-identifier, record.release-identifier
+      bind artifact-digest, record.artifact-digest
+      bind environment-name, record.environment-name
+      bind strategy, record.strategy
+      bind deployed-at-seconds, record.deployed-at-seconds
+      bind active, active
+
+# Construct one `deploy-stage-result` entry.
+task make-stage-result, mark private
+  take stage-name, like text
+  take succeeded, like boolean
+  take detail, like text
+  like deploy-stage-result
+
+  back
+    make deploy-stage-result
+      bind stage-name, stage-name
+      bind succeeded, succeeded
+      bind detail, detail
+
+# Return a new history list with every record's `active` flag
+# set to match `active-identifier`.
+task update-history-active, mark private
+  take history, like list, like release-record
+  take active-identifier, like text
+  like list, like release-record
+
+  flex updated, like list, like release-record
+    make list
+
+  walk history
+    take record
+    firm is-active, is-equal(record.release-identifier, active-identifier)
+
+    updated.push(copy-release-active(record, is-active))
+
+  back updated
+
+# Mutable deployment pipeline tracking release history and the
+# active release for one environment.
+form deploy-pipeline, mark shared
+  link environment-name, like text
+  link history, like list, like release-record
+    fall make list
+  link active-release, like maybe, like release-record
+    fall make none
+
+  # Deploy `release`, verify it with `health-check`, and promote
+  # on pass or automatically roll back to the previous healthy
+  # release on failure.
+  task deploy-release
+    take self
+    take release, like release-record
+    take health-check
+      like task
+        take candidate, like release-record
+        like boolean
+    like deploy-outcome
+
+    flex stages, like list, like deploy-stage-result
+      make list
+    firm previous-release, self.active-release
+    firm previous-identifier
+      sift previous-release
+        case some
+          value.release-identifier
+        case none
+          ''
+    firm record-stage
+      make-stage-result
+        bind stage-name, 'record-release'
+        bind succeeded, true
+        bind detail, 'recorded release {release.release-identifier}'
+
+    stages.push(record-stage)
+
+    firm healthy, health-check(release)
+
+    fork test, healthy
+      hold
+        firm pass-stage
+          make-stage-result
+            bind stage-name, 'health-check'
+            bind succeeded, true
+            bind detail, 'health check passed'
+
+        stages.push(pass-stage)
+
+        firm promoted, copy-release-active(release, true)
+        flex next-history, update-history-active(self.history, '')
+
+        next-history.push(promoted)
+
+        save self.history, next-history
+        save self.active-release, make some, bind value, promoted
+        firm promote-stage
+          make-stage-result
+            bind stage-name, 'promote'
+            bind succeeded, true
+            bind detail, 'promoted {release.release-identifier}'
+
+        stages.push(promote-stage)
+
+        back
+          make deploy-outcome
+            bind succeeded, true
+            bind rolled-back, false
+            bind active-release-identifier, release.release-identifier
+            bind previous-release-identifier, previous-identifier
+            bind stages, stages
+
+    firm fail-stage
+      make-stage-result
+        bind stage-name, 'health-check'
+        bind succeeded, false
+        bind detail, 'health check failed for {release.release-identifier}'
+
+    stages.push(fail-stage)
+
+    firm failed-record, copy-release-active(release, false)
+
+    self.history.push(failed-record)
+
+    sift previous-release
+      case some
+        firm restored, copy-release-active(value, true)
+        firm restored-id, restored.release-identifier
+        save self.history, update-history-active(self.history, restored-id)
+        save self.active-release, make some, bind value, restored
+        firm rollback-stage
+          make-stage-result
+            bind stage-name, 'rollback'
+            bind succeeded, true
+            bind detail, 'rolled back to {restored.release-identifier}'
+
+        stages.push(rollback-stage)
+
+        back
+          make deploy-outcome
+            bind succeeded, false
+            bind rolled-back, true
+            bind active-release-identifier, restored.release-identifier
+            bind previous-release-identifier, previous-identifier
+            bind stages, stages
+
+      case none
+        firm missing-stage
+          make-stage-result
+            bind stage-name, 'rollback'
+            bind succeeded, false
+            bind detail, 'no previous healthy release available'
+
+        stages.push(missing-stage)
+
+        back
+          make deploy-outcome
+            bind succeeded, false
+            bind rolled-back, false
+            bind active-release-identifier, ''
+            bind previous-release-identifier, ''
+            bind stages, stages
+
+  # Manually roll back the environment to the most recent prior
+  # release in history.
+  task rollback-to-previous
+    take self
+    like deploy-outcome
+
+    flex stages, like list, like deploy-stage-result
+      make list
+    firm current-identifier
+      sift self.active-release
+        case some
+          value.release-identifier
+        case none
+          ''
+
+    flex target-release, like maybe, like release-record
+      make none
+    flex index, subtract(self.history.length, 1)
+
+    walk test
+      hook test, is-minimum(index, 0)
+      hook hold
+        firm candidate, get(self.history, index)
+
+        fork test, is-equal(candidate.release-identifier, current-identifier)
+          hold
+            save index, subtract(index, 1)
+          miss
+            save target-release, make some, bind value, candidate
+            save index, subtract(0, 1)
+
+    sift target-release
+      case some
+        firm restored, copy-release-active(value, true)
+        firm restored-id, restored.release-identifier
+        save self.history, update-history-active(self.history, restored-id)
+        save self.active-release, make some, bind value, restored
+        firm rollback-stage
+          make-stage-result
+            bind stage-name, 'rollback'
+            bind succeeded, true
+            bind detail, 'rolled back to {restored.release-identifier}'
+
+        stages.push(rollback-stage)
+
+        back
+          make deploy-outcome
+            bind succeeded, true
+            bind rolled-back, true
+            bind active-release-identifier, restored.release-identifier
+            bind previous-release-identifier, current-identifier
+            bind stages, stages
+
+      case none
+        firm missing-stage
+          make-stage-result
+            bind stage-name, 'rollback'
+            bind succeeded, false
+            bind detail, 'no previous release found in history'
+
+        stages.push(missing-stage)
+
+        back
+          make deploy-outcome
+            bind succeeded, false
+            bind rolled-back, false
+            bind active-release-identifier, current-identifier
+            bind previous-release-identifier, ''
+            bind stages, stages
+
+# Create a new deployment pipeline for `environment-name`.
+task make-deploy-pipeline
+  take environment-name, like text
+  like deploy-pipeline
+
+  flex history, like list, like release-record
+    make list
+  firm empty-active, like maybe, like release-record
+    make none
+
+  back
+    make deploy-pipeline
+      bind environment-name, environment-name
+      bind history, history
+      bind active-release, empty-active

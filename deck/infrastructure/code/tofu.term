@@ -1,0 +1,439 @@
+# OpenTofu `.tf.json` compiler, safe CLI argument builder, and
+# `tofu show -json` plan diff analyzer.
+#
+# Safety invariant: `build-tofu-arguments` never emits
+# `-auto-approve`, `-y`, or `--yes`. Human review is always
+# required before applying or destroying infrastructure.
+mark stable
+
+load @term/base/json
+  find array-item
+  find array-size
+  find as-text
+  find format
+  find from-boolean
+  find from-text
+  find get-field
+  find is-array
+  find is-null
+  find is-object
+  find make-array
+  find make-object
+  find parse
+  find push-item
+  find set-field
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find trim
+
+load ./stack
+  find infra-backend
+  find infra-output
+  find infra-provider
+  find infra-resource
+  find infra-stack
+  find infra-variable
+
+# Parse a JSON fragment string, falling back to an empty JSON
+# object when the input is blank.
+task parse-json-object-or-empty, mark private
+  take source, like text
+  like dynamic
+
+  firm trimmed, trim(source)
+
+  fork test, is-equal(trimmed, '')
+    hold back make-object()
+
+  back parse(trimmed)
+
+# Build the `terraform.backend` JSON object for an
+# `infra-backend`.
+task build-backend-json, mark private
+  take backend, like infra-backend
+  like dynamic
+
+  firm wrapper, make-object()
+
+  sift backend
+    case local-backend
+      firm local-configuration, make-object()
+
+      set-field(local-configuration, 'path', from-text(path))
+      set-field(wrapper, 'local', local-configuration)
+
+    case s3-backend
+      firm s3-configuration, make-object()
+
+      set-field(s3-configuration, 'bucket', from-text(bucket))
+      set-field(s3-configuration, 'key', from-text(key))
+      set-field(s3-configuration, 'region', from-text(region))
+
+      fork test, is-unequal(trim(endpoint), '')
+        hold
+          set-field(s3-configuration, 'endpoint', from-text(endpoint))
+
+      set-field(wrapper, 's3', s3-configuration)
+
+  back wrapper
+
+# Compile an `infra-stack` into deterministic OpenTofu
+# `.tf.json`.
+task compile-tofu-json
+  take stack, like infra-stack
+  like text
+
+  firm document, make-object()
+  firm terraform-block, make-object()
+
+  set-field(terraform-block, 'required_version', from-text(stack.required-tofu-version))
+  set-field(terraform-block, 'backend', build-backend-json(stack.backend))
+
+  fork test, is-above(stack.providers.length, 0)
+    hold
+      firm required-providers, make-object()
+      firm provider-configurations, make-object()
+
+      walk stack.providers
+        take provider
+        firm requirement, make-object()
+
+        set-field(requirement, 'source', from-text(provider.source))
+        set-field(requirement, 'version', from-text(provider.version-constraint))
+        set-field(required-providers, provider.name, requirement)
+
+        firm settings, parse-json-object-or-empty(provider.settings-json)
+
+        set-field(provider-configurations, provider.name, settings)
+
+      set-field(terraform-block, 'required_providers', required-providers)
+      set-field(document, 'provider', provider-configurations)
+
+  set-field(document, 'terraform', terraform-block)
+
+  fork test, is-above(stack.variables.length, 0)
+    hold
+      firm variable-block, make-object()
+
+      walk stack.variables
+        take variable
+        firm entry, make-object()
+
+        set-field(entry, 'type', from-text(variable.value-type))
+
+        fork test, is-unequal(trim(variable.description), '')
+          hold
+            set-field(entry, 'description', from-text(variable.description))
+
+        fork test, variable.sensitive
+          hold
+            set-field(entry, 'sensitive', from-boolean(true))
+
+        sift variable.default-json
+          case some
+            set-field(entry, 'default', parse(value))
+          case none
+            void
+
+        set-field(variable-block, variable.name, entry)
+
+      set-field(document, 'variable', variable-block)
+
+  fork test, is-above(stack.resources.length, 0)
+    hold
+      firm resource-block, make-object()
+
+      walk stack.resources
+        take resource
+        firm existing-bucket, get-field(resource-block, resource.resource-type)
+        firm type-bucket
+          fork test, is-object(existing-bucket)
+            hold
+              existing-bucket
+            miss
+              make-object()
+        firm body, parse-json-object-or-empty(resource.attributes-json)
+
+        fork test, is-above(resource.depends-on.length, 0)
+          hold
+            firm dependency-array, make-array()
+
+            walk resource.depends-on
+              take dependency
+              push-item(dependency-array, from-text(dependency))
+
+            set-field(body, 'depends_on', dependency-array)
+
+        fork test, resource.prevent-destroy
+          hold
+            firm lifecycle, make-object()
+
+            set-field(lifecycle, 'prevent_destroy', from-boolean(true))
+            set-field(body, 'lifecycle', lifecycle)
+
+        set-field(type-bucket, resource.name, body)
+        set-field(resource-block, resource.resource-type, type-bucket)
+
+      set-field(document, 'resource', resource-block)
+
+  fork test, is-above(stack.outputs.length, 0)
+    hold
+      firm output-block, make-object()
+
+      walk stack.outputs
+        take output
+        firm entry, make-object()
+
+        set-field(entry, 'value', from-text(output.value-expression))
+
+        fork test, is-unequal(trim(output.description), '')
+          hold
+            set-field(entry, 'description', from-text(output.description))
+
+        fork test, output.sensitive
+          hold
+            set-field(entry, 'sensitive', from-boolean(true))
+
+        set-field(output-block, output.name, entry)
+
+      set-field(document, 'output', output-block)
+
+  back format(document)
+
+# OpenTofu CLI command action variants.
+form tofu-action
+  case tofu-init
+  case tofu-validate
+  case tofu-plan
+    link out-file, like text
+  case tofu-show-plan-json
+    link plan-file, like text
+  case tofu-apply
+    link plan-file, like text
+  case tofu-destroy
+  case tofu-output-json
+
+# Build a safe OpenTofu CLI argument array for `action` in
+# `working-directory`. Never emits `-auto-approve`, `-y`, or
+# `--yes`.
+task build-tofu-arguments
+  take action, like tofu-action
+  take working-directory, like text
+  like list, like text
+
+  flex arguments, like list, like text
+    make list
+
+  fork test, is-unequal(trim(working-directory), '')
+    hold
+      arguments.push('-chdir={working-directory}')
+
+  sift action
+    case tofu-init
+      arguments.push('init')
+      arguments.push('-input=false')
+    case tofu-validate
+      arguments.push('validate')
+      arguments.push('-json')
+
+    case tofu-plan
+      arguments.push('plan')
+      arguments.push('-input=false')
+
+      fork test, is-unequal(trim(out-file), '')
+        hold
+          arguments.push('-out={out-file}')
+
+    case tofu-show-plan-json
+      arguments.push('show')
+      arguments.push('-json')
+      arguments.push(plan-file)
+    case tofu-apply
+      arguments.push('apply')
+
+      fork test, is-unequal(trim(plan-file), '')
+        hold
+          arguments.push(plan-file)
+    case tofu-destroy
+      arguments.push('destroy')
+    case tofu-output-json
+      arguments.push('output')
+      arguments.push('-json')
+
+  back arguments
+
+# Classification of a single resource change in an OpenTofu
+# plan.
+form plan-change-kind
+  case no-op
+  case create
+  case update
+  case replace
+  case destroy
+
+# Single parsed resource change entry from `tofu show -json`.
+form resource-plan-change
+  link address, like text
+  link resource-type, like text
+  link kind, like plan-change-kind
+
+# Aggregated diff summary parsed from `tofu show -json`.
+form infra-plan-summary
+  link create-count, like number
+  link update-count, like number
+  link replace-count, like number
+  link destroy-count, like number
+  link no-op-count, like number
+  link has-destructive-changes, like boolean
+  link changes, like list, like resource-plan-change
+
+# Classify an OpenTofu `change.actions` JSON string array into a
+# `plan-change-kind`.
+task classify-plan-actions, mark private
+  take actions, like dynamic
+  like plan-change-kind
+
+  flex has-create, false
+  flex has-update, false
+  flex has-delete, false
+  flex index, 0
+  firm count, array-size(actions)
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm action-name, as-text(array-item(actions, index))
+
+      sift action-name
+        case 'create'
+          save has-create, true
+        case 'update'
+          save has-update, true
+        case 'delete'
+          save has-delete, true
+        miss void
+
+      save index, add(index, 1)
+
+  fork test, and(has-delete, has-create)
+    hold back make plan-change-kind.replace
+  fork test, has-delete
+    hold back make plan-change-kind.destroy
+  fork test, has-create
+    hold back make plan-change-kind.create
+  fork test, has-update
+    hold back make plan-change-kind.update
+
+  back make plan-change-kind.no-op
+
+# Parse `tofu show -json` output into a typed
+# `infra-plan-summary`.
+task parse-tofu-plan-json
+  take plan-json, like text
+  like result
+    like infra-plan-summary
+    like text
+
+  firm trimmed, trim(plan-json)
+
+  fork test, is-equal(trimmed, '')
+    hold back make error, bind value, 'plan JSON input is empty'
+
+  firm parsed, parse(trimmed)
+
+  fork test, not(is-object(parsed))
+    hold
+      back make error, bind value, 'plan JSON root must be an object'
+
+  firm resource-changes, get-field(parsed, 'resource_changes')
+
+  flex create-count, 0
+  flex update-count, 0
+  flex replace-count, 0
+  flex destroy-count, 0
+  flex no-op-count, 0
+  flex has-destructive-changes, false
+  flex changes, like list, like resource-plan-change
+    make list
+
+  fork test, is-null(resource-changes)
+    hold
+      firm empty-summary
+        make infra-plan-summary
+          bind create-count, create-count
+          bind update-count, update-count
+          bind replace-count, replace-count
+          bind destroy-count, destroy-count
+          bind no-op-count, no-op-count
+          bind has-destructive-changes, has-destructive-changes
+          bind changes, changes
+
+      back make okay, bind value, empty-summary
+
+  fork test, not(is-array(resource-changes))
+    hold
+      back make error, bind value, 'resource_changes must be an array'
+
+  firm entry-count, array-size(resource-changes)
+  flex entry-index, 0
+
+  walk test
+    hook test, is-below(entry-index, entry-count)
+    hook hold
+      firm entry, array-item(resource-changes, entry-index)
+      firm address, as-text(get-field(entry, 'address'))
+      firm resource-type, as-text(get-field(entry, 'type'))
+      firm change-object, get-field(entry, 'change')
+      firm actions, get-field(change-object, 'actions')
+      firm kind
+        fork test, is-array(actions)
+          hold
+            classify-plan-actions(actions)
+          miss
+            make plan-change-kind.no-op
+
+      sift kind
+        case create
+          save create-count, add(create-count, 1)
+        case update
+          save update-count, add(update-count, 1)
+        case replace
+          save replace-count, add(replace-count, 1)
+          save has-destructive-changes, true
+        case destroy
+          save destroy-count, add(destroy-count, 1)
+          save has-destructive-changes, true
+        case no-op
+          save no-op-count, add(no-op-count, 1)
+
+      firm change-entry
+        make resource-plan-change
+          bind address, address
+          bind resource-type, resource-type
+          bind kind, kind
+
+      changes.push(change-entry)
+
+      save entry-index, add(entry-index, 1)
+
+  firm summary
+    make infra-plan-summary
+      bind create-count, create-count
+      bind update-count, update-count
+      bind replace-count, replace-count
+      bind destroy-count, destroy-count
+      bind no-op-count, no-op-count
+      bind has-destructive-changes, has-destructive-changes
+      bind changes, changes
+
+  back make okay, bind value, summary

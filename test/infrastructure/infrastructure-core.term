@@ -1,0 +1,274 @@
+# Unit and integration tests for `@tree/infrastructure`:
+# OpenTofu `.tf.json` compilation, safe CLI argument building,
+# `tofu show -json` plan diff parsing, and deploy/rollback
+# pipelines.
+
+load @term/base/json
+  find as-boolean
+  find as-text
+  find get-field
+  find parse
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../../deck/infrastructure/code/stack
+  find infra-backend
+  find infra-output
+  find infra-provider
+  find infra-resource
+  find infra-variable
+  find make-infra-stack
+
+load ../../deck/infrastructure/code/tofu
+  find build-tofu-arguments
+  find compile-tofu-json
+  find parse-tofu-plan-json
+  find tofu-action
+
+load ../../deck/infrastructure/code/pipeline
+  find deploy-strategy
+  find make-deploy-pipeline
+  find release-record
+
+task healthy-release-check
+  take candidate, like release-record
+  like boolean
+
+  back is-unequal(candidate.release-identifier, '')
+
+task failing-release-check
+  take candidate, like release-record
+  like boolean
+
+  back is-equal(candidate.release-identifier, '')
+
+test 'compile-tofu-json emits valid OpenTofu .tf.json'
+  firm backend
+    make infra-backend.s3-backend
+      bind bucket, 'cluesurf-tofu-state'
+      bind key, 'production/network.tfstate'
+      bind region, 'auto'
+      bind endpoint, 'https://r2.cloudflarestorage.example'
+  firm stack, make-infra-stack('production-edge', backend)
+  firm provider
+    make infra-provider
+      bind name, 'digitalocean'
+      bind source, 'digitalocean/digitalocean'
+      bind version-constraint, '~> 2.40'
+      bind settings-json, '{"token":"var.do_token"}'
+
+  stack.add-provider(provider)
+
+  firm default-region, like maybe, like text
+    make some, bind value, '"sfo3"'
+  firm region-variable
+    make infra-variable
+      bind name, 'region'
+      bind value-type, 'string'
+      bind description, 'Primary deployment region'
+      bind sensitive, false
+      bind default-json, default-region
+
+  stack.add-variable(region-variable)
+
+  flex dependencies, like list, like text
+    make list
+
+  dependencies.push('digitalocean_vpc.primary')
+
+  firm work-droplet
+    make infra-resource
+      bind resource-type, 'digitalocean_droplet'
+      bind name, 'work_node'
+      bind attributes-json, '{"image":"ubuntu-24-04-x64","size":"s-2vcpu-4gb"}'
+      bind depends-on, dependencies
+      bind prevent-destroy, true
+
+  stack.add-resource(work-droplet)
+
+  firm output-expression, '$\{digitalocean_droplet.work_node.ipv4_address\}'
+  firm ip-output
+    make infra-output
+      bind name, 'work_node_ip'
+      bind value-expression, output-expression
+      bind description, 'Public IPv4 of work node'
+      bind sensitive, false
+
+  stack.add-output(ip-output)
+
+  firm compiled, compile-tofu-json(stack)
+  firm parsed, parse(compiled)
+  firm terraform-block, get-field(parsed, 'terraform')
+  firm required-version, as-text(get-field(terraform-block, 'required_version'))
+
+  want equal, required-version, '>= 1.8.0'
+
+  firm backend-block, get-field(terraform-block, 'backend')
+  firm s3-block, get-field(backend-block, 's3')
+  firm s3-bucket, as-text(get-field(s3-block, 'bucket'))
+  firm s3-endpoint, as-text(get-field(s3-block, 'endpoint'))
+
+  want equal, s3-bucket, 'cluesurf-tofu-state'
+  want equal, s3-endpoint, 'https://r2.cloudflarestorage.example'
+
+  firm required-providers, get-field(terraform-block, 'required_providers')
+  firm digitalocean-provider, get-field(required-providers, 'digitalocean')
+  firm provider-source, as-text(get-field(digitalocean-provider, 'source'))
+
+  want equal, provider-source, 'digitalocean/digitalocean'
+
+  firm variables-block, get-field(parsed, 'variable')
+  firm parsed-variable, get-field(variables-block, 'region')
+  firm variable-type, as-text(get-field(parsed-variable, 'type'))
+  firm variable-default, as-text(get-field(parsed-variable, 'default'))
+
+  want equal, variable-type, 'string'
+  want equal, variable-default, 'sfo3'
+
+  firm resources-block, get-field(parsed, 'resource')
+  firm droplet-group, get-field(resources-block, 'digitalocean_droplet')
+  firm droplet, get-field(droplet-group, 'work_node')
+  firm droplet-size, as-text(get-field(droplet, 'size'))
+  firm lifecycle, get-field(droplet, 'lifecycle')
+  firm prevent-destroy, as-boolean(get-field(lifecycle, 'prevent_destroy'))
+
+  want equal, droplet-size, 's-2vcpu-4gb'
+  want hold, prevent-destroy
+
+  firm outputs-block, get-field(parsed, 'output')
+  firm output-address, get-field(outputs-block, 'work_node_ip')
+  firm output-value, as-text(get-field(output-address, 'value'))
+
+  want equal, output-value, output-expression
+
+test 'build-tofu-arguments never emits -auto-approve or -y'
+  firm plan-action, make tofu-action.tofu-plan, bind out-file, 'edge.tfplan'
+  firm plan-arguments, build-tofu-arguments(plan-action, '/srv/land')
+
+  want equal, plan-arguments.length, 4
+  want equal, get(plan-arguments, 0), '-chdir=/srv/land'
+  want equal, get(plan-arguments, 1), 'plan'
+  want equal, get(plan-arguments, 2), '-input=false'
+  want equal, get(plan-arguments, 3), '-out=edge.tfplan'
+
+  firm apply-action, make tofu-action.tofu-apply, bind plan-file, 'edge.tfplan'
+  firm apply-arguments, build-tofu-arguments(apply-action, '/srv/land')
+
+  want equal, apply-arguments.length, 3
+  want equal, get(apply-arguments, 0), '-chdir=/srv/land'
+  want equal, get(apply-arguments, 1), 'apply'
+  want equal, get(apply-arguments, 2), 'edge.tfplan'
+
+  firm destroy-action, make tofu-action.tofu-destroy
+  firm destroy-arguments, build-tofu-arguments(destroy-action, '/srv/land')
+
+  want equal, destroy-arguments.length, 2
+  want equal, get(destroy-arguments, 0), '-chdir=/srv/land'
+  want equal, get(destroy-arguments, 1), 'destroy'
+
+  walk apply-arguments
+    take argument
+    want hold, is-unequal(argument, '-auto-approve')
+    want hold, is-unequal(argument, '-y')
+    want hold, is-unequal(argument, '--yes')
+
+  walk destroy-arguments
+    take argument
+    want hold, is-unequal(argument, '-auto-approve')
+    want hold, is-unequal(argument, '-y')
+    want hold, is-unequal(argument, '--yes')
+
+test 'parse-tofu-plan-json classifies resource changes'
+  firm sample-plan
+    text
+      {
+        "format_version": "1.2",
+        "resource_changes": [
+          {
+            "address": "digitalocean_droplet.api",
+            "type": "digitalocean_droplet",
+            "change": { "actions": ["create"] }
+          },
+          {
+            "address": "digitalocean_firewall.edge",
+            "type": "digitalocean_firewall",
+            "change": { "actions": ["update"] }
+          },
+          {
+            "address": "digitalocean_droplet.worker",
+            "type": "digitalocean_droplet",
+            "change": { "actions": ["delete", "create"] }
+          },
+          {
+            "address": "digitalocean_record.legacy",
+            "type": "digitalocean_record",
+            "change": { "actions": ["delete"] }
+          },
+          {
+            "address": "digitalocean_vpc.primary",
+            "type": "digitalocean_vpc",
+            "change": { "actions": ["no-op"] }
+          }
+        ]
+      }
+
+  sift parse-tofu-plan-json(sample-plan)
+    case okay
+      firm replaced-address, get(value.changes, 2).address
+
+      want equal, value.create-count, 1
+      want equal, value.update-count, 1
+      want equal, value.replace-count, 1
+      want equal, value.destroy-count, 1
+      want equal, value.no-op-count, 1
+      want hold, value.has-destructive-changes
+      want equal, value.changes.length, 5
+      want equal, replaced-address, 'digitalocean_droplet.worker'
+
+    case error
+      want equal, value, 'expected-valid-plan'
+
+test 'deploy-pipeline promotes canary and rolls back failures'
+  firm pipeline, make-deploy-pipeline('production')
+  firm canary-strategy, make deploy-strategy.canary, bind initial-percent, 10
+  firm canary-release
+    make release-record
+      bind release-identifier, 'rel-2026-12-16-01'
+      bind artifact-digest, 'sha256:aaaa1111'
+      bind environment-name, 'production'
+      bind strategy, canary-strategy
+      bind deployed-at-seconds, 1765840000
+      bind active, false
+  firm first-outcome, pipeline.deploy-release(canary-release, healthy-release-check)
+
+  want hold, first-outcome.succeeded
+  want hold, not(first-outcome.rolled-back)
+  want equal, first-outcome.active-release-identifier, 'rel-2026-12-16-01'
+  want equal, first-outcome.previous-release-identifier, ''
+
+  firm broken-release
+    make release-record
+      bind release-identifier, 'rel-2026-12-16-02'
+      bind artifact-digest, 'sha256:bbbb2222'
+      bind environment-name, 'production'
+      bind strategy, make deploy-strategy.rolling
+      bind deployed-at-seconds, 1765840600
+      bind active, false
+  firm second-outcome, pipeline.deploy-release(broken-release, failing-release-check)
+
+  want hold, not(second-outcome.succeeded)
+  want hold, second-outcome.rolled-back
+  want equal, second-outcome.active-release-identifier, 'rel-2026-12-16-01'
+  want equal, second-outcome.previous-release-identifier, 'rel-2026-12-16-01'
+
+  sift pipeline.active-release
+    case some
+      want equal, value.release-identifier, 'rel-2026-12-16-01'
+      want hold, value.active
+    case none
+      want hold, false

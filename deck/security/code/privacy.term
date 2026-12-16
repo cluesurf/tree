@@ -1,0 +1,266 @@
+# Fail-closed consent ledger and idempotent multi-target GDPR/CCPA
+# erasure sweep engine with SHA-256 certificates.
+mark stable
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/list
+  find list
+
+# Distinct data processing purpose tracked by the consent ledger.
+form consent-purpose
+  case essential
+  case analytics
+  case marketing
+  case ai-training
+  case third-party-sharing
+
+# Canonical kebab-case label for a `consent-purpose`.
+task consent-purpose-label
+  take purpose, like consent-purpose
+  like text
+
+  sift purpose
+    case essential
+      back 'essential'
+    case analytics
+      back 'analytics'
+    case marketing
+      back 'marketing'
+    case ai-training
+      back 'ai-training'
+    case third-party-sharing
+      back 'third-party-sharing'
+
+# Immutable append-only consent decision record.
+form consent-record
+  link subject-identifier, like text
+  link purpose, like consent-purpose
+  link granted, like boolean
+  link policy-version, like text
+  link recorded-at-seconds, like number
+  link proof-hash, like text
+
+# Append-only fail-closed consent ledger.
+form consent-ledger, mark shared
+  link records, like list, like consent-record
+
+  # Record an explicit consent grant or withdrawal with a SHA-256
+  # proof hash.
+  task record-consent
+    take self
+    take subject-identifier, like text
+    take purpose, like consent-purpose
+    take granted, like boolean
+    take policy-version, like text
+    take recorded-at-seconds, like number
+    like consent-record
+
+    firm purpose-label, consent-purpose-label(purpose)
+    firm granted-text
+      fork test, granted
+        hold 'true'
+        miss 'false'
+    firm payload, '{subject-identifier}|{purpose-label}|{granted-text}|{policy-version}|{recorded-at-seconds}'
+    firm proof-hash, digest-sha256-text(payload)
+    firm entry
+      make consent-record
+        bind subject-identifier, subject-identifier
+        bind purpose, purpose
+        bind granted, granted
+        bind policy-version, policy-version
+        bind recorded-at-seconds, recorded-at-seconds
+        bind proof-hash, proof-hash
+
+    self.records.push(entry)
+    back entry
+
+  # Revoke all five consent purposes for `subject-identifier`.
+  task revoke-all
+    take self
+    take subject-identifier, like text
+    take policy-version, like text
+    take recorded-at-seconds, like number
+    like list, like consent-record
+
+    flex revoked, like list, like consent-record
+      make list
+
+    firm purpose-essential, make essential
+    firm purpose-analytics, make analytics
+    firm purpose-marketing, make marketing
+    firm purpose-ai-training, make ai-training
+    firm purpose-third-party, make third-party-sharing
+
+    revoked.push(self.record-consent(subject-identifier, purpose-essential, false, policy-version, recorded-at-seconds))
+    revoked.push(self.record-consent(subject-identifier, purpose-analytics, false, policy-version, recorded-at-seconds))
+    revoked.push(self.record-consent(subject-identifier, purpose-marketing, false, policy-version, recorded-at-seconds))
+    revoked.push(self.record-consent(subject-identifier, purpose-ai-training, false, policy-version, recorded-at-seconds))
+    revoked.push(self.record-consent(subject-identifier, purpose-third-party, false, policy-version, recorded-at-seconds))
+    back revoked
+
+  # Fail-closed consent check: returns `true` only if the most
+  # recent record for `(subject-identifier, purpose)` granted
+  # consent.
+  task has-consent
+    take self
+    take subject-identifier, like text
+    take purpose, like consent-purpose
+    like boolean
+
+    firm wanted-label, consent-purpose-label(purpose)
+    flex current, false
+
+    walk self.records
+      take entry
+
+      fork test, and(is-equal(entry.subject-identifier, subject-identifier), is-equal(consent-purpose-label(entry.purpose), wanted-label))
+        hold save current, entry.granted
+
+    back current
+
+# Create an empty `consent-ledger`.
+task make-consent-ledger
+  like consent-ledger
+
+  flex records, like list, like consent-record
+    make list
+
+  back
+    make consent-ledger
+      bind records, records
+
+# Outcome returned by one erasure target during a sweep.
+form erasure-target-result
+  link target-name, like text
+  link succeeded, like boolean
+  link removed-count, like number
+  link error-message, like text
+
+# Registered erasure target handler.
+form erasure-target-entry
+  link target-name, like text
+
+  link handler
+    like task
+      take subject-identifier, like text
+      like erasure-target-result
+
+# Tamper-evident certificate summarizing a full erasure sweep.
+form erasure-certificate
+  link sweep-identifier, like text
+  link subject-identifier, like text
+  link requested-by, like text
+  link completed-at-seconds, like number
+  link all-succeeded, like boolean
+  link total-removed, like number
+  link target-results, like list, like erasure-target-result
+  link certificate-hash, like text
+
+# Recompute the canonical SHA-256 seal for an `erasure-certificate`.
+task compute-erasure-certificate-hash
+  take certificate, like erasure-certificate
+  like text
+
+  firm all-text
+    fork test, certificate.all-succeeded
+      hold 'true'
+      miss 'false'
+  flex payload, '{certificate.sweep-identifier}|{certificate.subject-identifier}|{certificate.requested-by}|{certificate.completed-at-seconds}|{all-text}|{certificate.total-removed}'
+
+  walk certificate.target-results
+    take result
+
+    firm ok-text
+      fork test, result.succeeded
+        hold 'true'
+        miss 'false'
+
+    save payload, '{payload}|{result.target-name}:{ok-text}:{result.removed-count}:{result.error-message}'
+
+  back digest-sha256-text(payload)
+
+# Multi-target idempotent erasure sweep coordinator.
+form erasure-coordinator, mark shared
+  link targets, like list, like erasure-target-entry
+  link sweep-counter, like number
+
+  # Register a named storage or database erasure target handler.
+  task register-target
+    take self
+    take target-name, like text
+    take handler
+      like task
+        take subject-identifier, like text
+        like erasure-target-result
+    like void
+
+    self.targets.push
+      make erasure-target-entry
+        bind target-name, target-name
+        bind handler, handler
+
+  # Run every registered target for `subject-identifier` even if
+  # an earlier target fails, returning a SHA-256 sealed
+  # `erasure-certificate`.
+  task run-erasure-sweep
+    take self
+    take subject-identifier, like text
+    take requested-by, like text
+    take now-seconds, like number
+    like erasure-certificate
+
+    save self.sweep-counter, add(self.sweep-counter, 1)
+
+    firm sweep-identifier, 'sweep-{self.sweep-counter}-{subject-identifier}-{now-seconds}'
+    flex target-results, like list, like erasure-target-result
+      make list
+    flex all-succeeded, true
+    flex total-removed, 0
+
+    walk self.targets
+      take entry
+
+      firm result, entry.handler(subject-identifier)
+
+      target-results.push(result)
+      save total-removed, add(total-removed, result.removed-count)
+
+      fork test, not(result.succeeded)
+        hold save all-succeeded, false
+
+    firm unsigned
+      make erasure-certificate
+        bind sweep-identifier, sweep-identifier
+        bind subject-identifier, subject-identifier
+        bind requested-by, requested-by
+        bind completed-at-seconds, now-seconds
+        bind all-succeeded, all-succeeded
+        bind total-removed, total-removed
+        bind target-results, target-results
+        bind certificate-hash, ''
+    firm seal, compute-erasure-certificate-hash(unsigned)
+
+    back
+      make erasure-certificate
+        bind sweep-identifier, sweep-identifier
+        bind subject-identifier, subject-identifier
+        bind requested-by, requested-by
+        bind completed-at-seconds, now-seconds
+        bind all-succeeded, all-succeeded
+        bind total-removed, total-removed
+        bind target-results, target-results
+        bind certificate-hash, seal
+
+# Create an empty `erasure-coordinator`.
+task make-erasure-coordinator
+  like erasure-coordinator
+
+  flex targets, like list, like erasure-target-entry
+    make list
+
+  back
+    make erasure-coordinator
+      bind targets, targets
+      bind sweep-counter, 0
