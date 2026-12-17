@@ -4,6 +4,19 @@
 # `@tree/intelligence`.
 mark stable
 
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find byte-at-or
+  find length, name bytes-length
+
 load @term/base/float
   find absolute
   find exponent
@@ -48,18 +61,22 @@ form tensor
   link shape, like list, like number
   link values, like list, like float
 
-# Symmetric int8 quantized tensor representation.
+# Symmetric int8 quantized tensor packed into raw `bytes` (1 byte
+# per weight, 8x smaller than 64-bit `list<number>`).
 form quantized-int8
   link shape, like list, like number
   link scale, like float
-  link values, like list, like number
+  link values, like bytes
 
-# Blockwise int4 quantized tensor (GGUF Q4_0 style).
+# Blockwise int4 quantized tensor (GGUF Q4_0 style) nibble-packed
+# into raw `bytes` (2 weights per byte, 16x smaller than
+# `list<number>`).
 form quantized-int4
   link shape, like list, like number
   link block-size, like number
+  link element-count, like number
   link scales, like list, like float
-  link values, like list, like number
+  link values, like bytes
 
 # Operation kind stored on a reverse-mode autograd tape node.
 form tape-op
@@ -991,7 +1008,8 @@ task step-adam
           bind weight-decay, state.weight-decay
           bind epsilon, state.epsilon
 
-# Symmetric per-tensor `int8` quantization into `[-127, 127]`.
+# Symmetric per-tensor `int8` quantization packed into `bytes`
+# (`[-127, 127]` stored as two's-complement octets).
 task quantize-int8
   take input, like tensor
   like quantized-int8
@@ -1013,17 +1031,19 @@ task quantize-int8
       miss
         divide(max-abs, 127.0)
 
-  flex quantized, like list, like number
-    make list
+  firm builder, make-byte-builder()
+
+  builder.reserve(total)
+
   flex q-index, 0
 
   walk test
     hook test, is-below(q-index, total)
     hook hold
       firm scaled, divide(get(input.values, q-index), scale)
-      firm clamped, clamp-float(round(scaled), -127.0, 127.0)
+      firm clamped, to-number(clamp-float(round(scaled), -127.0, 127.0))
 
-      quantized.push(to-number(clamped))
+      builder.append-byte(bitwise-and(clamped, 255))
 
       save q-index, add(q-index, 1)
 
@@ -1031,9 +1051,9 @@ task quantize-int8
     make quantized-int8
       bind shape, input.shape
       bind scale, scale
-      bind values, quantized
+      bind values, builder.finish()
 
-# Dequantize a `quantized-int8` tensor back to floating-point.
+# Dequantize a packed `quantized-int8` tensor back to floats.
 task dequantize-int8
   take input, like quantized-int8
   like tensor
@@ -1041,12 +1061,18 @@ task dequantize-int8
   flex values, like list, like float
     make list
   flex index, 0
-  firm total, input.values.length
+  firm total, bytes-length(input.values)
 
   walk test
     hook test, is-below(index, total)
     hook hold
-      values.push(multiply(to-decimal(get(input.values, index)), input.scale))
+      firm raw, byte-at-or(input.values, index, 0)
+      firm signed
+        fork test, is-minimum(raw, 128)
+          hold subtract(raw, 256)
+          miss raw
+
+      values.push(multiply(to-decimal(signed), input.scale))
 
       save index, add(index, 1)
 
@@ -1056,7 +1082,8 @@ task dequantize-int8
       bind values, values
 
 # Blockwise symmetric `int4` quantization (GGUF Q4_0 style) in
-# `[-7, 7]`.
+# `[-7, 7]` nibble-packed into `bytes` (2 values per byte, biased
+# by `+8` into `[1, 15]`).
 task quantize-int4
   take input, like tensor
   take block-size, like number
@@ -1073,10 +1100,14 @@ task quantize-int4
 
   flex scales, like list, like float
     make list
-  flex quantized, like list, like number
-    make list
+  firm builder, make-byte-builder()
+
+  builder.reserve(divide(add(total, 1), 2))
+
   firm block-count, divide(add(total, subtract(safe-block, 1)), safe-block)
   flex block-index, 0
+  flex has-low-nibble, false
+  flex low-nibble, 0
 
   walk test
     hook test, is-below(block-index, block-count)
@@ -1113,22 +1144,35 @@ task quantize-int4
         hook test, is-below(write-index, end)
         hook hold
           firm scaled, divide(get(input.values, write-index), scale)
-          firm clamped, clamp-float(round(scaled), -7.0, 7.0)
+          firm clamped, to-number(clamp-float(round(scaled), -7.0, 7.0))
+          firm nibble, bitwise-and(add(clamped, 8), 15)
 
-          quantized.push(to-number(clamped))
+          fork test, has-low-nibble
+            hold
+              builder.append-byte(bitwise-or(low-nibble, shift-left(nibble, 4)))
+              save has-low-nibble, false
+            miss
+              save low-nibble, nibble
+              save has-low-nibble, true
 
           save write-index, add(write-index, 1)
 
       save block-index, add(block-index, 1)
 
+  fork test, has-low-nibble
+    hold
+      builder.append-byte(bitwise-or(low-nibble, shift-left(8, 4)))
+
   back
     make quantized-int4
       bind shape, input.shape
       bind block-size, safe-block
+      bind element-count, total
       bind scales, scales
-      bind values, quantized
+      bind values, builder.finish()
 
-# Dequantize a blockwise `quantized-int4` tensor back to floats.
+# Dequantize a nibble-packed blockwise `quantized-int4` tensor
+# back to floats.
 task dequantize-int4
   take input, like quantized-int4
   like tensor
@@ -1136,15 +1180,21 @@ task dequantize-int4
   flex values, like list, like float
     make list
   flex index, 0
-  firm total, input.values.length
+  firm total, input.element-count
 
   walk test
     hook test, is-below(index, total)
     hook hold
       firm block-index, divide(index, input.block-size)
       firm scale, get(input.scales, block-index)
+      firm packed, byte-at-or(input.values, divide(index, 2), 0)
+      firm nibble
+        fork test, is-equal(modulo(index, 2), 0)
+          hold bitwise-and(packed, 15)
+          miss bitwise-and(unsigned-shift-right(packed, 4), 15)
+      firm signed, subtract(nibble, 8)
 
-      values.push(multiply(to-decimal(get(input.values, index)), scale))
+      values.push(multiply(to-decimal(signed), scale))
 
       save index, add(index, 1)
 

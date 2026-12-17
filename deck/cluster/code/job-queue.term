@@ -145,14 +145,223 @@ form job-handler-outcome
     link failure-code, like text
     link failure-message, like text
 
-# Shared durable job queue coordinating leases and dead-letter
-# storage.
+# Internal heap entry for priority-ordered ready/expired job heaps
+# (max-heap on `priority`, tie-broken by lowest `sequence`).
+form priority-heap-entry, mark hide
+  link job-identifier, like text
+  link priority, like number
+  link sequence, like number
+  link version, like number
+
+# Internal heap entry for time-ordered delayed/leased job heaps
+# (min-heap on `due-at-seconds`, tie-broken by lowest `sequence`).
+form time-heap-entry, mark hide
+  link job-identifier, like text
+  link due-at-seconds, like number
+  link sequence, like number
+  link version, like number
+
+# Compare two `priority-heap-entry` records; returns `true` when
+# `left` should sit above `right` (higher priority, or equal
+# priority with earlier enqueue `sequence`).
+task priority-entry-beats, mark private
+  take left, like priority-heap-entry
+  take right, like priority-heap-entry
+  like boolean
+
+  fork test, is-above(left.priority, right.priority)
+    hold back true
+  fork test, is-below(left.priority, right.priority)
+    hold back false
+
+  back is-below(left.sequence, right.sequence)
+
+# Push one entry into a binary max-priority heap in O(log N) time.
+task push-priority-heap, mark private
+  take heap, like list, like priority-heap-entry
+  take entry, like priority-heap-entry
+  like void
+
+  heap.push(entry)
+
+  flex index, subtract(heap.length, 1)
+
+  walk test
+    hook test, is-above(index, 0)
+    hook hold
+      firm parent, divide(subtract(index, 1), 2)
+      firm current, heap.get(index)
+      firm parent-entry, heap.get(parent)
+
+      fork test, priority-entry-beats(current, parent-entry)
+        hold
+          heap.set(index, parent-entry)
+          heap.set(parent, current)
+          save index, parent
+        miss
+          save index, 0
+
+# Pop the highest-priority entry from a non-empty binary
+# max-priority heap in O(log N) time.
+task pop-priority-heap, mark private
+  take heap, like list, like priority-heap-entry
+  like priority-heap-entry
+
+  firm top, heap.get(0)
+  firm last, heap.pop()
+  firm count, heap.length
+
+  fork test, is-equal(count, 0)
+    hold back top
+
+  heap.set(0, last)
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm left, add(multiply(index, 2), 1)
+      firm right, add(left, 1)
+      flex best, index
+
+      fork test
+        hook test
+          and
+            is-below(left, count)
+            priority-entry-beats(heap.get(left), heap.get(best))
+        hold
+          save best, left
+
+      fork test
+        hook test
+          and
+            is-below(right, count)
+            priority-entry-beats(heap.get(right), heap.get(best))
+        hold
+          save best, right
+
+      fork test, is-equal(best, index)
+        hold
+          save index, count
+        miss
+          firm current, heap.get(index)
+          heap.set(index, heap.get(best))
+          heap.set(best, current)
+          save index, best
+
+  back top
+
+# Compare two `time-heap-entry` records; returns `true` when
+# `left` is due earlier than `right`.
+task time-entry-earlier, mark private
+  take left, like time-heap-entry
+  take right, like time-heap-entry
+  like boolean
+
+  fork test, is-below(left.due-at-seconds, right.due-at-seconds)
+    hold back true
+  fork test, is-above(left.due-at-seconds, right.due-at-seconds)
+    hold back false
+
+  back is-below(left.sequence, right.sequence)
+
+# Push one entry into a binary min-time heap in O(log N) time.
+task push-time-heap, mark private
+  take heap, like list, like time-heap-entry
+  take entry, like time-heap-entry
+  like void
+
+  heap.push(entry)
+
+  flex index, subtract(heap.length, 1)
+
+  walk test
+    hook test, is-above(index, 0)
+    hook hold
+      firm parent, divide(subtract(index, 1), 2)
+      firm current, heap.get(index)
+      firm parent-entry, heap.get(parent)
+
+      fork test, time-entry-earlier(current, parent-entry)
+        hold
+          heap.set(index, parent-entry)
+          heap.set(parent, current)
+          save index, parent
+        miss
+          save index, 0
+
+# Pop the earliest-due entry from a non-empty binary min-time
+# heap in O(log N) time.
+task pop-time-heap, mark private
+  take heap, like list, like time-heap-entry
+  like time-heap-entry
+
+  firm top, heap.get(0)
+  firm last, heap.pop()
+  firm count, heap.length
+
+  fork test, is-equal(count, 0)
+    hold back top
+
+  heap.set(0, last)
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      firm left, add(multiply(index, 2), 1)
+      firm right, add(left, 1)
+      flex best, index
+
+      fork test
+        hook test
+          and
+            is-below(left, count)
+            time-entry-earlier(heap.get(left), heap.get(best))
+        hold
+          save best, left
+
+      fork test
+        hook test
+          and
+            is-below(right, count)
+            time-entry-earlier(heap.get(right), heap.get(best))
+        hold
+          save best, right
+
+      fork test, is-equal(best, index)
+        hold
+          save index, count
+        miss
+          firm current, heap.get(index)
+          heap.set(index, heap.get(best))
+          heap.set(best, current)
+          save index, best
+
+  back top
+
+# Shared durable job queue coordinating leases, dead-letter
+# storage, and active binary-heap ready/delayed/leased indexes.
 form job-queue, mark shared
   link jobs
     like hash
       like text
       like job-record
-  link ordered-identifiers, like list, like text
+  link ready-heap, like list, like priority-heap-entry
+  link delayed-heap, like list, like time-heap-entry
+  link leased-heap, like list, like time-heap-entry
+  link expired-lease-heap, like list, like priority-heap-entry
+  link active-versions
+    like hash
+      like text
+      like number
+  link active-sequences
+    like hash
+      like text
+      like number
+  link next-sequence, like number
   link leases, like lease-store
   link dead-letters, like failed-job-store
   link maximum-payload-runes, like number
@@ -452,16 +661,160 @@ task make-job-queue
       like text
       like job-record
     make hash
-  flex ordered-identifiers, like list, like text
+  flex ready-heap, like list, like priority-heap-entry
     make list
+  flex delayed-heap, like list, like time-heap-entry
+    make list
+  flex leased-heap, like list, like time-heap-entry
+    make list
+  flex expired-lease-heap, like list, like priority-heap-entry
+    make list
+  flex active-versions
+    like hash
+      like text
+      like number
+    make hash
+  flex active-sequences
+    like hash
+      like text
+      like number
+    make hash
 
   back
     make job-queue
       bind jobs, jobs
-      bind ordered-identifiers, ordered-identifiers
+      bind ready-heap, ready-heap
+      bind delayed-heap, delayed-heap
+      bind leased-heap, leased-heap
+      bind expired-lease-heap, expired-lease-heap
+      bind active-versions, active-versions
+      bind active-sequences, active-sequences
+      bind next-sequence, 0
       bind leases, make-lease-store()
       bind dead-letters, make-failed-job-store()
       bind maximum-payload-runes, maximum-payload-runes
+
+# Bump and return the active state version for `job-identifier`.
+task bump-active-version, mark private
+  take queue, like job-queue
+  take job-identifier, like text
+  like number
+
+  firm next-version, add(queue.active-versions.get-or(job-identifier, 0), 1)
+
+  queue.active-versions.set(job-identifier, next-version)
+
+  back next-version
+
+# Evict a terminal job (`succeeded`, `dead`, `cancelled`) from
+# active version/sequence indexes so stale heap entries are
+# discarded lazily in O(1) without memory leaks.
+task evict-active-job, mark private
+  take queue, like job-queue
+  take job-identifier, like text
+  like void
+
+  queue.active-versions.remove(job-identifier)
+  queue.active-sequences.remove(job-identifier)
+
+# Index a ready job into `queue.ready-heap`.
+task index-ready-job, mark private
+  take queue, like job-queue
+  take record, like job-record
+  take version, like number
+  like void
+
+  firm sequence, queue.active-sequences.get-or(record.job-identifier, 0)
+
+  push-priority-heap queue.ready-heap
+    make priority-heap-entry
+      bind job-identifier, record.job-identifier
+      bind priority, record.priority
+      bind sequence, sequence
+      bind version, version
+
+# Index a delayed job into `queue.delayed-heap`.
+task index-delayed-job, mark private
+  take queue, like job-queue
+  take record, like job-record
+  take version, like number
+  like void
+
+  firm sequence, queue.active-sequences.get-or(record.job-identifier, 0)
+
+  push-time-heap queue.delayed-heap
+    make time-heap-entry
+      bind job-identifier, record.job-identifier
+      bind due-at-seconds, record.run-at-seconds
+      bind sequence, sequence
+      bind version, version
+
+# Index a claimed job lease into `queue.leased-heap`.
+task index-leased-job, mark private
+  take queue, like job-queue
+  take record, like job-record
+  take version, like number
+  like void
+
+  firm sequence, queue.active-sequences.get-or(record.job-identifier, 0)
+
+  push-time-heap queue.leased-heap
+    make time-heap-entry
+      bind job-identifier, record.job-identifier
+      bind due-at-seconds, record.lease-expires-at-seconds
+      bind sequence, sequence
+      bind version, version
+
+# Discard stale top entries from a priority heap so the top
+# entry (if any) matches `queue.active-versions` and is still
+# claimable at `now-seconds`.
+task prune-priority-heap-top, mark private
+  take queue, like job-queue
+  take heap, like list, like priority-heap-entry
+  take now-seconds, like number
+  like boolean
+
+  flex ready, false
+
+  walk test
+    hook test, and(not(ready), is-above(heap.length, 0))
+    hook hold
+      firm top, heap.get(0)
+      firm current-version, queue.active-versions.get-or(top.job-identifier, -1)
+
+      fork test, is-unequal(top.version, current-version)
+        hold
+          pop-priority-heap(heap)
+        miss
+          fork test, queue.jobs.has(top.job-identifier)
+            hold
+              firm job, queue.jobs.get(top.job-identifier)
+
+              fork test, is-job-claimable(job, now-seconds)
+                hold
+                  save ready, true
+                miss
+                  pop-priority-heap(heap)
+
+                  sift job.status
+                    case job-ready
+                      firm next-version, bump-active-version(queue, top.job-identifier)
+                      index-delayed-job(queue, job, next-version)
+                    case job-delayed
+                      firm next-version, bump-active-version(queue, top.job-identifier)
+                      index-delayed-job(queue, job, next-version)
+                    case job-claimed
+                      code 0
+                    case job-succeeded
+                      code 0
+                    case job-dead
+                      code 0
+                    case job-cancelled
+                      code 0
+            miss
+              pop-priority-heap(heap)
+
+  back ready
 
 # Internal lease resource key for a job identifier.
 task job-lease-key, mark private
@@ -518,8 +871,19 @@ task enqueue-job
       bind created-at-seconds, now-seconds
       bind updated-at-seconds, now-seconds
 
+  firm sequence, queue.next-sequence
+  save queue.next-sequence, add(sequence, 1)
+
   queue.jobs.set(job-id, record)
-  queue.ordered-identifiers.push(job-id)
+  queue.active-sequences.set(job-id, sequence)
+
+  firm version, bump-active-version(queue, job-id)
+
+  fork test, is-above(request.run-at-seconds, now-seconds)
+    hold
+      index-delayed-job(queue, record, version)
+    miss
+      index-ready-job(queue, record, version)
 
   back record
 
@@ -568,10 +932,74 @@ task is-job-claimable, mark private
     case job-cancelled
       back false
 
+# Reclaim one expired claimed job back to `job-ready` and push it
+# into `queue.ready-heap`. Returns `true` if reclaimed.
+task reclaim-single-expired-job, mark private
+  take queue, like job-queue
+  take job-identifier, like text
+  take expected-version, like number
+  take now-seconds, like number
+  like boolean
+
+  firm current-version, queue.active-versions.get-or(job-identifier, -1)
+
+  fork test, is-unequal(expected-version, current-version)
+    hold back false
+
+  fork test, not(queue.jobs.has(job-identifier))
+    hold back false
+
+  firm job, queue.jobs.get(job-identifier)
+
+  sift job.status
+    case job-claimed
+      fork test, is-minimum(now-seconds, job.lease-expires-at-seconds)
+        hold
+          firm updated
+            make job-record
+              bind job-identifier, job.job-identifier
+              bind workspace-identifier, job.workspace-identifier
+              bind job-kind, job.job-kind
+              bind payload-version, job.payload-version
+              bind payload-json, job.payload-json
+              bind business-intent-key, job.business-intent-key
+              bind status, make job-ready
+              bind priority, job.priority
+              bind run-at-seconds, now-seconds
+              bind attempts, job.attempts
+              bind is-idempotent, job.is-idempotent
+              bind retry-policy, job.retry-policy
+              bind active-worker, ''
+              bind fencing-generation, job.fencing-generation
+              bind lease-expires-at-seconds, 0
+              bind result-summary, job.result-summary
+              bind last-error-message, job.last-error-message
+              bind created-at-seconds, job.created-at-seconds
+              bind updated-at-seconds, now-seconds
+
+          queue.jobs.set(job-identifier, updated)
+
+          firm next-version, bump-active-version(queue, job-identifier)
+
+          index-ready-job(queue, updated, next-version)
+
+          back true
+        miss back false
+    case job-ready
+      back false
+    case job-delayed
+      back false
+    case job-succeeded
+      back false
+    case job-dead
+      back false
+    case job-cancelled
+      back false
+
 # Reclaim any claimed jobs whose lease expired at or before
 # `now-seconds`, moving them back to `job-ready` so another
 # worker can claim them under a strictly higher fencing
-# generation. Returns count of reclaimed jobs.
+# generation. Returns count of reclaimed jobs in O(E log N).
 task reclaim-expired-jobs
   take queue, like job-queue
   take now-seconds, like number
@@ -579,59 +1007,122 @@ task reclaim-expired-jobs
 
   flex reclaimed, 0
 
-  walk queue.ordered-identifiers
-    take job-identifier
+  # Drain any expired leases already promoted during prior claims.
+  walk test
+    hook test, is-above(queue.expired-lease-heap.length, 0)
+    hook hold
+      firm entry, pop-priority-heap(queue.expired-lease-heap)
 
-    fork test, queue.jobs.has(job-identifier)
-      hold
-        firm job, queue.jobs.get(job-identifier)
+      fork test
+        hook test
+          reclaim-single-expired-job
+            bind queue, queue
+            bind job-identifier, entry.job-identifier
+            bind expected-version, entry.version
+            bind now-seconds, now-seconds
+        hold
+          save reclaimed, add(reclaimed, 1)
 
-        sift job.status
-          case job-claimed
-            fork test, is-minimum(now-seconds, job.lease-expires-at-seconds)
-              hold
-                firm updated
-                  make job-record
-                    bind job-identifier, job.job-identifier
-                    bind workspace-identifier, job.workspace-identifier
-                    bind job-kind, job.job-kind
-                    bind payload-version, job.payload-version
-                    bind payload-json, job.payload-json
-                    bind business-intent-key, job.business-intent-key
-                    bind status, make job-ready
-                    bind priority, job.priority
-                    bind run-at-seconds, now-seconds
-                    bind attempts, job.attempts
-                    bind is-idempotent, job.is-idempotent
-                    bind retry-policy, job.retry-policy
-                    bind active-worker, ''
-                    bind fencing-generation, job.fencing-generation
-                    bind lease-expires-at-seconds, 0
-                    bind result-summary, job.result-summary
-                    bind last-error-message, job.last-error-message
-                    bind created-at-seconds, job.created-at-seconds
-                    bind updated-at-seconds, now-seconds
+  # Drain active leased-heap entries whose lease expired at or
+  # before `now-seconds`.
+  flex draining, true
 
-                queue.jobs.set(job-identifier, updated)
+  walk test
+    hook test, and(draining, is-above(queue.leased-heap.length, 0))
+    hook hold
+      firm top, queue.leased-heap.get(0)
+      firm current-version, queue.active-versions.get-or(top.job-identifier, -1)
 
-                save reclaimed, add(reclaimed, 1)
+      fork test, is-unequal(top.version, current-version)
+        hold
+          pop-time-heap(queue.leased-heap)
+        miss
+          fork test, is-minimum(now-seconds, top.due-at-seconds)
+            hold
+              pop-time-heap(queue.leased-heap)
 
-          case job-ready
-            code 0
-          case job-delayed
-            code 0
-          case job-succeeded
-            code 0
-          case job-dead
-            code 0
-          case job-cancelled
-            code 0
+              fork test
+                hook test
+                  reclaim-single-expired-job
+                    bind queue, queue
+                    bind job-identifier, top.job-identifier
+                    bind expected-version, top.version
+                    bind now-seconds, now-seconds
+                hold
+                  save reclaimed, add(reclaimed, 1)
+            miss
+              save draining, false
 
   back reclaimed
 
+# Promote due delayed jobs into `queue.ready-heap` and expired
+# leased jobs into `queue.expired-lease-heap` in O(K log N).
+task promote-due-jobs, mark private
+  take queue, like job-queue
+  take now-seconds, like number
+  like void
+
+  flex promoting-delayed, true
+
+  walk test
+    hook test, and(promoting-delayed, is-above(queue.delayed-heap.length, 0))
+    hook hold
+      firm top, queue.delayed-heap.get(0)
+      firm current-version, queue.active-versions.get-or(top.job-identifier, -1)
+
+      fork test, is-unequal(top.version, current-version)
+        hold
+          pop-time-heap(queue.delayed-heap)
+        miss
+          fork test, is-minimum(now-seconds, top.due-at-seconds)
+            hold
+              pop-time-heap(queue.delayed-heap)
+
+              fork test, queue.jobs.has(top.job-identifier)
+                hold
+                  firm job, queue.jobs.get(top.job-identifier)
+
+                  fork test, is-job-claimable(job, now-seconds)
+                    hold
+                      firm next-version, bump-active-version(queue, top.job-identifier)
+                      index-ready-job(queue, job, next-version)
+            miss
+              save promoting-delayed, false
+
+  flex promoting-leased, true
+
+  walk test
+    hook test, and(promoting-leased, is-above(queue.leased-heap.length, 0))
+    hook hold
+      firm top, queue.leased-heap.get(0)
+      firm current-version, queue.active-versions.get-or(top.job-identifier, -1)
+
+      fork test, is-unequal(top.version, current-version)
+        hold
+          pop-time-heap(queue.leased-heap)
+        miss
+          fork test, is-minimum(now-seconds, top.due-at-seconds)
+            hold
+              pop-time-heap(queue.leased-heap)
+
+              fork test, queue.jobs.has(top.job-identifier)
+                hold
+                  firm job, queue.jobs.get(top.job-identifier)
+
+                  fork test, is-job-claimable(job, now-seconds)
+                    hold
+                      push-priority-heap queue.expired-lease-heap
+                        make priority-heap-entry
+                          bind job-identifier, job.job-identifier
+                          bind priority, job.priority
+                          bind sequence, top.sequence
+                          bind version, top.version
+            miss
+              save promoting-leased, false
+
 # Claim the highest-priority runnable job at `now-seconds` for
 # `worker-identifier`, acquiring a fresh monotonic fencing
-# generation lease for `lease-duration-seconds`.
+# generation lease for `lease-duration-seconds` in O(log N) time.
 task claim-next-job
   take queue, like job-queue
   take worker-identifier, like text
@@ -645,27 +1136,31 @@ task claim-next-job
         bind thing, 'worker-identifier'
         bind expected, 'non-empty worker identifier'
 
-  flex best-id, ''
-  flex best-priority, -2147483648
-  flex found-any, false
+  promote-due-jobs(queue, now-seconds)
 
-  walk queue.ordered-identifiers
-    take job-identifier
+  firm has-ready, prune-priority-heap-top(queue, queue.ready-heap, now-seconds)
+  firm has-expired, prune-priority-heap-top(queue, queue.expired-lease-heap, now-seconds)
 
-    fork test, queue.jobs.has(job-identifier)
-      hold
-        firm candidate, queue.jobs.get(job-identifier)
-
-        fork test, is-job-claimable(candidate, now-seconds)
-          hold
-            fork test, or(not(found-any), is-above(candidate.priority, best-priority))
-              hold
-                save found-any, true
-                save best-id, job-identifier
-                save best-priority, candidate.priority
-
-  fork test, not(found-any)
+  fork test, and(not(has-ready), not(has-expired))
     hold back make none
+
+  flex best-id, ''
+
+  fork test, and(has-ready, has-expired)
+    hold
+      firm ready-top, queue.ready-heap.get(0)
+      firm expired-top, queue.expired-lease-heap.get(0)
+
+      fork test, priority-entry-beats(ready-top, expired-top)
+        hold
+          save best-id, pop-priority-heap(queue.ready-heap).job-identifier
+        miss
+          save best-id, pop-priority-heap(queue.expired-lease-heap).job-identifier
+    hook test, has-ready
+    hold
+      save best-id, pop-priority-heap(queue.ready-heap).job-identifier
+    miss
+      save best-id, pop-priority-heap(queue.expired-lease-heap).job-identifier
 
   firm target, queue.jobs.get(best-id)
   firm lease-result
@@ -711,6 +1206,10 @@ task claim-next-job
           bind updated-at-seconds, now-seconds
 
       queue.jobs.set(best-id, claimed)
+
+      firm next-version, bump-active-version(queue, best-id)
+
+      index-leased-job(queue, claimed, next-version)
 
       back
         make some
@@ -786,6 +1285,11 @@ task heartbeat-job
           bind updated-at-seconds, now-seconds
 
       queue.jobs.set(job-identifier, updated)
+
+      firm next-version, bump-active-version(queue, job-identifier)
+
+      index-leased-job(queue, updated, next-version)
+
       back make job-acknowledged, bind job, updated
 
 # Mark a claimed job succeeded ONLY if
@@ -860,6 +1364,7 @@ task complete-job
           bind updated-at-seconds, now-seconds
 
       queue.jobs.set(job-identifier, completed)
+      evict-active-job(queue, job-identifier)
       back make job-acknowledged, bind job, completed
 
 # Report failure of a claimed job under its current fencing
@@ -956,6 +1461,11 @@ task fail-job
               bind updated-at-seconds, now-seconds
 
           queue.jobs.set(job-identifier, delayed)
+
+          firm next-version, bump-active-version(queue, job-identifier)
+
+          index-delayed-job(queue, delayed, next-version)
+
           back make job-acknowledged, bind job, delayed
 
         case retry-stop-permanent
@@ -996,6 +1506,7 @@ task fail-job
               bind updated-at-seconds, now-seconds
 
           queue.jobs.set(job-identifier, dead)
+          evict-active-job(queue, job-identifier)
           back make job-acknowledged, bind job, dead
 
         case retry-stop-exhausted
@@ -1038,6 +1549,7 @@ task fail-job
               bind updated-at-seconds, now-seconds
 
           queue.jobs.set(job-identifier, dead)
+          evict-active-job(queue, job-identifier)
           back make job-acknowledged, bind job, dead
 
 # Cancel a job if it has not yet reached a terminal state. When
@@ -1104,6 +1616,7 @@ task cancel-job
       bind updated-at-seconds, now-seconds
 
   queue.jobs.set(job-identifier, cancelled)
+  evict-active-job(queue, job-identifier)
   back make job-cancel-applied, bind job, cancelled
 
 # Read a job record by `job-identifier`.

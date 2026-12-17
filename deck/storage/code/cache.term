@@ -24,15 +24,13 @@ load @term/base/hash
   find keys
 
 load @term/base/bytes
+  find byte-at-or
   find from-text
   find length, name bytes-length
   find slice, name bytes-slice
   find decode-utf8
 
 load @term/base/text
-  find index-of
-  find substring
-  find rune-count
   find starts-with
   find trim
   find to-upper-case
@@ -408,18 +406,28 @@ task encode-redis-command
 
 # Find the byte offset of `\r\n` inside `raw-bytes` starting at
 # `start-offset`, returning `-1` if absent.
-task find-crlf-offset, mark private
-  take wire, like text
+task find-crlf-byte-offset, mark private
+  take raw-bytes, like bytes
+  take total-bytes, like number
   take start-offset, like number
   like number
 
-  firm tail, substring(wire, start-offset)
-  firm relative, index-of(tail, '\r\n')
+  firm limit, subtract(total-bytes, 1)
+  flex cursor, start-offset
 
-  fork test, is-below(relative, 0)
-    hold back subtract(0, 1)
+  walk test
+    hook test, is-below(cursor, limit)
+    hook hold
+      fork test
+        hook test
+          and
+            is-equal(byte-at-or(raw-bytes, cursor, -1), 13)
+            is-equal(byte-at-or(raw-bytes, add(cursor, 1), -1), 10)
+        hold back cursor
 
-  back add(start-offset, relative)
+      save cursor, add(cursor, 1)
+
+  back subtract(0, 1)
 
 # Parse an integer string strictly, returning `error` on failure.
 task parse-resp-int, mark private
@@ -444,9 +452,11 @@ task parse-resp-int, mark private
     hold back make okay, bind value, parsed
     miss back make error, bind value, 'invalid-resp-integer'
 
-# Internal recursive RESP3 decoder starting at rune `offset`.
+# Internal recursive RESP3 decoder operating directly over UTF-8
+# `raw-bytes` with an integer byte cursor (`O(N)` total).
 task decode-resp3-at, mark private
-  take wire, like text
+  take raw-bytes, like bytes
+  take total-bytes, like number
   take offset, like number
   take depth, like number
   like result
@@ -456,21 +466,30 @@ task decode-resp3-at, mark private
   fork test, is-above(depth, 32)
     hold back make error, bind value, 'resp-max-depth-exceeded'
 
-  firm total-len, rune-count(wire)
-
-  fork test, is-minimum(offset, total-len)
+  fork test, is-minimum(offset, total-bytes)
     hold back make error, bind value, 'resp-unexpected-eof'
 
-  firm prefix, substring(wire, offset, add(offset, 1))
-  firm line-end, find-crlf-offset(wire, add(offset, 1))
+  firm prefix-byte, byte-at-or(raw-bytes, offset, -1)
+  firm line-start, add(offset, 1)
+  firm line-end, find-crlf-byte-offset(raw-bytes, total-bytes, line-start)
 
   fork test, is-below(line-end, 0)
     hold back make error, bind value, 'resp-missing-crlf'
 
-  firm line-body, substring(wire, add(offset, 1), line-end)
+  firm line-slice, bytes-slice(raw-bytes, line-start, line-end)
+  flex line-body, ''
+
+  sift decode-utf8(line-slice)
+    case none
+      back make error, bind value, 'invalid-resp-line-utf8'
+    case some
+      link decoded-line
+      save line-body, decoded-line
+
   firm after-line, add(line-end, 2)
 
-  fork test, is-equal(prefix, '+')
+  # '+' (43) simple string
+  fork test, is-equal(prefix-byte, 43)
     hold
       back
         make okay
@@ -479,7 +498,8 @@ task decode-resp3-at, mark private
               bind value, make resp-simple-string, bind value, line-body
               bind next-offset, after-line
 
-  fork test, is-equal(prefix, '-')
+  # '-' (45) error
+  fork test, is-equal(prefix-byte, 45)
     hold
       back
         make okay
@@ -488,7 +508,8 @@ task decode-resp3-at, mark private
               bind value, make resp-error, bind message, line-body
               bind next-offset, after-line
 
-  fork test, is-equal(prefix, ':')
+  # ':' (58) integer
+  fork test, is-equal(prefix-byte, 58)
     hold
       sift parse-resp-int(line-body)
         case error
@@ -503,7 +524,8 @@ task decode-resp3-at, mark private
                   bind value, make resp-integer, bind value, int-value
                   bind next-offset, after-line
 
-  fork test, is-equal(prefix, '_')
+  # '_' (95) null
+  fork test, is-equal(prefix-byte, 95)
     hold
       back
         make okay
@@ -512,7 +534,8 @@ task decode-resp3-at, mark private
               bind value, make resp-null
               bind next-offset, after-line
 
-  fork test, is-equal(prefix, '#')
+  # '#' (35) boolean
+  fork test, is-equal(prefix-byte, 35)
     hold
       fork test, is-equal(line-body, 't')
         hold
@@ -532,7 +555,8 @@ task decode-resp3-at, mark private
                   bind next-offset, after-line
       back make error, bind value, 'invalid-resp-boolean'
 
-  fork test, is-equal(prefix, ',')
+  # ',' (44) double
+  fork test, is-equal(prefix-byte, 44)
     hold
       sift read-number(line-body)
         case none
@@ -546,7 +570,8 @@ task decode-resp3-at, mark private
                   bind value, make resp-double, bind value, float-value
                   bind next-offset, after-line
 
-  fork test, is-equal(prefix, '$')
+  # '$' (36) bulk string
+  fork test, is-equal(prefix-byte, 36)
     hold
       sift parse-resp-int(line-body)
         case error
@@ -566,36 +591,35 @@ task decode-resp3-at, mark private
           fork test, is-below(declared-bytes, 0)
             hold back make error, bind value, 'invalid-bulk-length'
 
-          firm tail-bytes, from-text(substring(wire, after-line))
+          firm payload-end, add(after-line, declared-bytes)
+          firm frame-end, add(payload-end, 2)
 
-          fork test, is-below(bytes-length(tail-bytes), add(declared-bytes, 2))
+          fork test, is-above(frame-end, total-bytes)
             hold back make error, bind value, 'truncated-bulk-string'
 
-          firm payload-bytes, bytes-slice(tail-bytes, 0, declared-bytes)
-          firm crlf-bytes, bytes-slice(tail-bytes, declared-bytes, add(declared-bytes, 2))
+          fork test
+            hook test
+              or
+                is-unequal(byte-at-or(raw-bytes, payload-end, -1), 13)
+                is-unequal(byte-at-or(raw-bytes, add(payload-end, 1), -1), 10)
+            hold back make error, bind value, 'missing-bulk-crlf'
 
-          sift decode-utf8(crlf-bytes)
-            case none
-              back make error, bind value, 'invalid-bulk-terminator'
-            case some
-              link crlf-text
-              fork test, is-unequal(crlf-text, '\r\n')
-                hold back make error, bind value, 'missing-bulk-crlf'
+          firm payload-bytes, bytes-slice(raw-bytes, after-line, payload-end)
 
           sift decode-utf8(payload-bytes)
             case none
               back make error, bind value, 'invalid-bulk-utf8'
             case some
               link payload-text
-              firm consumed-runes, add(rune-count(payload-text), 2)
               back
                 make okay
                   bind value
                     make resp-decode-outcome
                       bind value, make resp-bulk-string, bind value, payload-text
-                      bind next-offset, add(after-line, consumed-runes)
+                      bind next-offset, frame-end
 
-  fork test, is-equal(prefix, '*')
+  # '*' (42) array
+  fork test, is-equal(prefix-byte, 42)
     hold
       sift parse-resp-int(line-body)
         case error
@@ -623,7 +647,7 @@ task decode-resp3-at, mark private
           walk test
             hook test, is-below(index, count)
             hook hold
-              sift decode-resp3-at(wire, cursor, add(depth, 1))
+              sift decode-resp3-at(raw-bytes, total-bytes, cursor, add(depth, 1))
                 case error
                   link reason
                   back make error, bind value, reason
@@ -642,14 +666,18 @@ task decode-resp3-at, mark private
 
   back make error, bind value, 'unknown-resp-prefix'
 
-# Decode a single RESP3 frame from `wire`.
+# Decode a single RESP3 frame from `wire` in O(N) time by
+# converting to UTF-8 bytes once and advancing a byte cursor.
 task decode-resp3
   take wire, like text
   like result
     like resp-decode-outcome
     like text
 
-  back decode-resp3-at(wire, 0, 0)
+  firm raw-bytes, from-text(wire)
+  firm total-bytes, bytes-length(raw-bytes)
+
+  back decode-resp3-at(raw-bytes, total-bytes, 0, 0)
 
 # Transport seam for sending one encoded RESP3 command frame and
 # receiving the server's RESP3 response frame.

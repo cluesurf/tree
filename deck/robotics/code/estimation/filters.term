@@ -48,12 +48,18 @@ form signal-filter-kind
   case median
   case savitzky-golay
 
-# Real-time deterministic scalar signal filter.
+# Real-time deterministic scalar signal filter backed by an O(1)
+# circular ring buffer, O(1) running sum for moving-average, and
+# an incrementally maintained sorted window for median filtering.
 form signal-filter, mark shared
   link kind, like signal-filter-kind
   link smoothing-alpha, like float
   link window-size, like number
   link samples, like list, like float
+  link sorted-window, like list, like float
+  link write-index, like number
+  link sample-count, like number
+  link running-sum, like float
   link last-output, like float
   link initialized, like boolean
 
@@ -64,7 +70,13 @@ form signal-filter, mark shared
 
     flex empty-samples, like list, like float
       make list
+    flex empty-sorted, like list, like float
+      make list
     save self.samples, empty-samples
+    save self.sorted-window, empty-sorted
+    save self.write-index, 0
+    save self.sample-count, 0
+    save self.running-sum, 0.0
     save self.last-output, 0.0
     save self.initialized, false
 
@@ -94,65 +106,54 @@ form signal-filter, mark shared
         back next-value
 
       case moving-average
-        self.samples.push(sample-value)
+        firm capacity
+          fork test, is-below(self.window-size, 1)
+            hold 1
+            miss self.window-size
 
-        fork test
-          hook test, is-above(self.samples.length, self.window-size)
+        fork test, is-below(self.sample-count, capacity)
           hold
-            flex trimmed, like list, like float
-              make list
-            flex index, 1
+            self.samples.push(sample-value)
+            save self.sample-count, add(self.sample-count, 1)
+            save self.running-sum, add(self.running-sum, sample-value)
+          miss
+            firm evicted, self.samples.get(self.write-index)
+            self.samples.set(self.write-index, sample-value)
+            save self.write-index, modulo(add(self.write-index, 1), capacity)
+            save self.running-sum, add(subtract(self.running-sum, evicted), sample-value)
 
-            walk test
-              hook test, is-below(index, self.samples.length)
-              hook hold
-                trimmed.push(self.samples.get(index))
-
-                save index, add(index, 1)
-
-            save self.samples, trimmed
-
-        flex sum, 0.0
-
-        walk self.samples
-          take entry
-          save sum, add(sum, entry)
-
-        firm average, divide(sum, to-decimal(self.samples.length))
+        firm average, divide(self.running-sum, to-decimal(self.sample-count))
         save self.last-output, average
         save self.initialized, true
 
         back average
 
       case median
-        self.samples.push(sample-value)
+        firm capacity
+          fork test, is-below(self.window-size, 1)
+            hold 1
+            miss self.window-size
 
-        fork test
-          hook test, is-above(self.samples.length, self.window-size)
+        fork test, is-below(self.sample-count, capacity)
           hold
-            flex trimmed, like list, like float
-              make list
-            flex index, 1
+            self.samples.push(sample-value)
+            save self.sample-count, add(self.sample-count, 1)
+            insert-sorted-float(self.sorted-window, sample-value)
+          miss
+            firm evicted, self.samples.get(self.write-index)
+            self.samples.set(self.write-index, sample-value)
+            save self.write-index, modulo(add(self.write-index, 1), capacity)
+            replace-sorted-float(self.sorted-window, evicted, sample-value)
 
-            walk test
-              hook test, is-below(index, self.samples.length)
-              hook hold
-                trimmed.push(self.samples.get(index))
-
-                save index, add(index, 1)
-
-            save self.samples, trimmed
-
-        firm sorted, sort-float-list(self.samples)
-        firm count, sorted.length
+        firm count, self.sorted-window.length
         firm middle-index, divide(count, 2)
-        flex median-value, sorted.get(middle-index)
+        flex median-value, self.sorted-window.get(middle-index)
 
         fork test
           hook test, is-equal(modulo(count, 2), 0)
           hold
-            firm lower, sorted.get(subtract(middle-index, 1))
-            firm upper, sorted.get(middle-index)
+            firm lower, self.sorted-window.get(subtract(middle-index, 1))
+            firm upper, self.sorted-window.get(middle-index)
             save median-value, multiply(0.5, add(lower, upper))
 
         save self.last-output, median-value
@@ -161,101 +162,138 @@ form signal-filter, mark shared
         back median-value
 
       case savitzky-golay
-        self.samples.push(sample-value)
+        fork test, is-below(self.sample-count, 5)
+          hold
+            self.samples.push(sample-value)
+            save self.sample-count, add(self.sample-count, 1)
+            save self.running-sum, add(self.running-sum, sample-value)
+          miss
+            firm evicted, self.samples.get(self.write-index)
+            self.samples.set(self.write-index, sample-value)
+            save self.write-index, modulo(add(self.write-index, 1), 5)
+            save self.running-sum, add(subtract(self.running-sum, evicted), sample-value)
 
         fork test
-          hook test, is-above(self.samples.length, 5)
+          hook test, is-below(self.sample-count, 5)
           hold
-            flex trimmed, like list, like float
-              make list
-            flex index, 1
-
-            walk test
-              hook test, is-below(index, self.samples.length)
-              hook hold
-                trimmed.push(self.samples.get(index))
-
-                save index, add(index, 1)
-
-            save self.samples, trimmed
-
-        fork test
-          hook test, is-below(self.samples.length, 5)
-          hold
-            flex sum, 0.0
-
-            walk self.samples
-              take entry
-              save sum, add(sum, entry)
-
-            firm average, divide(sum, to-decimal(self.samples.length))
+            firm average, divide(self.running-sum, to-decimal(self.sample-count))
             save self.last-output, average
             save self.initialized, true
 
             back average
 
         # 5-point quadratic Savitzky-Golay kernel [-3, 12, 17,
-        # 12, -3] / 35
+        # 12, -3] / 35 read chronologically from ring buffer.
+        firm base-index, self.write-index
+        firm s0, self.samples.get(base-index)
+        firm s1, self.samples.get(modulo(add(base-index, 1), 5))
+        firm s2, self.samples.get(modulo(add(base-index, 2), 5))
+        firm s3, self.samples.get(modulo(add(base-index, 3), 5))
+        firm s4, self.samples.get(modulo(add(base-index, 4), 5))
         firm weighted-sum
           add
-            add multiply(-3.0, self.samples.get(0)), multiply(12.0, self.samples.get(1))
-            add multiply(17.0, self.samples.get(2))
-              add multiply(12.0, self.samples.get(3))
-                multiply(-3.0, self.samples.get(4))
+            add multiply(-3.0, s0), multiply(12.0, s1)
+            add multiply(17.0, s2)
+              add multiply(12.0, s3)
+                multiply(-3.0, s4)
         firm smoothed, divide(weighted-sum, 35.0)
         save self.last-output, smoothed
         save self.initialized, true
 
         back smoothed
 
-# Return an ascending insertion-sorted copy of a float list.
-task sort-float-list, mark private
-  take source, like list, like float
-  like list, like float
+# Binary-search the lowest index in ascending `sorted` where
+# `sorted[index] >= target`.
+task lower-bound-float, mark private
+  take sorted, like list, like float
+  take target, like float
+  like number
 
-  flex sorted, like list, like float
-    make list
-
-  walk source
-    take entry
-    sorted.push(entry)
-
-  flex outer-index, 1
+  flex low, 0
+  flex high, sorted.length
 
   walk test
-    hook test, is-below(outer-index, sorted.length)
+    hook test, is-below(low, high)
     hook hold
-      firm key-value, sorted.get(outer-index)
-      flex scan-index, 0
-      flex insert-index, outer-index
+      firm mid, divide(add(low, high), 2)
 
-      walk test
-        hook test, is-below(scan-index, outer-index)
-        hook hold
-          fork test
-            hook test
-              and
-                is-equal(insert-index, outer-index)
-                is-above(sorted.get(scan-index), key-value)
-            hold
-              save insert-index, scan-index
+      fork test, is-below(sorted.get(mid), target)
+        hold
+          save low, add(mid, 1)
+        miss
+          save high, mid
 
-          save scan-index, add(scan-index, 1)
+  back low
 
-      flex shift-index, outer-index
+# Insert `value` into ascending `sorted` in-place using binary
+# search without allocating a new list.
+task insert-sorted-float, mark private
+  take sorted, like list, like float
+  take value, like float
+  like void
 
-      walk test
-        hook test, is-above(shift-index, insert-index)
-        hook hold
-          sorted.set(shift-index, sorted.get(subtract(shift-index, 1)))
+  firm insert-at, lower-bound-float(sorted, value)
+  firm previous-length, sorted.length
 
-          save shift-index, subtract(shift-index, 1)
+  sorted.push(value)
 
-      sorted.set(insert-index, key-value)
+  flex shift-index, previous-length
 
-      save outer-index, add(outer-index, 1)
+  walk test
+    hook test, is-above(shift-index, insert-at)
+    hook hold
+      sorted.set(shift-index, sorted.get(subtract(shift-index, 1)))
+      save shift-index, subtract(shift-index, 1)
 
-  back sorted
+  sorted.set(insert-at, value)
+
+# Replace one occurrence of `old-value` with `new-value` inside
+# ascending `sorted` in-place with zero heap allocations.
+task replace-sorted-float, mark private
+  take sorted, like list, like float
+  take old-value, like float
+  take new-value, like float
+  like void
+
+  firm total, sorted.length
+
+  fork test, is-equal(total, 0)
+    hold back
+
+  flex remove-at, lower-bound-float(sorted, old-value)
+
+  fork test, is-minimum(remove-at, total)
+    hold
+      save remove-at, subtract(total, 1)
+
+  sorted.set(remove-at, new-value)
+
+  # Restore sorted invariant by sliding `new-value` left or right.
+  flex cursor, remove-at
+
+  walk test
+    hook test
+      and
+        is-above(cursor, 0)
+        is-above(sorted.get(subtract(cursor, 1)), new-value)
+    hook hold
+      sorted.set(cursor, sorted.get(subtract(cursor, 1)))
+      save cursor, subtract(cursor, 1)
+
+  sorted.set(cursor, new-value)
+
+  firm last-index, subtract(total, 1)
+
+  walk test
+    hook test
+      and
+        is-below(cursor, last-index)
+        is-below(sorted.get(add(cursor, 1)), new-value)
+    hook hold
+      sorted.set(cursor, sorted.get(add(cursor, 1)))
+      save cursor, add(cursor, 1)
+
+  sorted.set(cursor, new-value)
 
 # Construct a configured signal filter.
 task make-signal-filter
@@ -266,6 +304,8 @@ task make-signal-filter
 
   flex initial-samples, like list, like float
     make list
+  flex initial-sorted, like list, like float
+    make list
 
   back
     make signal-filter
@@ -273,6 +313,10 @@ task make-signal-filter
       bind smoothing-alpha, smoothing-alpha
       bind window-size, window-size
       bind samples, initial-samples
+      bind sorted-window, initial-sorted
+      bind write-index, 0
+      bind sample-count, 0
+      bind running-sum, 0.0
       bind last-output, 0.0
       bind initialized, false
 

@@ -5,6 +5,16 @@
 # `@tree/intelligence`.
 mark stable
 
+load @term/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find byte-at-or
+
 load @term/base/float
   find absolute
   find power
@@ -54,21 +64,22 @@ form weight-format
   case q4-k-m
 
 # Quantized 2D matrix stored in symmetric row-major `Q8_0`
-# blocks.
+# blocks packed into raw `bytes` (1 byte per weight).
 form quantized-linear-q8
   link output-dimension, like number
   link input-dimension, like number
   link block-size, like number
   link scales, like list, like float
-  link values, like list, like number
+  link values, like bytes
 
-# Quantized 2D matrix stored in `Q4_0` blockwise 4-bit weights.
+# Quantized 2D matrix stored in `Q4_0` blockwise 4-bit weights
+# nibble-packed into raw `bytes` (2 weights per byte).
 form quantized-linear-q4
   link output-dimension, like number
   link input-dimension, like number
   link block-size, like number
   link scales, like list, like float
-  link values, like list, like number
+  link values, like bytes
 
 # GGUF tensor entry metadata header.
 form gguf-tensor-header
@@ -182,7 +193,8 @@ task estimate-memory-budget
       bind activation-overhead-megabytes, activation-mb
       bind total-megabytes, add(add(weight-mb, kv-mb), activation-mb)
 
-# Quantize a 2D `linear-weights` matrix into blockwise `Q8_0`.
+# Quantize a 2D `linear-weights` matrix into blockwise `Q8_0`
+# packed directly into `bytes`.
 task quantize-linear-q8
   take weights, like linear-weights
   take block-size, like number
@@ -200,8 +212,10 @@ task quantize-linear-q8
 
   flex scales, like list, like float
     make list
-  flex values, like list, like number
-    make list
+  firm builder, make-byte-builder()
+
+  builder.reserve(total)
+
   flex block-idx, 0
 
   walk test
@@ -239,11 +253,12 @@ task quantize-linear-q8
         hook test, is-below(write-idx, end)
         hook hold
           firm q
-            clamp-float round(divide(get(weights.values, write-idx), scale))
-              -127.0
-              127.0
+            to-number
+              clamp-float round(divide(get(weights.values, write-idx), scale))
+                -127.0
+                127.0
 
-          values.push(to-number(q))
+          builder.append-byte(bitwise-and(q, 255))
 
           save write-idx, add(write-idx, 1)
 
@@ -255,10 +270,11 @@ task quantize-linear-q8
       bind input-dimension, weights.input-dimension
       bind block-size, safe-block
       bind scales, scales
-      bind values, values
+      bind values, builder.finish()
 
-# Direct quantized matrix-vector multiply `Q8_0 * input` without
-# allocating a dequantized matrix buffer.
+# Direct quantized matrix-vector multiply `Q8_0 * input` reading
+# packed int8 `bytes` directly without allocating a dequantized
+# matrix buffer.
 task matvec-q8
   take weights, like quantized-linear-q8
   take input, like list, like float
@@ -284,7 +300,12 @@ task matvec-q8
         hook hold
           firm flat, add(base, col)
           firm scale, get(weights.scales, divide(flat, block-size))
-          firm w, multiply(to-decimal(get(weights.values, flat)), scale)
+          firm raw, byte-at-or(weights.values, flat, 0)
+          firm signed
+            fork test, is-minimum(raw, 128)
+              hold subtract(raw, 256)
+              miss raw
+          firm w, multiply(to-decimal(signed), scale)
           save acc, add(acc, multiply(w, get(input, col)))
           save col, add(col, 1)
 
@@ -294,7 +315,8 @@ task matvec-q8
 
   back output
 
-# Quantize a 2D `linear-weights` matrix into blockwise `Q4_0`.
+# Quantize a 2D `linear-weights` matrix into nibble-packed
+# blockwise `Q4_0`.
 task quantize-linear-q4
   take weights, like linear-weights
   take block-size, like number
@@ -321,7 +343,8 @@ task quantize-linear-q4
       bind scales, q4.scales
       bind values, q4.values
 
-# Direct quantized matrix-vector multiply `Q4_0 * input`.
+# Direct quantized matrix-vector multiply `Q4_0 * input` reading
+# nibble-packed `bytes` directly.
 task matvec-q4
   take weights, like quantized-linear-q4
   take input, like list, like float
@@ -347,7 +370,13 @@ task matvec-q4
         hook hold
           firm flat, add(base, col)
           firm scale, get(weights.scales, divide(flat, block-size))
-          firm w, multiply(to-decimal(get(weights.values, flat)), scale)
+          firm packed, byte-at-or(weights.values, divide(flat, 2), 0)
+          firm nibble
+            fork test, is-equal(modulo(flat, 2), 0)
+              hold bitwise-and(packed, 15)
+              miss bitwise-and(unsigned-shift-right(packed, 4), 15)
+          firm signed, subtract(nibble, 8)
+          firm w, multiply(to-decimal(signed), scale)
           save acc, add(acc, multiply(w, get(input, col)))
           save col, add(col, 1)
 
