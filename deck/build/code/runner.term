@@ -1,0 +1,334 @@
+# Incremental DAG build runner combining topological planning,
+# wave-grouped parallel planning, content-addressed fingerprinting,
+# cache lookup, live subprocess execution, and fail-fast error
+# propagation.
+mark stable
+
+load @term/base/clock
+  find now-monotonic
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/path
+  find is-absolute
+  find join, name path-join
+
+load @term/base/process/run
+  find run, name run-subprocess
+
+load @term/base/text
+  find is-empty
+
+load ./cache
+  find build-cache
+  find cached-artifact
+  find compute-target-fingerprint
+  find hash-file-on-disk
+
+load ./graph
+  find build-graph
+  find build-target
+
+# Output returned by a caller-supplied target executor callback.
+form target-execution-output
+  link succeeded, like boolean
+  link output-hashes
+    like hash
+      like text
+      like text
+  link stdout-log, like text
+  link duration-milliseconds, like number
+  link error-message, like text
+
+# Per-target execution or cache-hit summary recorded in a build
+# run.
+form target-execution-outcome
+  link target-name, like text
+  link fingerprint, like text
+  link cache-hit, like boolean
+  link succeeded, like boolean
+  link error-message, like text
+
+# Aggregate report returned by `run-build-graph`.
+form build-run-report
+  link succeeded, like boolean
+  link executed-count, like number
+  link cached-count, like number
+  link failed-target, like text
+  link outcomes, like list, like target-execution-outcome
+
+# Plan `graph` in topological order, compute content-addressed
+# fingerprints for each target, reuse matching artifacts from
+# `cache`, execute cache misses via `executor`, and halt cleanly
+# on the first failing target without caching failures.
+task run-build-graph
+  take graph, like build-graph
+  take cache, like build-cache
+  take executor
+    like task
+      take target, like build-target
+      like target-execution-output
+  like build-run-report
+
+  firm plan, graph.plan-execution()
+  flex outcomes, like list, like target-execution-outcome
+    make list
+
+  fork test, not(plan.succeeded)
+    hold
+      back
+        make build-run-report
+          bind succeeded, false
+          bind executed-count, 0
+          bind cached-count, 0
+          bind failed-target, ''
+          bind outcomes, outcomes
+
+  flex target-fingerprints
+    like hash
+      like text
+      like text
+    make hash
+  flex executed-count, 0
+  flex cached-count, 0
+
+  walk plan.ordered-targets
+    take target-name
+    firm target, graph.targets.get(target-name)
+    flex dependency-fingerprints
+      like hash
+        like text
+        like text
+      make hash
+
+    walk target.dependencies
+      take dependency-name
+      dependency-fingerprints.set dependency-name
+        target-fingerprints.get(dependency-name)
+
+    firm fingerprint, compute-target-fingerprint(target, dependency-fingerprints)
+
+    target-fingerprints.set(target-name, fingerprint)
+
+    firm cached, cache.get-artifact(fingerprint)
+
+    sift cached
+      case some
+        save cached-count, add(cached-count, 1)
+
+        outcomes.push
+          make target-execution-outcome
+            bind target-name, target-name
+            bind fingerprint, fingerprint
+            bind cache-hit, true
+            bind succeeded, true
+            bind error-message, ''
+
+      case none
+        firm output, executor(target)
+        save executed-count, add(executed-count, 1)
+
+        fork test, output.succeeded
+          hold
+            cache.put-artifact
+              make cached-artifact
+                bind fingerprint, fingerprint
+                bind target-name, target-name
+                bind output-hashes, output.output-hashes
+                bind stdout-log, output.stdout-log
+                bind duration-milliseconds, output.duration-milliseconds
+            outcomes.push
+              make target-execution-outcome
+                bind target-name, target-name
+                bind fingerprint, fingerprint
+                bind cache-hit, false
+                bind succeeded, true
+                bind error-message, ''
+          miss
+            outcomes.push
+              make target-execution-outcome
+                bind target-name, target-name
+                bind fingerprint, fingerprint
+                bind cache-hit, false
+                bind succeeded, false
+                bind error-message, output.error-message
+
+            back
+              make build-run-report
+                bind succeeded, false
+                bind executed-count, executed-count
+                bind cached-count, cached-count
+                bind failed-target, target-name
+                bind outcomes, outcomes
+
+  back
+    make build-run-report
+      bind succeeded, true
+      bind executed-count, executed-count
+      bind cached-count, cached-count
+      bind failed-target, ''
+      bind outcomes, outcomes
+
+# One parallelizable wave of independent build targets whose
+# dependencies are all satisfied by earlier waves.
+form parallel-wave
+  link wave-index, like number
+  link target-names, like list, like text
+  link targets, like list, like build-target
+
+# Wave-grouped topological execution plan produced by
+# `plan-parallel-waves`.
+form parallel-wave-plan
+  link succeeded, like boolean
+  link waves, like list, like parallel-wave
+  link total-targets, like number
+  link cycle-path, like list, like text
+  link error-message, like text
+
+# Group `graph` into deterministic parallelizable waves where
+# every target in wave `k` depends only on targets in waves `< k`.
+task plan-parallel-waves
+  take graph, like build-graph
+  like parallel-wave-plan
+
+  firm plan, graph.plan-execution()
+  flex grouped-waves, like list, like parallel-wave
+    make list
+
+  fork test, not(plan.succeeded)
+    hold
+      back
+        make parallel-wave-plan
+          bind succeeded, false
+          bind waves, grouped-waves
+          bind total-targets, 0
+          bind cycle-path, plan.cycle-path
+          bind error-message, plan.error-message
+
+  flex wave-index, 0
+
+  walk plan.waves
+    take wave-names
+    flex wave-targets, like list, like build-target
+      make list
+
+    walk wave-names
+      take target-name
+      wave-targets.push(graph.targets.get(target-name))
+
+    grouped-waves.push
+      make parallel-wave
+        bind wave-index, wave-index
+        bind target-names, wave-names
+        bind targets, wave-targets
+
+    save wave-index, add(wave-index, 1)
+
+  back
+    make parallel-wave-plan
+      bind succeeded, true
+      bind waves, grouped-waves
+      bind total-targets, plan.ordered-targets.length
+      bind cycle-path, plan.cycle-path
+      bind error-message, ''
+
+# Create a live subprocess executor callback that runs each
+# target's `command-signature` via `/bin/sh -c` in
+# `working-directory` and hashes any declared outputs found on
+# disk.
+task make-command-executor
+  take working-directory, like text, fall ''
+  take timeout-milliseconds, like number, fall 0
+  like task
+    mark async
+    take target, like build-target
+    like target-execution-output
+
+  back
+    task execute-target, mark async
+      take target, like build-target
+      like target-execution-output
+
+      firm started-at, now-monotonic().to-milliseconds()
+      flex arguments, like list, like text
+        make list
+
+      arguments.push('-c')
+      arguments.push(target.command-signature)
+
+      flex output-hashes
+        like hash
+          like text
+          like text
+        make hash
+      flex empty-environment
+        like hash
+          like text
+          like text
+        make hash
+
+      fork
+        mark unsafe
+        firm process-result
+          run-subprocess
+            bind command, '/bin/sh'
+            bind argument-list, arguments
+            bind directory, working-directory
+            bind environment, empty-environment
+            bind limit, timeout-milliseconds
+            bind group, false
+            wait true
+        firm elapsed, subtract(now-monotonic().to-milliseconds(), started-at)
+
+        fork test, is-equal(process-result.code, 0)
+          hold
+            walk target.outputs
+              take output-path
+              firm resolved-path
+                fork test, or(is-empty(working-directory), is-absolute(output-path))
+                  hold output-path
+                  miss path-join(working-directory, output-path)
+              firm hash-outcome, hash-file-on-disk(resolved-path, wait true)
+
+              sift hash-outcome
+                case okay
+                  output-hashes.set(output-path, value)
+                case error
+                  void
+
+            back
+              make target-execution-output
+                bind succeeded, true
+                bind output-hashes, output-hashes
+                bind stdout-log, process-result.output
+                bind duration-milliseconds, elapsed
+                bind error-message, ''
+          miss
+            firm failure-detail
+              fork test, is-empty(process-result.error)
+                hold 'command exited with code {process-result.code}'
+                miss process-result.error
+
+            back
+              make target-execution-output
+                bind succeeded, false
+                bind output-hashes, output-hashes
+                bind stdout-log, process-result.output
+                bind duration-milliseconds, elapsed
+                bind error-message, failure-detail
+
+      halt take
+        take problem
+        firm elapsed, subtract(now-monotonic().to-milliseconds(), started-at)
+
+        back
+          make target-execution-output
+            bind succeeded, false
+            bind output-hashes, output-hashes
+            bind stdout-log, ''
+            bind duration-milliseconds, elapsed
+            bind error-message, problem.note

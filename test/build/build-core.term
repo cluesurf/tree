@@ -1,0 +1,585 @@
+# Unit and integration tests for `@tree/build` content-addressed
+# incremental DAG build graph, artifact cache, and runner.
+
+load @term/base/file
+  find write-options
+  find write-text
+
+load @term/base/file/temporary
+  find make, name make-temporary
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/text
+  find contains
+  find rune-count
+
+load ../../deck/build/code/graph
+  find build-graph
+  find build-target
+  find make-build-graph
+
+load ../../deck/build/code/cache
+  find build-cache
+  find cached-artifact
+  find compute-target-fingerprint
+  find hash-file-on-disk
+  find load-artifact-from-disk
+  find make-build-cache
+  find save-artifact-to-disk
+
+load ../../deck/build/code/runner
+  find make-command-executor
+  find plan-parallel-waves
+  find run-build-graph
+  find target-execution-output
+
+# Construct a simple build target with one input hash and
+# output.
+task make-sample-target
+  take name, like text
+  take dependency-list, like list, like text
+  take input-digest, like text
+  take command-text, like text
+  like build-target
+
+  flex input-hashes
+    like hash
+      like text
+      like text
+    make hash
+
+  input-hashes.set('source.term', input-digest)
+
+  flex outputs, like list, like text
+    make list
+
+  outputs.push('dist/{name}.artifact')
+
+  back
+    make build-target
+      bind name, name
+      bind dependencies, dependency-list
+      bind input-hashes, input-hashes
+      bind command-signature, command-text
+      bind outputs, outputs
+
+# Succeeding executor that records deterministic output hashes.
+task succeed-target
+  take target, like build-target
+  like target-execution-output
+
+  flex output-hashes
+    like hash
+      like text
+      like text
+    make hash
+
+  output-hashes.set('dist/{target.name}.artifact', 'out:{target.name}')
+
+  back
+    make target-execution-output
+      bind succeeded, true
+      bind output-hashes, output-hashes
+      bind stdout-log, 'built {target.name}'
+      bind duration-milliseconds, 12
+      bind error-message, ''
+
+# Executor that fails specifically on target `middle`.
+task fail-middle-target
+  take target, like build-target
+  like target-execution-output
+
+  flex output-hashes
+    like hash
+      like text
+      like text
+    make hash
+
+  fork test, is-equal(target.name, 'middle')
+    hold
+      back
+        make target-execution-output
+          bind succeeded, false
+          bind output-hashes, output-hashes
+          bind stdout-log, ''
+          bind duration-milliseconds, 5
+          bind error-message, 'compile error in middle'
+
+  output-hashes.set('dist/{target.name}.artifact', 'out:{target.name}')
+
+  back
+    make target-execution-output
+      bind succeeded, true
+      bind output-hashes, output-hashes
+      bind stdout-log, 'built {target.name}'
+      bind duration-milliseconds, 8
+      bind error-message, ''
+
+test 'build graph: diamond DAG wave planning, missing dependency, and cycle detection'
+  firm graph, make-build-graph()
+  flex empty-dependencies, like list, like text
+    make list
+  flex base-dependencies, like list, like text
+    make list
+
+  base-dependencies.push('base')
+
+  flex application-dependencies, like list, like text
+    make list
+
+  application-dependencies.push('leaf-beta')
+  application-dependencies.push('leaf-alpha')
+  graph.add-target
+    make-sample-target
+      bind name, 'base'
+      bind dependency-list, empty-dependencies
+      bind input-digest, 'hash-base-1'
+      bind command-text, 'compile base'
+  graph.add-target
+    make-sample-target
+      bind name, 'leaf-alpha'
+      bind dependency-list, base-dependencies
+      bind input-digest, 'hash-alpha-1'
+      bind command-text, 'compile leaf-alpha'
+  graph.add-target
+    make-sample-target
+      bind name, 'leaf-beta'
+      bind dependency-list, base-dependencies
+      bind input-digest, 'hash-beta-1'
+      bind command-text, 'compile leaf-beta'
+  graph.add-target
+    make-sample-target
+      bind name, 'application'
+      bind dependency-list, application-dependencies
+      bind input-digest, 'hash-application-1'
+      bind command-text, 'link application'
+
+  want hold, graph.has-target('base')
+  want hold, not(graph.has-target('unknown'))
+
+  firm plan, graph.plan-execution()
+
+  want hold, plan.succeeded
+  want equal, plan.ordered-targets.length, 4
+  want equal, plan.waves.length, 3
+
+  firm wave-zero, plan.waves.get(0)
+  firm wave-one, plan.waves.get(1)
+  firm wave-two, plan.waves.get(2)
+
+  want equal, wave-zero.length, 1
+  want equal, wave-zero.get(0), 'base'
+  want equal, wave-one.length, 2
+  want equal, wave-one.get(0), 'leaf-alpha'
+  want equal, wave-one.get(1), 'leaf-beta'
+  want equal, wave-two.length, 1
+  want equal, wave-two.get(0), 'application'
+
+  # Missing dependency rejection.
+  firm broken-graph, make-build-graph()
+  flex missing-dependencies, like list, like text
+    make list
+
+  missing-dependencies.push('ghost-target')
+  broken-graph.add-target
+    make-sample-target
+      bind name, 'orphan'
+      bind dependency-list, missing-dependencies
+      bind input-digest, 'hash-orphan'
+      bind command-text, 'compile orphan'
+
+  firm broken-plan, broken-graph.plan-execution()
+
+  want hold, not(broken-plan.succeeded)
+  want equal, broken-plan.ordered-targets.length, 0
+
+  # Cycle detection with concrete cycle path.
+  firm cyclic-graph, make-build-graph()
+  flex cycle-b-dependencies, like list, like text
+    make list
+
+  cycle-b-dependencies.push('cycle-b')
+
+  flex cycle-a-dependencies, like list, like text
+    make list
+
+  cycle-a-dependencies.push('cycle-a')
+  cyclic-graph.add-target
+    make-sample-target
+      bind name, 'cycle-a'
+      bind dependency-list, cycle-b-dependencies
+      bind input-digest, 'hash-a'
+      bind command-text, 'compile a'
+  cyclic-graph.add-target
+    make-sample-target
+      bind name, 'cycle-b'
+      bind dependency-list, cycle-a-dependencies
+      bind input-digest, 'hash-b'
+      bind command-text, 'compile b'
+
+  firm cyclic-plan, cyclic-graph.plan-execution()
+
+  want hold, not(cyclic-plan.succeeded)
+  want equal, cyclic-plan.cycle-path.length, 3
+  want equal, cyclic-plan.cycle-path.get(0), 'cycle-a'
+  want equal, cyclic-plan.cycle-path.get(1), 'cycle-b'
+  want equal, cyclic-plan.cycle-path.get(2), 'cycle-a'
+
+test 'build cache: cold run, warm cache hits, and selective leaf invalidation'
+  firm graph, make-build-graph()
+  firm cache, make-build-cache()
+  flex empty-dependencies, like list, like text
+    make list
+  flex middle-dependencies, like list, like text
+    make list
+
+  middle-dependencies.push('base-library')
+
+  flex application-dependencies, like list, like text
+    make list
+
+  application-dependencies.push('middle-library')
+  application-dependencies.push('side-library')
+  graph.add-target
+    make-sample-target
+      bind name, 'base-library'
+      bind dependency-list, empty-dependencies
+      bind input-digest, 'base-v1'
+      bind command-text, 'build base-library'
+  graph.add-target
+    make-sample-target
+      bind name, 'side-library'
+      bind dependency-list, empty-dependencies
+      bind input-digest, 'side-v1'
+      bind command-text, 'build side-library'
+  graph.add-target
+    make-sample-target
+      bind name, 'middle-library'
+      bind dependency-list, middle-dependencies
+      bind input-digest, 'middle-v1'
+      bind command-text, 'build middle-library'
+  graph.add-target
+    make-sample-target
+      bind name, 'application'
+      bind dependency-list, application-dependencies
+      bind input-digest, 'application-v1'
+      bind command-text, 'build application'
+
+  # Cold run: all 4 targets execute, 0 cache hits, 4 cache
+  # misses.
+  firm cold-report, run-build-graph(graph, cache, succeed-target)
+
+  want hold, cold-report.succeeded
+  want equal, cold-report.executed-count, 4
+  want equal, cold-report.cached-count, 0
+  want equal, cache.hit-count, 0
+  want equal, cache.miss-count, 4
+  want equal, cache.entry-count(), 4
+
+  # Warm re-run: all 4 targets hit cache, 0 executions.
+  firm warm-report, run-build-graph(graph, cache, succeed-target)
+
+  want hold, warm-report.succeeded
+  want equal, warm-report.executed-count, 0
+  want equal, warm-report.cached-count, 4
+  want equal, cache.hit-count, 4
+  want equal, cache.miss-count, 4
+
+  # Mutate only `base-library` input: invalidates
+  # `base-library`, `middle-library`, and `application`, while
+  # unrelated sibling `side-library` remains cached.
+  graph.add-target
+    make-sample-target
+      bind name, 'base-library'
+      bind dependency-list, empty-dependencies
+      bind input-digest, 'base-v2'
+      bind command-text, 'build base-library'
+
+  firm incremental-report, run-build-graph(graph, cache, succeed-target)
+
+  want hold, incremental-report.succeeded
+  want equal, incremental-report.executed-count, 3
+  want equal, incremental-report.cached-count, 1
+  want equal, cache.hit-count, 5
+  want equal, cache.miss-count, 7
+
+  # Verify `side-library` was the single cache hit and
+  # `base-library`, `middle-library`, `application` re-executed.
+  walk incremental-report.outcomes
+    take outcome
+
+    sift outcome.target-name
+      case 'side-library'
+        want hold, outcome.cache-hit
+      case 'base-library'
+        want hold, not(outcome.cache-hit)
+      case 'middle-library'
+        want hold, not(outcome.cache-hit)
+      case 'application'
+        want hold, not(outcome.cache-hit)
+      miss
+        # Any unexpected target name should fail the test.
+        want hold, false
+
+test 'build runner: failure halts downstream dependents without caching failed target'
+  firm graph, make-build-graph()
+  firm cache, make-build-cache()
+  flex empty-dependencies, like list, like text
+    make list
+  flex middle-dependencies, like list, like text
+    make list
+
+  middle-dependencies.push('base')
+
+  flex top-dependencies, like list, like text
+    make list
+
+  top-dependencies.push('middle')
+  graph.add-target
+    make-sample-target
+      bind name, 'base'
+      bind dependency-list, empty-dependencies
+      bind input-digest, 'base-v1'
+      bind command-text, 'build base'
+  graph.add-target
+    make-sample-target
+      bind name, 'middle'
+      bind dependency-list, middle-dependencies
+      bind input-digest, 'middle-v1'
+      bind command-text, 'build middle'
+  graph.add-target
+    make-sample-target
+      bind name, 'top'
+      bind dependency-list, top-dependencies
+      bind input-digest, 'top-v1'
+      bind command-text, 'build top'
+
+  firm report, run-build-graph(graph, cache, fail-middle-target)
+
+  want hold, not(report.succeeded)
+  want equal, report.failed-target, 'middle'
+  want equal, report.executed-count, 2
+  want equal, report.cached-count, 0
+  want equal, report.outcomes.length, 2
+  want equal, cache.entry-count(), 1
+
+  firm first-outcome, report.outcomes.get(0)
+  firm second-outcome, report.outcomes.get(1)
+
+  want equal, first-outcome.target-name, 'base'
+  want hold, first-outcome.succeeded
+  want equal, second-outcome.target-name, 'middle'
+  want hold, not(second-outcome.succeeded)
+  want equal, second-outcome.error-message, 'compile error in middle'
+
+test 'build cache: length-prefixed fingerprint resists delimiter collisions'
+  flex empty-dependencies, like list, like text
+    make list
+  flex empty-dependency-hashes
+    like hash
+      like text
+      like text
+    make hash
+
+  # Craft two targets whose naive `target=...|command=...|`
+  # concatenation would collide identically.
+  firm target-left
+    make-sample-target
+      bind name, 'alpha|command=beta'
+      bind dependency-list, empty-dependencies
+      bind input-digest, 'hash-1'
+      bind command-text, 'gamma'
+  firm target-right
+    make-sample-target
+      bind name, 'alpha'
+      bind dependency-list, empty-dependencies
+      bind input-digest, 'hash-1'
+      bind command-text, 'beta|command=gamma'
+
+  firm fp-left, compute-target-fingerprint(target-left, empty-dependency-hashes)
+  firm fp-right, compute-target-fingerprint(target-right, empty-dependency-hashes)
+
+  want equal, rune-count(fp-left), 64
+  want equal, rune-count(fp-right), 64
+  want hold, is-unequal(fp-left, fp-right)
+
+  # Also verify `=` and `|` inside input keys/values cannot collide.
+  flex inputs-one
+    like hash
+      like text
+      like text
+    make hash
+
+  inputs-one.set('a=b', 'c')
+
+  flex inputs-two
+    like hash
+      like text
+      like text
+    make hash
+
+  inputs-two.set('a', 'b=c')
+
+  firm input-target-one
+    make build-target
+      bind name, 'collision-check'
+      bind dependencies, empty-dependencies
+      bind input-hashes, inputs-one
+      bind command-signature, 'build'
+      bind outputs, make list
+  firm input-target-two
+    make build-target
+      bind name, 'collision-check'
+      bind dependencies, empty-dependencies
+      bind input-hashes, inputs-two
+      bind command-signature, 'build'
+      bind outputs, make list
+
+  firm input-fp-one, compute-target-fingerprint(input-target-one, empty-dependency-hashes)
+  firm input-fp-two, compute-target-fingerprint(input-target-two, empty-dependency-hashes)
+
+  want hold, is-unequal(input-fp-one, input-fp-two)
+
+test 'build cache: disk artifact round-trip and file hashing'
+  firm cache-directory, make-temporary('directory', 'tree-build-cache-', '', wait true)
+  firm sample-file, path-join(cache-directory, 'sample.txt')
+  firm write-opts
+    make write-options
+      bind create-directories, true
+      bind atomic, true
+
+  write-text(sample-file, 'deterministic-build-input', write-opts, wait true)
+
+  firm hash-result, hash-file-on-disk(sample-file, wait true)
+
+  sift hash-result
+    case okay
+      want equal, rune-count(value), 64
+    case error
+      want hold, false
+
+  flex output-hashes
+    like hash
+      like text
+      like text
+    make hash
+
+  output-hashes.set('dist/app.bin', 'sha256-test-output')
+
+  firm artifact
+    make cached-artifact
+      bind fingerprint, 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789'
+      bind target-name, 'app'
+      bind output-hashes, output-hashes
+      bind stdout-log, 'compiled app cleanly'
+      bind duration-milliseconds, 42
+
+  firm save-result, save-artifact-to-disk(cache-directory, artifact, wait true)
+
+  sift save-result
+    case okay
+      want hold, contains(value, artifact.fingerprint)
+    case error
+      want hold, false
+
+  firm loaded-maybe, load-artifact-from-disk(cache-directory, artifact.fingerprint, wait true)
+
+  sift loaded-maybe
+    case some
+      want equal, value.fingerprint, artifact.fingerprint
+      want equal, value.target-name, 'app'
+      want equal, value.stdout-log, 'compiled app cleanly'
+      want equal, value.duration-milliseconds, 42
+      want equal, value.output-hashes.get('dist/app.bin'), 'sha256-test-output'
+    case none
+      want hold, false
+
+  firm missing-maybe, load-artifact-from-disk(cache-directory, 'nonexistent-fingerprint', wait true)
+
+  sift missing-maybe
+    case some
+      want hold, false
+    case none
+      want hold, true
+
+test 'build runner: plan-parallel-waves and live command executor'
+  firm graph, make-build-graph()
+  flex empty-dependencies, like list, like text
+    make list
+  flex base-dependencies, like list, like text
+    make list
+
+  base-dependencies.push('core-lib')
+
+  flex app-dependencies, like list, like text
+    make list
+
+  app-dependencies.push('worker-a')
+  app-dependencies.push('worker-b')
+  graph.add-target
+    make-sample-target
+      bind name, 'core-lib'
+      bind dependency-list, empty-dependencies
+      bind input-digest, 'd1'
+      bind command-text, 'echo core'
+  graph.add-target
+    make-sample-target
+      bind name, 'worker-a'
+      bind dependency-list, base-dependencies
+      bind input-digest, 'd2'
+      bind command-text, 'echo a'
+  graph.add-target
+    make-sample-target
+      bind name, 'worker-b'
+      bind dependency-list, base-dependencies
+      bind input-digest, 'd3'
+      bind command-text, 'echo b'
+  graph.add-target
+    make-sample-target
+      bind name, 'app'
+      bind dependency-list, app-dependencies
+      bind input-digest, 'd4'
+      bind command-text, 'echo app'
+
+  firm wave-plan, plan-parallel-waves(graph)
+
+  want hold, wave-plan.succeeded
+  want equal, wave-plan.total-targets, 4
+  want equal, wave-plan.waves.length, 3
+  want equal, wave-plan.waves.get(0).wave-index, 0
+  want equal, wave-plan.waves.get(0).target-names.length, 1
+  want equal, wave-plan.waves.get(1).wave-index, 1
+  want equal, wave-plan.waves.get(1).target-names.length, 2
+  want equal, wave-plan.waves.get(1).targets.length, 2
+  want equal, wave-plan.waves.get(2).wave-index, 2
+  want equal, wave-plan.waves.get(2).target-names.get(0), 'app'
+
+  # Live subprocess target execution with output hashing.
+  firm work-directory, make-temporary('directory', 'tree-build-exec-', '', wait true)
+  firm executor, make-command-executor(work-directory, 5000)
+  flex outputs, like list, like text
+    make list
+
+  outputs.push('hello.out')
+
+  firm live-target
+    make build-target
+      bind name, 'hello'
+      bind dependencies, empty-dependencies
+      bind input-hashes, make hash
+      bind command-signature, 'printf "hello-wave" > hello.out && printf "ok-stdout"'
+      bind outputs, outputs
+  firm exec-output, executor(live-target, wait true)
+
+  want hold, exec-output.succeeded
+  want equal, exec-output.stdout-log, 'ok-stdout'
+  want hold, exec-output.output-hashes.has('hello.out')
+  want equal, rune-count(exec-output.output-hashes.get('hello.out')), 64
