@@ -12,6 +12,7 @@
 bind node-async-hooks, name 'node:async_hooks'
 bind node-fs, name 'node:fs'
 bind node-path, name 'node:path'
+bind html-host, name 'global:html-host'
 
 load @term/base/list
   find list
@@ -26,6 +27,13 @@ load @term/base/text
   find starts-with
   find split
   find trim
+
+load @term/base/text/unicode
+  find to-runes
+  find rune-to-text
+
+load @term/base/text/string
+  find concat
 
 load ./view
   find view
@@ -96,28 +104,18 @@ firm fallback-stash, make-stash()
 
 # one AsyncLocalStorage per process (shared on globalThis in
 # case a bundle holds multiple copies), or null if absent
-bind make-render-storage
+task make-render-storage
   take async-hooks, like dynamic
   like dynamic
 
-  case node
-    role typescript
-      ((hooks: { AsyncLocalStorage?: new <T>() => {
-        getStore(): T | undefined;
-        run<R>(store: T, fn: () => R): R
-      } }) => {
-        const g = globalThis as Record<string, unknown>;
-        if (!g.__term_html_tree_render_scope && hooks && typeof hooks.AsyncLocalStorage === 'function') { g.__term_html_tree_render_scope = new hooks.AsyncLocalStorage() } return g.__term_html_tree_render_scope ?? null
-      })({async-hooks})
-  case cloudflare
-    role typescript
-      ((hooks: { AsyncLocalStorage?: new <T>() => {
-        getStore(): T | undefined;
-        run<R>(store: T, fn: () => R): R
-      } }) => {
-        const g = globalThis as Record<string, unknown>;
-        if (!g.__term_html_tree_render_scope && hooks && typeof hooks.AsyncLocalStorage === 'function') { g.__term_html_tree_render_scope = new hooks.AsyncLocalStorage() } return g.__term_html_tree_render_scope ?? null
-      })({async-hooks})
+  fork
+    mark unsafe
+    back html-host.make-render-storage(async-hooks)
+
+  halt take
+    take problem
+    read problem
+    back host-null()
 
 bind storage-stash
   take storage, like dynamic
@@ -163,6 +161,32 @@ task with-render-scope, mark async
   like r
 
   back run-in-render-scope(render-storage, make-stash(), work)
+
+bind start-in-render-scope
+  take storage, like dynamic
+  take scope, like html-stash
+  take work, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      ({storage} && typeof {storage}.run === 'function' ? {storage}.run({scope}, {work}) : {work}())
+  case cloudflare
+    role typescript
+      ({storage} && typeof {storage}.run === 'function' ? {storage}.run({scope}, {work}) : {work}())
+
+# Start `work` inside a fresh per-request render stash without
+# forcing the caller into an async signature (used by route
+# handlers settled by the HTTP transport).
+task start-render-scope
+  suit r
+  take work
+    like task
+      mark async
+      like r
+  like r
+
+  back start-in-render-scope(render-storage, make-stash(), work)
 
 # what is read once per process: the asset manifest (the parsed
 # `build/asset-manifest.json`, or null with none), the import
@@ -507,59 +531,18 @@ task current-csp-nonce
   firm active, current-stash()
   back active.csp-nonce
 
-bind read-scoped-sheet-list
-  mark private
+task read-scoped-sheet-list, mark private
   take raw, like dynamic
   like list, like text
 
-  case node
-    role typescript
-      ((val: any): string[] => {
-        const list = Array.isArray(val)
-          ? val
-          : (val && Array.isArray(val.stylesheets) ? val.stylesheets : null);
-        if (list) {
-          return list
-            .map((x: any) => (typeof x === 'string' ? x : (x && typeof x.logical === 'string' ? x.logical : (x && typeof x.href === 'string' ? x.href : (x && typeof x.file === 'string' ? x.file : '')))))
-            .filter(Boolean);
-        }
-        if (val && typeof val === 'object') {
-          const out: string[] = [];
-          for (const k of Object.keys(val)) {
-            const v = val[k];
-            if (typeof v === 'string' && v) out.push(v);
-            else if (v && typeof v.logical === 'string') out.push(v.logical);
-            else if (v && typeof v.href === 'string') out.push(v.href);
-            else if (v && typeof v.file === 'string') out.push(v.file);
-          }
-          return out;
-        }
-        return [];
-      })({raw})
-  case cloudflare
-    role typescript
-      ((val: any): string[] => {
-        const list = Array.isArray(val)
-          ? val
-          : (val && Array.isArray(val.stylesheets) ? val.stylesheets : null);
-        if (list) {
-          return list
-            .map((x: any) => (typeof x === 'string' ? x : (x && typeof x.logical === 'string' ? x.logical : (x && typeof x.href === 'string' ? x.href : (x && typeof x.file === 'string' ? x.file : '')))))
-            .filter(Boolean);
-        }
-        if (val && typeof val === 'object') {
-          const out: string[] = [];
-          for (const k of Object.keys(val)) {
-            const v = val[k];
-            if (typeof v === 'string' && v) out.push(v);
-            else if (v && typeof v.logical === 'string') out.push(v.logical);
-            else if (v && typeof v.href === 'string') out.push(v.href);
-            else if (v && typeof v.file === 'string') out.push(v.file);
-          }
-          return out;
-        }
-        return [];
-      })({raw})
+  fork
+    mark unsafe
+    back html-host.read-scoped-sheet-list(raw)
+
+  halt take
+    take problem
+    read problem
+    back make list
 
 task scoped-stylesheets, mark private
   like list, like text
@@ -756,53 +739,18 @@ task escape-script-json
 # unmatched `</template>` plus `<script`/`</script` tags so
 # resolved Suspense chunks can never break out of
 # `<template id="term-r-N">` or inject executable script blocks.
-bind sanitize-template-html-host
-  mark private
-  take value, like text
-  like text
-
-  case node
-    role typescript
-      ((raw: string): string => {
-        const s = String(raw ?? '').replace(/<\s*\/\s*script/gi, '&lt;/script').replace(/<\s*script(?=\s|>|\/)/gi, '&lt;script');
-        let depth = 0;
-        const balanced = s.replace(/<\s*(\/?)\s*template(?=\s|>|\/|$)/gi, (match: string, slash: string) => {
-          if (slash) {
-            if (depth > 0) {
-              depth -= 1;
-              return match;
-            }
-            return '&lt;/template';
-          }
-          depth += 1;
-          return match;
-        });
-        return depth > 0 ? balanced + '</template>'.repeat(depth) : balanced;
-      })({value})
-  case cloudflare
-    role typescript
-      ((raw: string): string => {
-        const s = String(raw ?? '').replace(/<\s*\/\s*script/gi, '&lt;/script').replace(/<\s*script(?=\s|>|\/)/gi, '&lt;script');
-        let depth = 0;
-        const balanced = s.replace(/<\s*(\/?)\s*template(?=\s|>|\/|$)/gi, (match: string, slash: string) => {
-          if (slash) {
-            if (depth > 0) {
-              depth -= 1;
-              return match;
-            }
-            return '&lt;/template';
-          }
-          depth += 1;
-          return match;
-        });
-        return depth > 0 ? balanced + '</template>'.repeat(depth) : balanced;
-      })({value})
-
 task sanitize-template-html
   take raw, like text
   like text
 
-  back sanitize-template-html-host(raw)
+  fork
+    mark unsafe
+    back html-host.sanitizeTemplateHtml(raw)
+
+  halt take
+    take problem
+    read problem
+    back raw
 
 # ---- streaming SSR Suspense boundaries ----
 # Register an async Suspense boundary on the active render scope
@@ -1148,62 +1096,132 @@ task is-void
 
   back false
 
-bind sanitize-ssr-tag-name
-  mark private
+task ascii-lowercase, mark private
   take raw, like text
   like text
 
-  case node
-    role typescript
-      ((t: string) => { const clean = String(t ?? '').replace(/[^a-zA-Z0-9:-]/g, ''); return clean || 'div'; })({raw})
-  case cloudflare
-    role typescript
-      ((t: string) => { const clean = String(t ?? '').replace(/[^a-zA-Z0-9:-]/g, ''); return clean || 'div'; })({raw})
+  flex out, ''
 
-bind sanitize-ssr-attr-name
-  mark private
+  walk to-runes(raw)
+    take site, name code
+
+    fork test
+      hook test, and(is-minimum(code, 65), is-maximum(code, 90))
+      hold
+        save out, concat(out, rune-to-text(add(code, 32)))
+      miss
+        save out, concat(out, rune-to-text(code))
+
+  back out
+
+task sanitize-ssr-tag-name, mark private
   take raw, like text
   like text
 
-  case node
-    role typescript
-      ((n: string) => { const clean = String(n ?? '').replace(/[\s\u0000-\u001f"'<>\/=]/g, ''); const low = clean.toLowerCase(); if (!clean || low.startsWith('on') || low === 'srcdoc') return ''; return clean; })({raw})
-  case cloudflare
-    role typescript
-      ((n: string) => { const clean = String(n ?? '').replace(/[\s\u0000-\u001f"'<>\/=]/g, ''); const low = clean.toLowerCase(); if (!clean || low.startsWith('on') || low === 'srcdoc') return ''; return clean; })({raw})
+  flex clean, ''
 
-bind sanitize-ssr-attr-value
-  mark private
+  walk to-runes(raw)
+    take site, name code
+    firm ok
+      or
+        and(is-minimum(code, 97), is-maximum(code, 122))
+        and(is-minimum(code, 65), is-maximum(code, 90))
+        and(is-minimum(code, 48), is-maximum(code, 57))
+        is-equal(code, 58)
+        is-equal(code, 45)
+
+    fork test
+      hook test, ok
+      hold
+        save clean, concat(clean, rune-to-text(code))
+
+  fork test
+    hook test, is-equal(clean, '')
+    hold back 'div'
+
+  back clean
+
+task sanitize-ssr-attr-name, mark private
+  take raw, like text
+  like text
+
+  flex clean, ''
+
+  walk to-runes(raw)
+    take site, name code
+    firm blocked
+      or
+        is-maximum(code, 32)
+        is-equal(code, 34)
+        is-equal(code, 39)
+        is-equal(code, 47)
+        is-equal(code, 60)
+        is-equal(code, 61)
+        is-equal(code, 62)
+
+    fork test
+      hook test, not(blocked)
+      hold
+        save clean, concat(clean, rune-to-text(code))
+
+  firm low, ascii-lowercase(clean)
+
+  fork test
+    hook test, or(is-equal(clean, ''), starts-with(low, 'on'), is-equal(low, 'srcdoc'))
+    hold back ''
+
+  back clean
+
+task sanitize-ssr-attr-value, mark private
   take name, like text
   take value, like text
   like text
 
-  case node
-    role typescript
-      ((n: string, v: string) => {
-        const low = String(n ?? '').toLowerCase();
-        const s = String(v ?? '');
-        if (low === 'href' || low === 'src' || low === 'action' || low === 'formaction' || low === 'xlink:href' || low === 'poster' || low === 'cite' || low === 'data' || low === 'ping') {
-          const compact = s.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
-          if (compact.startsWith('javascript:') || compact.startsWith('vbscript:') || compact.startsWith('data:text/html') || compact.startsWith('data:application/xhtml') || compact.startsWith('data:image/svg+xml')) {
-            return 'about:blank';
-          }
-        }
-        return s;
-      })({name}, {value})
-  case cloudflare
-    role typescript
-      ((n: string, v: string) => {
-        const low = String(n ?? '').toLowerCase();
-        const s = String(v ?? '');
-        if (low === 'href' || low === 'src' || low === 'action' || low === 'formaction' || low === 'xlink:href' || low === 'poster' || low === 'cite' || low === 'data' || low === 'ping') {
-          const compact = s.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
-          if (compact.startsWith('javascript:') || compact.startsWith('vbscript:') || compact.startsWith('data:text/html') || compact.startsWith('data:application/xhtml') || compact.startsWith('data:image/svg+xml')) {
-            return 'about:blank';
-          }
-        }
-        return s;
-      })({name}, {value})
+  firm low, ascii-lowercase(name)
+  firm is-url-attr
+    or
+      is-equal(low, 'href')
+      is-equal(low, 'src')
+      is-equal(low, 'action')
+      is-equal(low, 'formaction')
+      is-equal(low, 'xlink:href')
+      is-equal(low, 'poster')
+      is-equal(low, 'cite')
+      is-equal(low, 'data')
+      is-equal(low, 'ping')
+
+  fork test
+    hook test, not(is-url-attr)
+    hold back value
+
+  flex compact, ''
+
+  walk to-runes(value)
+    take site, name code
+
+    fork test
+      hook test, is-above(code, 32)
+      hold
+        fork test
+          hook test, and(is-minimum(code, 65), is-maximum(code, 90))
+          hold
+            save compact, concat(compact, rune-to-text(add(code, 32)))
+          miss
+            save compact, concat(compact, rune-to-text(code))
+
+  firm is-dangerous
+    or
+      starts-with(compact, 'javascript:')
+      starts-with(compact, 'vbscript:')
+      starts-with(compact, 'data:text/html')
+      starts-with(compact, 'data:application/xhtml')
+      starts-with(compact, 'data:image/svg+xml')
+
+  fork test
+    hook test, is-dangerous
+    hold back 'about:blank'
+
+  back value
 
 task open-tag
   take element, like page-element

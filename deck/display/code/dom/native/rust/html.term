@@ -19,10 +19,19 @@ load @term/base/text
   find split
   find trim
 
+load @term/base/text/unicode
+  find to-runes
+  find rune-to-text
+
+load @term/base/text/string
+  find concat
+
 load ../memory/view
   find view
   find memory-element
   find memory-pair
+
+bind rust-html-node-host, name 'global:rust-html-node-host'
 
 # One meta tag name/content pair for the per-request SSR stash.
 form rust-page-pair
@@ -105,17 +114,7 @@ bind make-rust-render-storage
       }
   case node
     role typescript
-      (() => {
-        const hooks = process.getBuiltinModule('node:async_hooks') as { AsyncLocalStorage?: new <T>() => {
-          getStore(): T | undefined;
-          run<R>(store: T, fn: () => R): R
-        } };
-        const g = globalThis as Record<string, unknown>;
-        if (!g.__term_rust_html_render_scope && hooks && typeof hooks.AsyncLocalStorage === 'function') {
-          g.__term_rust_html_render_scope = new hooks.AsyncLocalStorage();
-        }
-        return g.__term_rust_html_render_scope ?? null;
-      })()
+      rustHtmlNodeHost.makeRenderStorage()
 
 bind rust-storage-stash
   take storage, like dynamic
@@ -311,22 +310,7 @@ bind rust-sanitize-template-html
       }
   case node
     role typescript
-      ((raw: string): string => {
-        const s = String(raw ?? '').replace(/<\s*\/\s*script/gi, '&lt;/script').replace(/<\s*script(?=\s|>|\/)/gi, '&lt;script');
-        let depth = 0;
-        const balanced = s.replace(/<\s*(\/?)\s*template(?=\s|>|\/|$)/gi, (match: string, slash: string) => {
-          if (slash) {
-            if (depth > 0) {
-              depth -= 1;
-              return match;
-            }
-            return '&lt;/template';
-          }
-          depth += 1;
-          return match;
-        });
-        return depth > 0 ? balanced + '</template>'.repeat(depth) : balanced;
-      })({value})
+      rustHtmlNodeHost.sanitizeTemplateHtml({value})
 
 firm render-storage, make-rust-render-storage()
 
@@ -666,69 +650,132 @@ task current-csp-nonce
   firm active, current-stash()
   back active.csp-nonce
 
-bind rust-sanitize-tag-name
-  mark private
+task rust-ascii-lowercase, mark private
   take raw, like text
   like text
 
-  case rust
-    role rust
-      {
-        let clean: String = ({raw}).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':').collect();
-        if clean.is_empty() { String::from("div") } else { clean }
-      }
-  case node
-    role typescript
-      ((t: string) => { const clean = String(t ?? '').replace(/[^a-zA-Z0-9:-]/g, ''); return clean || 'div'; })({raw})
+  flex out, ''
 
-bind rust-sanitize-attr-name
-  mark private
+  walk to-runes(raw)
+    take site, name code
+
+    fork test
+      hook test, and(is-minimum(code, 65), is-maximum(code, 90))
+      hold
+        save out, concat(out, rune-to-text(add(code, 32)))
+      miss
+        save out, concat(out, rune-to-text(code))
+
+  back out
+
+task rust-sanitize-tag-name, mark private
   take raw, like text
   like text
 
-  case rust
-    role rust
-      {
-        let clean: String = ({raw}).chars().filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control() && *c != '"' && *c != '\'' && *c != '<' && *c != '>' && *c != '/' && *c != '=').collect();
-        let low = clean.to_ascii_lowercase();
-        if clean.is_empty() || low.starts_with("on") || low == "srcdoc" { String::new() } else { clean }
-      }
-  case node
-    role typescript
-      ((n: string) => { const clean = String(n ?? '').replace(/[\s\u0000-\u001f"'<>\/=]/g, ''); const low = clean.toLowerCase(); if (!clean || low.startsWith('on') || low === 'srcdoc') return ''; return clean; })({raw})
+  flex clean, ''
 
-bind rust-sanitize-attr-value
-  mark private
+  walk to-runes(raw)
+    take site, name code
+    firm ok
+      or
+        and(is-minimum(code, 97), is-maximum(code, 122))
+        and(is-minimum(code, 65), is-maximum(code, 90))
+        and(is-minimum(code, 48), is-maximum(code, 57))
+        is-equal(code, 58)
+        is-equal(code, 45)
+
+    fork test
+      hook test, ok
+      hold
+        save clean, concat(clean, rune-to-text(code))
+
+  fork test
+    hook test, is-equal(clean, '')
+    hold back 'div'
+
+  back clean
+
+task rust-sanitize-attr-name, mark private
+  take raw, like text
+  like text
+
+  flex clean, ''
+
+  walk to-runes(raw)
+    take site, name code
+    firm blocked
+      or
+        is-maximum(code, 32)
+        is-equal(code, 34)
+        is-equal(code, 39)
+        is-equal(code, 47)
+        is-equal(code, 60)
+        is-equal(code, 61)
+        is-equal(code, 62)
+
+    fork test
+      hook test, not(blocked)
+      hold
+        save clean, concat(clean, rune-to-text(code))
+
+  firm low, rust-ascii-lowercase(clean)
+
+  fork test
+    hook test, or(is-equal(clean, ''), starts-with(low, 'on'), is-equal(low, 'srcdoc'))
+    hold back ''
+
+  back clean
+
+task rust-sanitize-attr-value, mark private
   take name, like text
   take value, like text
   like text
 
-  case rust
-    role rust
-      {
-        let low = ({name}).to_ascii_lowercase();
-        let raw = ({value}).clone();
-        if matches!(low.as_str(), "href" | "src" | "action" | "formaction" | "xlink:href" | "poster" | "cite" | "data" | "ping") {
-          let compact: String = raw.chars().filter(|c| (*c as u32) > 0x20).collect::<String>().to_ascii_lowercase();
-          if compact.starts_with("javascript:") || compact.starts_with("vbscript:") || compact.starts_with("data:text/html") || compact.starts_with("data:application/xhtml") || compact.starts_with("data:image/svg+xml") {
-            return String::from("about:blank");
-          }
-        }
-        raw
-      }
-  case node
-    role typescript
-      ((n: string, v: string) => {
-        const low = String(n ?? '').toLowerCase();
-        const s = String(v ?? '');
-        if (low === 'href' || low === 'src' || low === 'action' || low === 'formaction' || low === 'xlink:href' || low === 'poster' || low === 'cite' || low === 'data' || low === 'ping') {
-          const compact = s.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
-          if (compact.startsWith('javascript:') || compact.startsWith('vbscript:') || compact.startsWith('data:text/html') || compact.startsWith('data:application/xhtml') || compact.startsWith('data:image/svg+xml')) {
-            return 'about:blank';
-          }
-        }
-        return s;
-      })({name}, {value})
+  firm low, rust-ascii-lowercase(name)
+  firm is-url-attr
+    or
+      is-equal(low, 'href')
+      is-equal(low, 'src')
+      is-equal(low, 'action')
+      is-equal(low, 'formaction')
+      is-equal(low, 'xlink:href')
+      is-equal(low, 'poster')
+      is-equal(low, 'cite')
+      is-equal(low, 'data')
+      is-equal(low, 'ping')
+
+  fork test
+    hook test, not(is-url-attr)
+    hold back value
+
+  flex compact, ''
+
+  walk to-runes(value)
+    take site, name code
+
+    fork test
+      hook test, is-above(code, 32)
+      hold
+        fork test
+          hook test, and(is-minimum(code, 65), is-maximum(code, 90))
+          hold
+            save compact, concat(compact, rune-to-text(add(code, 32)))
+          miss
+            save compact, concat(compact, rune-to-text(code))
+
+  firm is-dangerous
+    or
+      starts-with(compact, 'javascript:')
+      starts-with(compact, 'vbscript:')
+      starts-with(compact, 'data:text/html')
+      starts-with(compact, 'data:application/xhtml')
+      starts-with(compact, 'data:image/svg+xml')
+
+  fork test
+    hook test, is-dangerous
+    hold back 'about:blank'
+
+  back value
 
 task open-tag
   take element, like memory-element
