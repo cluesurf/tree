@@ -1,0 +1,303 @@
+# Content-addressed target fingerprinting, in-memory artifact cache
+# with hit/miss telemetry, and disk-backed content-addressed
+# persistence helpers.
+mark stable
+
+load @term/base/cryptography/digest
+  find digest-sha256-bytes-text
+  find digest-sha256-text
+
+load @term/base/file
+  find read-result
+  find read-text
+  find write-options
+  find write-text
+
+load @term/base/float
+  find round
+  find to-number
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/json
+  find as-number
+  find as-text
+  find format
+  find from-number
+  find from-text
+  find get-field
+  find is-object
+  find make-object
+  find object-keys
+  find parse
+  find set-field
+
+load @term/base/list
+  find list
+  find sort
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find rune-count
+
+load @term/base/text-builder
+  find make-text-builder
+  find text-builder
+
+load ./graph
+  find build-target
+
+# Cached build output indexed by its deterministic
+# content-addressed SHA-256 fingerprint.
+form cached-artifact
+  link fingerprint, like text
+  link target-name, like text
+  link output-hashes
+    like hash
+      like text
+      like text
+  link stdout-log, like text
+  link duration-milliseconds, like number
+
+# Append one length-prefixed field entry to `builder` so
+# delimiter characters (`|`, `=`, `:`, newlines) inside values
+# can never collide across field boundaries.
+task append-length-prefixed, mark private
+  take builder, like text-builder
+  take label, like text
+  take value, like text
+  like void
+
+  builder.append(label)
+  builder.append(':')
+  builder.append-number(rune-count(value))
+  builder.append(':')
+  builder.append(value)
+  builder.append('\n')
+
+# Compute a deterministic SHA-256 fingerprint for `target` from
+# its sorted input hashes, command signature, sorted declared
+# outputs, and sorted dependency fingerprints using a linear-time
+# `text-builder` and length-prefixed fields.
+task compute-target-fingerprint
+  take target, like build-target
+  take dependency-fingerprints
+    like hash
+      like text
+      like text
+  like text
+
+  firm builder, make-text-builder()
+
+  append-length-prefixed(builder, 'target', target.name)
+  append-length-prefixed(builder, 'command', target.command-signature)
+
+  firm sorted-inputs, sort(keys(target.input-hashes), from-texts)
+
+  walk sorted-inputs
+    take input-path
+    firm input-hash, target.input-hashes.get(input-path)
+    append-length-prefixed(builder, 'input-path', input-path)
+    append-length-prefixed(builder, 'input-hash', input-hash)
+
+  firm sorted-outputs, sort(target.outputs, from-texts)
+
+  walk sorted-outputs
+    take output-path
+    append-length-prefixed(builder, 'output-path', output-path)
+
+  firm sorted-dependencies, sort(keys(dependency-fingerprints), from-texts)
+
+  walk sorted-dependencies
+    take dependency-name
+    firm dependency-hash, dependency-fingerprints.get(dependency-name)
+    append-length-prefixed(builder, 'dependency-name', dependency-name)
+    append-length-prefixed(builder, 'dependency-hash', dependency-hash)
+
+  back digest-sha256-text(builder.finish())
+
+# Mutable content-addressed artifact cache tracking hits,
+# misses, entry counts, and explicit invalidation.
+form build-cache, mark shared
+  link entries
+    like hash
+      like text
+      like cached-artifact
+  link hit-count, like number
+  link miss-count, like number
+
+  # Look up a cached artifact by `fingerprint`, updating hit or
+  # miss counters.
+  task get-artifact
+    take self
+    take fingerprint, like text
+    like maybe, like cached-artifact
+
+    fork test, self.entries.has(fingerprint)
+      hold
+        save self.hit-count, add(self.hit-count, 1)
+        back make some, bind value, self.entries.get(fingerprint)
+
+    save self.miss-count, add(self.miss-count, 1)
+    back make none
+
+  # Store or overwrite `artifact` under its `fingerprint`.
+  task put-artifact
+    take self
+    take artifact, like cached-artifact
+    like void
+
+    self.entries.set(artifact.fingerprint, artifact)
+
+  # Return the number of cached artifacts currently stored.
+  task entry-count
+    take self
+    like number
+
+    back self.entries.length
+
+  # Remove any cached artifact matching `fingerprint`.
+  task invalidate
+    take self
+    take fingerprint, like text
+    like boolean
+
+    back self.entries.remove(fingerprint)
+
+# Create an empty `build-cache` with zeroed hit and miss
+# counters.
+task make-build-cache
+  like build-cache
+
+  flex initial-entries
+    like hash
+      like text
+      like cached-artifact
+    make hash
+
+  back
+    make build-cache
+      bind entries, initial-entries
+      bind hit-count, 0
+      bind miss-count, 0
+
+# Compute the SHA-256 hex digest of a file's raw bytes on disk.
+task hash-file-on-disk, mark async
+  take file-path, like text
+  like result
+    like text
+    like text
+
+  firm read-outcome, read-result(file-path, wait true)
+
+  sift read-outcome
+    case okay
+      back make okay, bind value, digest-sha256-bytes-text(value)
+    case error
+      back make error, bind value, 'failed to read file for hashing: {file-path}'
+
+# Persist a `cached-artifact` as canonical JSON under
+# `<cache-directory>/<fingerprint>.json` using atomic writes.
+task save-artifact-to-disk, mark async
+  take cache-directory, like text
+  take artifact, like cached-artifact
+  like result
+    like text
+    like text
+
+  firm document, make-object()
+
+  set-field(document, 'fingerprint', from-text(artifact.fingerprint))
+  set-field(document, 'target-name', from-text(artifact.target-name))
+  set-field(document, 'stdout-log', from-text(artifact.stdout-log))
+  set-field(document, 'duration-milliseconds', from-number(artifact.duration-milliseconds))
+
+  firm hashes-object, make-object()
+  firm sorted-output-keys, sort(keys(artifact.output-hashes), from-texts)
+
+  walk sorted-output-keys
+    take output-key
+    set-field(hashes-object, output-key, from-text(artifact.output-hashes.get(output-key)))
+
+  set-field(document, 'output-hashes', hashes-object)
+
+  firm artifact-path, path-join(cache-directory, '{artifact.fingerprint}.json')
+  firm options
+    make write-options
+      bind create-directories, true
+      bind atomic, true
+  firm write-outcome, write-text(artifact-path, format(document), options, wait true)
+
+  sift write-outcome
+    case okay
+      back make okay, bind value, artifact-path
+    case error
+      back make error, bind value, 'failed to write cached artifact: {artifact-path}'
+
+# Load a `cached-artifact` from
+# `<cache-directory>/<fingerprint>.json`, returning `none` when
+# missing or corrupt.
+task load-artifact-from-disk, mark async
+  take cache-directory, like text
+  take fingerprint, like text
+  like maybe, like cached-artifact
+
+  firm artifact-path, path-join(cache-directory, '{fingerprint}.json')
+  firm read-outcome, read-text(artifact-path, wait true)
+
+  sift read-outcome
+    case okay
+      fork
+        mark unsafe
+        firm parsed, parse(value)
+
+        fork test, not(is-object(parsed))
+          hold back make none
+
+        firm parsed-fingerprint, as-text(get-field(parsed, 'fingerprint'))
+        firm parsed-target-name, as-text(get-field(parsed, 'target-name'))
+        firm parsed-stdout-log, as-text(get-field(parsed, 'stdout-log'))
+        firm parsed-duration, to-number(round(as-number(get-field(parsed, 'duration-milliseconds'))))
+        firm hashes-field, get-field(parsed, 'output-hashes')
+
+        flex output-hashes
+          like hash
+            like text
+            like text
+          make hash
+
+        fork test, is-object(hashes-field)
+          hold
+            walk object-keys(hashes-field)
+              take output-key
+              output-hashes.set(output-key, as-text(get-field(hashes-field, output-key)))
+
+        firm loaded
+          make cached-artifact
+            bind fingerprint, parsed-fingerprint
+            bind target-name, parsed-target-name
+            bind output-hashes, output-hashes
+            bind stdout-log, parsed-stdout-log
+            bind duration-milliseconds, parsed-duration
+
+        back make some, bind value, loaded
+
+      halt take
+        take problem
+        back make none
+
+    case error
+      back make none
