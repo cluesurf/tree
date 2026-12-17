@@ -19,10 +19,16 @@ load @term/base/result
 load @term/base/list
   find list
   find sort
+  find join
 
 load @term/base/hash
   find hash
   find keys
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find byte-at-or
 
 load @term/base/ordering
   find from-texts
@@ -32,7 +38,6 @@ load @term/base/text
   find trim
   find contains
   find rune-count
-  find rune-code-at
   find split
   find index-of
   find substring
@@ -81,14 +86,30 @@ form histogram-snapshot
 # text exposition and OTLP HTTP/JSON export.
 form metric-registry, mark shared
   link allowed-label-keys, like list, like text
+  link allowed-label-key-set
+    like hash
+      like text
+      like boolean
   link allowed-label-values
     like hash
       like text
       like list, like text
+  link allowed-label-value-sets
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
   link observed-label-values
     like hash
       like text
       like list, like text
+  link observed-label-value-sets
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
   link maximum-values-per-label, like number
   link counters
     like hash
@@ -203,31 +224,59 @@ task make-metric-registry
 
   flex allowed-keys, like list, like text
     make list
+
+  flex allowed-key-set
+    like hash
+      like text
+      like boolean
+    make hash
+
   flex allowed-vals
     like hash
       like text
       like list, like text
     make hash
+
+  flex allowed-val-sets
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+    make hash
+
   flex observed-vals
     like hash
       like text
       like list, like text
     make hash
+
+  flex observed-val-sets
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+    make hash
+
   flex counters
     like hash
       like text
       like number
     make hash
+
   flex gauges
     like hash
       like text
       like number
     make hash
+
   flex histograms
     like hash
       like text
       like histogram-snapshot
     make hash
+
   flex bounds, like list, like number
     make list
 
@@ -244,8 +293,11 @@ task make-metric-registry
   back
     make metric-registry
       bind allowed-label-keys, allowed-keys
+      bind allowed-label-key-set, allowed-key-set
       bind allowed-label-values, allowed-vals
+      bind allowed-label-value-sets, allowed-val-sets
       bind observed-label-values, observed-vals
+      bind observed-label-value-sets, observed-val-sets
       bind maximum-values-per-label, maximum-values-per-label
       bind counters, counters
       bind gauges, gauges
@@ -293,13 +345,26 @@ task register-metric-label
   fork test, or(is-equal(clean-key, ''), is-forbidden-label-key(clean-key))
     hold back false
 
-  fork test, not(registry.allowed-label-keys.contains(clean-key))
+  fork test, not(registry.allowed-label-key-set.has(clean-key))
     hold
+      registry.allowed-label-key-set.set(clean-key, true)
       registry.allowed-label-keys.push(clean-key)
 
   fork test, is-above(permitted-values.length, 0)
     hold
       registry.allowed-label-values.set(clean-key, permitted-values.copy())
+
+      flex value-set
+        like hash
+          like text
+          like boolean
+        make hash
+
+      walk permitted-values
+        take permitted-item
+        value-set.set(permitted-item, true)
+
+      registry.allowed-label-value-sets.set(clean-key, value-set)
 
   back true
 
@@ -310,7 +375,8 @@ task looks-high-cardinality-value, mark private
   take value, like text
   like boolean
 
-  firm len, rune-count(value)
+  firm raw-bytes, bytes-from-text(value)
+  firm len, bytes-length(raw-bytes)
 
   fork test, is-above(len, 64)
     hold back true
@@ -331,7 +397,7 @@ task looks-high-cardinality-value, mark private
   walk test
     hook test, is-below(pos, len)
     hook hold
-      firm code, rune-code-at(value, pos)
+      firm code, byte-at-or(raw-bytes, pos, 0)
 
       fork test, and(is-minimum(code, 48), is-maximum(code, 57))
         hold
@@ -350,9 +416,13 @@ task looks-high-cardinality-value, mark private
 
   back false
 
+form pending-label-observation, mark hide
+  link label-key, like text
+  link label-value, like text
+
 # Validate every `(key, value)` pair in `labels` against
-# `registry`'s low-cardinality rules and return a canonical
-# sorted series key, or reject.
+# `registry`'s low-cardinality rules in a single pass with O(1)
+# hash-set lookups and return a canonical sorted series key.
 task build-validated-series-key, mark private
   take registry, like metric-registry
   take metric-name, like text
@@ -362,7 +432,9 @@ task build-validated-series-key, mark private
       like text
   like metric-record-result
 
-  fork test, is-equal(trim(metric-name), '')
+  firm clean-metric-name, trim(metric-name)
+
+  fork test, is-equal(clean-metric-name, '')
     hold
       back
         make metric-label-rejected
@@ -370,9 +442,14 @@ task build-validated-series-key, mark private
           bind reason, 'empty-metric-name'
 
   firm sorted-keys, sort(keys(labels), from-texts)
+  flex series-parts, like list, like text
+    make list
 
-  # First pass: validate all labels before mutating
-  # `observed-label-values`.
+  series-parts.push(clean-metric-name)
+
+  flex pending-observations, like list, like pending-label-observation
+    make list
+
   walk sorted-keys
     take raw-key
     firm key, to-lower-case(trim(raw-key))
@@ -384,7 +461,7 @@ task build-validated-series-key, mark private
           make metric-label-rejected
             bind label-key, raw-key
             bind reason, 'high-cardinality-label-key-forbidden'
-    fork test, not(registry.allowed-label-keys.contains(key))
+    fork test, not(registry.allowed-label-key-set.has(key))
       hold
         back
           make metric-label-rejected
@@ -397,59 +474,72 @@ task build-validated-series-key, mark private
             bind label-key, raw-key
             bind reason, 'high-cardinality-label-value'
 
-    fork test, registry.allowed-label-values.has(key)
+    fork test, registry.allowed-label-value-sets.has(key)
       hold
-        firm closed-set, registry.allowed-label-values.get(key)
+        firm closed-set, registry.allowed-label-value-sets.get(key)
 
-        fork test, not(closed-set.contains(value))
+        fork test, not(closed-set.has(value))
           hold
             back
               make metric-label-rejected
                 bind label-key, raw-key
                 bind reason, 'value-not-in-allowed-set'
       miss
-        fork test, registry.observed-label-values.has(key)
+        fork test, registry.observed-label-value-sets.has(key)
           hold
-            firm seen, registry.observed-label-values.get(key)
+            firm seen-set, registry.observed-label-value-sets.get(key)
 
-            fork test
-              and
-                not(seen.contains(value))
-                is-minimum(seen.length, registry.maximum-values-per-label)
+            fork test, not(seen-set.has(value))
               hold
-                back
-                  make metric-label-rejected
-                    bind label-key, raw-key
-                    bind reason, 'label-cardinality-cap-exceeded'
+                fork test, is-minimum(seen-set.size, registry.maximum-values-per-label)
+                  hold
+                    back
+                      make metric-label-rejected
+                        bind label-key, raw-key
+                        bind reason, 'label-cardinality-cap-exceeded'
 
-  # Second pass: record newly observed distinct values and
-  # compose series key.
-  flex series, trim(metric-name)
-
-  walk sorted-keys
-    take raw-key
-    firm key, to-lower-case(trim(raw-key))
-    firm value, trim(labels.get(raw-key))
-
-    fork test, not(registry.allowed-label-values.has(key))
-      hold
-        fork test, registry.observed-label-values.has(key)
-          hold
-            firm seen, registry.observed-label-values.get(key)
-
-            fork test, not(seen.contains(value))
-              hold
-                seen.push(value)
+                pending-observations.push
+                  make pending-label-observation
+                    bind label-key, key
+                    bind label-value, value
           miss
-            flex fresh, like list, like text
-              make list
+            pending-observations.push
+              make pending-label-observation
+                bind label-key, key
+                bind label-value, value
 
-            fresh.push(value)
-            registry.observed-label-values.set(key, fresh)
+    series-parts.push('{key}={value}')
 
-    save series, '{series}|{key}={value}'
+  # Commit newly observed distinct values atomically only after
+  # all labels passed validation.
+  walk pending-observations
+    take observation
 
-  back make metric-recorded, bind series-key, series
+    fork test, registry.observed-label-value-sets.has(observation.label-key)
+      hold
+        firm seen-set, registry.observed-label-value-sets.get(observation.label-key)
+
+        fork test, not(seen-set.has(observation.label-value))
+          hold
+            seen-set.set(observation.label-value, true)
+            registry.observed-label-values.get(observation.label-key).push(observation.label-value)
+      miss
+        flex fresh-list, like list, like text
+          make list
+
+        fresh-list.push(observation.label-value)
+        registry.observed-label-values.set(observation.label-key, fresh-list)
+
+        flex fresh-set
+          like hash
+            like text
+            like boolean
+          make hash
+
+        fresh-set.set(observation.label-value, true)
+        registry.observed-label-value-sets.set(observation.label-key, fresh-set)
+
+  back make metric-recorded, bind series-key, join(series-parts, '|')
 
 # Increment a monotonic counter by positive `delta`.
 task increment-counter

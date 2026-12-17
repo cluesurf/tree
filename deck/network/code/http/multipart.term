@@ -20,6 +20,7 @@ load @term/base/list
   find push
   find get
   find length
+  find join
 
 load @term/base/hash
   find hash
@@ -32,8 +33,6 @@ load @term/base/text
   find index-of
   find substring
   find rune-count
-  find rune-at
-  find rune-code-at
   find starts-with
   find ends-with
   find to-lower-case
@@ -90,8 +89,8 @@ task default-multipart-limits
       bind maximum-header-bytes, 16384
 
 # Search for `needle` inside `haystack` starting at byte offset
-# `start`, returning the first matching byte offset or `-1` when
-# absent.
+# `start` in worst-case O(N + M) time using KMP prefix fallback,
+# returning the first matching byte offset or `-1` when absent.
 task find-bytes-from
   take haystack, like bytes
   take needle, like bytes
@@ -118,33 +117,71 @@ task find-bytes-from
     hook test, is-above(add(from, needle-length), haystack-length)
     hold back -1
 
-  firm limit, subtract(haystack-length, needle-length)
   firm first-byte, byte-at-or(needle, 0, -1)
-  flex index, from
+
+  fork test
+    hook test, is-equal(needle-length, 1)
+    hold
+      flex scan, from
+
+      walk test
+        hook test, is-below(scan, haystack-length)
+        hook hold
+          fork test
+            hook test, is-equal(byte-at-or(haystack, scan, -1), first-byte)
+            hold back scan
+
+          save scan, add(scan, 1)
+
+      back -1
+
+  # Build KMP longest-prefix-suffix table using append-only `.push()`.
+  flex lps, like list, like number
+    make list
+
+  lps.push(0)
+
+  flex prefix-len, 0
+  flex table-index, 1
 
   walk test
-    hook test, is-maximum(index, limit)
+    hook test, is-below(table-index, needle-length)
     hook hold
       fork test
-        hook test, is-equal(byte-at-or(haystack, index, -1), first-byte)
+        hook test, is-equal(byte-at-or(needle, table-index, -1), byte-at-or(needle, prefix-len, -1))
         hold
-          flex matched, true
-          flex offset, 1
+          save prefix-len, add(prefix-len, 1)
+          lps.push(prefix-len)
+          save table-index, add(table-index, 1)
+        hook test, is-above(prefix-len, 0)
+        hold
+          save prefix-len, get(lps, subtract(prefix-len, 1))
+        miss
+          lps.push(0)
+          save table-index, add(table-index, 1)
 
-          walk test
-            hook test, and(matched, is-below(offset, needle-length))
-            hook hold
-              fork test
-                hook test, is-unequal(byte-at-or(haystack, add(index, offset), -1), byte-at-or(needle, offset, -1))
-                hold save matched, false
+  flex hay-index, from
+  flex match-len, 0
 
-              save offset, add(offset, 1)
+  walk test
+    hook test, is-below(hay-index, haystack-length)
+    hook hold
+      firm hay-byte, byte-at-or(haystack, hay-index, -1)
+
+      fork test
+        hook test, is-equal(hay-byte, byte-at-or(needle, match-len, -1))
+        hold
+          save hay-index, add(hay-index, 1)
+          save match-len, add(match-len, 1)
 
           fork test
-            hook test, matched
-            hold back index
-
-      save index, add(index, 1)
+            hook test, is-equal(match-len, needle-length)
+            hold back subtract(hay-index, needle-length)
+        hook test, is-above(match-len, 0)
+        hold
+          save match-len, get(lps, subtract(match-len, 1))
+        miss
+          save hay-index, add(hay-index, 1)
 
   back -1
 
@@ -158,49 +195,55 @@ task read-byte-at
   back byte-at-or(source, index, -1)
 
 # Remove surrounding double quotes and unescape `\"` and `\\`
-# inside a header parameter value.
+# inside a header parameter value in O(N) over UTF-8 bytes.
 task unquote-param, mark private
   take raw, like text
   like text
 
   firm trimmed, trim(raw)
-  firm len, rune-count(trimmed)
+  firm raw-bytes, from-text(trimmed)
+  firm len, bytes-length(raw-bytes)
 
   fork test
     hook test
       and
         is-minimum(len, 2)
-        starts-with(trimmed, '"')
-        ends-with(trimmed, '"')
+        is-equal(byte-at-or(raw-bytes, 0, 0), 34)
+        is-equal(byte-at-or(raw-bytes, subtract(len, 1), 0), 34)
     hold
-      firm inner, substring(trimmed, 1, subtract(len, 1))
-      firm out, make-text-builder()
-      firm inner-len, rune-count(inner)
-      flex index, 0
-      flex escaped, false
+      firm inner-end, subtract(len, 1)
+      flex parts, like list, like text
+        make list
+
+      flex span-start, 1
+      flex index, 1
 
       walk test
-        hook test, is-below(index, inner-len)
+        hook test, is-below(index, inner-end)
         hook hold
-          firm current-rune, rune-at(inner, index)
+          firm code, byte-at-or(raw-bytes, index, 0)
+          firm next-index, add(index, 1)
 
           fork test
-            hook test, escaped
-            hold
-              out.append(current-rune)
-              save escaped, false
             hook test
               and
-                is-equal(current-rune, '\\')
-                is-below(add(index, 1), inner-len)
+                is-equal(code, 92)
+                is-below(next-index, inner-end)
             hold
-              save escaped, true
+              fork test, is-below(span-start, index)
+                hold
+                  parts.push(to-text(bytes-slice(raw-bytes, span-start, index)))
+
+              save span-start, next-index
+              save index, add(index, 2)
             miss
-              out.append(current-rune)
+              save index, add(index, 1)
 
-          save index, add(index, 1)
+      fork test, is-below(span-start, inner-end)
+        hold
+          parts.push(to-text(bytes-slice(raw-bytes, span-start, inner-end)))
 
-      back out.finish()
+      back join(parts, '')
 
   back trimmed
 
@@ -225,12 +268,14 @@ task is-valid-boundary, mark private
   back true
 
 # Split a semicolon-delimited HTTP header value while respecting
-# quoted strings and backslash escapes (`boundary="a;b"`).
+# quoted strings and backslash escapes (`boundary="a;b"`) in O(N)
+# over UTF-8 bytes.
 task split-semicolon-respecting-quotes, mark private
   take header-value, like text
   like list, like text
 
-  firm len, rune-count(header-value)
+  firm raw-bytes, from-text(header-value)
+  firm len, bytes-length(raw-bytes)
   flex start, 0
   flex index, 0
   flex in-quotes, false
@@ -241,51 +286,47 @@ task split-semicolon-respecting-quotes, mark private
   walk test
     hook test, is-below(index, len)
     hook hold
-      firm current-rune, rune-at(header-value, index)
+      firm code, byte-at-or(raw-bytes, index, 0)
 
       fork test
         hook test, escaped
         hold
           save escaped, false
-        hook test, and(in-quotes, is-equal(current-rune, '\\'))
+        hook test, and(in-quotes, is-equal(code, 92))
         hold
           save escaped, true
-        hook test, is-equal(current-rune, '"')
+        hook test, is-equal(code, 34)
         hold
           save in-quotes, not(in-quotes)
-        hook test, and(not(in-quotes), is-equal(current-rune, ';'))
+        hook test, and(not(in-quotes), is-equal(code, 59))
         hold
-          call push
-            bind list, chunks
-            bind item, substring(header-value, start, index)
-
+          chunks.push(to-text(bytes-slice(raw-bytes, start, index)))
           save start, add(index, 1)
 
       save index, add(index, 1)
 
-  call push
-    bind list, chunks
-    bind item, substring(header-value, start, len)
+  chunks.push(to-text(bytes-slice(raw-bytes, start, len)))
 
   back chunks
 
 # Sanitize a multipart `filename` parameter against path traversal
 # (`../../etc/passwd`, Windows `C:\...`), NUL bytes, and ASCII
-# control characters. Returns only a safe base filename, or `""`
-# when nothing safe remains.
+# control characters in O(N) over UTF-8 bytes. Returns only a
+# safe base filename, or `""` when nothing safe remains.
 task sanitize-multipart-filename
   take raw-name, like text
   like text
 
   # Strip any directory prefix after the last `/` or `\`.
-  firm len, rune-count(raw-name)
+  firm raw-bytes, from-text(raw-name)
+  firm len, bytes-length(raw-bytes)
   flex last-sep, -1
   flex pos, 0
 
   walk test
     hook test, is-below(pos, len)
     hook hold
-      firm code-point, rune-code-at(raw-name, pos)
+      firm code-point, byte-at-or(raw-bytes, pos, 0)
 
       fork test
         hook test, or(is-equal(code-point, 47), is-equal(code-point, 92))
@@ -294,24 +335,34 @@ task sanitize-multipart-filename
 
       save pos, add(pos, 1)
 
-  firm base-slice, substring(raw-name, add(last-sep, 1), len)
-  firm base-len, rune-count(base-slice)
-  firm cleaned, make-text-builder()
-  flex idx, 0
+  firm base-start, add(last-sep, 1)
+  flex parts, like list, like text
+    make list
+
+  flex span-start, base-start
+  flex idx, base-start
 
   walk test
-    hook test, is-below(idx, base-len)
+    hook test, is-below(idx, len)
     hook hold
-      firm code-point, rune-code-at(base-slice, idx)
+      firm code-point, byte-at-or(raw-bytes, idx, 0)
 
       fork test
-        hook test, and(is-minimum(code-point, 32), is-unequal(code-point, 127))
+        hook test, or(is-below(code-point, 32), is-equal(code-point, 127))
         hold
-          cleaned.append(rune-at(base-slice, idx))
+          fork test, is-below(span-start, idx)
+            hold
+              parts.push(to-text(bytes-slice(raw-bytes, span-start, idx)))
+
+          save span-start, add(idx, 1)
 
       save idx, add(idx, 1)
 
-  firm trimmed, trim(cleaned.finish())
+  fork test, is-below(span-start, len)
+    hold
+      parts.push(to-text(bytes-slice(raw-bytes, span-start, len)))
+
+  firm trimmed, trim(join(parts, ''))
 
   fork test
     hook test

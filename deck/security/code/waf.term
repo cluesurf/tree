@@ -8,9 +8,13 @@ load @term/base/hash
 load @term/base/list
   find list
 
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find byte-at-or
+
 load @term/base/text
   find contains
-  find rune-code-at
   find rune-count
   find starts-with
   find to-lower-case
@@ -40,6 +44,57 @@ form waf-request-snapshot
       like text
     fall make hash
 
+# Lazily populated O(1) hash-set index for a `waf-policy`'s IP
+# allowlist, IP denylist, and allowed HTTP methods.
+form waf-policy-index, mark shared
+  link populated, like boolean
+  link allowed-ip-count, like number
+  link denied-ip-count, like number
+  link allowed-method-count, like number
+  link allowed-ip-set
+    like hash
+      like text
+      like boolean
+  link denied-ip-set
+    like hash
+      like text
+      like boolean
+  link allowed-method-set
+    like hash
+      like text
+      like boolean
+
+task empty-waf-policy-index
+  like waf-policy-index
+
+  flex empty-allowed
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex empty-denied
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex empty-methods
+    like hash
+      like text
+      like boolean
+    make hash
+
+  back
+    make waf-policy-index
+      bind populated, false
+      bind allowed-ip-count, 0
+      bind denied-ip-count, 0
+      bind allowed-method-count, 0
+      bind allowed-ip-set, empty-allowed
+      bind denied-ip-set, empty-denied
+      bind allowed-method-set, empty-methods
+
 # Declarative WAF policy controlling limits, IP lists, and
 # checks.
 form waf-policy
@@ -61,6 +116,8 @@ form waf-policy
     fall true
   link block-crlf-headers, like boolean
     fall true
+  link index, like waf-policy-index
+    fall empty-waf-policy-index()
 
 # Construct the default hardened WAF policy.
 task default-waf-policy
@@ -89,30 +146,64 @@ task default-waf-policy
       bind block-dotfiles, true
       bind block-crlf-headers, true
 
-task list-contains-text, mark private
+task build-text-set, mark private
   take items, like list, like text
-  take needle, like text
-  like boolean
+  like hash
+    like text
+    like boolean
+
+  flex out
+    like hash
+      like text
+      like boolean
+    make hash
 
   walk items
     take item
+    out.set(item, true)
 
-    fork test, is-equal(item, needle)
-      hold back true
+  back out
 
-  back false
+task ensure-waf-policy-index, mark private
+  take policy, like waf-policy
+  like waf-policy-index
+
+  firm idx, policy.index
+  firm allowed-len, policy.allowed-ips.length
+  firm denied-len, policy.denied-ips.length
+  firm methods-len, policy.allowed-methods.length
+
+  fork test
+    hook test
+      and
+        idx.populated
+        is-equal(idx.allowed-ip-count, allowed-len)
+        is-equal(idx.denied-ip-count, denied-len)
+        is-equal(idx.allowed-method-count, methods-len)
+    hold back idx
+
+  save idx.allowed-ip-set, build-text-set(policy.allowed-ips)
+  save idx.denied-ip-set, build-text-set(policy.denied-ips)
+  save idx.allowed-method-set, build-text-set(policy.allowed-methods)
+  save idx.allowed-ip-count, allowed-len
+  save idx.denied-ip-count, denied-len
+  save idx.allowed-method-count, methods-len
+  save idx.populated, true
+
+  back idx
 
 task has-crlf-or-null, mark private
   take value, like text
   like boolean
 
-  firm total, rune-count(value)
+  firm raw-bytes, bytes-from-text(value)
+  firm total, bytes-length(raw-bytes)
   flex index, 0
 
   walk test
     hook test, is-below(index, total)
     hook hold
-      firm code, rune-code-at(value, index)
+      firm code, byte-at-or(raw-bytes, index, 0)
 
       fork test
         or
@@ -187,9 +278,11 @@ task inspect-http-request
   take policy, like waf-policy
   like waf-action
 
-  fork test, list-contains-text(policy.allowed-ips, request.client-ip)
+  firm idx, ensure-waf-policy-index(policy)
+
+  fork test, and(is-above(idx.allowed-ip-count, 0), idx.allowed-ip-set.has(request.client-ip))
     hold back make allow
-  fork test, list-contains-text(policy.denied-ips, request.client-ip)
+  fork test, and(is-above(idx.denied-ip-count, 0), idx.denied-ip-set.has(request.client-ip))
     hold
       back
         apply-waf-verdict
@@ -198,11 +291,11 @@ task inspect-http-request
           bind reason, 'Client IP is on the denylist'
           bind status-code, 403
 
-  fork test, is-above(policy.allowed-methods.length, 0)
+  fork test, is-above(idx.allowed-method-count, 0)
     hold
       firm normalized-method, to-upper-case(request.method)
 
-      fork test, not(list-contains-text(policy.allowed-methods, normalized-method))
+      fork test, not(idx.allowed-method-set.has(normalized-method))
         hold
           back
             apply-waf-verdict
