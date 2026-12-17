@@ -18,7 +18,7 @@ load @term/base/bytes
   find byte-at-or
   find from-byte-list
   find length, name bytes-length
-  find to-byte-list
+  find slice, name bytes-slice
 
 load @term/base/float
   find round
@@ -27,7 +27,8 @@ load @term/base/float
   find to-number
 
 load @term/base/gzip
-  find crc-32
+  find crc-32-bytes
+  find deflate-fixed-bytes
 
 load @term/base/list
   find get
@@ -134,6 +135,89 @@ task allocate-channels, mark private
 
   back output
 
+# Read one normalized 8-bit channel (`0 = R, 1 = G, 2 = B, 3 = A`)
+# directly from flat `pixels` at precomputed `base-index` with zero
+# heap list allocation.
+task read-channel-at, mark private
+  take pixels, like list, like number
+  take format, like pixel-format
+  take base-index, like number
+  take channel, like number
+  like number
+
+  sift format
+    case rgba8
+      back get(pixels, add(base-index, channel))
+    case rgb8
+      fork test, is-equal(channel, 3)
+        hold back 255
+        miss back get(pixels, add(base-index, channel))
+    case gray8
+      fork test, is-equal(channel, 3)
+        hold back 255
+        miss back get(pixels, base-index)
+    case rgba16f
+      back clamp-byte(divide(get(pixels, add(base-index, channel)), 257))
+
+# Write one RGBA pixel directly into flat `pixels` at `base-index`
+# according to `format` with zero bounds/dispatch redundancy.
+task write-pixel-at, mark private
+  take pixels, like list, like number
+  take format, like pixel-format
+  take base-index, like number
+  take red, like number
+  take green, like number
+  take blue, like number
+  take alpha, like number
+  like void
+
+  firm clamped-red, clamp-byte(red)
+  firm clamped-green, clamp-byte(green)
+  firm clamped-blue, clamp-byte(blue)
+  firm clamped-alpha, clamp-byte(alpha)
+
+  sift format
+    case rgba8
+      pixels.set(base-index, clamped-red)
+      pixels.set(add(base-index, 1), clamped-green)
+      pixels.set(add(base-index, 2), clamped-blue)
+      pixels.set(add(base-index, 3), clamped-alpha)
+    case rgb8
+      pixels.set(base-index, clamped-red)
+      pixels.set(add(base-index, 1), clamped-green)
+      pixels.set(add(base-index, 2), clamped-blue)
+    case gray8
+      firm luma
+        divide
+          add add(multiply(2126, clamped-red), multiply(7152, clamped-green))
+            multiply(722, clamped-blue)
+          10000
+
+      pixels.set(base-index, clamp-byte(luma))
+    case rgba16f
+      pixels.set(base-index, multiply(clamped-red, 257))
+      pixels.set(add(base-index, 1), multiply(clamped-green, 257))
+      pixels.set(add(base-index, 2), multiply(clamped-blue, 257))
+      pixels.set(add(base-index, 3), multiply(clamped-alpha, 257))
+
+# Copy one pixel's raw channel slots directly between same-format
+# buffers with zero intermediate allocations.
+task copy-raw-pixel, mark private
+  take source-pixels, like list, like number
+  take source-base, like number
+  take target-pixels, like list, like number
+  take target-base, like number
+  take stride, like number
+  like void
+
+  flex channel, 0
+
+  walk test
+    hook test, is-below(channel, stride)
+    hook hold
+      target-pixels.set(add(target-base, channel), get(source-pixels, add(source-base, channel)))
+      save channel, add(channel, 1)
+
 # In-memory raster image buffer with deterministic pure-Term
 # pixel transforms.
 form image-buffer
@@ -207,36 +291,15 @@ form image-buffer
 
     firm stride, pixel-format-channels(self.format)
     firm base-index, multiply(add(multiply(y, self.width), x), stride)
-    firm clamped-red, clamp-byte(red)
-    firm clamped-green, clamp-byte(green)
-    firm clamped-blue, clamp-byte(blue)
-    firm clamped-alpha, clamp-byte(alpha)
 
-    sift self.format
-      case rgba8
-        self.pixels.set(base-index, clamped-red)
-        self.pixels.set(add(base-index, 1), clamped-green)
-        self.pixels.set(add(base-index, 2), clamped-blue)
-        self.pixels.set(add(base-index, 3), clamped-alpha)
-      case rgb8
-        self.pixels.set(base-index, clamped-red)
-        self.pixels.set(add(base-index, 1), clamped-green)
-        self.pixels.set(add(base-index, 2), clamped-blue)
-
-      case gray8
-        firm luma
-          divide
-            add add(multiply(2126, clamped-red), multiply(7152, clamped-green))
-              multiply(722, clamped-blue)
-            10000
-
-        self.pixels.set(base-index, clamp-byte(luma))
-
-      case rgba16f
-        self.pixels.set(base-index, multiply(clamped-red, 257))
-        self.pixels.set(add(base-index, 1), multiply(clamped-green, 257))
-        self.pixels.set(add(base-index, 2), multiply(clamped-blue, 257))
-        self.pixels.set(add(base-index, 3), multiply(clamped-alpha, 257))
+    write-pixel-at
+      bind pixels, self.pixels
+      bind format, self.format
+      bind base-index, base-index
+      bind red, red
+      bind green, green
+      bind blue, blue
+      bind alpha, alpha
 
     back true
 
@@ -244,81 +307,64 @@ form image-buffer
     take self
     like image-buffer
 
-    firm total, multiply(multiply(self.width, self.height), 4)
+    firm pixel-count, multiply(self.width, self.height)
+    firm total, multiply(pixel-count, 4)
     firm pixels, allocate-channels(total)
-    firm target
+    firm source-stride, pixel-format-channels(self.format)
+    flex pixel-index, 0
+
+    walk test
+      hook test, is-below(pixel-index, pixel-count)
+      hook hold
+        firm source-base, multiply(pixel-index, source-stride)
+        firm target-base, multiply(pixel-index, 4)
+
+        pixels.set(target-base, read-channel-at(self.pixels, self.format, source-base, 0))
+        pixels.set(add(target-base, 1), read-channel-at(self.pixels, self.format, source-base, 1))
+        pixels.set(add(target-base, 2), read-channel-at(self.pixels, self.format, source-base, 2))
+        pixels.set(add(target-base, 3), read-channel-at(self.pixels, self.format, source-base, 3))
+
+        save pixel-index, add(pixel-index, 1)
+
+    back
       make image-buffer
         bind width, self.width
         bind height, self.height
         bind format, make rgba8
         bind pixels, pixels
-    firm rows, self.height
-    firm columns, self.width
-    flex y, 0
-
-    walk test
-      hook test, is-below(y, rows)
-      hook hold
-        flex x, 0
-
-        walk test
-          hook test, is-below(x, columns)
-          hook hold
-            firm sample, self.get-pixel-rgba(x, y)
-
-            target.set-pixel-rgba
-              bind x, x
-              bind y, y
-              bind red, get(sample, 0)
-              bind green, get(sample, 1)
-              bind blue, get(sample, 2)
-              bind alpha, get(sample, 3)
-
-            save x, add(x, 1)
-
-        save y, add(y, 1)
-
-    back target
 
   task to-grayscale
     take self
     like image-buffer
 
-    firm total, multiply(self.width, self.height)
-    firm pixels, allocate-channels(total)
-    firm target
+    firm pixel-count, multiply(self.width, self.height)
+    firm pixels, allocate-channels(pixel-count)
+    firm source-stride, pixel-format-channels(self.format)
+    flex pixel-index, 0
+
+    walk test
+      hook test, is-below(pixel-index, pixel-count)
+      hook hold
+        firm source-base, multiply(pixel-index, source-stride)
+        firm red, read-channel-at(self.pixels, self.format, source-base, 0)
+        firm green, read-channel-at(self.pixels, self.format, source-base, 1)
+        firm blue, read-channel-at(self.pixels, self.format, source-base, 2)
+        firm luma
+          divide
+            add add(multiply(2126, red), multiply(7152, green))
+              multiply(722, blue)
+            10000
+
+        pixels.set(pixel-index, clamp-byte(luma))
+
+        save pixel-index, add(pixel-index, 1)
+
+    back
       make image-buffer
         bind width, self.width
         bind height, self.height
         bind format, make gray8
         bind pixels, pixels
-    firm rows, self.height
-    firm columns, self.width
-    flex y, 0
-
-    walk test
-      hook test, is-below(y, rows)
-      hook hold
-        flex x, 0
-
-        walk test
-          hook test, is-below(x, columns)
-          hook hold
-            firm sample, self.get-pixel-rgba(x, y)
-
-            target.set-pixel-rgba
-              bind x, x
-              bind y, y
-              bind red, get(sample, 0)
-              bind green, get(sample, 1)
-              bind blue, get(sample, 2)
-              bind alpha, get(sample, 3)
-
-            save x, add(x, 1)
-
-        save y, add(y, 1)
-
-    back target
 
   task crop
     take self
@@ -357,37 +403,35 @@ form image-buffer
 
     firm stride, pixel-format-channels(self.format)
     firm pixels, allocate-channels(multiply(multiply(crop-width, crop-height), stride))
-    firm target
-      make image-buffer
-        bind width, crop-width
-        bind height, crop-height
-        bind format, self.format
-        bind pixels, pixels
     flex y, 0
 
     walk test
       hook test, is-below(y, crop-height)
       hook hold
+        firm source-row-base, multiply(add(origin-y, y), self.width)
+        firm target-row-base, multiply(y, crop-width)
         flex x, 0
 
         walk test
           hook test, is-below(x, crop-width)
           hook hold
-            firm sample, self.get-pixel-rgba(add(origin-x, x), add(origin-y, y))
+            firm source-base, multiply(add(source-row-base, add(origin-x, x)), stride)
+            firm target-base, multiply(add(target-row-base, x), stride)
 
-            target.set-pixel-rgba
-              bind x, x
-              bind y, y
-              bind red, get(sample, 0)
-              bind green, get(sample, 1)
-              bind blue, get(sample, 2)
-              bind alpha, get(sample, 3)
+            copy-raw-pixel(self.pixels, source-base, pixels, target-base, stride)
 
             save x, add(x, 1)
 
         save y, add(y, 1)
 
-    back make okay, bind value, target
+    back
+      make okay
+        bind value
+          make image-buffer
+            bind width, crop-width
+            bind height, crop-height
+            bind format, self.format
+            bind pixels, pixels
 
   task flip-horizontal
     take self
@@ -395,12 +439,6 @@ form image-buffer
 
     firm stride, pixel-format-channels(self.format)
     firm pixels, allocate-channels(multiply(multiply(self.width, self.height), stride))
-    firm target
-      make image-buffer
-        bind width, self.width
-        bind height, self.height
-        bind format, self.format
-        bind pixels, pixels
     firm rows, self.height
     firm columns, self.width
     flex y, 0
@@ -408,27 +446,28 @@ form image-buffer
     walk test
       hook test, is-below(y, rows)
       hook hold
+        firm row-base, multiply(y, columns)
         flex x, 0
 
         walk test
           hook test, is-below(x, columns)
           hook hold
             firm source-x, subtract(subtract(columns, 1), x)
-            firm sample, self.get-pixel-rgba(source-x, y)
+            firm source-base, multiply(add(row-base, source-x), stride)
+            firm target-base, multiply(add(row-base, x), stride)
 
-            target.set-pixel-rgba
-              bind x, x
-              bind y, y
-              bind red, get(sample, 0)
-              bind green, get(sample, 1)
-              bind blue, get(sample, 2)
-              bind alpha, get(sample, 3)
+            copy-raw-pixel(self.pixels, source-base, pixels, target-base, stride)
 
             save x, add(x, 1)
 
         save y, add(y, 1)
 
-    back target
+    back
+      make image-buffer
+        bind width, self.width
+        bind height, self.height
+        bind format, self.format
+        bind pixels, pixels
 
   task flip-vertical
     take self
@@ -436,12 +475,6 @@ form image-buffer
 
     firm stride, pixel-format-channels(self.format)
     firm pixels, allocate-channels(multiply(multiply(self.width, self.height), stride))
-    firm target
-      make image-buffer
-        bind width, self.width
-        bind height, self.height
-        bind format, self.format
-        bind pixels, pixels
     firm rows, self.height
     firm columns, self.width
     flex y, 0
@@ -450,26 +483,28 @@ form image-buffer
       hook test, is-below(y, rows)
       hook hold
         firm source-y, subtract(subtract(rows, 1), y)
+        firm source-row-base, multiply(source-y, columns)
+        firm target-row-base, multiply(y, columns)
         flex x, 0
 
         walk test
           hook test, is-below(x, columns)
           hook hold
-            firm sample, self.get-pixel-rgba(x, source-y)
+            firm source-base, multiply(add(source-row-base, x), stride)
+            firm target-base, multiply(add(target-row-base, x), stride)
 
-            target.set-pixel-rgba
-              bind x, x
-              bind y, y
-              bind red, get(sample, 0)
-              bind green, get(sample, 1)
-              bind blue, get(sample, 2)
-              bind alpha, get(sample, 3)
+            copy-raw-pixel(self.pixels, source-base, pixels, target-base, stride)
 
             save x, add(x, 1)
 
         save y, add(y, 1)
 
-    back target
+    back
+      make image-buffer
+        bind width, self.width
+        bind height, self.height
+        bind format, self.format
+        bind pixels, pixels
 
   # Rotate 90 degrees clockwise: (x, y) -> (height - 1 - y, x).
   task rotate-90
@@ -480,12 +515,6 @@ form image-buffer
     firm next-height, self.width
     firm stride, pixel-format-channels(self.format)
     firm pixels, allocate-channels(multiply(multiply(next-width, next-height), stride))
-    firm target
-      make image-buffer
-        bind width, next-width
-        bind height, next-height
-        bind format, self.format
-        bind pixels, pixels
     firm rows, self.height
     firm columns, self.width
     flex y, 0
@@ -493,29 +522,31 @@ form image-buffer
     walk test
       hook test, is-below(y, rows)
       hook hold
+        firm source-row-base, multiply(y, columns)
+        firm dest-x, subtract(subtract(rows, 1), y)
         flex x, 0
 
         walk test
           hook test, is-below(x, columns)
           hook hold
-            firm sample, self.get-pixel-rgba(x, y)
-            firm dest-x, subtract(subtract(rows, 1), y)
+            firm source-base, multiply(add(source-row-base, x), stride)
+            firm target-base, multiply(add(multiply(x, next-width), dest-x), stride)
 
-            target.set-pixel-rgba
-              bind x, dest-x
-              bind y, x
-              bind red, get(sample, 0)
-              bind green, get(sample, 1)
-              bind blue, get(sample, 2)
-              bind alpha, get(sample, 3)
+            copy-raw-pixel(self.pixels, source-base, pixels, target-base, stride)
 
             save x, add(x, 1)
 
         save y, add(y, 1)
 
-    back target
+    back
+      make image-buffer
+        bind width, next-width
+        bind height, next-height
+        bind format, self.format
+        bind pixels, pixels
 
-  # Resize with either nearest-neighbor or bilinear filtering.
+  # Resize with either nearest-neighbor or bilinear filtering using
+  # zero-allocation direct flat-offset channel reads.
   task resize
     take self
     take target-width, like number
@@ -541,108 +572,122 @@ form image-buffer
     firm stride, pixel-format-channels(self.format)
     firm pixels
       allocate-channels(multiply(multiply(target-width, target-height), stride))
-    firm target
-      make image-buffer
-        bind width, target-width
-        bind height, target-height
-        bind format, self.format
-        bind pixels, pixels
-    firm scale-x, divide(to-decimal(self.width), to-decimal(target-width))
-    firm scale-y, divide(to-decimal(self.height), to-decimal(target-height))
+    firm source-width, self.width
+    firm source-height, self.height
+    firm scale-x, divide(to-decimal(source-width), to-decimal(target-width))
+    firm scale-y, divide(to-decimal(source-height), to-decimal(target-height))
     flex y, 0
 
     walk test
       hook test, is-below(y, target-height)
       hook hold
+        firm target-row-base, multiply(y, target-width)
         flex x, 0
 
-        walk test
-          hook test, is-below(x, target-width)
-          hook hold
-            sift filter
-              case nearest
-                firm source-x, to-number(round-down(multiply(to-decimal(x), scale-x)))
-                firm source-y, to-number(round-down(multiply(to-decimal(y), scale-y)))
-                firm sample, self.get-pixel-rgba(source-x, source-y)
+        sift filter
+          case nearest
+            firm source-y
+              clamp-coordinate(to-number(round-down(multiply(to-decimal(y), scale-y))), source-height)
+            firm source-row-base, multiply(source-y, source-width)
 
-                target.set-pixel-rgba
-                  bind x, x
-                  bind y, y
-                  bind red, get(sample, 0)
-                  bind green, get(sample, 1)
-                  bind blue, get(sample, 2)
-                  bind alpha, get(sample, 3)
+            walk test
+              hook test, is-below(x, target-width)
+              hook hold
+                firm source-x
+                  clamp-coordinate(to-number(round-down(multiply(to-decimal(x), scale-x))), source-width)
+                firm source-base, multiply(add(source-row-base, source-x), stride)
+                firm target-base, multiply(add(target-row-base, x), stride)
 
-              case bilinear
+                copy-raw-pixel(self.pixels, source-base, pixels, target-base, stride)
+
+                save x, add(x, 1)
+
+          case bilinear
+            firm exact-y, subtract(multiply(add(to-decimal(y), 0.5), scale-y), 0.5)
+            firm floor-y, round-down(exact-y)
+            firm y0, clamp-coordinate(to-number(floor-y), source-height)
+            firm y1, clamp-coordinate(add(to-number(floor-y), 1), source-height)
+            firm weight-y, subtract(exact-y, floor-y)
+            firm inv-y, subtract(1.0, weight-y)
+            firm row0-base, multiply(y0, source-width)
+            firm row1-base, multiply(y1, source-width)
+
+            walk test
+              hook test, is-below(x, target-width)
+              hook hold
                 firm exact-x, subtract(multiply(add(to-decimal(x), 0.5), scale-x), 0.5)
-                firm exact-y, subtract(multiply(add(to-decimal(y), 0.5), scale-y), 0.5)
                 firm floor-x, round-down(exact-x)
-                firm floor-y, round-down(exact-y)
-                firm x0, to-number(floor-x)
-                firm y0, to-number(floor-y)
-                firm x1, add(x0, 1)
-                firm y1, add(y0, 1)
+                firm x0, clamp-coordinate(to-number(floor-x), source-width)
+                firm x1, clamp-coordinate(add(to-number(floor-x), 1), source-width)
                 firm weight-x, subtract(exact-x, floor-x)
-                firm weight-y, subtract(exact-y, floor-y)
                 firm inv-x, subtract(1.0, weight-x)
-                firm inv-y, subtract(1.0, weight-y)
-                firm c00, self.get-pixel-rgba(x0, y0)
-                firm c10, self.get-pixel-rgba(x1, y0)
-                firm c01, self.get-pixel-rgba(x0, y1)
-                firm c11, self.get-pixel-rgba(x1, y1)
                 firm w00, multiply(inv-x, inv-y)
                 firm w10, multiply(weight-x, inv-y)
                 firm w01, multiply(inv-x, weight-y)
                 firm w11, multiply(weight-x, weight-y)
+                firm b00, multiply(add(row0-base, x0), stride)
+                firm b10, multiply(add(row0-base, x1), stride)
+                firm b01, multiply(add(row1-base, x0), stride)
+                firm b11, multiply(add(row1-base, x1), stride)
                 firm red
                   to-number
                     round
                       add
-                        add multiply(to-decimal(get(c00, 0)), w00)
-                          multiply(to-decimal(get(c10, 0)), w10)
-                        add multiply(to-decimal(get(c01, 0)), w01)
-                          multiply(to-decimal(get(c11, 0)), w11)
+                        add multiply(to-decimal(read-channel-at(self.pixels, self.format, b00, 0)), w00)
+                          multiply(to-decimal(read-channel-at(self.pixels, self.format, b10, 0)), w10)
+                        add multiply(to-decimal(read-channel-at(self.pixels, self.format, b01, 0)), w01)
+                          multiply(to-decimal(read-channel-at(self.pixels, self.format, b11, 0)), w11)
                 firm green
                   to-number
                     round
                       add
-                        add multiply(to-decimal(get(c00, 1)), w00)
-                          multiply(to-decimal(get(c10, 1)), w10)
-                        add multiply(to-decimal(get(c01, 1)), w01)
-                          multiply(to-decimal(get(c11, 1)), w11)
+                        add multiply(to-decimal(read-channel-at(self.pixels, self.format, b00, 1)), w00)
+                          multiply(to-decimal(read-channel-at(self.pixels, self.format, b10, 1)), w10)
+                        add multiply(to-decimal(read-channel-at(self.pixels, self.format, b01, 1)), w01)
+                          multiply(to-decimal(read-channel-at(self.pixels, self.format, b11, 1)), w11)
                 firm blue
                   to-number
                     round
                       add
-                        add multiply(to-decimal(get(c00, 2)), w00)
-                          multiply(to-decimal(get(c10, 2)), w10)
-                        add multiply(to-decimal(get(c01, 2)), w01)
-                          multiply(to-decimal(get(c11, 2)), w11)
+                        add multiply(to-decimal(read-channel-at(self.pixels, self.format, b00, 2)), w00)
+                          multiply(to-decimal(read-channel-at(self.pixels, self.format, b10, 2)), w10)
+                        add multiply(to-decimal(read-channel-at(self.pixels, self.format, b01, 2)), w01)
+                          multiply(to-decimal(read-channel-at(self.pixels, self.format, b11, 2)), w11)
                 firm alpha
                   to-number
                     round
                       add
-                        add multiply(to-decimal(get(c00, 3)), w00)
-                          multiply(to-decimal(get(c10, 3)), w10)
-                        add multiply(to-decimal(get(c01, 3)), w01)
-                          multiply(to-decimal(get(c11, 3)), w11)
+                        add multiply(to-decimal(read-channel-at(self.pixels, self.format, b00, 3)), w00)
+                          multiply(to-decimal(read-channel-at(self.pixels, self.format, b10, 3)), w10)
+                        add multiply(to-decimal(read-channel-at(self.pixels, self.format, b01, 3)), w01)
+                          multiply(to-decimal(read-channel-at(self.pixels, self.format, b11, 3)), w11)
+                firm target-base, multiply(add(target-row-base, x), stride)
 
-                target.set-pixel-rgba
-                  bind x, x
-                  bind y, y
+                write-pixel-at
+                  bind pixels, pixels
+                  bind format, self.format
+                  bind base-index, target-base
                   bind red, red
                   bind green, green
                   bind blue, blue
                   bind alpha, alpha
 
-            save x, add(x, 1)
+                save x, add(x, 1)
 
         save y, add(y, 1)
 
-    back make okay, bind value, target
+    back
+      make okay
+        bind value
+          make image-buffer
+            bind width, target-width
+            bind height, target-height
+            bind format, self.format
+            bind pixels, pixels
 
   # Porter-Duff source-over alpha-blend compositing of `overlay`
-  # onto a copy of `self` at `(offset-x, offset-y)`.
+  # onto a copy of `self` at `(offset-x, offset-y)` with zero
+  # per-pixel list allocations.
   task composite-over
     take self
     take overlay, like image-buffer
@@ -655,68 +700,81 @@ form image-buffer
     firm result-image, self.to-rgba8()
     firm overlay-rows, overlay.height
     firm overlay-columns, overlay.width
+    firm overlay-stride, pixel-format-channels(overlay.format)
     flex y, 0
 
     walk test
       hook test, is-below(y, overlay-rows)
       hook hold
         firm target-y, add(offset-y, y)
-        flex x, 0
 
-        walk test
-          hook test, is-below(x, overlay-columns)
-          hook hold
-            firm target-x, add(offset-x, x)
+        fork test
+          hook test
+            and
+              is-minimum(target-y, 0)
+              is-below(target-y, result-image.height)
+          hold
+            firm overlay-row-base, multiply(y, overlay-columns)
+            firm target-row-base, multiply(target-y, result-image.width)
+            flex x, 0
 
-            fork test
-              hook test
-                and
-                  is-minimum(target-x, 0)
-                  is-below(target-x, result-image.width)
-                  is-minimum(target-y, 0)
-                  is-below(target-y, result-image.height)
-              hold
-                firm source, overlay.get-pixel-rgba(x, y)
-                firm background, result-image.get-pixel-rgba(target-x, target-y)
-                firm source-alpha, divide(to-decimal(get(source, 3)), 255.0)
-                firm background-alpha, divide(to-decimal(get(background, 3)), 255.0)
-                firm inv-source-alpha, subtract(1.0, source-alpha)
-                firm out-alpha
-                  add(source-alpha, multiply(background-alpha, inv-source-alpha))
+            walk test
+              hook test, is-below(x, overlay-columns)
+              hook hold
+                firm target-x, add(offset-x, x)
 
-                fork test, is-above(out-alpha, 0.000001)
+                fork test
+                  hook test
+                    and
+                      is-minimum(target-x, 0)
+                      is-below(target-x, result-image.width)
                   hold
-                    firm red-blend
-                      divide
-                        add multiply(to-decimal(get(source, 0)), source-alpha)
-                          multiply
-                            multiply(to-decimal(get(background, 0)), background-alpha)
-                            inv-source-alpha
-                        out-alpha
-                    firm green-blend
-                      divide
-                        add multiply(to-decimal(get(source, 1)), source-alpha)
-                          multiply
-                            multiply(to-decimal(get(background, 1)), background-alpha)
-                            inv-source-alpha
-                        out-alpha
-                    firm blue-blend
-                      divide
-                        add multiply(to-decimal(get(source, 2)), source-alpha)
-                          multiply
-                            multiply(to-decimal(get(background, 2)), background-alpha)
-                            inv-source-alpha
-                        out-alpha
+                    firm src-base, multiply(add(overlay-row-base, x), overlay-stride)
+                    firm dst-base, multiply(add(target-row-base, target-x), 4)
+                    firm src-r, read-channel-at(overlay.pixels, overlay.format, src-base, 0)
+                    firm src-g, read-channel-at(overlay.pixels, overlay.format, src-base, 1)
+                    firm src-b, read-channel-at(overlay.pixels, overlay.format, src-base, 2)
+                    firm src-a, read-channel-at(overlay.pixels, overlay.format, src-base, 3)
+                    firm bg-r, get(result-image.pixels, dst-base)
+                    firm bg-g, get(result-image.pixels, add(dst-base, 1))
+                    firm bg-b, get(result-image.pixels, add(dst-base, 2))
+                    firm bg-a, get(result-image.pixels, add(dst-base, 3))
+                    firm source-alpha, divide(to-decimal(src-a), 255.0)
+                    firm background-alpha, divide(to-decimal(bg-a), 255.0)
+                    firm inv-source-alpha, subtract(1.0, source-alpha)
+                    firm out-alpha
+                      add(source-alpha, multiply(background-alpha, inv-source-alpha))
 
-                    result-image.set-pixel-rgba
-                      bind x, target-x
-                      bind y, target-y
-                      bind red, to-number(round(red-blend))
-                      bind green, to-number(round(green-blend))
-                      bind blue, to-number(round(blue-blend))
-                      bind alpha, to-number(round(multiply(out-alpha, 255.0)))
+                    fork test, is-above(out-alpha, 0.000001)
+                      hold
+                        firm red-blend
+                          divide
+                            add multiply(to-decimal(src-r), source-alpha)
+                              multiply
+                                multiply(to-decimal(bg-r), background-alpha)
+                                inv-source-alpha
+                            out-alpha
+                        firm green-blend
+                          divide
+                            add multiply(to-decimal(src-g), source-alpha)
+                              multiply
+                                multiply(to-decimal(bg-g), background-alpha)
+                                inv-source-alpha
+                            out-alpha
+                        firm blue-blend
+                          divide
+                            add multiply(to-decimal(src-b), source-alpha)
+                              multiply
+                                multiply(to-decimal(bg-b), background-alpha)
+                                inv-source-alpha
+                            out-alpha
 
-            save x, add(x, 1)
+                        result-image.pixels.set(dst-base, clamp-byte(to-number(round(red-blend))))
+                        result-image.pixels.set(add(dst-base, 1), clamp-byte(to-number(round(green-blend))))
+                        result-image.pixels.set(add(dst-base, 2), clamp-byte(to-number(round(blue-blend))))
+                        result-image.pixels.set(add(dst-base, 3), clamp-byte(to-number(round(multiply(out-alpha, 255.0)))))
+
+                save x, add(x, 1)
 
         save y, add(y, 1)
 
@@ -953,7 +1011,7 @@ task read-u32-be, mark private
       bitwise-or(shift-left(b2, 8), b3)
 
 # Append one PNG chunk (length + 4-byte ASCII type + payload +
-# CRC32).
+# CRC32) directly over `bytes` with zero list widening.
 task append-png-chunk, mark private
   take builder, like byte-builder
   take chunk-type, like text
@@ -962,16 +1020,12 @@ task append-png-chunk, mark private
 
   firm chunk-bytes, make-byte-builder()
 
+  chunk-bytes.reserve(add(bytes-length(payload), 4))
   chunk-bytes.append-text(chunk-type)
   chunk-bytes.append(payload)
 
   firm type-and-data, chunk-bytes.finish()
-  firm chunk-list, to-byte-list(type-and-data)
-  firm checksum
-    crc-32
-      bind data, chunk-list
-      bind from, 0
-      bind to, list-length(chunk-list)
+  firm checksum, crc-32-bytes(type-and-data, 0, bytes-length(type-and-data))
 
   append-u32-be(builder, bytes-length(payload))
   builder.append(type-and-data)
@@ -979,36 +1033,37 @@ task append-png-chunk, mark private
 
   back true
 
-# Compute Adler-32 checksum over a raw byte list for zlib.
+# Compute Adler-32 checksum directly over `bytes` for RFC 1950 zlib.
 task compute-adler-32, mark private
-  take raw, like list, like number
+  take raw, like bytes
   like number
 
   flex s1, 1
   flex s2, 0
   flex index, 0
-  firm total, list-length(raw)
+  firm total, bytes-length(raw)
 
   walk test
     hook test, is-below(index, total)
     hook hold
-      save s1, modulo(add(s1, get(raw, index)), 65521)
+      save s1, modulo(add(s1, byte-at-or(raw, index, 0)), 65521)
       save s2, modulo(add(s2, s1), 65521)
       save index, add(index, 1)
 
   back bitwise-or(shift-left(s2, 16), s1)
 
 # Encode an image-buffer into a valid standard PNG file using
-# uncompressed stored zlib blocks (RFC 1950 + RFC 1951).
+# DEFLATE-compressed zlib IDAT blocks via `@term/base/gzip` with
+# zero per-pixel list allocations.
 task encode-png
   take image, like image-buffer
   like result
     like bytes
     like media-error
 
-  firm rgba, image.to-rgba8()
-  firm width, rgba.width
-  firm height, rgba.height
+  firm width, image.width
+  firm height, image.height
+  firm stride, pixel-format-channels(image.format)
   firm output, make-byte-builder()
 
   # 8-byte PNG signature
@@ -1033,95 +1088,181 @@ task encode-png
   ihdr.append-byte(0)
   append-png-chunk(output, 'IHDR', ihdr.finish())
 
-  # Build raw scanlines: filter byte 0 followed by RGBA pixels
-  flex scanlines, make list
+  # Build raw scanlines directly into a `byte-builder`: filter
+  # byte 0 followed by RGBA octets read by flat offset.
+  firm scanline-builder, make-byte-builder()
+
+  scanline-builder.reserve(multiply(height, add(1, multiply(width, 4))))
+
   flex y, 0
 
   walk test
     hook test, is-below(y, height)
     hook hold
-      scanlines.push(0)
+      scanline-builder.append-byte(0)
 
+      firm row-base, multiply(y, width)
       flex x, 0
 
       walk test
         hook test, is-below(x, width)
         hook hold
-          firm sample, rgba.get-pixel-rgba(x, y)
+          firm base-index, multiply(add(row-base, x), stride)
 
-          scanlines.push(get(sample, 0))
-          scanlines.push(get(sample, 1))
-          scanlines.push(get(sample, 2))
-          scanlines.push(get(sample, 3))
+          scanline-builder.append-byte(read-channel-at(image.pixels, image.format, base-index, 0))
+          scanline-builder.append-byte(read-channel-at(image.pixels, image.format, base-index, 1))
+          scanline-builder.append-byte(read-channel-at(image.pixels, image.format, base-index, 2))
+          scanline-builder.append-byte(read-channel-at(image.pixels, image.format, base-index, 3))
 
           save x, add(x, 1)
 
       save y, add(y, 1)
 
-  # Wrap scanlines in a valid zlib stream with stored DEFLATE
-  # blocks
+  firm raw-scanlines, scanline-builder.finish()
+  firm deflated, deflate-fixed-bytes(raw-scanlines)
   firm zlib, make-byte-builder()
 
+  zlib.reserve(add(bytes-length(deflated), 6))
   zlib.append-byte(120)
   zlib.append-byte(1)
-
-  firm total-raw, list-length(scanlines)
-  firm max-block, 65535
-
-  flex offset, 0
-  flex block-count, divide(add(total-raw, subtract(max-block, 1)), max-block)
-
-  fork test, is-equal(block-count, 0)
-    hold
-      save block-count, 1
-
-  flex block-index, 0
-
-  walk test
-    hook test, is-below(block-index, block-count)
-    hook hold
-      firm remaining, subtract(total-raw, offset)
-      flex chunk-size, remaining
-
-      fork test, is-above(chunk-size, max-block)
-        hold
-          save chunk-size, max-block
-
-      firm is-final, is-equal(add(block-index, 1), block-count)
-
-      fork test, is-final
-        hold
-          zlib.append-byte(1)
-        miss
-          zlib.append-byte(0)
-
-      firm nlen, bitwise-exclusive-or(chunk-size, 65535)
-
-      zlib.append-byte(bitwise-and(chunk-size, 255))
-      zlib.append-byte(bitwise-and(unsigned-shift-right(chunk-size, 8), 255))
-      zlib.append-byte(bitwise-and(nlen, 255))
-      zlib.append-byte(bitwise-and(unsigned-shift-right(nlen, 8), 255))
-
-      flex byte-cursor, 0
-
-      walk test
-        hook test, is-below(byte-cursor, chunk-size)
-        hook hold
-          zlib.append-byte(get(scanlines, add(offset, byte-cursor)))
-
-          save byte-cursor, add(byte-cursor, 1)
-
-      save offset, add(offset, chunk-size)
-      save block-index, add(block-index, 1)
-
-  append-u32-be(zlib, compute-adler-32(scanlines))
+  zlib.append(deflated)
+  append-u32-be(zlib, compute-adler-32(raw-scanlines))
   append-png-chunk(output, 'IDAT', zlib.finish())
   append-png-chunk(output, 'IEND', from-byte-list(make list))
 
   back make okay, bind value, output.finish()
 
-# Decode a stored-block uncompressed zlib PNG (RGBA8 or RGB8)
-# back into a decode-result.
+# Bit reader over a raw DEFLATE byte slice inside a zlib stream.
+form deflate-bit-reader, mark shared
+  link byte-offset, like number
+  link bit-buffer, like number
+  link bit-count, like number
+
+# Read `count` bits LSB-first from `data` using `reader`.
+task read-deflate-bits, mark private
+  take data, like bytes
+  take limit, like number
+  take reader, like deflate-bit-reader
+  take count, like number
+  like number
+
+  walk test
+    hook test, and(is-below(reader.bit-count, count), is-below(reader.byte-offset, limit))
+    hook hold
+      firm next-byte, byte-at-or(data, reader.byte-offset, 0)
+      save reader.bit-buffer
+        bitwise-or(reader.bit-buffer, shift-left(next-byte, reader.bit-count))
+      save reader.bit-count, add(reader.bit-count, 8)
+      save reader.byte-offset, add(reader.byte-offset, 1)
+
+  firm mask, subtract(shift-left(1, count), 1)
+  firm value, bitwise-and(reader.bit-buffer, mask)
+  save reader.bit-buffer, unsigned-shift-right(reader.bit-buffer, count)
+  save reader.bit-count, subtract(reader.bit-count, count)
+
+  back value
+
+# Read `count` bits MSB-first (canonical Huffman bit order).
+task read-huffman-bits, mark private
+  take data, like bytes
+  take limit, like number
+  take reader, like deflate-bit-reader
+  take count, like number
+  like number
+
+  flex acc, 0
+  flex step, 0
+
+  walk test
+    hook test, is-below(step, count)
+    hook hold
+      firm bit, read-deflate-bits(data, limit, reader, 1)
+      save acc, bitwise-or(shift-left(acc, 1), bit)
+      save step, add(step, 1)
+
+  back acc
+
+# Decode one RFC 1951 fixed-Huffman literal/length symbol (0..287).
+task decode-fixed-literal, mark private
+  take data, like bytes
+  take limit, like number
+  take reader, like deflate-bit-reader
+  like number
+
+  firm code7, read-huffman-bits(data, limit, reader, 7)
+
+  fork test, is-maximum(code7, 23)
+    hold back add(256, code7)
+
+  firm code8, bitwise-or(shift-left(code7, 1), read-deflate-bits(data, limit, reader, 1))
+
+  fork test, is-maximum(code8, 191)
+    hold back subtract(code8, 48)
+  fork test, is-maximum(code8, 199)
+    hold back add(280, subtract(code8, 192))
+
+  firm code9, bitwise-or(shift-left(code8, 1), read-deflate-bits(data, limit, reader, 1))
+
+  back add(144, subtract(code9, 400))
+
+firm deflate-length-bases, like list, like number
+  make list, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+
+firm deflate-length-extras, like list, like number
+  make list, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+
+firm deflate-distance-bases, like list, like number
+  make list, 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+
+firm deflate-distance-extras, like list, like number
+  make list, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+
+# Base match length for RFC 1951 length code `257..285`.
+task deflate-length-base, mark private
+  take code, like number
+  like number
+
+  firm index, subtract(code, 257)
+
+  fork test, and(is-minimum(index, 0), is-below(index, list-length(deflate-length-bases)))
+    hold back get(deflate-length-bases, index)
+
+  back 3
+
+# Extra bits count for RFC 1951 length code `257..285`.
+task deflate-length-extra, mark private
+  take code, like number
+  like number
+
+  firm index, subtract(code, 257)
+
+  fork test, and(is-minimum(index, 0), is-below(index, list-length(deflate-length-extras)))
+    hold back get(deflate-length-extras, index)
+
+  back 0
+
+# Base distance for RFC 1951 distance code `0..29`.
+task deflate-distance-base, mark private
+  take code, like number
+  like number
+
+  fork test, and(is-minimum(code, 0), is-below(code, list-length(deflate-distance-bases)))
+    hold back get(deflate-distance-bases, code)
+
+  back 1
+
+# Extra bits count for RFC 1951 distance code `0..29`.
+task deflate-distance-extra, mark private
+  take code, like number
+  like number
+
+  fork test, and(is-minimum(code, 0), is-below(code, list-length(deflate-distance-extras)))
+    hold back get(deflate-distance-extras, code)
+
+  back 0
+
+# Decode a stored or fixed-Huffman zlib PNG (RGBA8, RGB8, or
+# Gray8) back into a `decode-result`.
 task decode-png
   take data, like bytes
   like result
@@ -1149,69 +1290,60 @@ task decode-png
   flex width, 0
   flex height, 0
   flex color-type, 6
-  flex idat-bytes, make list
+  firm idat-builder, make-byte-builder()
   flex cursor, 8
   flex chunk-done, false
   flex step, 0
 
   walk test
-    hook test, is-below(step, total)
+    hook test, and(not(chunk-done), is-below(step, total))
     hook hold
-      fork test, not(chunk-done)
+      fork test, is-minimum(add(cursor, 12), add(total, 1))
         hold
-          fork test, is-minimum(add(cursor, 12), add(total, 1))
+          save chunk-done, true
+        miss
+          firm chunk-length, read-u32-be(data, cursor)
+          firm t0, byte-at-or(data, add(cursor, 4), 0)
+          firm t1, byte-at-or(data, add(cursor, 5), 0)
+          firm t2, byte-at-or(data, add(cursor, 6), 0)
+          firm t3, byte-at-or(data, add(cursor, 7), 0)
+          firm data-start, add(cursor, 8)
+          firm next-cursor, add(add(data-start, chunk-length), 4)
+
+          fork test, is-above(next-cursor, total)
             hold
-              save chunk-done, true
-            miss
-              firm chunk-length, read-u32-be(data, cursor)
-              firm t0, byte-at-or(data, add(cursor, 4), 0)
-              firm t1, byte-at-or(data, add(cursor, 5), 0)
-              firm t2, byte-at-or(data, add(cursor, 6), 0)
-              firm t3, byte-at-or(data, add(cursor, 7), 0)
-              firm data-start, add(cursor, 8)
-              firm next-cursor, add(add(data-start, chunk-length), 4)
+              back
+                make error
+                  bind value
+                    make corrupted-header
+                      bind message, 'PNG chunk extends past end of buffer'
 
-              fork test, is-above(next-cursor, total)
-                hold
-                  back
-                    make error
-                      bind value
-                        make corrupted-header
-                          bind message, 'PNG chunk extends past end of buffer'
+          # IHDR = 73 72 68 82
+          fork test
+            hook test
+              and
+                is-equal(t0, 73)
+                is-equal(t1, 72)
+                is-equal(t2, 68)
+                is-equal(t3, 82)
+                is-minimum(chunk-length, 13)
+            hold
+              save width, read-u32-be(data, data-start)
+              save height, read-u32-be(data, add(data-start, 4))
+              save color-type, byte-at-or(data, add(data-start, 9), 6)
 
-              # IHDR = 73 72 68 82
-              fork test
-                hook test
-                  and
-                    is-equal(t0, 73)
-                    is-equal(t1, 72)
-                    is-equal(t2, 68)
-                    is-equal(t3, 82)
-                    is-minimum(chunk-length, 13)
-                hold
-                  save width, read-u32-be(data, data-start)
-                  save height, read-u32-be(data, add(data-start, 4))
-                  save color-type, byte-at-or(data, add(data-start, 9), 6)
+          # IDAT = 73 68 65 84
+          fork test
+            hook test
+              and
+                is-equal(t0, 73)
+                is-equal(t1, 68)
+                is-equal(t2, 65)
+                is-equal(t3, 84)
+            hold
+              idat-builder.append(bytes-slice(data, data-start, add(data-start, chunk-length)))
 
-              # IDAT = 73 68 65 84
-              fork test
-                hook test
-                  and
-                    is-equal(t0, 73)
-                    is-equal(t1, 68)
-                    is-equal(t2, 65)
-                    is-equal(t3, 84)
-                hold
-                  flex byte-index, 0
-
-                  walk test
-                    hook test, is-below(byte-index, chunk-length)
-                    hook hold
-                      idat-bytes.push(byte-at-or(data, add(data-start, byte-index), 0))
-
-                      save byte-index, add(byte-index, 1)
-
-              save cursor, next-cursor
+          save cursor, next-cursor
 
       save step, add(step, 1)
 
@@ -1222,74 +1354,123 @@ task decode-png
           bind value
             make corrupted-header, bind message, 'PNG missing valid IHDR dimensions'
 
-  firm idat-total, list-length(idat-bytes)
+  firm idat-raw, idat-builder.finish()
+  firm idat-total, bytes-length(idat-raw)
 
-  fork test, is-below(idat-total, 11)
+  fork test, is-below(idat-total, 6)
     hold
       back
         make error
           bind value
             make corrupted-header, bind message, 'PNG IDAT payload is truncated'
 
-  # Unpack stored DEFLATE blocks from zlib stream (skip 2-byte
-  # header)
-  flex raw-scanlines, make list
-  flex z-cursor, 2
+  # Inflate RFC 1950 zlib stream supporting both stored (type 0)
+  # and fixed-Huffman DEFLATE (type 1) blocks.
   firm z-limit, subtract(idat-total, 4)
-
+  firm reader
+    make deflate-bit-reader
+      bind byte-offset, 2
+      bind bit-buffer, 0
+      bind bit-count, 0
+  flex raw-scanlines, make list
   flex zlib-done, false
-  flex z-step, 0
+  flex block-guard, 0
+  firm max-blocks, add(multiply(z-limit, 8), 8)
 
   walk test
-    hook test, is-below(z-step, z-limit)
+    hook test, and(not(zlib-done), is-below(block-guard, max-blocks))
     hook hold
-      fork test, not(zlib-done)
+      firm is-final, read-deflate-bits(idat-raw, z-limit, reader, 1)
+      firm block-type, read-deflate-bits(idat-raw, z-limit, reader, 2)
+
+      fork test, is-equal(block-type, 0)
         hold
-          fork test, is-above(add(z-cursor, 5), z-limit)
+          # Align to next whole byte boundary.
+          firm whole-bytes, divide(reader.bit-count, 8)
+          save reader.byte-offset, subtract(reader.byte-offset, whole-bytes)
+          save reader.bit-buffer, 0
+          save reader.bit-count, 0
+
+          fork test, is-above(add(reader.byte-offset, 4), z-limit)
             hold
-              save zlib-done, true
-            miss
-              firm header-byte, get(idat-bytes, z-cursor)
-              firm block-type, bitwise-and(unsigned-shift-right(header-byte, 1), 3)
+              back
+                make error
+                  bind value
+                    make corrupted-header
+                      bind message, 'PNG stored zlib block header out of bounds'
 
-              fork test, is-unequal(block-type, 0)
+          firm len-low, byte-at-or(idat-raw, reader.byte-offset, 0)
+          firm len-high, byte-at-or(idat-raw, add(reader.byte-offset, 1), 0)
+          firm block-length, bitwise-or(len-low, shift-left(len-high, 8))
+          firm payload-start, add(reader.byte-offset, 4)
+
+          fork test, is-above(add(payload-start, block-length), z-limit)
+            hold
+              back
+                make error
+                  bind value
+                    make corrupted-header
+                      bind message, 'PNG stored zlib block length out of bounds'
+
+          flex byte-index, 0
+
+          walk test
+            hook test, is-below(byte-index, block-length)
+            hook hold
+              raw-scanlines.push(byte-at-or(idat-raw, add(payload-start, byte-index), 0))
+              save byte-index, add(byte-index, 1)
+
+          save reader.byte-offset, add(payload-start, block-length)
+        hook test, is-equal(block-type, 1)
+        hold
+          flex in-block, true
+
+          walk test
+            hook test, in-block
+            hook hold
+              firm symbol, decode-fixed-literal(idat-raw, z-limit, reader)
+
+              fork test, is-below(symbol, 256)
                 hold
-                  back
-                    make error
-                      bind value
-                        make unsupported-format
-                          bind message
-                            'PNG decoder supports uncompressed stored zlib blocks'
-
-              firm length-low, get(idat-bytes, add(z-cursor, 1))
-              firm length-high, get(idat-bytes, add(z-cursor, 2))
-              firm block-length, bitwise-or(length-low, shift-left(length-high, 8))
-              firm payload-start, add(z-cursor, 5)
-
-              fork test, is-above(add(payload-start, block-length), z-limit)
+                  raw-scanlines.push(symbol)
+                hook test, is-equal(symbol, 256)
                 hold
-                  back
-                    make error
-                      bind value
-                        make corrupted-header
-                          bind message, 'PNG stored zlib block length out of bounds'
+                  save in-block, false
+                miss
+                  firm extra-len-bits, deflate-length-extra(symbol)
+                  firm extra-len
+                    fork test, is-above(extra-len-bits, 0)
+                      hold read-deflate-bits(idat-raw, z-limit, reader, extra-len-bits)
+                      miss 0
+                  firm match-len, add(deflate-length-base(symbol), extra-len)
+                  firm dist-code, read-huffman-bits(idat-raw, z-limit, reader, 5)
+                  firm extra-dist-bits, deflate-distance-extra(dist-code)
+                  firm extra-dist
+                    fork test, is-above(extra-dist-bits, 0)
+                      hold read-deflate-bits(idat-raw, z-limit, reader, extra-dist-bits)
+                      miss 0
+                  firm distance, add(deflate-distance-base(dist-code), extra-dist)
+                  flex copy-step, 0
 
-              flex byte-index, 0
+                  walk test
+                    hook test, is-below(copy-step, match-len)
+                    hook hold
+                      firm src-pos, subtract(list-length(raw-scanlines), distance)
+                      raw-scanlines.push(get(raw-scanlines, src-pos))
+                      save copy-step, add(copy-step, 1)
+        miss
+          back
+            make error
+              bind value
+                make unsupported-format
+                  bind message
+                    'PNG decoder supports stored and fixed-Huffman DEFLATE zlib blocks'
 
-              walk test
-                hook test, is-below(byte-index, block-length)
-                hook hold
-                  raw-scanlines.push(get(idat-bytes, add(payload-start, byte-index)))
+      fork test, is-equal(is-final, 1)
+        hold
+          save zlib-done, true
 
-                  save byte-index, add(byte-index, 1)
-
-              save z-cursor, add(payload-start, block-length)
-
-              fork test, is-equal(bitwise-and(header-byte, 1), 1)
-                hold
-                  save zlib-done, true
-
-      save z-step, add(z-step, 1)
+      save block-guard, add(block-guard, 1)
 
   flex channels, 4
 
@@ -1326,6 +1507,7 @@ task decode-png
         hook test, is-below(y, height)
         hook hold
           firm row-start, add(multiply(y, row-bytes), 1)
+          firm dst-row-base, multiply(y, width)
           flex x, 0
 
           walk test
@@ -1346,13 +1528,12 @@ task decode-png
                 hold
                   save alpha, get(raw-scanlines, add(pixel-start, 3))
 
-              image.set-pixel-rgba
-                bind x, x
-                bind y, y
-                bind red, red
-                bind green, green
-                bind blue, blue
-                bind alpha, alpha
+              firm dst-base, multiply(add(dst-row-base, x), 4)
+
+              image.pixels.set(dst-base, red)
+              image.pixels.set(add(dst-base, 1), green)
+              image.pixels.set(add(dst-base, 2), blue)
+              image.pixels.set(add(dst-base, 3), alpha)
 
               save x, add(x, 1)
 
@@ -1366,18 +1547,20 @@ task decode-png
               bind format, make png
               bind original-byte-length, total
 
-# Encode an image-buffer into binary PPM (P6) format.
+# Encode an image-buffer into binary PPM (P6) format with zero
+# per-pixel list allocations.
 task encode-ppm
   take image, like image-buffer
   like result
     like bytes
     like media-error
 
-  firm rgba, image.to-rgba8()
-  firm width, rgba.width
-  firm height, rgba.height
+  firm width, image.width
+  firm height, image.height
+  firm stride, pixel-format-channels(image.format)
   firm output, make-byte-builder()
 
+  output.reserve(add(multiply(multiply(width, height), 3), 32))
   output.append-text('P6\n{width} {height}\n255\n')
 
   flex y, 0
@@ -1385,16 +1568,17 @@ task encode-ppm
   walk test
     hook test, is-below(y, height)
     hook hold
+      firm row-base, multiply(y, width)
       flex x, 0
 
       walk test
         hook test, is-below(x, width)
         hook hold
-          firm sample, rgba.get-pixel-rgba(x, y)
+          firm base-index, multiply(add(row-base, x), stride)
 
-          output.append-byte(get(sample, 0))
-          output.append-byte(get(sample, 1))
-          output.append-byte(get(sample, 2))
+          output.append-byte(read-channel-at(image.pixels, image.format, base-index, 0))
+          output.append-byte(read-channel-at(image.pixels, image.format, base-index, 1))
+          output.append-byte(read-channel-at(image.pixels, image.format, base-index, 2))
 
           save x, add(x, 1)
 

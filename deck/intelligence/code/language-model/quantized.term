@@ -10,6 +10,16 @@
 #   `matvec-q8` linear projections
 mark stable
 
+load @term/base/bit
+  find bitwise-and
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find byte-at-or
+  find length, name bytes-length
+
 load @term/base/float
   find absolute
   find exponent
@@ -46,10 +56,12 @@ load ./transformer
   find softcap
   find transformer-model
 
-# Symmetric per-vector `int8` quantized vector (`[-127, 127]`).
+# Symmetric per-vector `int8` quantized vector packed into raw
+# `bytes` (`[-127, 127]` as two's-complement octets, 8x smaller
+# than 64-bit `list<number>`).
 form quantized-vector
   link scale, like float
-  link values, like list, like number
+  link values, like bytes
 
 # Quantized per-layer KV cache storing every cached K and V
 # position as symmetric `int8` vectors.
@@ -88,7 +100,8 @@ form quantized-model
   link final-norm-scale, like list, like float
   link output-head, like quantized-linear-q8
 
-# Quantize a float vector into symmetric `int8` (`[-127, 127]`).
+# Quantize a float vector into packed symmetric `int8` `bytes`
+# (`[-127, 127]`).
 task pack-vector
   take input, like list, like float
   like quantized-vector
@@ -111,30 +124,32 @@ task pack-vector
       miss
         divide(max-abs, 127.0)
 
-  flex values, like list, like number
-    make list
+  firm builder, make-byte-builder()
+
+  builder.reserve(total)
+
   flex q-idx, 0
 
   walk test
     hook test, is-below(q-idx, total)
     hook hold
-      firm q, clamp-float(round(divide(get(input, q-idx), scale)), -127.0, 127.0)
+      firm q, to-number(clamp-float(round(divide(get(input, q-idx), scale)), -127.0, 127.0))
 
-      values.push(to-number(q))
+      builder.append-byte(bitwise-and(q, 255))
 
       save q-idx, add(q-idx, 1)
 
   back
     make quantized-vector
       bind scale, scale
-      bind values, values
+      bind values, builder.finish()
 
-# Dequantize a `quantized-vector` back to floats.
+# Dequantize a packed `quantized-vector` back to floats.
 task unpack-vector
   take input, like quantized-vector
   like list, like float
 
-  firm total, input.values.length
+  firm total, bytes-length(input.values)
 
   flex out, like list, like float
     make list
@@ -143,7 +158,13 @@ task unpack-vector
   walk test
     hook test, is-below(idx, total)
     hook hold
-      out.push(multiply(to-decimal(get(input.values, idx)), input.scale))
+      firm raw, byte-at-or(input.values, idx, 0)
+      firm signed
+        fork test, is-minimum(raw, 128)
+          hold subtract(raw, 256)
+          miss raw
+
+      out.push(multiply(to-decimal(signed), input.scale))
 
       save idx, add(idx, 1)
 
@@ -210,7 +231,12 @@ task online-attention-int8
       walk test
         hook test, is-below(dim, head-dim)
         hook hold
-          firm k-int, to-decimal(get(qk-vec.values, add(kv-off, dim)))
+          firm k-raw, byte-at-or(qk-vec.values, add(kv-off, dim), 0)
+          firm k-signed
+            fork test, is-minimum(k-raw, 128)
+              hold subtract(k-raw, 256)
+              miss k-raw
+          firm k-int, to-decimal(k-signed)
           save raw-dot, add(raw-dot, multiply(get(query-head, dim), k-int))
           save dim, add(dim, 1)
 
@@ -226,7 +252,12 @@ task online-attention-int8
       walk test
         hook test, is-below(out-dim, head-dim)
         hook hold
-          firm v-int, to-decimal(get(qv-vec.values, add(kv-off, out-dim)))
+          firm v-raw, byte-at-or(qv-vec.values, add(kv-off, out-dim), 0)
+          firm v-signed
+            fork test, is-minimum(v-raw, 128)
+              hold subtract(v-raw, 256)
+              miss v-raw
+          firm v-int, to-decimal(v-signed)
           firm prior, multiply(get(output, out-dim), rescale-old)
 
           output.set(out-dim, add(prior, multiply(weighted-v-scale, v-int)))

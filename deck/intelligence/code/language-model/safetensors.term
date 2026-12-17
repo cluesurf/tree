@@ -98,6 +98,22 @@ form safe-tensor-entry
   link start-offset, like number
   link end-offset, like number
 
+# Lightweight `.safetensors` header index holding metadata and
+# validated tensor byte offsets without buffering multi-GB raw
+# checkpoint payloads in RAM.
+form safetensors-header-index
+  link header-length, like number
+  link data-offset, like number
+  link metadata
+    like hash
+      like text
+      like text
+  link tensors
+    like hash
+      like text
+      like safe-tensor-entry
+  link tensor-names, like list, like text
+
 # Parsed binary `.safetensors` archive with validated offsets,
 # `__metadata__` map, and raw byte payload.
 form safetensors-archive
@@ -219,18 +235,101 @@ task dtype-bytes, mark private
     case unknown
       back 0
 
-# Parse and validate a binary `.safetensors` buffer, rejecting
-# truncated headers, out-of-bounds spans, size mismatches, or
-# overlapping tensor ranges.
-task parse-safe-archive
-  take data, like bytes
+# Sort tensor entries by `start-offset` using bottom-up merge
+# sort in O(T log T) time for linear overlap verification.
+task sort-entries-by-offset, mark private
+  take entries, like list, like safe-tensor-entry
+  like list, like safe-tensor-entry
+
+  firm total, entries.length
+
+  fork test, is-maximum(total, 1)
+    hold back entries
+
+  flex source, like list, like safe-tensor-entry
+    make list
+  flex init-idx, 0
+
+  walk test
+    hook test, is-below(init-idx, total)
+    hook hold
+      source.push(get(entries, init-idx))
+      save init-idx, add(init-idx, 1)
+
+  flex width, 1
+
+  walk test
+    hook test, is-below(width, total)
+    hook hold
+      flex next, like list, like safe-tensor-entry
+        make list
+      flex left-start, 0
+
+      walk test
+        hook test, is-below(left-start, total)
+        hook hold
+          flex mid, add(left-start, width)
+
+          fork test, is-above(mid, total)
+            hold
+              save mid, total
+
+          flex right-end, add(left-start, multiply(width, 2))
+
+          fork test, is-above(right-end, total)
+            hold
+              save right-end, total
+
+          flex left-idx, left-start
+          flex right-idx, mid
+
+          walk test
+            hook test, and(is-below(left-idx, mid), is-below(right-idx, right-end))
+            hook hold
+              firm left-entry, get(source, left-idx)
+              firm right-entry, get(source, right-idx)
+
+              fork test, is-maximum(left-entry.start-offset, right-entry.start-offset)
+                hold
+                  next.push(left-entry)
+                  save left-idx, add(left-idx, 1)
+                miss
+                  next.push(right-entry)
+                  save right-idx, add(right-idx, 1)
+
+          walk test
+            hook test, is-below(left-idx, mid)
+            hook hold
+              next.push(get(source, left-idx))
+              save left-idx, add(left-idx, 1)
+
+          walk test
+            hook test, is-below(right-idx, right-end)
+            hook hold
+              next.push(get(source, right-idx))
+              save right-idx, add(right-idx, 1)
+
+          save left-start, add(left-start, multiply(width, 2))
+
+      save source, next
+      save width, multiply(width, 2)
+
+  back source
+
+# Parse and validate ONLY the `.safetensors` header prefix
+# (`[8-byte u64 header-len][JSON header]`) against
+# `total-file-bytes` in O(T log T) time without buffering raw
+# checkpoint weights in RAM.
+task parse-safe-header
+  take header-bytes, like bytes
+  take total-file-bytes, like number
   like result
-    like safetensors-archive
+    like safetensors-header-index
     like intelligence-fault
 
-  firm total-bytes, bytes-length(data)
+  firm header-buffer-size, bytes-length(header-bytes)
 
-  fork test, is-below(total-bytes, 8)
+  fork test, or(is-below(header-buffer-size, 8), is-below(total-file-bytes, 8))
     hold
       back
         make error
@@ -239,14 +338,15 @@ task parse-safe-archive
               bind code, make fault-code.invalid
               bind detail, 'safetensors buffer shorter than 8-byte header size prefix'
 
-  firm header-len, read-u64-le(data, 0)
+  firm header-len, read-u64-le(header-bytes, 0)
   firm data-start, add(8, header-len)
 
   fork test
     hook test
       or
         is-equal(header-len, 0)
-        is-above(data-start, total-bytes)
+        is-above(data-start, header-buffer-size)
+        is-above(data-start, total-file-bytes)
     hold
       back
         make error
@@ -255,8 +355,8 @@ task parse-safe-archive
               bind code, make fault-code.invalid
               bind detail, 'safetensors header length exceeds buffer size'
 
-  firm payload-size, subtract(total-bytes, data-start)
-  firm header-text, to-text(bytes-slice(data, 8, data-start))
+  firm payload-size, subtract(total-file-bytes, data-start)
+  firm header-text, to-text(bytes-slice(header-bytes, 8, data-start))
   firm header-obj, json-parse(header-text)
 
   fork test, not(is-object(header-obj))
@@ -280,9 +380,7 @@ task parse-safe-archive
     make hash
   flex tensor-names, like list, like text
     make list
-  flex starts, like list, like number
-    make list
-  flex ends, like list, like number
+  flex all-entries, like list, like safe-tensor-entry
     make list
   firm all-keys, object-keys(header-obj)
   firm key-count, all-keys.length
@@ -389,37 +487,7 @@ task parse-safe-archive
                       bind code, make fault-code.invalid
                       bind detail, 'invalid byte offsets on safetensors tensor "{key}"'
 
-          # Verify non-overlapping ranges against previously
-          # parsed tensors.
-          firm prior-count, starts.length
-          flex p-idx, 0
-
-          walk test
-            hook test, is-below(p-idx, prior-count)
-            hook hold
-              firm ps, get(starts, p-idx)
-              firm pe, get(ends, p-idx)
-
-              fork test
-                hook test
-                  and
-                    is-below(start-off, pe)
-                    is-below(ps, end-off)
-                hold
-                  back
-                    make error
-                      bind value
-                        make-fault
-                          bind code, make fault-code.conflict
-                          bind detail
-                            'overlapping byte range on safetensors tensor "{key}"'
-
-              save p-idx, add(p-idx, 1)
-
-          starts.push(start-off)
-          ends.push(end-off)
-          tensor-names.push(key)
-          tensors.set key
+          firm entry
             make safe-tensor-entry
               bind name, key
               bind dtype, dtype
@@ -427,18 +495,169 @@ task parse-safe-archive
               bind start-offset, start-off
               bind end-offset, end-off
 
+          all-entries.push(entry)
+          tensor-names.push(key)
+          tensors.set(key, entry)
+
       save k-idx, add(k-idx, 1)
+
+  # Verify non-overlapping ranges in O(T log T) by sorting intervals.
+  firm sorted-entries, sort-entries-by-offset(all-entries)
+  firm entry-total, sorted-entries.length
+  flex check-idx, 1
+
+  walk test
+    hook test, is-below(check-idx, entry-total)
+    hook hold
+      firm prev-entry, get(sorted-entries, subtract(check-idx, 1))
+      firm curr-entry, get(sorted-entries, check-idx)
+
+      fork test, is-below(curr-entry.start-offset, prev-entry.end-offset)
+        hold
+          back
+            make error
+              bind value
+                make-fault
+                  bind code, make fault-code.conflict
+                  bind detail
+                    'overlapping byte range on safetensors tensor "{curr-entry.name}"'
+
+      save check-idx, add(check-idx, 1)
 
   back
     make okay
       bind value
-        make safetensors-archive
+        make safetensors-header-index
           bind header-length, header-len
           bind data-offset, data-start
           bind metadata, metadata
           bind tensors, tensors
           bind tensor-names, tensor-names
-          bind raw-bytes, data
+
+# Parse and validate a binary `.safetensors` buffer, rejecting
+# truncated headers, out-of-bounds spans, size mismatches, or
+# overlapping tensor ranges.
+task parse-safe-archive
+  take data, like bytes
+  like result
+    like safetensors-archive
+    like intelligence-fault
+
+  sift parse-safe-header(data, bytes-length(data))
+    case error
+      link fault
+      back make error, bind value, fault
+    case okay
+      link index
+      back
+        make okay
+          bind value
+            make safetensors-archive
+              bind header-length, index.header-length
+              bind data-offset, index.data-offset
+              bind metadata, index.metadata
+              bind tensors, index.tensors
+              bind tensor-names, index.tensor-names
+              bind raw-bytes, data
+
+# Decode a single tensor's flat float values from any byte slice
+# starting at `base-offset` (supports offset-seek/mmap loading
+# without holding full checkpoint payloads in RAM).
+task decode-safe-tensor-slice
+  take entry, like safe-tensor-entry
+  take payload-bytes, like bytes
+  take base-offset, like number
+    fall 0
+  like result
+    like list, like float
+    like intelligence-fault
+
+  firm byte-span, subtract(entry.end-offset, entry.start-offset)
+  flex values, like list, like float
+    make list
+
+  sift entry.dtype
+    case f32
+      firm count, divide(byte-span, 4)
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, count)
+        hook hold
+          values.push
+            bits-to-float32(read-u32-le(payload-bytes, add(base-offset, multiply(i, 4))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case f16
+      firm count, divide(byte-span, 2)
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, count)
+        hook hold
+          values.push
+            decode-float16(read-u16-le(payload-bytes, add(base-offset, multiply(i, 2))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case bf16
+      firm count, divide(byte-span, 2)
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, count)
+        hook hold
+          values.push
+            decode-bfloat16(read-u16-le(payload-bytes, add(base-offset, multiply(i, 2))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case i8
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, byte-span)
+        hook hold
+          firm raw, byte-at-or(payload-bytes, add(base-offset, i), 0)
+          firm signed
+            fork test, is-minimum(raw, 128)
+              hold
+                subtract(raw, 256)
+              miss
+                raw
+
+          values.push(to-decimal(signed))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case u8
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, byte-span)
+        hook hold
+          values.push(to-decimal(byte-at-or(payload-bytes, add(base-offset, i), 0)))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case unknown
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.unsupported
+              bind detail, 'unsupported safetensors dtype'
 
 # Decode a tensor's flat float values from a
 # `safetensors-archive`.
@@ -460,92 +679,8 @@ task read-safe-floats
 
   firm rec, archive.tensors.get(tensor-name)
   firm abs-start, add(archive.data-offset, rec.start-offset)
-  firm byte-span, subtract(rec.end-offset, rec.start-offset)
-  flex values, like list, like float
-    make list
 
-  sift rec.dtype
-    case f32
-      firm count, divide(byte-span, 4)
-      flex i, 0
-
-      walk test
-        hook test, is-below(i, count)
-        hook hold
-          values.push
-            bits-to-float32(read-u32-le(archive.raw-bytes, add(abs-start, multiply(i, 4))))
-
-          save i, add(i, 1)
-
-      back make okay, bind value, values
-
-    case f16
-      firm count, divide(byte-span, 2)
-      flex i, 0
-
-      walk test
-        hook test, is-below(i, count)
-        hook hold
-          values.push
-            decode-float16(read-u16-le(archive.raw-bytes, add(abs-start, multiply(i, 2))))
-
-          save i, add(i, 1)
-
-      back make okay, bind value, values
-
-    case bf16
-      firm count, divide(byte-span, 2)
-      flex i, 0
-
-      walk test
-        hook test, is-below(i, count)
-        hook hold
-          values.push
-            decode-bfloat16(read-u16-le(archive.raw-bytes, add(abs-start, multiply(i, 2))))
-
-          save i, add(i, 1)
-
-      back make okay, bind value, values
-
-    case i8
-      flex i, 0
-
-      walk test
-        hook test, is-below(i, byte-span)
-        hook hold
-          firm raw, byte-at-or(archive.raw-bytes, add(abs-start, i), 0)
-          firm signed
-            fork test, is-minimum(raw, 128)
-              hold
-                subtract(raw, 256)
-              miss
-                raw
-
-          values.push(to-decimal(signed))
-
-          save i, add(i, 1)
-
-      back make okay, bind value, values
-
-    case u8
-      flex i, 0
-
-      walk test
-        hook test, is-below(i, byte-span)
-        hook hold
-          values.push(to-decimal(byte-at-or(archive.raw-bytes, add(abs-start, i), 0)))
-
-          save i, add(i, 1)
-
-      back make okay, bind value, values
-
-    case unknown
-      back
-        make error
-          bind value
-            make-fault
-              bind code, make fault-code.unsupported
-              bind detail, 'unsupported safetensors dtype'
+  back decode-safe-tensor-slice(rec, archive.raw-bytes, abs-start)
 
 # Stage a 1D tensor for `.safetensors` encoding.
 task stage-vector, mark private

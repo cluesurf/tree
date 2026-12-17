@@ -82,6 +82,23 @@ form gguf-tensor-record
   link tensor-type, like ggml-type
   link relative-offset, like number
 
+# Lightweight parsed GGUF header index holding metadata and
+# tensor directory offsets without retaining full checkpoint
+# payload bytes in RAM.
+form gguf-header-index
+  link version, like number
+  link alignment, like number
+  link data-offset, like number
+  link metadata
+    like hash
+      like text
+      like metadata-value
+  link tensors
+    like hash
+      like text
+      like gguf-tensor-record
+  link tensor-names, like list, like text
+
 # Parsed binary GGUF v2/v3 archive with metadata, tensor
 # directory, alignment, and payload view.
 form gguf-archive
@@ -383,11 +400,42 @@ task align-offset, mark private
 
   back add(offset, subtract(alignment, rem))
 
-# Parse a binary GGUF v2/v3 byte buffer into a `gguf-archive`.
-task parse-archive
+# Compute the exact raw byte size of one `gguf-tensor-record`
+# payload for offset-seek or mmap slice reads.
+task gguf-tensor-byte-length
+  take record, like gguf-tensor-record
+  like number
+
+  flex elem-count, 1
+  flex d-idx, 0
+  firm rank, record.dimensions.length
+
+  walk test
+    hook test, is-below(d-idx, rank)
+    hook hold
+      save elem-count, multiply(elem-count, get(record.dimensions, d-idx))
+      save d-idx, add(d-idx, 1)
+
+  sift record.tensor-type
+    case f32
+      back multiply(elem-count, 4)
+    case f16
+      back multiply(elem-count, 2)
+    case bf16
+      back multiply(elem-count, 2)
+    case q8-0
+      back multiply(divide(elem-count, 32), 34)
+    case q4-0
+      back multiply(divide(elem-count, 32), 18)
+    case unknown
+      back 0
+
+# Parse ONLY the GGUF v2/v3 header and tensor directory from a
+# leading header buffer without retaining multi-GB weight bytes.
+task parse-gguf-header
   take data, like bytes
   like result
-    like gguf-archive
+    like gguf-header-index
     like intelligence-fault
 
   firm total-len, bytes-length(data)
@@ -547,14 +595,178 @@ task parse-archive
   back
     make okay
       bind value
-        make gguf-archive
+        make gguf-header-index
           bind version, version
           bind alignment, alignment
           bind data-offset, data-offset
           bind metadata, meta
           bind tensors, tensors
           bind tensor-names, tensor-names
-          bind raw-bytes, data
+
+# Parse a binary GGUF v2/v3 byte buffer into a `gguf-archive`.
+task parse-archive
+  take data, like bytes
+  like result
+    like gguf-archive
+    like intelligence-fault
+
+  sift parse-gguf-header(data)
+    case error
+      link fault
+      back make error, bind value, fault
+    case okay
+      link index
+      back
+        make okay
+          bind value
+            make gguf-archive
+              bind version, index.version
+              bind alignment, index.alignment
+              bind data-offset, index.data-offset
+              bind metadata, index.metadata
+              bind tensors, index.tensors
+              bind tensor-names, index.tensor-names
+              bind raw-bytes, data
+
+# Decode a single GGUF tensor directly from any byte slice at
+# `base-offset` (supports offset-seek/mmap loading and zero
+# per-block intermediate list allocation for Q8_0 / Q4_0).
+task decode-gguf-tensor-slice
+  take record, like gguf-tensor-record
+  take payload-bytes, like bytes
+  take base-offset, like number
+    fall 0
+  like result
+    like list, like float
+    like intelligence-fault
+
+  flex elem-count, 1
+  flex d-idx, 0
+  firm rank, record.dimensions.length
+
+  walk test
+    hook test, is-below(d-idx, rank)
+    hook hold
+      save elem-count, multiply(elem-count, get(record.dimensions, d-idx))
+      save d-idx, add(d-idx, 1)
+
+  flex values, like list, like float
+    make list
+
+  sift record.tensor-type
+    case f32
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, elem-count)
+        hook hold
+          values.push
+            bits-to-float32(read-u32-le(payload-bytes, add(base-offset, multiply(i, 4))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case f16
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, elem-count)
+        hook hold
+          values.push
+            decode-float16(read-u16-le(payload-bytes, add(base-offset, multiply(i, 2))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case bf16
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, elem-count)
+        hook hold
+          values.push
+            decode-bfloat16(read-u16-le(payload-bytes, add(base-offset, multiply(i, 2))))
+
+          save i, add(i, 1)
+
+      back make okay, bind value, values
+
+    case q8-0
+      firm blocks, divide(elem-count, 32)
+      flex b, 0
+
+      walk test
+        hook test, is-below(b, blocks)
+        hook hold
+          firm block-start, add(base-offset, multiply(b, 34))
+          firm scale, decode-float16(read-u16-le(payload-bytes, block-start))
+          firm weights-start, add(block-start, 2)
+          flex j, 0
+
+          walk test
+            hook test, is-below(j, 32)
+            hook hold
+              firm raw, byte-at-or(payload-bytes, add(weights-start, j), 0)
+              firm signed
+                fork test, is-minimum(raw, 128)
+                  hold subtract(raw, 256)
+                  miss raw
+
+              values.push(multiply(to-decimal(signed), scale))
+
+              save j, add(j, 1)
+
+          save b, add(b, 1)
+
+      back make okay, bind value, values
+
+    case q4-0
+      firm blocks, divide(elem-count, 32)
+      flex b, 0
+
+      walk test
+        hook test, is-below(b, blocks)
+        hook hold
+          firm block-start, add(base-offset, multiply(b, 18))
+          firm scale, decode-float16(read-u16-le(payload-bytes, block-start))
+          firm nibbles-start, add(block-start, 2)
+          flex low-idx, 0
+
+          walk test
+            hook test, is-below(low-idx, 16)
+            hook hold
+              firm packed, byte-at-or(payload-bytes, add(nibbles-start, low-idx), 0)
+              firm low-nib, subtract(bitwise-and(packed, 15), 8)
+
+              values.push(multiply(to-decimal(low-nib), scale))
+
+              save low-idx, add(low-idx, 1)
+
+          flex high-idx, 0
+
+          walk test
+            hook test, is-below(high-idx, 16)
+            hook hold
+              firm packed, byte-at-or(payload-bytes, add(nibbles-start, high-idx), 0)
+              firm high-nib, subtract(bitwise-and(unsigned-shift-right(packed, 4), 15), 8)
+
+              values.push(multiply(to-decimal(high-nib), scale))
+
+              save high-idx, add(high-idx, 1)
+
+          save b, add(b, 1)
+
+      back make okay, bind value, values
+
+    case unknown
+      back
+        make error
+          bind value
+            make-fault
+              bind code, make fault-code.unsupported
+              bind detail, 'unsupported GGML tensor element type'
 
 # Read a tensor's flat float values from a parsed `gguf-archive`
 # (supports `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0`).
@@ -575,110 +787,9 @@ task read-tensor-floats
               bind detail, 'tensor not found in GGUF archive: {tensor-name}'
 
   firm rec, archive.tensors.get(tensor-name)
-
-  flex elem-count, 1
-  flex d-idx, 0
-  firm rank, rec.dimensions.length
-
-  walk test
-    hook test, is-below(d-idx, rank)
-    hook hold
-      save elem-count, multiply(elem-count, get(rec.dimensions, d-idx))
-      save d-idx, add(d-idx, 1)
-
   firm start, add(archive.data-offset, rec.relative-offset)
-  flex values, like list, like float
-    make list
 
-  sift rec.tensor-type
-    case f32
-      flex i, 0
-
-      walk test
-        hook test, is-below(i, elem-count)
-        hook hold
-          values.push
-            bits-to-float32(read-u32-le(archive.raw-bytes, add(start, multiply(i, 4))))
-
-          save i, add(i, 1)
-
-      back make okay, bind value, values
-
-    case f16
-      flex i, 0
-
-      walk test
-        hook test, is-below(i, elem-count)
-        hook hold
-          values.push
-            decode-float16(read-u16-le(archive.raw-bytes, add(start, multiply(i, 2))))
-
-          save i, add(i, 1)
-
-      back make okay, bind value, values
-
-    case bf16
-      flex i, 0
-
-      walk test
-        hook test, is-below(i, elem-count)
-        hook hold
-          values.push
-            decode-bfloat16(read-u16-le(archive.raw-bytes, add(start, multiply(i, 2))))
-
-          save i, add(i, 1)
-
-      back make okay, bind value, values
-
-    case q8-0
-      firm blocks, divide(elem-count, 32)
-      flex b, 0
-
-      walk test
-        hook test, is-below(b, blocks)
-        hook hold
-          firm unpacked, unpack-q8-block(archive.raw-bytes, add(start, multiply(b, 34)))
-          flex j, 0
-
-          walk test
-            hook test, is-below(j, 32)
-            hook hold
-              values.push(get(unpacked, j))
-
-              save j, add(j, 1)
-
-          save b, add(b, 1)
-
-      back make okay, bind value, values
-
-    case q4-0
-      firm blocks, divide(elem-count, 32)
-      flex b, 0
-
-      walk test
-        hook test, is-below(b, blocks)
-        hook hold
-          firm unpacked, unpack-q4-block(archive.raw-bytes, add(start, multiply(b, 18)))
-          flex j, 0
-
-          walk test
-            hook test, is-below(j, 32)
-            hook hold
-              values.push(get(unpacked, j))
-
-              save j, add(j, 1)
-
-          save b, add(b, 1)
-
-      back make okay, bind value, values
-
-    case unknown
-      back
-        make error
-          bind value
-            make-fault
-              bind code, make fault-code.unsupported
-              bind detail, 'unsupported GGML tensor element type'
+  back decode-gguf-tensor-slice(rec, archive.raw-bytes, start)
 
 # Internal helper registering a 1D or 2D F32 tensor into GGUF
 # directory and payload lists.

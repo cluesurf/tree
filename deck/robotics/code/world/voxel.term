@@ -88,27 +88,28 @@ form voxel-sample
   link occupancy-probability, like float
   link material-code, like number
 
-# Sparse fixed-size 3D brick inside a multiscale voxel volume.
+# Sparse fixed-size 3D brick inside a multiscale voxel volume
+# backed by a flat `dimension^3` local slot array for O(1)
+# zero-allocation reads and writes.
 form voxel-brick, mark shared
   link brick-key, like text
   link level-of-detail, like number
   link brick-x, like number
   link brick-y, like number
   link brick-z, like number
+  link dimension, like number
   link resolution-meters, like float
-  link samples
-    like hash
-      like text
-      like voxel-sample
+  link sample-slots, like list, like maybe, like voxel-sample
 
-# Multiscale sparse voxel volume bridging coarse 10m terrain down to millimeter detail.
+# Multiscale sparse voxel volume bridging coarse 10m terrain down
+# to millimeter detail using packed integer brick keys.
 form voxel-volume, mark shared
   link base-resolution-meters, like float
   link brick-dimension, like number
   link revision, like number
   link bricks
     like hash
-      like text
+      like number
       like voxel-brick
 
 # World entity tracked inside a versioned scene graph.
@@ -622,6 +623,53 @@ task floor-divide-index
 
   back to-number(round-down(divide(to-decimal(coordinate), to-decimal(divisor))))
 
+# Pack `(level-of-detail, brick-x, brick-y, brick-z)` into a
+# collision-free 52-bit integer brick key (`[-32768, 32767]` per
+# axis, 16 LOD levels) with zero heap string allocation.
+task pack-brick-key, mark private
+  take level-of-detail, like number
+  take brick-x, like number
+  take brick-y, like number
+  take brick-z, like number
+  like number
+
+  firm ux, add(brick-x, 32768)
+  firm uy, add(brick-y, 32768)
+  firm uz, add(brick-z, 32768)
+  firm lod-part, multiply(level-of-detail, 281474976710656)
+  firm x-part, multiply(ux, 4294967296)
+  firm y-part, multiply(uy, 65536)
+
+  back add(add(lod-part, x-part), add(y-part, uz))
+
+# Allocate an empty flat `dimension^3` local voxel slot array.
+task allocate-brick-slots, mark private
+  take dimension, like number
+  like list, like maybe, like voxel-sample
+
+  firm total, multiply(multiply(dimension, dimension), dimension)
+  flex slots, like list, like maybe, like voxel-sample
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      slots.push(make none)
+      save index, add(index, 1)
+
+  back slots
+
+# Compute flat `[0, dim^3)` index inside a voxel brick.
+task brick-local-index, mark private
+  take dimension, like number
+  take local-x, like number
+  take local-y, like number
+  take local-z, like number
+  like number
+
+  back add(multiply(add(multiply(local-z, dimension), local-y), dimension), local-x)
+
 # Write a signed-distance, occupancy, and material sample into a sparse voxel brick.
 task set-voxel-sample
   take volume, like voxel-volume
@@ -634,14 +682,15 @@ task set-voxel-sample
   take material-code, like number
   like text
 
-  firm brick-x, floor-divide-index(voxel-x, volume.brick-dimension)
-  firm brick-y, floor-divide-index(voxel-y, volume.brick-dimension)
-  firm brick-z, floor-divide-index(voxel-z, volume.brick-dimension)
-  firm brick-key, '{level-of-detail}:{brick-x}:{brick-y}:{brick-z}'
-  firm local-x, subtract(voxel-x, multiply(brick-x, volume.brick-dimension))
-  firm local-y, subtract(voxel-y, multiply(brick-y, volume.brick-dimension))
-  firm local-z, subtract(voxel-z, multiply(brick-z, volume.brick-dimension))
-  firm sample-key, '{local-x}:{local-y}:{local-z}'
+  firm dim, volume.brick-dimension
+  firm brick-x, floor-divide-index(voxel-x, dim)
+  firm brick-y, floor-divide-index(voxel-y, dim)
+  firm brick-z, floor-divide-index(voxel-z, dim)
+  firm packed-key, pack-brick-key(level-of-detail, brick-x, brick-y, brick-z)
+  firm local-x, subtract(voxel-x, multiply(brick-x, dim))
+  firm local-y, subtract(voxel-y, multiply(brick-y, dim))
+  firm local-z, subtract(voxel-z, multiply(brick-z, dim))
+  firm local-index, brick-local-index(dim, local-x, local-y, local-z)
 
   firm sample
     make voxel-sample
@@ -649,28 +698,35 @@ task set-voxel-sample
       bind occupancy-probability, clamp-float(occupancy-probability, 0.0, 1.0)
       bind material-code, material-code
 
-  fork test, volume.bricks.has(brick-key)
+  flex result-key, ''
+
+  fork test, volume.bricks.has(packed-key)
     hold
-      firm brick, volume.bricks.get(brick-key)
+      firm brick, volume.bricks.get(packed-key)
 
-      brick.samples.set(sample-key, sample)
+      brick.sample-slots.set(local-index, make some, bind value, sample)
+      save result-key, brick.brick-key
     miss
-      flex samples, make hash
+      firm brick-key, '{level-of-detail}:{brick-x}:{brick-y}:{brick-z}'
+      firm slots, allocate-brick-slots(dim)
 
-      samples.set(sample-key, sample)
+      slots.set(local-index, make some, bind value, sample)
       volume.bricks.set
-        brick-key
+        packed-key
         make voxel-brick
           bind brick-key, brick-key
           bind level-of-detail, level-of-detail
           bind brick-x, brick-x
           bind brick-y, brick-y
           bind brick-z, brick-z
+          bind dimension, dim
           bind resolution-meters, voxel-resolution-at-level(volume, level-of-detail)
-          bind samples, samples
+          bind sample-slots, slots
+
+      save result-key, brick-key
 
   save volume.revision, add(volume.revision, 1)
-  back brick-key
+  back result-key
 
 # Query a voxel sample at integer voxel coordinates for a given level-of-detail.
 task query-voxel-sample
@@ -681,22 +737,21 @@ task query-voxel-sample
   take voxel-z, like number
   like maybe, like voxel-sample
 
-  firm brick-x, floor-divide-index(voxel-x, volume.brick-dimension)
-  firm brick-y, floor-divide-index(voxel-y, volume.brick-dimension)
-  firm brick-z, floor-divide-index(voxel-z, volume.brick-dimension)
-  firm brick-key, '{level-of-detail}:{brick-x}:{brick-y}:{brick-z}'
+  firm dim, volume.brick-dimension
+  firm brick-x, floor-divide-index(voxel-x, dim)
+  firm brick-y, floor-divide-index(voxel-y, dim)
+  firm brick-z, floor-divide-index(voxel-z, dim)
+  firm packed-key, pack-brick-key(level-of-detail, brick-x, brick-y, brick-z)
 
-  fork test, volume.bricks.has(brick-key)
+  fork test, volume.bricks.has(packed-key)
     hold
-      firm brick, volume.bricks.get(brick-key)
-      firm local-x, subtract(voxel-x, multiply(brick-x, volume.brick-dimension))
-      firm local-y, subtract(voxel-y, multiply(brick-y, volume.brick-dimension))
-      firm local-z, subtract(voxel-z, multiply(brick-z, volume.brick-dimension))
-      firm sample-key, '{local-x}:{local-y}:{local-z}'
+      firm brick, volume.bricks.get(packed-key)
+      firm local-x, subtract(voxel-x, multiply(brick-x, dim))
+      firm local-y, subtract(voxel-y, multiply(brick-y, dim))
+      firm local-z, subtract(voxel-z, multiply(brick-z, dim))
+      firm local-index, brick-local-index(dim, local-x, local-y, local-z)
 
-      fork test, brick.samples.has(sample-key)
-        hold back make some, bind value, brick.samples.get(sample-key)
-        miss back make none
+      back get(brick.sample-slots, local-index)
     miss
       back make none
 
@@ -771,14 +826,12 @@ task stamp-sphere-signed-distance
 
   back written
 
-# Return the number of allocated sparse bricks in a voxel volume.
+# Return the number of allocated sparse bricks in a voxel volume in O(1).
 task voxel-brick-count
   take volume, like voxel-volume
   like number
 
-  firm brick-keys, keys(volume.bricks)
-
-  back brick-keys.length
+  back volume.bricks.size
 
 # Create an empty versioned scene graph.
 task make-versioned-scene
