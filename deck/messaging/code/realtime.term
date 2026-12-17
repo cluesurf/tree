@@ -89,10 +89,12 @@ form realtime-replay-result
     link reason, like text
 
 # Per-topic ring log storing monotonic sequence numbers and
-# retention floor.
+# retention floor with O(1) amortized head-offset compaction.
 form topic-partition-log, mark shared
   link next-sequence, like number
   link earliest-sequence, like number
+  link head-index, like number
+    fall 0
   link events, like list, like realtime-event
 
 # Typed input form for publishing a realtime event.
@@ -368,15 +370,26 @@ task publish-realtime-event
 
   log.events.push(event)
 
-  fork test, is-above(log.events.length, broker.retention-limit)
-    hold
-      firm overflow, subtract(log.events.length, broker.retention-limit)
-      firm kept, log.events.slice(overflow, log.events.length)
-      save log.events, kept
+  firm active-count, subtract(log.events.length, log.head-index)
 
-      fork test, is-above(kept.length, 0)
+  fork test, is-above(active-count, broker.retention-limit)
+    hold
+      firm drop-count, subtract(active-count, broker.retention-limit)
+      save log.head-index, add(log.head-index, drop-count)
+
+      fork test, is-below(log.head-index, log.events.length)
         hold
-          save log.earliest-sequence, kept.get(0).sequence-number
+          save log.earliest-sequence, log.events.get(log.head-index).sequence-number
+
+      # Compact only once `head-index` reaches `retention-limit`
+      # so per-publish retention trimming stays O(1) amortized.
+      fork test
+        and
+          is-above(broker.retention-limit, 0)
+          is-minimum(log.head-index, broker.retention-limit)
+        hold
+          save log.events, log.events.slice(log.head-index, log.events.length)
+          save log.head-index, 0
 
   back event
 
@@ -503,30 +516,44 @@ task replay-realtime-events
 
   flex visible, like list, like realtime-event
     make list
+
   flex advanced-cursor, after-cursor
+  firm total-events, log.events.length
+  flex scan-index, log.head-index
 
-  walk log.events
-    take event
+  # Jump directly to the first sequence strictly after `after-cursor`
+  # since retained events are strictly contiguous by sequence number.
+  fork test, is-minimum(after-cursor, log.earliest-sequence)
+    hold
+      firm skip-offset, add(subtract(after-cursor, log.earliest-sequence), 1)
+      save scan-index, add(log.head-index, skip-offset)
 
-    fork test, is-above(event.sequence-number, after-cursor)
-      hold
-        firm event-resource
-          make resource-descriptor
-            bind kind, event.resource-kind
-            bind workspace-id, event.workspace-identifier
-            bind resource-id, event.resource-identifier
-            bind owner-account-id, event.owner-account-identifier
+  walk test
+    hook test, is-below(scan-index, total-events)
+    hook hold
+      firm event, log.events.get(scan-index)
 
-        fork test
-          actor-authorized-for-realtime engine
-            directory
-            sub.actor
-            sub.action
-            event-resource
-          hold
-            visible.push(event)
+      fork test, is-above(event.sequence-number, after-cursor)
+        hold
+          firm event-resource
+            make resource-descriptor
+              bind kind, event.resource-kind
+              bind workspace-id, event.workspace-identifier
+              bind resource-id, event.resource-identifier
+              bind owner-account-id, event.owner-account-identifier
 
-        save advanced-cursor, event.sequence-number
+          fork test
+            actor-authorized-for-realtime engine
+              directory
+              sub.actor
+              sub.action
+              event-resource
+            hold
+              visible.push(event)
+
+          save advanced-cursor, event.sequence-number
+
+      save scan-index, add(scan-index, 1)
 
   firm updated-sub
     make realtime-subscription

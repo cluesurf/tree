@@ -81,6 +81,32 @@ task empty-request-bytes
 
   back bytes-from-text('')
 
+# Lazily populated cookie lookup cache attached to a `request`
+# so repeated `request.cookie(name)` calls are O(1) without
+# re-splitting the `Cookie` header.
+form cookie-cache, mark shared
+  link raw, like text
+  link populated, like boolean
+  link entries
+    like hash
+      like text
+      like text
+
+task empty-cookie-cache
+  like cookie-cache
+
+  flex empty-entries
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make cookie-cache
+      bind raw, ''
+      bind populated, false
+      bind entries, empty-entries
+
 # `headers` by lower-case name, `query` the compatibility
 # last-value map, `query-pairs` the ordered multi-value query
 # list preserving repeated keys (`?tag=a&tag=b`), and
@@ -104,8 +130,12 @@ form request
     fall make list
   link body-bytes, like bytes
     fall empty-request-bytes()
+  link cookie-cache, like cookie-cache
+    fall empty-cookie-cache()
 
-  # Look up a request header case-insensitively.
+  # Look up a request header case-insensitively in O(1) (headers
+  # are lowercase-normalized on ingest; checks exact spelling too
+  # for manually constructed test requests).
   task header
     take self
     take name, like text
@@ -118,28 +148,37 @@ form request
     fork test, self.headers.has(name)
       hold back make some, bind value, self.headers.get(name)
 
-    walk keys(self.headers)
-      take site, name key
-
-      fork test, is-equal(to-lower-case(key), lowered)
-        hold back make some, bind value, self.headers.get(key)
-
     back make none
 
   # Look up the first decoded value for query parameter `name`.
+  # Uses `self.query` in O(1) whenever keys are unique or absent,
+  # falling back to `self.query-pairs` only when duplicate keys exist.
   task query-value
     take self
     take name, like text
     like maybe, like text
+
+    firm pair-count, length(self.query-pairs)
+    firm query-size, self.query.size
+
+    fork test, is-equal(pair-count, 0)
+      hold
+        fork test, self.query.has(name)
+          hold back make some, bind value, self.query.get(name)
+        back make none
+
+    fork test, is-above(query-size, 0)
+      hold
+        fork test, not(self.query.has(name))
+          hold back make none
+        fork test, is-equal(query-size, pair-count)
+          hold back make some, bind value, self.query.get(name)
 
     walk self.query-pairs
       take site, name pair
 
       fork test, is-equal(pair.name, name)
         hold back make some, bind value, pair.value
-
-    fork test, self.query.has(name)
-      hold back make some, bind value, self.query.get(name)
 
     back make none
 
@@ -151,7 +190,8 @@ form request
 
     back query-values(self, name)
 
-  # Look up a single cookie value by `name` from the `Cookie` header.
+  # Look up a single cookie value by `name` from the `Cookie` header,
+  # lazily parsing and caching the header on first access.
   task cookie
     take self
     take name, like text
@@ -161,20 +201,37 @@ form request
       case some
         link raw-cookie
 
-        walk split(raw-cookie, ';')
-          take site, name part
-          firm trimmed-part, trim(part)
-          firm equals-at, index-of(trimmed-part, '=')
+        firm cache, self.cookie-cache
 
-          fork test, is-minimum(equals-at, 1)
-            hold
-              firm cookie-name, trim(substring(trimmed-part, 0, equals-at))
+        fork test, or(not(cache.populated), is-unequal(cache.raw, raw-cookie))
+          hold
+            flex parsed
+              like hash
+                like text
+                like text
+              make hash
 
-              fork test, is-equal(cookie-name, name)
+            walk split(raw-cookie, ';')
+              take site, name part
+              firm trimmed-part, trim(part)
+              firm equals-at, index-of(trimmed-part, '=')
+
+              fork test, is-minimum(equals-at, 1)
                 hold
-                  firm cookie-value
-                    trim(substring(trimmed-part, add(equals-at, 1), rune-count(trimmed-part)))
-                  back make some, bind value, cookie-value
+                  firm cookie-name, trim(substring(trimmed-part, 0, equals-at))
+
+                  fork test, not(parsed.has(cookie-name))
+                    hold
+                      firm cookie-value
+                        trim(substring(trimmed-part, add(equals-at, 1), rune-count(trimmed-part)))
+                      parsed.set(cookie-name, cookie-value)
+
+            save cache.raw, raw-cookie
+            save cache.entries, parsed
+            save cache.populated, true
+
+        fork test, cache.entries.has(name)
+          hold back make some, bind value, cache.entries.get(name)
 
         back make none
       case none

@@ -6,13 +6,19 @@ mark stable
 load @term/base/list
   find list
 
+load @term/base/hash
+  find hash
+
 load @term/base/maybe
   find maybe
 
-load @term/base/text
-  find rune-at
-  find rune-code-at
-  find rune-count
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find byte-at-or
+
+load @term/base/text/unicode
+  find to-runes
 
 # Text predicate supporting exact match, `*` wildcard with `\`
 # escaping, membership, inequality, and absence.
@@ -73,88 +79,141 @@ form filter-clause
   case clause-not
     link inner, like filter-clause, like value
 
-# Internal token for wildcard pattern matching.
+# Internal token for wildcard pattern matching storing integer
+# scalar code points for O(1) comparison without per-character
+# string allocations.
 form pattern-token, mark hide
   case wildcard
   case literal
-    link character, like text
+    link code, like number
 
-# Lexicographic code-point comparison returning -1, 0, or 1.
+# Precompiled wildcard pattern ready for repeated O(N) matching.
+form compiled-wildcard-pattern
+  link source, like text
+  link tokens, like list, like pattern-token
+
+firm wildcard-pattern-cache
+  like hash
+    like text
+    like compiled-wildcard-pattern
+  make hash
+
+# Lexicographic code-point comparison returning -1, 0, or 1 in
+# O(N) over UTF-8 bytes (UTF-8 preserves Unicode scalar order).
 task compare-text-order, mark private
   take left, like text
   take right, like text
   like number
 
-  firm left-length, rune-count(left)
-  firm right-length, rune-count(right)
+  firm left-bytes, bytes-from-text(left)
+  firm right-bytes, bytes-from-text(right)
+  firm left-length, bytes-length(left-bytes)
+  firm right-length, bytes-length(right-bytes)
   flex shared-length, left-length
+
   fork test, is-below(right-length, left-length)
     hold
       save shared-length, right-length
 
   flex index, 0
+
   walk test
     hook test, is-below(index, shared-length)
     hold
-      firm left-code, rune-code-at(left, index)
-      firm right-code, rune-code-at(right, index)
+      firm left-code, byte-at-or(left-bytes, index, 0)
+      firm right-code, byte-at-or(right-bytes, index, 0)
+
       fork test, is-below(left-code, right-code)
         hold back -1
       fork test, is-above(left-code, right-code)
         hold back 1
+
       save index, add(index, 1)
 
   fork test, is-below(left-length, right-length)
     hold back -1
   fork test, is-above(left-length, right-length)
     hold back 1
+
   back 0
 
-# Expand a wildcard pattern into literal and `*` wildcard tokens,
-# honoring backslash escapes (`\*`, `\\`).
+# Expand a wildcard pattern into literal code-point and `*`
+# wildcard tokens in O(M), honoring backslash escapes (`\*`,
+# `\\`) and collapsing consecutive `*` wildcards.
 task expand-wildcard-tokens, mark private
   take pattern, like text
   like list, like pattern-token
 
   flex tokens, like list, like pattern-token
     make list
-  firm total, rune-count(pattern)
+
+  firm runes, to-runes(pattern)
+  firm total, runes.length
   flex index, 0
+  flex prev-wildcard, false
 
   walk test
     hook test, is-below(index, total)
     hold
-      firm current, rune-at(pattern, index)
+      firm current, runes.get(index)
       firm next-index, add(index, 1)
 
       firm is-escape
         and
-          is-equal(current, '\\')
+          is-equal(current, 92)
           is-below(next-index, total)
+
       fork test, is-escape
         hold
-          firm escaped, rune-at(pattern, next-index)
-          tokens.push make literal, bind character, escaped
+          firm escaped, runes.get(next-index)
+          tokens.push make literal, bind code, escaped
+          save prev-wildcard, false
           save index, add(index, 2)
         miss
-          fork test, is-equal(current, '*')
+          fork test, is-equal(current, 42)
             hold
-              tokens.push(make wildcard)
+              fork test, not(prev-wildcard)
+                hold
+                  tokens.push(make wildcard)
+                  save prev-wildcard, true
             miss
-              tokens.push make literal, bind character, current
-          save index, next-index
+              tokens.push make literal, bind code, current
+              save prev-wildcard, false
+
+          save index, add(index, 1)
 
   back tokens
 
-# Match `input` against `pattern` supporting `*` wildcards and
-# backslash escaping (`\*` for literal `*`, `\\` for literal `\`).
-task matches-wildcard-pattern
-  take input, like text
+# Compile a wildcard pattern once for repeated O(N) matching
+# across HTTP requests or record streams.
+task compile-wildcard-pattern
   take pattern, like text
+  like compiled-wildcard-pattern
+
+  fork test, wildcard-pattern-cache.has(pattern)
+    hold back wildcard-pattern-cache.get(pattern)
+
+  firm compiled
+    make compiled-wildcard-pattern
+      bind source, pattern
+      bind tokens, expand-wildcard-tokens(pattern)
+
+  fork test, is-below(wildcard-pattern-cache.size, 512)
+    hold
+      wildcard-pattern-cache.set(pattern, compiled)
+
+  back compiled
+
+# Match `input` against a precompiled wildcard pattern in O(N)
+# time using flat code-point array indexing.
+task matches-compiled-wildcard
+  take input, like text
+  take compiled, like compiled-wildcard-pattern
   like boolean
 
-  firm tokens, expand-wildcard-tokens(pattern)
-  firm input-length, rune-count(input)
+  firm tokens, compiled.tokens
+  firm input-runes, to-runes(input)
+  firm input-length, input-runes.length
   firm token-length, tokens.length
 
   flex input-index, 0
@@ -170,6 +229,7 @@ task matches-wildcard-pattern
       fork test, is-below(token-index, token-length)
         hold
           firm token, tokens.get(token-index)
+
           sift token
             case wildcard
               save star-token-index, token-index
@@ -177,8 +237,9 @@ task matches-wildcard-pattern
               save token-index, add(token-index, 1)
               save matched, true
             case literal
-              firm current, rune-at(input, input-index)
-              fork test, is-equal(current, token.character)
+              firm current, input-runes.get(input-index)
+
+              fork test, is-equal(current, token.code)
                 hold
                   save input-index, add(input-index, 1)
                   save token-index, add(token-index, 1)
@@ -188,6 +249,7 @@ task matches-wildcard-pattern
         hold
           fork test, is-below(star-token-index, 0)
             hold back false
+
           save star-input-index, add(star-input-index, 1)
           save input-index, star-input-index
           save token-index, add(star-token-index, 1)
@@ -196,6 +258,7 @@ task matches-wildcard-pattern
     hook test, is-below(token-index, token-length)
     hold
       firm trailing, tokens.get(token-index)
+
       sift trailing
         case wildcard
           save token-index, add(token-index, 1)
@@ -203,6 +266,15 @@ task matches-wildcard-pattern
           back false
 
   back is-equal(token-index, token-length)
+
+# Match `input` against `pattern` supporting `*` wildcards and
+# backslash escaping (`\*` for literal `*`, `\\` for literal `\`).
+task matches-wildcard-pattern
+  take input, like text
+  take pattern, like text
+  like boolean
+
+  back matches-compiled-wildcard(input, compile-wildcard-pattern(pattern))
 
 # Check whether `candidate` satisfies an optional lower numeric bound.
 task passes-minimum-bound, mark private
