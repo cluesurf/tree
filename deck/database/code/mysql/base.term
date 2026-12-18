@@ -1,26 +1,1047 @@
-# MySQL database driver placeholder: fails closed with an
-# explicit `failure` until a native MySQL driver is wired. Use
-# `@term/base/database/postgres` or `@term/base/database/sqlite`
-# for supported relational storage.
-mark unstable
+# Production multi-backend MySQL driver with URL parsing,
+# TLS and connection-pool configuration, strictly parameterized
+# `?` prepared statements, backtick identifier quoting,
+# `BEGIN` / `COMMIT` / `ROLLBACK` transactions, and NULL-safe
+# typed row accessors.
+#
+# Platform bindings under `@tree/database/native/{platform}/mysql`:
+# - `node`: wraps `mysql2/promise` (`createPool`, `pool.execute`,
+#   `getConnection`, `beginTransaction`, `commit`, `rollback`)
+# - `rust`: wraps `sqlx::MySqlPool` (`MySqlConnectOptions` with
+#   TLS mode, `MySqlPoolOptions`, parameterized `.bind()`)
+# - `swift`: wraps `MySQLNIO` (`MySQLConnection.connect`)
+# - `kotlin`: wraps JDBC `java.sql.DriverManager` /
+#   `PreparedStatement` with `useSSL`
+mark stable
 
-load @term/base/exception
-  find failure
+load @term/base/boolean
+  find and
+  find not
+  find or
 
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/text
+  find index-of
+  find last-index-of
+  find replace-all
+  find rune-code-at
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load @tree/database/native/{platform}/mysql
+  find mysql-host-begin
+  find mysql-host-checkout
+  find mysql-host-close
+  find mysql-host-commit
+  find mysql-host-connect
+  find mysql-host-execute
+  find mysql-host-field
+  find mysql-host-has-field
+  find mysql-host-is-boolean
+  find mysql-host-is-number
+  find mysql-host-make-row
+  find mysql-host-query
+  find mysql-host-release
+  find mysql-host-result-affected
+  find mysql-host-result-insert-id
+  find mysql-host-result-warnings
+  find mysql-host-rollback
+  find mysql-host-take-error
+  find mysql-host-take-error-code
+  find mysql-host-take-sql-state
+  find mysql-host-to-boolean
+  find mysql-host-to-number
+
+# Connection and pool configuration for a MySQL server.
 form mysql-configuration
   link host, like text
+    fall '127.0.0.1'
   link port, like number
     fall 3306
   link user, like text
+    fall 'root'
   link password, like text
+    fall ''
   link database, like text
+    fall ''
+  link tls, like boolean
+    fall false
+  link max-connections, like number
+    fall 10
+  link connect-timeout-milliseconds, like number
+    fall 10000
 
-task connect-mysql
+# Live MySQL connection pool or checked-out transaction handle.
+form mysql-pool
+  link handle, like dynamic
+  link configuration, like mysql-configuration
+  link closed, like boolean
+    fall false
+
+# Opaque result row returned by `query-mysql` or `query-one-mysql`.
+form mysql-row
+  link handle, like dynamic
+
+# Execution summary returned by `execute-mysql`.
+form mysql-result
+  link affected-rows, like number
+    fall 0
+  link insert-identifier, like number
+    fall 0
+  link warning-count, like number
+    fall 0
+
+# Structured MySQL driver error.
+form mysql-error
+  link code, like text
+  link message, like text
+  link sql-state, like text
+    fall ''
+
+# Construct a `mysql-error` value.
+task make-mysql-error, mark private
+  take code, like text
+  take message, like text
+  take sql-state, like text
+    fall ''
+  like mysql-error
+
+  back
+    make mysql-error
+      bind code, code
+      bind message, message
+      bind sql-state, sql-state
+
+# Return true when `value` contains an embedded NUL byte (`U+0000`).
+task contains-null-byte, mark private
+  take value, like text
+  like boolean
+
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk test, is-below(index, total)
+    fork test, is-equal(rune-code-at(value, index), 0)
+      hold back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Parse a non-empty unsigned decimal integer string.
+task parse-positive-integer, mark private
+  take raw, like text
+  like maybe, like number
+
+  firm cleaned, trim(raw)
+  firm total, rune-count(cleaned)
+
+  fork test, is-equal(total, 0)
+    hold back make none
+
+  flex index, 0
+  flex accumulator, 0
+
+  walk test, is-below(index, total)
+    firm code, rune-code-at(cleaned, index)
+
+    fork test
+      hook test
+        or
+          is-below(code, 48)
+          is-above(code, 57)
+      hold back make none
+
+    firm digit, subtract(code, 48)
+    save accumulator, add(multiply(accumulator, 10), digit)
+    save index, add(index, 1)
+
+  back make some, bind value, accumulator
+
+# Safely backtick-quote a MySQL identifier, doubling embedded
+# backticks and rejecting empty names or embedded NUL bytes.
+task quote-mysql-identifier
+  take identifier, like text
+  like result
+    like text
+    like mysql-error
+
+  fork test, is-equal(rune-count(identifier), 0)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('invalid_identifier', 'MySQL identifier must not be empty', '42000')
+
+  fork test, contains-null-byte(identifier)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('invalid_identifier', 'MySQL identifier must not contain null bytes', '42000')
+
+  firm escaped, replace-all(identifier, '`', '``')
+  back make okay, bind value, '`{escaped}`'
+
+# Count unquoted, uncommented `?` positional placeholders in a
+# MySQL prepared statement.
+task count-mysql-placeholders
+  take sql, like text
+  like number
+
+  firm total, rune-count(sql)
+  flex index, 0
+  flex placeholders, 0
+  flex in-single, false
+  flex in-double, false
+  flex in-backtick, false
+  flex in-line-comment, false
+  flex in-block-comment, false
+
+  walk test, is-below(index, total)
+    firm code, rune-code-at(sql, index)
+    flex next-code, -1
+
+    fork test, is-below(add(index, 1), total)
+      hold
+        save next-code, rune-code-at(sql, add(index, 1))
+
+    fork test, in-line-comment
+      hold
+        fork test, is-equal(code, 10)
+          hold
+            save in-line-comment, false
+        save index, add(index, 1)
+      miss
+        fork test, in-block-comment
+          hold
+            fork test
+              hook test
+                and
+                  is-equal(code, 42)
+                  is-equal(next-code, 47)
+              hold
+                save in-block-comment, false
+                save index, add(index, 2)
+              miss
+                save index, add(index, 1)
+          miss
+            fork test, in-single
+              hold
+                fork test, is-equal(code, 92)
+                  hold
+                    save index, add(index, 2)
+                  miss
+                    fork test
+                      hook test
+                        and
+                          is-equal(code, 39)
+                          is-equal(next-code, 39)
+                      hold
+                        save index, add(index, 2)
+                      miss
+                        fork test, is-equal(code, 39)
+                          hold
+                            save in-single, false
+                        save index, add(index, 1)
+              miss
+                fork test, in-double
+                  hold
+                    fork test, is-equal(code, 92)
+                      hold
+                        save index, add(index, 2)
+                      miss
+                        fork test
+                          hook test
+                            and
+                              is-equal(code, 34)
+                              is-equal(next-code, 34)
+                          hold
+                            save index, add(index, 2)
+                          miss
+                            fork test, is-equal(code, 34)
+                              hold
+                                save in-double, false
+                            save index, add(index, 1)
+                  miss
+                    fork test, in-backtick
+                      hold
+                        fork test
+                          hook test
+                            and
+                              is-equal(code, 96)
+                              is-equal(next-code, 96)
+                          hold
+                            save index, add(index, 2)
+                          miss
+                            fork test, is-equal(code, 96)
+                              hold
+                                save in-backtick, false
+                            save index, add(index, 1)
+                      miss
+                        fork test, is-equal(code, 39)
+                          hold
+                            save in-single, true
+                            save index, add(index, 1)
+                          miss
+                            fork test, is-equal(code, 34)
+                              hold
+                                save in-double, true
+                                save index, add(index, 1)
+                              miss
+                                fork test, is-equal(code, 96)
+                                  hold
+                                    save in-backtick, true
+                                    save index, add(index, 1)
+                                  miss
+                                    fork test, is-equal(code, 35)
+                                      hold
+                                        save in-line-comment, true
+                                        save index, add(index, 1)
+                                      miss
+                                        fork test
+                                          hook test
+                                            and
+                                              is-equal(code, 45)
+                                              is-equal(next-code, 45)
+                                          hold
+                                            save in-line-comment, true
+                                            save index, add(index, 2)
+                                          miss
+                                            fork test
+                                              hook test
+                                                and
+                                                  is-equal(code, 47)
+                                                  is-equal(next-code, 42)
+                                              hold
+                                                save in-block-comment, true
+                                                save index, add(index, 2)
+                                              miss
+                                                fork test, is-equal(code, 63)
+                                                  hold
+                                                    save placeholders, add(placeholders, 1)
+                                                save index, add(index, 1)
+
+  back placeholders
+
+# Verify that `sql` is non-empty, contains no NUL bytes, and
+# matches the supplied `parameters` count for `?` placeholders.
+task validate-mysql-parameters
+  take sql, like text
+  take parameters, like list, like unknown
+  like result
+    like boolean
+    like mysql-error
+
+  fork test, is-equal(rune-count(trim(sql)), 0)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('empty_query', 'MySQL SQL statement must not be empty', '42000')
+
+  fork test, contains-null-byte(sql)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('invalid_sql', 'MySQL SQL statement must not contain null bytes', '42000')
+
+  firm expected-count, count-mysql-placeholders(sql)
+  firm actual-count, parameters.length
+
+  fork test, is-unequal(expected-count, actual-count)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error
+              bind code, 'parameter_count_mismatch'
+              bind message, 'MySQL statement expects {expected-count} parameters, received {actual-count}'
+              bind sql-state, '07001'
+
+  back make okay, bind value, true
+
+# Validate a `mysql-configuration` before opening a pool.
+task validate-mysql-configuration
   take configuration, like mysql-configuration
-  like dynamic
+  like result
+    like boolean
+    like mysql-error
 
-  read configuration
+  fork test, is-equal(rune-count(trim(configuration.host)), 0)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('invalid_configuration', 'MySQL host must not be empty', '08001')
 
-  halt failure
-    bind thing
-      'MySQL driver is not yet implemented; use @term/base/database/postgres or @term/base/database/sqlite'
+  fork test
+    hook test
+      or
+        contains-null-byte(configuration.host)
+        or
+          contains-null-byte(configuration.user)
+          contains-null-byte(configuration.database)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('invalid_configuration', 'MySQL configuration fields must not contain null bytes', '08001')
+
+  fork test
+    hook test
+      or
+        is-below(configuration.port, 1)
+        is-above(configuration.port, 65535)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('invalid_configuration', 'MySQL port must be between 1 and 65535', '08001')
+
+  fork test, is-below(configuration.max-connections, 1)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('invalid_configuration', 'MySQL max-connections must be at least 1', '08001')
+
+  fork test, is-below(configuration.connect-timeout-milliseconds, 1)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('invalid_configuration', 'MySQL connect-timeout-milliseconds must be at least 1', '08001')
+
+  back make okay, bind value, true
+
+# Parse a `mysql://` or `mysqls://` connection URL into a
+# `mysql-configuration` (e.g.
+# `mysql://user:pass@host:3306/db?ssl-mode=REQUIRED`).
+task parse-mysql-url
+  take url, like text
+  like result
+    like mysql-configuration
+    like mysql-error
+
+  firm trimmed, trim(url)
+
+  fork test, is-equal(rune-count(trimmed), 0)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('invalid_url', 'MySQL connection URL must not be empty', '08001')
+
+  fork test, contains-null-byte(trimmed)
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('invalid_url', 'MySQL connection URL must not contain null bytes', '08001')
+
+  flex tls, false
+  flex remainder, ''
+
+  fork test, starts-with(trimmed, 'mysqls://')
+    hold
+      save tls, true
+      save remainder, substring(trimmed, 9)
+    miss
+      fork test, starts-with(trimmed, 'mysql://')
+        hold
+          save tls, false
+          save remainder, substring(trimmed, 8)
+        miss
+          back
+            make error
+              bind reason
+                make-mysql-error('invalid_url', 'MySQL connection URL must start with mysql:// or mysqls://', '08001')
+
+  flex before-query, remainder
+  flex query-part, ''
+  firm question-index, index-of(remainder, '?')
+
+  fork test, is-minimum(question-index, 0)
+    hold
+      save before-query, substring(remainder, 0, question-index)
+      save query-part, substring(remainder, add(question-index, 1))
+
+  flex authority, before-query
+  flex database, ''
+  firm slash-index, index-of(before-query, '/')
+
+  fork test, is-minimum(slash-index, 0)
+    hold
+      save authority, substring(before-query, 0, slash-index)
+      save database, substring(before-query, add(slash-index, 1))
+
+  flex user, 'root'
+  flex password, ''
+  flex host-port, authority
+  firm at-index, last-index-of(authority, '@')
+
+  fork test, is-minimum(at-index, 0)
+    hold
+      firm user-info, substring(authority, 0, at-index)
+      save host-port, substring(authority, add(at-index, 1))
+      firm colon-index, index-of(user-info, ':')
+
+      fork test, is-minimum(colon-index, 0)
+        hold
+          save user, substring(user-info, 0, colon-index)
+          save password, substring(user-info, add(colon-index, 1))
+        miss
+          save user, user-info
+
+  flex host, host-port
+  flex port, 3306
+
+  fork test, starts-with(host-port, '[')
+    hold
+      firm close-bracket, index-of(host-port, ']')
+
+      fork test, is-below(close-bracket, 1)
+        hold
+          back
+            make error
+              bind reason
+                make-mysql-error('invalid_url', 'Malformed IPv6 host in MySQL URL', '08001')
+
+      save host, substring(host-port, 1, close-bracket)
+      firm after-bracket, substring(host-port, add(close-bracket, 1))
+
+      fork test, starts-with(after-bracket, ':')
+        hold
+          firm port-text, substring(after-bracket, 1)
+
+          sift parse-positive-integer(port-text)
+            case some
+              link parsed
+              save port, parsed
+            case none
+              back
+                make error
+                  bind reason
+                    make-mysql-error('invalid_url', 'Invalid port in MySQL URL', '08001')
+    miss
+      firm port-colon, last-index-of(host-port, ':')
+
+      fork test, is-minimum(port-colon, 0)
+        hold
+          save host, substring(host-port, 0, port-colon)
+          firm port-text, substring(host-port, add(port-colon, 1))
+
+          sift parse-positive-integer(port-text)
+            case some
+              link parsed
+              save port, parsed
+            case none
+              back
+                make error
+                  bind reason
+                    make-mysql-error('invalid_url', 'Invalid port in MySQL URL', '08001')
+
+  flex max-connections, 10
+  flex connect-timeout-milliseconds, 10000
+
+  fork test, is-above(rune-count(query-part), 0)
+    hold
+      firm pairs, split(query-part, '&')
+
+      walk pairs
+        take entry
+
+        fork test, is-above(rune-count(entry), 0)
+          hold
+            firm eq-index, index-of(entry, '=')
+
+            fork test, is-minimum(eq-index, 0)
+              hold
+                firm key, to-lower-case(trim(substring(entry, 0, eq-index)))
+                firm val, to-lower-case(trim(substring(entry, add(eq-index, 1))))
+
+                fork test
+                  hook test
+                    or
+                      is-equal(key, 'ssl-mode')
+                      is-equal(key, 'sslmode')
+                  hold
+                    fork test
+                      hook test
+                        or
+                          is-equal(val, 'required')
+                          or
+                            is-equal(val, 'verify_ca')
+                            or
+                              is-equal(val, 'verify_identity')
+                              is-equal(val, 'preferred')
+                      hold
+                        save tls, true
+                      miss
+                        fork test, is-equal(val, 'disabled')
+                          hold
+                            save tls, false
+                          miss
+                            back
+                              make error
+                                bind reason
+                                  make-mysql-error('invalid_url', 'Unsupported ssl-mode value in MySQL URL: {val}', '08001')
+                  miss
+                    fork test
+                      hook test
+                        or
+                          is-equal(key, 'ssl')
+                          is-equal(key, 'tls')
+                      hold
+                        fork test
+                          hook test
+                            or
+                              is-equal(val, 'true')
+                              is-equal(val, '1')
+                          hold
+                            save tls, true
+                          miss
+                            fork test
+                              hook test
+                                or
+                                  is-equal(val, 'false')
+                                  is-equal(val, '0')
+                              hold
+                                save tls, false
+                      miss
+                        fork test
+                          hook test
+                            or
+                              is-equal(key, 'max-connections')
+                              is-equal(key, 'connectionlimit')
+                          hold
+                            sift parse-positive-integer(val)
+                              case some
+                                link parsed
+                                save max-connections, parsed
+                              case none
+                                back
+                                  make error
+                                    bind reason
+                                      make-mysql-error('invalid_url', 'Invalid max-connections in MySQL URL', '08001')
+                          miss
+                            fork test
+                              hook test
+                                or
+                                  is-equal(key, 'connect-timeout')
+                                  or
+                                    is-equal(key, 'connecttimeout')
+                                    is-equal(key, 'connect-timeout-milliseconds')
+                              hold
+                                sift parse-positive-integer(val)
+                                  case some
+                                    link parsed
+                                    save connect-timeout-milliseconds, parsed
+                                  case none
+                                    back
+                                      make error
+                                        bind reason
+                                          make-mysql-error('invalid_url', 'Invalid connect-timeout in MySQL URL', '08001')
+
+  firm parsed-configuration
+    make mysql-configuration
+      bind host, host
+      bind port, port
+      bind user, user
+      bind password, password
+      bind database, database
+      bind tls, tls
+      bind max-connections, max-connections
+      bind connect-timeout-milliseconds, connect-timeout-milliseconds
+
+  sift validate-mysql-configuration(parsed-configuration)
+    case okay
+      link valid
+      read valid
+      back make okay, bind value, parsed-configuration
+    case error
+      link reason
+      back make error, bind reason, reason
+
+# Inspect the native handle's error slot and construct a
+# structured `mysql-error` if non-empty.
+task drain-mysql-host-error, mark private
+  take handle, like dynamic
+  take fallback-code, like text
+  like maybe, like mysql-error
+
+  firm message, mysql-host-take-error(handle)
+
+  fork test, is-equal(message, '')
+    hold back make none
+
+  firm raw-code, mysql-host-take-error-code(handle)
+  firm sql-state, mysql-host-take-sql-state(handle)
+  flex code, raw-code
+
+  fork test, is-equal(code, '')
+    hold
+      save code, fallback-code
+
+  back
+    make some
+      bind value
+        make-mysql-error(code, message, sql-state)
+
+# Open a pooled MySQL connection using `configuration`.
+task connect-mysql, mark async
+  take configuration, like mysql-configuration
+  like result
+    like mysql-pool
+    like mysql-error
+
+  sift validate-mysql-configuration(configuration)
+    case error
+      link reason
+      back make error, bind reason, reason
+    case okay
+      link valid
+      read valid
+
+  firm handle
+    call mysql-host-connect
+      bind host, configuration.host
+      bind port, configuration.port
+      bind user, configuration.user
+      bind password, configuration.password
+      bind database, configuration.database
+      bind tls, configuration.tls
+      bind max-connections, configuration.max-connections
+      bind connect-timeout-milliseconds, configuration.connect-timeout-milliseconds
+      wait true
+
+  sift drain-mysql-host-error(handle, 'connection_failed')
+    case some
+      link err
+      back make error, bind reason, err
+    case none
+      back
+        make okay
+          bind value
+            make mysql-pool
+              bind handle, handle
+              bind configuration, configuration
+              bind closed, false
+
+# Close a MySQL pool and release all underlying connections.
+task close-mysql, mark async
+  take pool, like mysql-pool
+  like result
+    like boolean
+    like mysql-error
+
+  call mysql-host-close
+    bind handle, pool.handle
+    wait true
+
+  sift drain-mysql-host-error(pool.handle, 'close_failed')
+    case some
+      link err
+      back make error, bind reason, err
+    case none
+      back make okay, bind value, true
+
+# Execute a parameterized `?` SELECT query and return all rows.
+task query-mysql, mark async
+  take pool, like mysql-pool
+  take sql, like text
+  take parameters, like list, like unknown
+  like result
+    like list, like mysql-row
+    like mysql-error
+
+  fork test, pool.closed
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('pool_closed', 'Cannot query a closed MySQL pool', '08003')
+
+  sift validate-mysql-parameters(sql, parameters)
+    case error
+      link reason
+      back make error, bind reason, reason
+    case okay
+      link valid
+      read valid
+
+  firm raw-rows
+    call mysql-host-query
+      bind handle, pool.handle
+      bind sql, sql
+      bind parameters, parameters
+      wait true
+
+  sift drain-mysql-host-error(pool.handle, 'query_failed')
+    case some
+      link err
+      back make error, bind reason, err
+    case none
+      flex wrapped, like list, like mysql-row
+        make list
+
+      walk raw-rows
+        take raw-row
+        wrapped.push
+          make mysql-row
+            bind handle, raw-row
+
+      back make okay, bind value, wrapped
+
+# Execute a parameterized `?` statement (INSERT/UPDATE/DELETE/DDL)
+# and return affected rows, insert identifier, and warning count.
+task execute-mysql, mark async
+  take pool, like mysql-pool
+  take sql, like text
+  take parameters, like list, like unknown
+  like result
+    like mysql-result
+    like mysql-error
+
+  fork test, pool.closed
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('pool_closed', 'Cannot execute on a closed MySQL pool', '08003')
+
+  sift validate-mysql-parameters(sql, parameters)
+    case error
+      link reason
+      back make error, bind reason, reason
+    case okay
+      link valid
+      read valid
+
+  firm raw
+    call mysql-host-execute
+      bind handle, pool.handle
+      bind sql, sql
+      bind parameters, parameters
+      wait true
+
+  sift drain-mysql-host-error(pool.handle, 'execute_failed')
+    case some
+      link err
+      back make error, bind reason, err
+    case none
+      back
+        make okay
+          bind value
+            make mysql-result
+              bind affected-rows, mysql-host-result-affected(raw)
+              bind insert-identifier, mysql-host-result-insert-id(raw)
+              bind warning-count, mysql-host-result-warnings(raw)
+
+# Execute a parameterized `?` query and return at most the first
+# matching row (`some(row)` or `none`).
+task query-one-mysql, mark async
+  take pool, like mysql-pool
+  take sql, like text
+  take parameters, like list, like unknown
+  like result
+    like maybe, like mysql-row
+    like mysql-error
+
+  sift query-mysql(pool, sql, parameters, wait true)
+    case error
+      link reason
+      back make error, bind reason, reason
+    case okay
+      link rows
+
+      fork test, is-equal(rows.length, 0)
+        hold back make okay, bind value, make none
+        miss back make okay, bind value, make some, bind value, rows.get(0)
+
+# Run async `work(transaction)` inside a dedicated MySQL
+# connection transaction (`BEGIN` / `COMMIT` / automatic
+# `ROLLBACK` on returned `error` or thrown exception), always
+# releasing the checked-out connection.
+task with-mysql-transaction, mark async
+  suit t
+  take pool, like mysql-pool
+  take work
+    like task
+      mark async
+      take transaction, like mysql-pool
+      like result
+        like t
+        like mysql-error
+  like result
+    like t
+    like mysql-error
+
+  fork test, pool.closed
+    hold
+      back
+        make error
+          bind reason
+            make-mysql-error('pool_closed', 'Cannot start a transaction on a closed MySQL pool', '08003')
+
+  firm tx-handle
+    call mysql-host-checkout
+      bind handle, pool.handle
+      wait true
+
+  sift drain-mysql-host-error(tx-handle, 'checkout_failed')
+    case some
+      link err
+      call mysql-host-release
+        bind handle, tx-handle
+        wait true
+      back make error, bind reason, err
+    case none
+      firm tx-pool
+        make mysql-pool
+          bind handle, tx-handle
+          bind configuration, pool.configuration
+          bind closed, false
+
+      call mysql-host-begin
+        bind handle, tx-handle
+        wait true
+
+      sift drain-mysql-host-error(tx-handle, 'transaction_begin_failed')
+        case some
+          link begin-err
+          call mysql-host-release
+            bind handle, tx-handle
+            wait true
+          back make error, bind reason, begin-err
+        case none
+          fork
+            mark unsafe
+            firm outcome, work(tx-pool, wait true)
+
+            sift outcome
+              case okay
+                link value
+                call mysql-host-commit
+                  bind handle, tx-handle
+                  wait true
+
+                sift drain-mysql-host-error(tx-handle, 'transaction_commit_failed')
+                  case some
+                    link commit-err
+                    call mysql-host-rollback
+                      bind handle, tx-handle
+                      wait true
+                    call mysql-host-release
+                      bind handle, tx-handle
+                      wait true
+                    back make error, bind reason, commit-err
+                  case none
+                    call mysql-host-release
+                      bind handle, tx-handle
+                      wait true
+                    back make okay, bind value, value
+              case error
+                link reason
+                call mysql-host-rollback
+                  bind handle, tx-handle
+                  wait true
+                call mysql-host-release
+                  bind handle, tx-handle
+                  wait true
+                back make error, bind reason, reason
+
+          halt take
+            take problem
+            call mysql-host-rollback
+              bind handle, tx-handle
+              wait true
+            call mysql-host-release
+              bind handle, tx-handle
+              wait true
+            back
+              make error
+                bind reason
+                  make-mysql-error('transaction_aborted', 'MySQL transaction aborted and rolled back', '25000')
+
+# Construct a `mysql-row` from parallel column name, string value,
+# and non-null presence lists (used by tests and mock adapters).
+task make-mysql-row
+  take keys, like list, like text
+  take values, like list, like text
+  take present, like list, like boolean
+  like mysql-row
+
+  back
+    make mysql-row
+      bind handle, mysql-host-make-row(keys, values, present)
+
+# Read a column as text, returning empty text when NULL or absent.
+task field-text
+  take row, like mysql-row
+  take name, like text
+  like text
+
+  fork test, not(mysql-host-has-field(row.handle, name))
+    hold back ''
+
+  back mysql-host-field(row.handle, name)
+
+# NULL-safe text decoder returning `none` for SQL NULL or absent
+# columns.
+task field-maybe
+  take row, like mysql-row
+  take name, like text
+  like maybe, like text
+
+  fork test, not(mysql-host-has-field(row.handle, name))
+    hold back make none
+
+  back make some, bind value, mysql-host-field(row.handle, name)
+
+# NULL-safe numeric decoder returning `some(number)` for finite
+# numeric values or strings, or `none` for NULL/absent/invalid.
+task field-number
+  take row, like mysql-row
+  take name, like text
+  like maybe, like number
+
+  fork test
+    hook test
+      or
+        not(mysql-host-has-field(row.handle, name))
+        not(mysql-host-is-number(row.handle, name))
+    hold back make none
+
+  back make some, bind value, mysql-host-to-number(row.handle, name)
+
+# NULL-safe boolean decoder returning `some(boolean)` for MySQL
+# booleans (`true`/`false`/`1`/`0`/`t`/`f`), or `none` for
+# NULL/absent/invalid.
+task field-boolean
+  take row, like mysql-row
+  take name, like text
+  like maybe, like boolean
+
+  fork test
+    hook test
+      or
+        not(mysql-host-has-field(row.handle, name))
+        not(mysql-host-is-boolean(row.handle, name))
+    hold back make none
+
+  back make some, bind value, mysql-host-to-boolean(row.handle, name)
