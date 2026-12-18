@@ -1,0 +1,658 @@
+# Universal write-once-run-anywhere GPU compute host interface for
+# `@tree/graphics/3d/voxel`.
+#
+# Dispatches at compile time via `./native/{platform}/voxel-host` so a
+# single Term voxel world compiles to `@term/machine` (SPIR-V 1.6,
+# WGSL, Apple Metal MSL 3.0, NVIDIA PTX 8.0) and runs natively on
+# Browser WebGPU, headless Node CPU fallback, Rust `wgpu`, Swift Apple
+# Metal 3, and Kotlin/Android Vulkan.
+mark stable
+
+load @term/base/float
+  find absolute
+  find cosine
+  find round-down
+  find sine
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+load ../../math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+load ./native/{platform}/voxel-host
+  find host-adapter-name
+  find host-compile-compute-pipeline
+  find host-create-device
+  find host-create-storage-texture
+  find host-create-uniform-buffer
+  find host-dispatch-compute-pass
+  find host-present-canvas
+
+load ./schema
+  find make-voxel-camera
+  find voxel-camera
+  find voxel-pass-bundle
+
+# Supported GPU compute backends across browser, desktop, and mobile.
+form voxel-gpu-backend
+  case webgpu
+  case wgpu
+  case metal
+  case vulkan
+  case cuda
+  case cpu-fallback
+
+# Device creation configuration for a voxel compute session.
+form voxel-device-configuration
+  link preferred-backend, like voxel-gpu-backend
+  link width, like number
+  link height, like number
+  link workgroup-size-x, like number
+    fall 8
+  link workgroup-size-y, like number
+    fall 8
+  link enable-validation, like boolean
+    fall true
+  link enable-timestamps, like boolean
+    fall true
+  link target-frames-per-second, like number
+    fall 60
+  link canvas-identifier, like text
+    fall 'voxel-canvas'
+
+# Active GPU compute device handle with resolved shader target and
+# hardware limits.
+form voxel-gpu-device
+  link handle, like number
+  link backend, like voxel-gpu-backend
+  link shader-target, like text
+  link adapter-name, like text
+  link maximum-storage-buffer-bytes, like number
+  link maximum-workgroup-size-x, like number
+  link maximum-workgroup-size-y, like number
+  link supports-timestamps, like boolean
+  link active, like boolean
+
+# Storage texture pixel formats for G-Buffer, HDR lighting, and sRGB
+# output presentation.
+form voxel-texture-format
+  case rgba-8-unorm
+  case rgba-16-float
+  case rgba-32-float
+  case r-32-float
+  case r-32-uint
+
+# Allocated GPU storage texture handle and memory accounting.
+form voxel-storage-texture
+  link handle, like number
+  link label, like text
+  link width, like number
+  link height, like number
+  link format, like voxel-texture-format
+  link bytes-per-pixel, like number
+  link total-bytes, like number
+  link read-write, like boolean
+
+# Allocated GPU uniform buffer handle storing packed float parameters.
+form voxel-uniform-buffer
+  link handle, like number
+  link label, like text
+  link byte-length, like number
+  link float-values, like list, like float
+  link dirty, like boolean
+
+# Compiled GPU compute pipeline bound to a specific backend shader
+# target (`wgsl`, `msl-3.0`, `spirv-1.6`, or `ptx-8.0`).
+form voxel-compute-pipeline
+  link handle, like number
+  link label, like text
+  link backend, like voxel-gpu-backend
+  link shader-target, like text
+  link entry-point, like text
+  link shader-source, like text
+  link spirv-word-count, like number
+  link workgroup-size-x, like number
+  link workgroup-size-y, like number
+  link estimated-live-registers, like number
+
+# Recorded compute pass dispatch dimensions and execution status.
+form voxel-pass-dispatch
+  link pipeline-label, like text
+  link entry-point, like text
+  link workgroups-x, like number
+  link workgroups-y, like number
+  link workgroups-z, like number
+  link width, like number
+  link height, like number
+  link dispatched, like boolean
+
+# Per-frame GPU timing breakdown across the three deferred compute
+# passes and final presentation.
+form voxel-frame-timings
+  link frame-index, like number
+  link pass-1-milliseconds, like float
+  link pass-2-milliseconds, like float
+  link pass-3-milliseconds, like float
+  link present-milliseconds, like float
+  link total-milliseconds, like float
+  link within-sixty-fps-budget, like boolean
+
+# Frame input state for interactive WASD movement, mouse look, and
+# surface-pinned zoom.
+form voxel-input-state
+  link move-forward, like boolean
+    fall false
+  link move-backward, like boolean
+    fall false
+  link move-left, like boolean
+    fall false
+  link move-right, like boolean
+    fall false
+  link move-up, like boolean
+    fall false
+  link move-down, like boolean
+    fall false
+  link sprint, like boolean
+    fall false
+  link look-delta-x, like float
+    fall 0.0
+  link look-delta-y, like float
+    fall 0.0
+  link zoom-delta, like float
+    fall 0.0
+
+# Interactive camera controller with yaw/pitch look, WASD locomotion,
+# surface-pinned zoom that never penetrates geometry, and stationary
+# supersampling counter.
+form voxel-camera-controller
+  link position, like vector-3
+  link yaw-radians, like float
+  link pitch-radians, like float
+  link move-speed, like float
+    fall 4.5
+  link sprint-multiplier, like float
+    fall 2.5
+  link look-sensitivity, like float
+    fall 0.0025
+  link minimum-surface-clearance, like float
+    fall 0.03
+  link pinned-surface-distance, like float
+    fall 12.0
+  link stationary-sample-index, like number
+    fall 0
+  link is-moving, like boolean
+    fall false
+
+# ---- Backend, Format, and Workgroup Helpers ----
+
+# Return the canonical lowercase name for `backend`.
+task backend-label
+  take backend, like voxel-gpu-backend
+  like text
+
+  sift backend
+    case webgpu
+      back 'webgpu'
+    case wgpu
+      back 'wgpu'
+    case metal
+      back 'metal'
+    case vulkan
+      back 'vulkan'
+    case cuda
+      back 'cuda'
+    case cpu-fallback
+      back 'cpu-fallback'
+
+# Select the `@term/machine` shader target identifier for `backend`.
+task select-shader-target-for-backend
+  take backend, like voxel-gpu-backend
+  like text
+
+  sift backend
+    case webgpu
+      back 'wgsl'
+    case wgpu
+      back 'wgsl'
+    case metal
+      back 'msl-3.0'
+    case vulkan
+      back 'spirv-1.6'
+    case cuda
+      back 'ptx-8.0'
+    case cpu-fallback
+      back 'wgsl'
+
+# Select the matching shader source text from a compiled four-target
+# `voxel-pass-bundle` for `backend`.
+task select-pass-shader-source
+  take pass-bundle, like voxel-pass-bundle
+  take backend, like voxel-gpu-backend
+  like text
+
+  sift backend
+    case webgpu
+      back pass-bundle.wgsl
+    case wgpu
+      back pass-bundle.wgsl
+    case metal
+      back pass-bundle.msl
+    case vulkan
+      back pass-bundle.wgsl
+    case cuda
+      back pass-bundle.ptx
+    case cpu-fallback
+      back pass-bundle.wgsl
+
+# Return the canonical format string for `format`.
+task texture-format-label
+  take format, like voxel-texture-format
+  like text
+
+  sift format
+    case rgba-8-unorm
+      back 'rgba8unorm'
+    case rgba-16-float
+      back 'rgba16float'
+    case rgba-32-float
+      back 'rgba32float'
+    case r-32-float
+      back 'r32float'
+    case r-32-uint
+      back 'r32uint'
+
+# Return the exact byte stride per pixel for `format`.
+task texture-format-bytes-per-pixel
+  take format, like voxel-texture-format
+  like number
+
+  sift format
+    case rgba-8-unorm
+      back 4
+    case rgba-16-float
+      back 8
+    case rgba-32-float
+      back 16
+    case r-32-float
+      back 4
+    case r-32-uint
+      back 4
+
+# Compute exact ceiling workgroup dispatch count
+# `ceil(dimension / workgroup-size)`.
+task compute-workgroup-count
+  take dimension, like number
+  take workgroup-size, like number
+  like number
+
+  fork test, is-maximum(dimension, 0)
+    hold back 0
+
+  flex safe-group, workgroup-size
+
+  fork test, is-maximum(safe-group, 0)
+    hold save safe-group, 1
+
+  firm numerator, add(dimension, subtract(safe-group, 1))
+  firm ratio, divide(to-decimal(numerator), to-decimal(safe-group))
+
+  back to-number(round-down(ratio))
+
+# ---- GPU Device, Resource, Pipeline, Dispatch, and Presentation ----
+
+# Create and initialize a platform-native voxel GPU compute device.
+task create-voxel-device
+  take configuration, like voxel-device-configuration
+  like voxel-gpu-device
+
+  firm preferred-name, backend-label(configuration.preferred-backend)
+  firm shader-target
+    select-shader-target-for-backend(configuration.preferred-backend)
+  firm device-handle
+    host-create-device
+      bind preferred-backend-name, preferred-name
+      bind width, configuration.width
+      bind height, configuration.height
+      bind canvas-identifier, configuration.canvas-identifier
+      bind enable-validation, configuration.enable-validation
+      bind enable-timestamps, configuration.enable-timestamps
+  firm adapter-name, host-adapter-name(device-handle)
+
+  back
+    make voxel-gpu-device
+      bind handle, device-handle
+      bind backend, configuration.preferred-backend
+      bind shader-target, shader-target
+      bind adapter-name, adapter-name
+      bind maximum-storage-buffer-bytes, 268435456
+      bind maximum-workgroup-size-x, configuration.workgroup-size-x
+      bind maximum-workgroup-size-y, configuration.workgroup-size-y
+      bind supports-timestamps, configuration.enable-timestamps
+      bind active, is-above(device-handle, 0)
+
+# Allocate a 2D GPU storage texture for G-Buffer, lighting, or output
+# composition.
+task create-storage-texture
+  take device, like voxel-gpu-device
+  take label, like text
+  take width, like number
+  take height, like number
+  take format, like voxel-texture-format
+  take read-write, like boolean
+  like voxel-storage-texture
+
+  firm format-name, texture-format-label(format)
+  firm bytes-per-pixel, texture-format-bytes-per-pixel(format)
+  firm total-bytes, multiply(multiply(width, height), bytes-per-pixel)
+  firm texture-handle
+    host-create-storage-texture
+      bind device-handle, device.handle
+      bind label, label
+      bind width, width
+      bind height, height
+      bind format-name, format-name
+      bind read-write, read-write
+
+  back
+    make voxel-storage-texture
+      bind handle, texture-handle
+      bind label, label
+      bind width, width
+      bind height, height
+      bind format, format
+      bind bytes-per-pixel, bytes-per-pixel
+      bind total-bytes, total-bytes
+      bind read-write, read-write
+
+# Allocate a 16-byte-aligned GPU uniform buffer from `float-values`.
+task create-uniform-buffer
+  take device, like voxel-gpu-device
+  take label, like text
+  take float-values, like list, like float
+  like voxel-uniform-buffer
+
+  firm raw-bytes, multiply(float-values.length, 4)
+  firm aligned-blocks, compute-workgroup-count(raw-bytes, 16)
+  flex byte-length, multiply(aligned-blocks, 16)
+
+  fork test, is-below(byte-length, 16)
+    hold save byte-length, 16
+
+  firm buffer-handle
+    host-create-uniform-buffer
+      bind device-handle, device.handle
+      bind label, label
+      bind byte-length, byte-length
+
+  back
+    make voxel-uniform-buffer
+      bind handle, buffer-handle
+      bind label, label
+      bind byte-length, byte-length
+      bind float-values, float-values
+      bind dirty, false
+
+# Compile one `@term/machine` `voxel-pass-bundle` into a native
+# `voxel-compute-pipeline` for `device.backend`.
+task compile-pass-pipeline
+  take device, like voxel-gpu-device
+  take pass-bundle, like voxel-pass-bundle
+  like voxel-compute-pipeline
+
+  firm shader-target, select-shader-target-for-backend(device.backend)
+  firm shader-source, select-pass-shader-source(pass-bundle, device.backend)
+  firm spirv-word-count, pass-bundle.spirv.word-count
+  firm workgroup-x, device.maximum-workgroup-size-x
+  firm workgroup-y, device.maximum-workgroup-size-y
+  firm pipeline-handle
+    host-compile-compute-pipeline
+      bind device-handle, device.handle
+      bind label, pass-bundle.name
+      bind entry-point, pass-bundle.name
+      bind shader-target, shader-target
+      bind shader-source, shader-source
+      bind spirv-word-count, spirv-word-count
+      bind workgroup-size-x, workgroup-x
+      bind workgroup-size-y, workgroup-y
+
+  back
+    make voxel-compute-pipeline
+      bind handle, pipeline-handle
+      bind label, pass-bundle.name
+      bind backend, device.backend
+      bind shader-target, shader-target
+      bind entry-point, pass-bundle.name
+      bind shader-source, shader-source
+      bind spirv-word-count, spirv-word-count
+      bind workgroup-size-x, workgroup-x
+      bind workgroup-size-y, workgroup-y
+      bind estimated-live-registers, pass-bundle.estimated-live-registers
+
+# Dispatch `pipeline` over a `width` x `height` viewport using exact
+# ceiling workgroup counts.
+task dispatch-compute-pass
+  take device, like voxel-gpu-device
+  take pipeline, like voxel-compute-pipeline
+  take width, like number
+  take height, like number
+  like voxel-pass-dispatch
+
+  firm workgroups-x, compute-workgroup-count(width, pipeline.workgroup-size-x)
+  firm workgroups-y, compute-workgroup-count(height, pipeline.workgroup-size-y)
+  firm dispatched
+    host-dispatch-compute-pass
+      bind device-handle, device.handle
+      bind pipeline-handle, pipeline.handle
+      bind workgroups-x, workgroups-x
+      bind workgroups-y, workgroups-y
+      bind workgroups-z, 1
+
+  back
+    make voxel-pass-dispatch
+      bind pipeline-label, pipeline.label
+      bind entry-point, pipeline.entry-point
+      bind workgroups-x, workgroups-x
+      bind workgroups-y, workgroups-y
+      bind workgroups-z, 1
+      bind width, width
+      bind height, height
+      bind dispatched, dispatched
+
+# Present `output-texture` to the platform canvas/swapchain and record
+# frame timings against the 16.67 ms (60 FPS) budget.
+task present-voxel-canvas
+  take device, like voxel-gpu-device
+  take output-texture, like voxel-storage-texture
+  take frame-index, like number
+  take pass-1-milliseconds, like float
+  take pass-2-milliseconds, like float
+  take pass-3-milliseconds, like float
+  like voxel-frame-timings
+
+  firm present-milliseconds
+    host-present-canvas
+      bind device-handle, device.handle
+      bind output-texture-handle, output-texture.handle
+      bind frame-index, frame-index
+  firm total-milliseconds
+    add
+      pass-1-milliseconds
+      add(pass-2-milliseconds, add(pass-3-milliseconds, present-milliseconds))
+
+  back
+    make voxel-frame-timings
+      bind frame-index, frame-index
+      bind pass-1-milliseconds, pass-1-milliseconds
+      bind pass-2-milliseconds, pass-2-milliseconds
+      bind pass-3-milliseconds, pass-3-milliseconds
+      bind present-milliseconds, present-milliseconds
+      bind total-milliseconds, total-milliseconds
+      bind within-sixty-fps-budget, is-maximum(total-milliseconds, 16.67)
+
+# ---- Interactive Camera Controller with Surface-Pinned Zoom ----
+
+# Create an interactive voxel camera controller at `position` with
+# explicit yaw, pitch, and minimum surface clearance floor.
+task make-camera-controller
+  take position, like vector-3
+  take yaw-radians, like float
+  take pitch-radians, like float
+  take minimum-surface-clearance, like float
+    fall 0.03
+  like voxel-camera-controller
+
+  back
+    make voxel-camera-controller
+      bind position, position
+      bind yaw-radians, yaw-radians
+      bind pitch-radians, clamp-float(pitch-radians, -1.52, 1.52)
+      bind move-speed, 4.5
+      bind sprint-multiplier, 2.5
+      bind look-sensitivity, 0.0025
+      bind minimum-surface-clearance, minimum-surface-clearance
+      bind pinned-surface-distance, 12.0
+      bind stationary-sample-index, 0
+      bind is-moving, false
+
+# Compute the unit forward view vector from `yaw-radians` and
+# `pitch-radians`.
+task controller-forward-vector
+  take yaw-radians, like float
+  take pitch-radians, like float
+  like vector-3
+
+  firm cosine-pitch, cosine(pitch-radians)
+  firm forward-x, multiply(sine(yaw-radians), cosine-pitch)
+  firm forward-y, sine(pitch-radians)
+  firm forward-z, multiply(subtract(0.0, cosine(yaw-radians)), cosine-pitch)
+
+  back make-vector-3(forward-x, forward-y, forward-z).normalize()
+
+# Convert `controller` into a deterministic `voxel-camera` for the
+# three-pass deferred renderer.
+task controller-to-voxel-camera
+  take controller, like voxel-camera-controller
+  take vertical-fov-radians, like float
+  take width, like number
+  take height, like number
+  like voxel-camera
+
+  firm forward
+    controller-forward-vector(controller.yaw-radians, controller.pitch-radians)
+  firm target, controller.position.add-vector(forward)
+
+  back
+    make-voxel-camera
+      bind position, controller.position
+      bind target, target
+      bind world-up, make-vector-3(0.0, 1.0, 0.0)
+      bind vertical-fov-radians, vertical-fov-radians
+      bind width, width
+      bind height, height
+      bind stationary-sample-index, controller.stationary-sample-index
+
+# Advance `controller` by `delta-seconds` under `input` with
+# surface-pinned zoom clamping so zooming or walking forward never
+# passes through `surface-distance` (respecting
+# `minimum-surface-clearance`).
+task step-camera-controller
+  take controller, like voxel-camera-controller
+  take input, like voxel-input-state
+  take delta-seconds, like float
+  take surface-distance, like float
+  like voxel-camera-controller
+
+  firm next-yaw
+    add(controller.yaw-radians, multiply(input.look-delta-x, controller.look-sensitivity))
+  firm next-pitch
+    clamp-float
+      add(controller.pitch-radians, multiply(input.look-delta-y, controller.look-sensitivity))
+      -1.52
+      1.52
+
+  firm forward, controller-forward-vector(next-yaw, next-pitch)
+  firm world-up, make-vector-3(0.0, 1.0, 0.0)
+  firm right, forward.cross(world-up).normalize()
+
+  flex speed, controller.move-speed
+  fork test, input.sprint
+    hold save speed, multiply(speed, controller.sprint-multiplier)
+
+  firm step-scale, multiply(speed, delta-seconds)
+  flex forward-input, 0.0
+  flex right-input, 0.0
+  flex up-input, 0.0
+
+  fork test, input.move-forward
+    hold save forward-input, add(forward-input, 1.0)
+  fork test, input.move-backward
+    hold save forward-input, subtract(forward-input, 1.0)
+  fork test, input.move-right
+    hold save right-input, add(right-input, 1.0)
+  fork test, input.move-left
+    hold save right-input, subtract(right-input, 1.0)
+  fork test, input.move-up
+    hold save up-input, add(up-input, 1.0)
+  fork test, input.move-down
+    hold save up-input, subtract(up-input, 1.0)
+
+  # Surface-pinned zoom step proportional to current surface distance,
+  # strictly clamped so the camera never penetrates closer than
+  # `minimum-surface-clearance`.
+  flex available-clearance, subtract(surface-distance, controller.minimum-surface-clearance)
+  fork test, is-below(available-clearance, 0.0)
+    hold save available-clearance, 0.0
+
+  flex forward-distance, multiply(forward-input, step-scale)
+  fork test, is-above(forward-distance, available-clearance)
+    hold save forward-distance, available-clearance
+
+  flex remaining-clearance, subtract(available-clearance, forward-distance)
+  fork test, is-below(remaining-clearance, 0.0)
+    hold save remaining-clearance, 0.0
+
+  flex zoom-distance, multiply(multiply(surface-distance, input.zoom-delta), 0.18)
+  fork test, is-above(zoom-distance, remaining-clearance)
+    hold save zoom-distance, remaining-clearance
+
+  firm total-forward, add(forward-distance, zoom-distance)
+  firm delta-forward, forward.scale(total-forward)
+  firm delta-right, right.scale(multiply(right-input, step-scale))
+  firm delta-up, world-up.scale(multiply(up-input, step-scale))
+  firm next-position
+    controller.position.add-vector(delta-forward).add-vector(delta-right).add-vector(delta-up)
+
+  flex next-pinned-distance, subtract(surface-distance, total-forward)
+  fork test, is-below(next-pinned-distance, controller.minimum-surface-clearance)
+    hold save next-pinned-distance, controller.minimum-surface-clearance
+
+  firm moved
+    or
+      is-above(absolute(forward-input), 0.0)
+      is-above(absolute(right-input), 0.0)
+      is-above(absolute(up-input), 0.0)
+      is-above(absolute(input.look-delta-x), 0.0)
+      is-above(absolute(input.look-delta-y), 0.0)
+      is-above(absolute(input.zoom-delta), 0.0)
+
+  flex next-sample-index, add(controller.stationary-sample-index, 1)
+  fork test, moved
+    hold save next-sample-index, 0
+
+  back
+    make voxel-camera-controller
+      bind position, next-position
+      bind yaw-radians, next-yaw
+      bind pitch-radians, next-pitch
+      bind move-speed, controller.move-speed
+      bind sprint-multiplier, controller.sprint-multiplier
+      bind look-sensitivity, controller.look-sensitivity
+      bind minimum-surface-clearance, controller.minimum-surface-clearance
+      bind pinned-surface-distance, next-pinned-distance
+      bind stationary-sample-index, next-sample-index
+      bind is-moving, moved
