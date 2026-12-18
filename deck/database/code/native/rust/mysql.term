@@ -1,445 +1,11 @@
-# Rust MySQL native backend wrapping `sqlx::MySqlPool`
-# (`MySqlConnectOptions` with TLS mode, `MySqlPoolOptions`,
-# parameterized `?` `.bind()`, and `pool.begin()` transactions).
-# Conforms to the exact host surface shared with
-# `native/node/mysql`, `native/swift/mysql`, and
-# `native/kotlin/mysql`.
+# Rust MySQL native backend backed by `./runtime/mysql.rs`,
+# wrapping `sqlx::MySqlPool` (`MySqlConnectOptions` with TLS
+# mode, `MySqlPoolOptions`, parameterized `?` `.bind()`, and
+# `pool.begin()` transactions).
+bind mysql, name 'global:mysql'
+
 load @term/base/list
   find list
-
-bind rust-mysql-connect
-  mark async
-  take host, like text
-  take port, like number
-  take user, like text
-  take password, like text
-  take database, like text
-  take tls, like boolean
-  take max-connections, like number
-  take connect-timeout-milliseconds, like number
-  like dynamic
-
-  case rust
-    role rust
-      {
-        let __host = ({host}).clone();
-        let __port = ({port}) as u16;
-        let __user = ({user}).clone();
-        let __password = ({password}).clone();
-        let __database = ({database}).clone();
-        let __tls = {tls};
-        let __max_conn = ({max-connections}).max(1) as u32;
-        let __timeout_ms = ({connect-timeout-milliseconds}).max(1) as u64;
-        async move {
-          let mut opts = sqlx::mysql::MySqlConnectOptions::new()
-            .host(&__host)
-            .port(__port)
-            .username(&__user)
-            .password(&__password)
-            .ssl_mode(if __tls { sqlx::mysql::MySqlSslMode::Required } else { sqlx::mysql::MySqlSslMode::Disabled });
-          if !__database.is_empty() {
-            opts = opts.database(&__database);
-          }
-          let pool_res = sqlx::mysql::MySqlPoolOptions::new()
-            .max_connections(__max_conn)
-            .acquire_timeout(std::time::Duration::from_millis(__timeout_ms))
-            .connect_with(opts)
-            .await;
-          let state: (std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>) = match pool_res {
-            Ok(pool) => (std::cell::RefCell::new(Some(pool)), std::cell::RefCell::new(None), std::cell::RefCell::new(String::new()), std::cell::RefCell::new(String::new()), std::cell::RefCell::new(String::new())),
-            Err(err) => (std::cell::RefCell::new(None), std::cell::RefCell::new(None), std::cell::RefCell::new(err.to_string()), std::cell::RefCell::new("connection_failed".to_string()), std::cell::RefCell::new("08S01".to_string())),
-          };
-          std::rc::Rc::new(state) as std::rc::Rc<dyn std::any::Any>
-        }
-      }
-
-bind rust-mysql-close
-  mark async
-  take handle, like dynamic
-  like void
-
-  case rust
-    role rust
-      {
-        let __h = ({handle}).clone();
-        async move {
-          if let Some(st) = __h.downcast_ref::<(std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>)>() {
-            let _ = st.1.borrow_mut().take();
-            if let Some(pool) = st.0.borrow_mut().take() {
-              pool.close().await;
-            }
-          }
-        }
-      }
-
-bind rust-mysql-query
-  mark async
-  take handle, like dynamic
-  take sql, like text
-  take parameters, like list, like unknown
-  like list, like dynamic
-
-  case rust
-    role rust
-      {
-        let __h = ({handle}).clone();
-        let __sql = ({sql}).clone();
-        let __params = ({parameters}).clone();
-        async move {
-          use sqlx::{Column, Row};
-          let mut out: Vec<std::rc::Rc<dyn std::any::Any>> = Vec::new();
-          if let Some(st) = __h.downcast_ref::<(std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>)>() {
-            st.2.borrow_mut().clear();
-            st.3.borrow_mut().clear();
-            st.4.borrow_mut().clear();
-            let mut q = sqlx::query(&__sql);
-            for item in __params.borrow().iter() {
-              if let Some(s) = item.downcast_ref::<String>() {
-                q = q.bind(s.clone());
-              } else if let Some(n) = item.downcast_ref::<i64>() {
-                q = q.bind(*n);
-              } else if let Some(f) = item.downcast_ref::<f64>() {
-                q = q.bind(*f);
-              } else if let Some(b) = item.downcast_ref::<bool>() {
-                q = q.bind(*b);
-              } else {
-                q = q.bind(Option::<String>::None);
-              }
-            }
-            let fetched = if let Some(mut conn) = st.1.borrow_mut().take() {
-              let res = q.fetch_all(&mut *conn).await;
-              *st.1.borrow_mut() = Some(conn);
-              res
-            } else if let Some(pool) = st.0.borrow().clone() {
-              q.fetch_all(&pool).await
-            } else {
-              Err(sqlx::Error::PoolClosed)
-            };
-            match fetched {
-              Ok(rows) => {
-                for row in rows {
-                  let mut map: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
-                  for (idx, col) in row.columns().iter().enumerate() {
-                    let val: Option<String> = row.try_get::<Option<String>, _>(idx).ok().flatten()
-                      .or_else(|| row.try_get::<Option<i64>, _>(idx).ok().flatten().map(|v| v.to_string()))
-                      .or_else(|| row.try_get::<Option<f64>, _>(idx).ok().flatten().map(|v| v.to_string()))
-                      .or_else(|| row.try_get::<Option<bool>, _>(idx).ok().flatten().map(|v| if v { "true".to_string() } else { "false".to_string() }));
-                    map.insert(col.name().to_string(), val);
-                  }
-                  out.push(std::rc::Rc::new(map) as std::rc::Rc<dyn std::any::Any>);
-                }
-              }
-              Err(err) => {
-                *st.2.borrow_mut() = err.to_string();
-                *st.3.borrow_mut() = "query_failed".to_string();
-                *st.4.borrow_mut() = "HY000".to_string();
-              }
-            }
-          }
-          std::rc::Rc::new(std::cell::RefCell::new(out))
-        }
-      }
-
-bind rust-mysql-execute
-  mark async
-  take handle, like dynamic
-  take sql, like text
-  take parameters, like list, like unknown
-  like dynamic
-
-  case rust
-    role rust
-      {
-        let __h = ({handle}).clone();
-        let __sql = ({sql}).clone();
-        let __params = ({parameters}).clone();
-        async move {
-          let mut summary: (i64, i64, i64) = (0, 0, 0);
-          if let Some(st) = __h.downcast_ref::<(std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>)>() {
-            st.2.borrow_mut().clear();
-            st.3.borrow_mut().clear();
-            st.4.borrow_mut().clear();
-            let mut q = sqlx::query(&__sql);
-            for item in __params.borrow().iter() {
-              if let Some(s) = item.downcast_ref::<String>() {
-                q = q.bind(s.clone());
-              } else if let Some(n) = item.downcast_ref::<i64>() {
-                q = q.bind(*n);
-              } else if let Some(f) = item.downcast_ref::<f64>() {
-                q = q.bind(*f);
-              } else if let Some(b) = item.downcast_ref::<bool>() {
-                q = q.bind(*b);
-              } else {
-                q = q.bind(Option::<String>::None);
-              }
-            }
-            let executed = if let Some(mut conn) = st.1.borrow_mut().take() {
-              let res = q.execute(&mut *conn).await;
-              *st.1.borrow_mut() = Some(conn);
-              res
-            } else if let Some(pool) = st.0.borrow().clone() {
-              q.execute(&pool).await
-            } else {
-              Err(sqlx::Error::PoolClosed)
-            };
-            match executed {
-              Ok(res) => {
-                summary = (res.rows_affected() as i64, res.last_insert_id() as i64, 0);
-              }
-              Err(err) => {
-                *st.2.borrow_mut() = err.to_string();
-                *st.3.borrow_mut() = "execute_failed".to_string();
-                *st.4.borrow_mut() = "HY000".to_string();
-              }
-            }
-          }
-          std::rc::Rc::new(summary) as std::rc::Rc<dyn std::any::Any>
-        }
-      }
-
-bind rust-mysql-result-affected
-  take raw, like dynamic
-  like number
-
-  case rust
-    role rust
-      ({raw}).downcast_ref::<(i64, i64, i64)>().map(|t| t.0).unwrap_or(0)
-
-bind rust-mysql-result-insert-id
-  take raw, like dynamic
-  like number
-
-  case rust
-    role rust
-      ({raw}).downcast_ref::<(i64, i64, i64)>().map(|t| t.1).unwrap_or(0)
-
-bind rust-mysql-result-warnings
-  take raw, like dynamic
-  like number
-
-  case rust
-    role rust
-      ({raw}).downcast_ref::<(i64, i64, i64)>().map(|t| t.2).unwrap_or(0)
-
-bind rust-mysql-checkout
-  mark async
-  take handle, like dynamic
-  like dynamic
-
-  case rust
-    role rust
-      {
-        let __h = ({handle}).clone();
-        async move {
-          let mut tx_state: (std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>) = (std::cell::RefCell::new(None), std::cell::RefCell::new(None), std::cell::RefCell::new(String::new()), std::cell::RefCell::new(String::new()), std::cell::RefCell::new(String::new()));
-          if let Some(st) = __h.downcast_ref::<(std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>)>() {
-            if let Some(pool) = st.0.borrow().clone() {
-              match pool.acquire().await {
-                Ok(conn) => {
-                  *tx_state.0.borrow_mut() = Some(pool);
-                  *tx_state.1.borrow_mut() = Some(conn);
-                }
-                Err(err) => {
-                  *tx_state.2.borrow_mut() = err.to_string();
-                  *tx_state.3.borrow_mut() = "checkout_failed".to_string();
-                  *tx_state.4.borrow_mut() = "08001".to_string();
-                }
-              }
-            } else {
-              *tx_state.2.borrow_mut() = "MySQL pool is not connected".to_string();
-              *tx_state.3.borrow_mut() = "not_connected".to_string();
-              *tx_state.4.borrow_mut() = "08003".to_string();
-            }
-          }
-          std::rc::Rc::new(tx_state) as std::rc::Rc<dyn std::any::Any>
-        }
-      }
-
-bind rust-mysql-release
-  mark async
-  take handle, like dynamic
-  like void
-
-  case rust
-    role rust
-      {
-        let __h = ({handle}).clone();
-        async move {
-          if let Some(st) = __h.downcast_ref::<(std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>)>() {
-            let _ = st.1.borrow_mut().take();
-          }
-        }
-      }
-
-bind rust-mysql-begin
-  mark async
-  take handle, like dynamic
-  like void
-
-  case rust
-    role rust
-      {
-        let __h = ({handle}).clone();
-        async move {
-          use sqlx::Executor;
-          if let Some(st) = __h.downcast_ref::<(std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>)>() {
-            if let Some(mut conn) = st.1.borrow_mut().take() {
-              if let Err(err) = conn.execute("BEGIN").await {
-                *st.2.borrow_mut() = err.to_string();
-                *st.3.borrow_mut() = "transaction_begin_failed".to_string();
-                *st.4.borrow_mut() = "25000".to_string();
-              }
-              *st.1.borrow_mut() = Some(conn);
-            }
-          }
-        }
-      }
-
-bind rust-mysql-commit
-  mark async
-  take handle, like dynamic
-  like void
-
-  case rust
-    role rust
-      {
-        let __h = ({handle}).clone();
-        async move {
-          use sqlx::Executor;
-          if let Some(st) = __h.downcast_ref::<(std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>)>() {
-            if let Some(mut conn) = st.1.borrow_mut().take() {
-              if let Err(err) = conn.execute("COMMIT").await {
-                *st.2.borrow_mut() = err.to_string();
-                *st.3.borrow_mut() = "transaction_commit_failed".to_string();
-                *st.4.borrow_mut() = "25000".to_string();
-              }
-              *st.1.borrow_mut() = Some(conn);
-            }
-          }
-        }
-      }
-
-bind rust-mysql-rollback
-  mark async
-  take handle, like dynamic
-  like void
-
-  case rust
-    role rust
-      {
-        let __h = ({handle}).clone();
-        async move {
-          use sqlx::Executor;
-          if let Some(st) = __h.downcast_ref::<(std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>)>() {
-            if let Some(mut conn) = st.1.borrow_mut().take() {
-              if let Err(err) = conn.execute("ROLLBACK").await {
-                *st.2.borrow_mut() = err.to_string();
-                *st.3.borrow_mut() = "transaction_rollback_failed".to_string();
-                *st.4.borrow_mut() = "25000".to_string();
-              }
-              *st.1.borrow_mut() = Some(conn);
-            }
-          }
-        }
-      }
-
-bind rust-mysql-take-error
-  take handle, like dynamic
-  like text
-
-  case rust
-    role rust
-      ({handle}).downcast_ref::<(std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>)>().map(|st| std::mem::take(&mut *st.2.borrow_mut())).unwrap_or_default()
-
-bind rust-mysql-take-error-code
-  take handle, like dynamic
-  like text
-
-  case rust
-    role rust
-      ({handle}).downcast_ref::<(std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>)>().map(|st| std::mem::take(&mut *st.3.borrow_mut())).unwrap_or_default()
-
-bind rust-mysql-take-sql-state
-  take handle, like dynamic
-  like text
-
-  case rust
-    role rust
-      ({handle}).downcast_ref::<(std::cell::RefCell<Option<sqlx::MySqlPool>>, std::cell::RefCell<Option<sqlx::pool::PoolConnection<sqlx::MySql>>>, std::cell::RefCell<String>, std::cell::RefCell<String>, std::cell::RefCell<String>)>().map(|st| std::mem::take(&mut *st.4.borrow_mut())).unwrap_or_default()
-
-bind rust-mysql-has-field
-  take row, like dynamic
-  take name, like text
-  like boolean
-
-  case rust
-    role rust
-      ({row}).downcast_ref::<std::collections::HashMap<String, Option<String>>>().is_some_and(|m| m.get(({name}).as_str()).is_some_and(|v| v.is_some()))
-
-bind rust-mysql-field
-  take row, like dynamic
-  take name, like text
-  like text
-
-  case rust
-    role rust
-      ({row}).downcast_ref::<std::collections::HashMap<String, Option<String>>>().and_then(|m| m.get(({name}).as_str()).and_then(|v| v.clone())).unwrap_or_default()
-
-bind rust-mysql-is-number
-  take row, like dynamic
-  take name, like text
-  like boolean
-
-  case rust
-    role rust
-      ({row}).downcast_ref::<std::collections::HashMap<String, Option<String>>>().and_then(|m| m.get(({name}).as_str()).and_then(|v| v.as_deref())).is_some_and(|s| { let t = s.trim(); !t.is_empty() && t.parse::<f64>().is_ok_and(|n| n.is_finite()) })
-
-bind rust-mysql-to-number
-  take row, like dynamic
-  take name, like text
-  like number
-
-  case rust
-    role rust
-      ({row}).downcast_ref::<std::collections::HashMap<String, Option<String>>>().and_then(|m| m.get(({name}).as_str()).and_then(|v| v.as_deref())).map(|s| { let t = s.trim(); t.parse::<i64>().unwrap_or_else(|_| t.parse::<f64>().map(|f| f as i64).unwrap_or(0)) }).unwrap_or(0)
-
-bind rust-mysql-is-boolean
-  take row, like dynamic
-  take name, like text
-  like boolean
-
-  case rust
-    role rust
-      ({row}).downcast_ref::<std::collections::HashMap<String, Option<String>>>().and_then(|m| m.get(({name}).as_str()).and_then(|v| v.as_deref())).is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "false" | "t" | "f" | "1" | "0"))
-
-bind rust-mysql-to-boolean
-  take row, like dynamic
-  take name, like text
-  like boolean
-
-  case rust
-    role rust
-      ({row}).downcast_ref::<std::collections::HashMap<String, Option<String>>>().and_then(|m| m.get(({name}).as_str()).and_then(|v| v.as_deref())).is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "t" | "1"))
-
-bind rust-mysql-make-row
-  take keys, like list, like text
-  take values, like list, like text
-  take present, like list, like boolean
-  like dynamic
-
-  case rust
-    role rust
-      {
-        let mut map: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
-        let ks = ({keys}).borrow();
-        let vs = ({values}).borrow();
-        let ps = ({present}).borrow();
-        for idx in 0..ks.len() {
-          let val = if ps.get(idx).copied().unwrap_or(false) { vs.get(idx).cloned() } else { None };
-          map.insert(ks[idx].clone(), val);
-        }
-        std::rc::Rc::new(map) as std::rc::Rc<dyn std::any::Any>
-      }
 
 task mysql-host-connect, mark async
   take host, like text
@@ -453,7 +19,7 @@ task mysql-host-connect, mark async
   like dynamic
 
   back
-    call rust-mysql-connect
+    mysql.connect
       bind host, host
       bind port, port
       bind user, user
@@ -468,9 +34,7 @@ task mysql-host-close, mark async
   take handle, like dynamic
   like void
 
-  call rust-mysql-close
-    bind handle, handle
-    wait true
+  mysql.close(handle, wait true)
 
 task mysql-host-query, mark async
   take handle, like dynamic
@@ -478,12 +42,7 @@ task mysql-host-query, mark async
   take parameters, like list, like unknown
   like list, like dynamic
 
-  back
-    call rust-mysql-query
-      bind handle, handle
-      bind sql, sql
-      bind parameters, parameters
-      wait true
+  back mysql.query(handle, sql, parameters, wait true)
 
 task mysql-host-execute, mark async
   take handle, like dynamic
@@ -491,131 +50,115 @@ task mysql-host-execute, mark async
   take parameters, like list, like unknown
   like dynamic
 
-  back
-    call rust-mysql-execute
-      bind handle, handle
-      bind sql, sql
-      bind parameters, parameters
-      wait true
+  back mysql.execute(handle, sql, parameters, wait true)
 
 task mysql-host-result-affected
   take raw, like dynamic
   like number
 
-  back rust-mysql-result-affected(raw)
+  back mysql.result-affected(raw)
 
 task mysql-host-result-insert-id
   take raw, like dynamic
   like number
 
-  back rust-mysql-result-insert-id(raw)
+  back mysql.result-insert-id(raw)
 
 task mysql-host-result-warnings
   take raw, like dynamic
   like number
 
-  back rust-mysql-result-warnings(raw)
+  back mysql.result-warnings(raw)
 
 task mysql-host-checkout, mark async
   take handle, like dynamic
   like dynamic
 
-  back
-    call rust-mysql-checkout
-      bind handle, handle
-      wait true
+  back mysql.checkout(handle, wait true)
 
 task mysql-host-release, mark async
   take handle, like dynamic
   like void
 
-  call rust-mysql-release
-    bind handle, handle
-    wait true
+  mysql.release(handle, wait true)
 
 task mysql-host-begin, mark async
   take handle, like dynamic
   like void
 
-  call rust-mysql-begin
-    bind handle, handle
-    wait true
+  mysql.begin(handle, wait true)
 
 task mysql-host-commit, mark async
   take handle, like dynamic
   like void
 
-  call rust-mysql-commit
-    bind handle, handle
-    wait true
+  mysql.commit(handle, wait true)
 
 task mysql-host-rollback, mark async
   take handle, like dynamic
   like void
 
-  call rust-mysql-rollback
-    bind handle, handle
-    wait true
+  mysql.rollback(handle, wait true)
 
 task mysql-host-take-error
   take handle, like dynamic
   like text
 
-  back rust-mysql-take-error(handle)
+  back mysql.take-error(handle)
 
 task mysql-host-take-error-code
   take handle, like dynamic
   like text
 
-  back rust-mysql-take-error-code(handle)
+  back mysql.take-error-code(handle)
 
 task mysql-host-take-sql-state
   take handle, like dynamic
   like text
 
-  back rust-mysql-take-sql-state(handle)
+  back mysql.take_sql_state handle
 
 task mysql-host-has-field
   take row, like dynamic
   take name, like text
   like boolean
 
-  back rust-mysql-has-field(row, name)
+  back mysql.has-field(row, name)
 
 task mysql-host-field
   take row, like dynamic
   take name, like text
   like text
 
-  back rust-mysql-field(row, name)
+  back mysql.field(row, name)
 
 task mysql-host-is-number
   take row, like dynamic
   take name, like text
   like boolean
 
-  back rust-mysql-is-number(row, name)
+  back mysql.is-number(row, name)
 
 task mysql-host-to-number
   take row, like dynamic
   take name, like text
   like number
 
-  back rust-mysql-to-number(row, name)
+  back mysql.to-number(row, name)
 
 task mysql-host-is-boolean
   take row, like dynamic
   take name, like text
   like boolean
 
-  back rust-mysql-is-boolean(row, name)
+  back mysql.is-boolean(row, name)
 
 task mysql-host-to-boolean
   take row, like dynamic
   take name, like text
   like boolean
 
-  back rust-mysql-to-boolean(row, name)
+  back mysql.to-boolean(row, name)
 
 task mysql-host-make-row
   take keys, like list, like text
@@ -623,4 +166,4 @@ task mysql-host-make-row
   take present, like list, like boolean
   like dynamic
 
-  back rust-mysql-make-row(keys, values, present)
+  back mysql.make-row(keys, values, present)

@@ -2,6 +2,10 @@
 // helpers for `@tree/display/dom/native/browser/page`.
 // Bound via `bind page-host, name 'global:page-host'` in `../page.term`.
 const pageHost = {
+  hasDocument(): boolean {
+    return typeof document !== 'undefined'
+  },
+
   readLocationUrl(): string {
     if (typeof window === 'undefined' || !window.location) {
       return '/'

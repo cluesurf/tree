@@ -1,14 +1,21 @@
-# Native Rust HTTP/1.1 + streaming + WebSocket transport over
-# hyper 1, tokio (`LocalSet` on a current-thread runtime so
-# Term's single-threaded `Rc`/`RefCell` router and async
-# handlers run directly with zero thread-hopping),
-# `http-body-util::StreamBody`, and `tokio-tungstenite`. Matches
+# Native Rust HTTP/1.1 + streaming + WebSocket transport via
+# `./runtime/rust-http.rs` over `hyper::server::conn::http1`
+# (`.with_upgrades()`), `tokio::net::TcpListener` (`LocalSet` on
+# a current-thread runtime so Term's single-threaded
+# `Rc`/`RefCell` router and async handlers run directly with
+# zero thread-hopping), counted wire-byte `PAYLOAD_TOO_LARGE`
+# enforcement, bounded `tokio::sync::mpsc::channel` +
+# `tokio::sync::Semaphore` (`OwnedSemaphorePermit`),
+# `http_body_util::StreamBody`, `hyper::upgrade::on`, and
+# `tokio_tungstenite::WebSocketStream::from_raw_socket`. Matches
 # the exact uniform `request`, `response`, `headers`,
 # multi-value `extra-headers`, streaming `stream-producer`, and
 # WebSocket upgrade contract of `native/node/serve` and
 # `native/cloudflare/serve`. All route matching stays in the
 # shared trie router (`../../http` `handle-request`) and all
 # answer classification stays in `../answer-kind`.
+bind rust-http, name 'global:rust-http'
+
 load ../../http
   find server
   find async-server
@@ -106,19 +113,24 @@ form wire-response
   link headers, like list, like header-pair
   link body, like bytes
   link omit-body, like boolean
+
   link stream, like maybe, like stream-producer
     fall make none
+
   link on-complete, like maybe, like task, like void
     fall make none
 
 # Run a hyper 1 + tokio async HTTP/1.1 server bound to
 # `host:port`, enforcing counted wire-byte body limits (`413`),
 # passing raw query strings and raw wire bytes to Term,
-# streaming chunked bodies via bounded `mpsc::channel` + byte
-# semaphore permits (`OwnedSemaphorePermit`), handling WebSocket
-# upgrades via `hyper::upgrade::on` + `tokio-tungstenite`, and
+# streaming chunked bodies via bounded
+# `tokio::sync::mpsc::channel`
+#
+# + `tokio::sync::Semaphore` permits (`OwnedSemaphorePermit`),
+# handling WebSocket upgrades via `hyper::upgrade::on` +
+# `tokio_tungstenite::WebSocketStream::from_raw_socket`, and
 # stopping cleanly on Ctrl-C.
-bind rust-http-listen
+task rust-http-listen
   take host, like text
   take port, like u16
   take resolve-maximum-wire-bytes
@@ -220,607 +232,27 @@ bind rust-http-listen
       like void
   like void
 
-  case rust
-    role rust
-      {
-        struct __TermChunkStream {
-          rx: tokio::sync::mpsc::Receiver<(bytes::Bytes, tokio::sync::OwnedSemaphorePermit)>,
-          _drop_tx: Option<tokio::sync::oneshot::Sender<()>>,
-        }
-        impl futures_util::Stream for __TermChunkStream {
-          type Item = Result<hyper::body::Frame<bytes::Bytes>, std::convert::Infallible>;
-          fn poll_next(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-          ) -> std::task::Poll<Option<Self::Item>> {
-            match self.rx.poll_recv(cx) {
-              std::task::Poll::Ready(Some((chunk, _permit))) => {
-                std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
-              }
-              std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-              std::task::Poll::Pending => std::task::Poll::Pending,
-            }
-          }
-        }
-        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-          let local = tokio::task::LocalSet::new();
-          let bind_host = ({host}).clone();
-          let bind_port = ({port}) as u16;
-          let limit_resolver = ({resolve-maximum-wire-bytes}).clone();
-          let handler = ({dispatch}).clone();
-          let stream_starter = ({start-stream}).clone();
-          let ws_list = ({ws-handlers}).clone();
-          let ws_matcher = ({match-ws}).clone();
-          let ws_req_builder = ({make-ws-req}).clone();
-          let ws_origin_checker = ({ws-check-origin}).clone();
-          let ws_opener = ({ws-open}).clone();
-          let ws_on_text = ({ws-text}).clone();
-          let ws_on_bin = ({ws-bin}).clone();
-          let ws_on_close = ({ws-close}).clone();
-          let ws_on_err = ({ws-err}).clone();
-          local.block_on(&rt, async move {
-            let listener = match tokio::net::TcpListener::bind((bind_host.as_str(), bind_port)).await {
-              Ok(l) => l,
-              Err(err) => {
-                eprintln!("http bind {}:{} failed: {}", bind_host, bind_port, err);
-                return;
-              }
-            };
-            let bound_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(bind_port);
-            eprintln!("listening on http://{}:{}", bind_host, bound_port);
-            let in_flight = std::rc::Rc::new(std::cell::Cell::new(0_usize));
-            let idle_notify = std::rc::Rc::new(tokio::sync::Notify::new());
-            let draining = std::rc::Rc::new(std::cell::Cell::new(false));
-            loop {
-              tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                  draining.set(true);
-                  break;
-                }
-                accepted = listener.accept() => {
-                  let (stream, _) = match accepted {
-                    Ok(pair) => pair,
-                    Err(_) => continue,
-                  };
-                  let conn_handler = handler.clone();
-                  let conn_stream_starter = stream_starter.clone();
-                  let conn_ws_list = ws_list.clone();
-                  let conn_ws_matcher = ws_matcher.clone();
-                  let conn_ws_req_builder = ws_req_builder.clone();
-                  let conn_ws_origin_checker = ws_origin_checker.clone();
-                  let conn_ws_opener = ws_opener.clone();
-                  let conn_ws_on_text = ws_on_text.clone();
-                  let conn_ws_on_bin = ws_on_bin.clone();
-                  let conn_ws_on_close = ws_on_close.clone();
-                  let conn_ws_on_err = ws_on_err.clone();
-                  let conn_limit_resolver = limit_resolver.clone();
-                  let conn_in_flight = in_flight.clone();
-                  let conn_idle_notify = idle_notify.clone();
-                  let conn_draining = draining.clone();
-                  tokio::task::spawn_local(async move {
-                    let io = hyper_util::rt::TokioIo::new(stream);
-                    let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                      let req_handler = conn_handler.clone();
-                      let req_stream_starter = conn_stream_starter.clone();
-                      let req_ws_list = conn_ws_list.clone();
-                      let req_ws_matcher = conn_ws_matcher.clone();
-                      let req_ws_req_builder = conn_ws_req_builder.clone();
-                      let req_ws_origin_checker = conn_ws_origin_checker.clone();
-                      let req_ws_opener = conn_ws_opener.clone();
-                      let req_ws_on_text = conn_ws_on_text.clone();
-                      let req_ws_on_bin = conn_ws_on_bin.clone();
-                      let req_ws_on_close = conn_ws_on_close.clone();
-                      let req_ws_on_err = conn_ws_on_err.clone();
-                      let req_limit_resolver = conn_limit_resolver.clone();
-                      let req_in_flight = conn_in_flight.clone();
-                      let req_idle_notify = conn_idle_notify.clone();
-                      let req_draining = conn_draining.clone();
-                      async move {
-                        if req_draining.get() {
-                          let reply = hyper::Response::builder()
-                            .status(hyper::StatusCode::SERVICE_UNAVAILABLE)
-                            .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                            .header(hyper::header::CONNECTION, "close")
-                            .body(http_body_util::Either::Left(http_body_util::Full::new(
-                              bytes::Bytes::from_static(b"Service Unavailable"),
-                            )))
-                            .unwrap_or_else(|_| {
-                              hyper::Response::new(http_body_util::Either::Left(
-                                http_body_util::Full::new(bytes::Bytes::new()),
-                              ))
-                            });
-                          return Ok::<_, std::convert::Infallible>(reply);
-                        }
-                        struct __TermInFlightGuard {
-                          count: std::rc::Rc<std::cell::Cell<usize>>,
-                          notify: std::rc::Rc<tokio::sync::Notify>,
-                        }
-                        impl Drop for __TermInFlightGuard {
-                          fn drop(&mut self) {
-                            let next = self.count.get().saturating_sub(1);
-                            self.count.set(next);
-                            if next == 0 {
-                              self.notify.notify_waiters();
-                            }
-                          }
-                        }
-                        req_in_flight.set(req_in_flight.get().saturating_add(1));
-                        let _in_flight_guard = __TermInFlightGuard {
-                          count: req_in_flight.clone(),
-                          notify: req_idle_notify.clone(),
-                        };
-                        let method = req.method().as_str().to_string();
-                        let path = req.uri().path().to_string();
-                        let raw_query = req.uri().query().unwrap_or("").to_string();
-                        let mut header_map = TermMap::new();
-                        for (name, value) in req.headers().iter() {
-                          let key = name.as_str().to_ascii_lowercase();
-                          let val = String::from_utf8_lossy(value.as_bytes()).into_owned();
-                          let next_val = match header_map.get(key.as_str()) {
-                            Some(existing) if key == "cookie" => format!("{}; {}", existing, val),
-                            Some(existing) => format!("{}, {}", existing, val),
-                            None => val,
-                          };
-                          header_map.insert(key.as_str().into(), next_val);
-                        }
-                        let is_ws_upgrade = req
-                          .headers()
-                          .get(hyper::header::UPGRADE)
-                          .and_then(|v| v.to_str().ok())
-                          .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-                        let ws_key = req
-                          .headers()
-                          .get("sec-websocket-key")
-                          .and_then(|v| v.to_str().ok())
-                          .map(|s| s.to_string());
-                        let header_rc = std::rc::Rc::new(std::cell::RefCell::new(header_map));
-                        if is_ws_upgrade {
-                          if let Some(client_key) = ws_key {
-                            if let Maybe::Some { value: ws_upgrade } =
-                              req_ws_matcher(req_ws_list.clone(), path.clone())
-                            {
-                              let term_req = req_ws_req_builder(
-                                method.clone(),
-                                path.clone(),
-                                raw_query.clone(),
-                                header_rc.clone(),
-                              );
-                              if !req_ws_origin_checker(ws_upgrade.clone(), term_req.clone()) {
-                                let reply = hyper::Response::builder()
-                                  .status(hyper::StatusCode::FORBIDDEN)
-                                  .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                                  .body(http_body_util::Either::Left(http_body_util::Full::new(
-                                    bytes::Bytes::from_static(b"forbidden websocket origin"),
-                                  )))
-                                  .unwrap_or_else(|_| {
-                                    hyper::Response::new(http_body_util::Either::Left(
-                                      http_body_util::Full::new(bytes::Bytes::new()),
-                                    ))
-                                  });
-                                return Ok::<_, std::convert::Infallible>(reply);
-                              }
-                              let accept_key =
-                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
-                                  client_key.as_bytes(),
-                                );
-                              let on_upgrade = hyper::upgrade::on(req);
-                              tokio::task::spawn_local(async move {
-                                if let Ok(upgraded) = on_upgrade.await {
-                                  let ws_io = hyper_util::rt::TokioIo::new(upgraded);
-                                  let mut ws_stream =
-                                    tokio_tungstenite::WebSocketStream::from_raw_socket(
-                                      ws_io,
-                                      tokio_tungstenite::tungstenite::protocol::Role::Server,
-                                      None,
-                                    )
-                                    .await;
-                                  let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<
-                                    tokio_tungstenite::tungstenite::Message,
-                                  >(64);
-                                  let out_slot =
-                                    std::rc::Rc::new(std::cell::RefCell::new(Some(out_tx)));
-                                  let send_text_slot = out_slot.clone();
-                                  let send_text_fn: std::rc::Rc<dyn Fn(String)> =
-                                    std::rc::Rc::new(move |data: String| {
-                                      if let Some(tx) = send_text_slot.borrow().as_ref() {
-                                        let _ = tx.try_send(
-                                          tokio_tungstenite::tungstenite::Message::Text(data.into()),
-                                        );
-                                      }
-                                    });
-                                  let send_bin_slot = out_slot.clone();
-                                  let send_bin_fn: std::rc::Rc<dyn Fn(Vec<u8>)> =
-                                    std::rc::Rc::new(move |data: Vec<u8>| {
-                                      if let Some(tx) = send_bin_slot.borrow().as_ref() {
-                                        let _ = tx.try_send(
-                                          tokio_tungstenite::tungstenite::Message::Binary(
-                                            data.into(),
-                                          ),
-                                        );
-                                      }
-                                    });
-                                  let close_slot = out_slot.clone();
-                                  let close_fn: std::rc::Rc<dyn Fn(i64, String)> =
-                                    std::rc::Rc::new(move |code: i64, reason: String| {
-                                      if let Some(tx) = close_slot.borrow_mut().take() {
-                                        let frame =
-                                          tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                                            code: (code as u16).into(),
-                                            reason: reason.into(),
-                                          };
-                                        let _ = tx.try_send(
-                                          tokio_tungstenite::tungstenite::Message::Close(Some(
-                                            frame,
-                                          )),
-                                        );
-                                      }
-                                    });
-                                  let term_sock = req_ws_opener(
-                                    ws_upgrade,
-                                    term_req,
-                                    send_text_fn,
-                                    send_bin_fn,
-                                    close_fn,
-                                  );
-                                  let mut closed_reported = false;
-                                  loop {
-                                    tokio::select! {
-                                      outbound = out_rx.recv() => {
-                                        match outbound {
-                                          Some(msg) => {
-                                            let is_close = matches!(
-                                              msg,
-                                              tokio_tungstenite::tungstenite::Message::Close(_)
-                                            );
-                                            if futures_util::SinkExt::send(&mut ws_stream, msg)
-                                              .await
-                                              .is_err()
-                                              || is_close
-                                            {
-                                              break;
-                                            }
-                                          }
-                                          None => break,
-                                        }
-                                      }
-                                      inbound = futures_util::StreamExt::next(&mut ws_stream) => {
-                                        match inbound {
-                                          Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) => {
-                                            req_ws_on_text(term_sock.clone(), txt.to_string());
-                                          }
-                                          Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bin))) => {
-                                            req_ws_on_bin(term_sock.clone(), bin.to_vec());
-                                          }
-                                          Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => {
-                                            let _ = futures_util::SinkExt::send(
-                                              &mut ws_stream,
-                                              tokio_tungstenite::tungstenite::Message::Pong(payload),
-                                            )
-                                            .await;
-                                          }
-                                          Some(Ok(tokio_tungstenite::tungstenite::Message::Close(frame))) => {
-                                            let (code, reason) = match frame {
-                                              Some(f) => (u16::from(f.code) as i64, f.reason.to_string()),
-                                              None => (1000_i64, String::new()),
-                                            };
-                                            closed_reported = true;
-                                            req_ws_on_close(term_sock.clone(), code, reason);
-                                            break;
-                                          }
-                                          Some(Ok(_)) => {}
-                                          Some(Err(err)) => {
-                                            req_ws_on_err(term_sock.clone(), err.to_string());
-                                            break;
-                                          }
-                                          None => break,
-                                        }
-                                      }
-                                    }
-                                  }
-                                  if !closed_reported {
-                                    req_ws_on_close(term_sock, 1006_i64, String::new());
-                                  }
-                                }
-                              });
-                              let reply = hyper::Response::builder()
-                                .status(hyper::StatusCode::SWITCHING_PROTOCOLS)
-                                .header(hyper::header::UPGRADE, "websocket")
-                                .header(hyper::header::CONNECTION, "Upgrade")
-                                .header("sec-websocket-accept", accept_key)
-                                .body(http_body_util::Either::Left(http_body_util::Full::new(
-                                  bytes::Bytes::new(),
-                                )))
-                                .unwrap_or_else(|_| {
-                                  hyper::Response::new(http_body_util::Either::Left(
-                                    http_body_util::Full::new(bytes::Bytes::new()),
-                                  ))
-                                });
-                              return Ok::<_, std::convert::Infallible>(reply);
-                            }
-                          }
-                        }
-                        let req_max_wire = (req_limit_resolver(method.clone(), path.clone())) as usize;
-                        let declared_too_large = req_max_wire > 0
-                          && req
-                            .headers()
-                            .get(hyper::header::CONTENT_LENGTH)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.trim().parse::<usize>().ok())
-                            .is_some_and(|n| n > req_max_wire);
-                        if declared_too_large {
-                          let reply = hyper::Response::builder()
-                            .status(hyper::StatusCode::PAYLOAD_TOO_LARGE)
-                            .header(hyper::header::CONTENT_LENGTH, "0")
-                            .body(http_body_util::Either::Left(http_body_util::Full::new(
-                              bytes::Bytes::new(),
-                            )))
-                            .unwrap_or_else(|_| {
-                              hyper::Response::new(http_body_util::Either::Left(
-                                http_body_util::Full::new(bytes::Bytes::new()),
-                              ))
-                            });
-                          return Ok::<_, std::convert::Infallible>(reply);
-                        }
-                        let mut body_bytes: Vec<u8> = Vec::new();
-                        if method != "GET" && method != "HEAD" {
-                          let mut incoming_body = req.into_body();
-                          let mut too_large = false;
-                          let mut body_read_failed = false;
-                          while let Some(frame_res) =
-                            http_body_util::BodyExt::frame(&mut incoming_body).await
-                          {
-                            match frame_res {
-                              Ok(frame) => {
-                                if let Some(data) = frame.data_ref() {
-                                  if req_max_wire > 0
-                                    && body_bytes.len().saturating_add(data.len()) > req_max_wire
-                                  {
-                                    too_large = true;
-                                    break;
-                                  }
-                                  body_bytes.extend_from_slice(data);
-                                }
-                              }
-                              Err(_) => {
-                                body_read_failed = true;
-                                break;
-                              }
-                            }
-                          }
-                          if body_read_failed {
-                            let reply = hyper::Response::builder()
-                              .status(hyper::StatusCode::BAD_REQUEST)
-                              .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                              .body(http_body_util::Either::Left(http_body_util::Full::new(
-                                bytes::Bytes::from_static(b"incomplete request body"),
-                              )))
-                              .unwrap_or_else(|_| {
-                                hyper::Response::new(http_body_util::Either::Left(
-                                  http_body_util::Full::new(bytes::Bytes::new()),
-                                ))
-                              });
-                            return Ok::<_, std::convert::Infallible>(reply);
-                          }
-                          if too_large {
-                            let reply = hyper::Response::builder()
-                              .status(hyper::StatusCode::PAYLOAD_TOO_LARGE)
-                              .header(hyper::header::CONTENT_LENGTH, "0")
-                              .body(http_body_util::Either::Left(http_body_util::Full::new(
-                                bytes::Bytes::new(),
-                              )))
-                              .unwrap_or_else(|_| {
-                                hyper::Response::new(http_body_util::Either::Left(
-                                  http_body_util::Full::new(bytes::Bytes::new()),
-                                ))
-                              });
-                            return Ok::<_, std::convert::Infallible>(reply);
-                          }
-                        }
-                        let wire = req_handler(method, path, raw_query, header_rc, body_bytes).await;
-                        let status = hyper::StatusCode::from_u16(wire.status as u16)
-                          .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
-                        let mut builder = hyper::Response::builder().status(status);
-                        let completion_cb = match wire.on_complete {
-                          Maybe::Some { value: cb } => Some(cb),
-                          Maybe::None => None,
-                        };
-                        if let (false, Maybe::Some { value: producer }) = (wire.omit_body, wire.stream) {
-                          for pair in wire.headers.borrow().iter() {
-                            if pair.name.eq_ignore_ascii_case("content-length") {
-                              continue;
-                            }
-                            if let (Ok(hname), Ok(hval)) = (
-                              hyper::header::HeaderName::from_bytes(pair.name.as_bytes()),
-                              hyper::header::HeaderValue::from_str(pair.value.as_str()),
-                            ) {
-                              builder = builder.header(hname, hval);
-                            }
-                          }
-                          const STREAM_BYTE_BUDGET: usize = 65536;
-                          const STREAM_SLOT_BUDGET: usize = 32;
-                          let (tx, rx) = tokio::sync::mpsc::channel::<(
-                            bytes::Bytes,
-                            tokio::sync::OwnedSemaphorePermit,
-                          )>(STREAM_SLOT_BUDGET);
-                          let byte_sem =
-                            std::sync::Arc::new(tokio::sync::Semaphore::new(STREAM_BYTE_BUDGET));
-                          let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>();
-                          let tx_slot = std::rc::Rc::new(std::cell::RefCell::new(Some(tx)));
-                          let close_cbs: std::rc::Rc<
-                            std::cell::RefCell<Vec<std::rc::Rc<dyn Fn()>>>,
-                          > = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                          let notified = std::rc::Rc::new(std::cell::Cell::new(false));
-                          let completion_slot =
-                            std::rc::Rc::new(std::cell::RefCell::new(completion_cb));
-                          let drop_tx_slot = tx_slot.clone();
-                          let drop_cbs = close_cbs.clone();
-                          let drop_notified = notified.clone();
-                          let drop_complete = completion_slot.clone();
-                          tokio::task::spawn_local(async move {
-                            let _ = drop_rx.await;
-                            *drop_tx_slot.borrow_mut() = None;
-                            if !drop_notified.replace(true) {
-                              let pending = std::mem::take(&mut *drop_cbs.borrow_mut());
-                              for cb in pending {
-                                cb();
-                              }
-                            }
-                            if let Some(done_cb) = drop_complete.borrow_mut().take() {
-                              done_cb();
-                            }
-                          });
-                          let close_tx_slot = tx_slot.clone();
-                          let close_cbs_ref = close_cbs.clone();
-                          let close_notified = notified.clone();
-                          let close_complete = completion_slot.clone();
-                          let close_fn: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
-                            *close_tx_slot.borrow_mut() = None;
-                            if !close_notified.replace(true) {
-                              let pending = std::mem::take(&mut *close_cbs_ref.borrow_mut());
-                              for cb in pending {
-                                cb();
-                              }
-                            }
-                            if let Some(done_cb) = close_complete.borrow_mut().take() {
-                              done_cb();
-                            }
-                          });
-                          let write_slot = tx_slot.clone();
-                          let write_sem = byte_sem.clone();
-                          let write_close = close_fn.clone();
-                          let write_fn: std::rc::Rc<dyn Fn(String)> =
-                            std::rc::Rc::new(move |chunk: String| {
-                              let data = bytes::Bytes::from(chunk.into_bytes());
-                              let charge = data.len().clamp(1, STREAM_BYTE_BUDGET) as u32;
-                              let sent = if let Some(sender) = write_slot.borrow().as_ref() {
-                                match write_sem.clone().try_acquire_many_owned(charge) {
-                                  Ok(permit) => sender.try_send((data, permit)).is_ok(),
-                                  Err(_) => false,
-                                }
-                              } else {
-                                false
-                              };
-                              if !sent {
-                                write_close();
-                              }
-                            });
-                          let write_async_slot = tx_slot.clone();
-                          let write_async_sem = byte_sem.clone();
-                          let write_async_fn: std::rc::Rc<
-                            dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>,
-                          > = std::rc::Rc::new(move |chunk: String| {
-                            let tx_opt = write_async_slot.borrow().clone();
-                            let sem = write_async_sem.clone();
-                            Box::pin(async move {
-                              let Some(sender) = tx_opt else {
-                                return false;
-                              };
-                              let data = bytes::Bytes::from(chunk.into_bytes());
-                              let charge = data.len().clamp(1, STREAM_BYTE_BUDGET) as u32;
-                              let Ok(permit) = sem.acquire_many_owned(charge).await else {
-                                return false;
-                              };
-                              sender.send((data, permit)).await.is_ok()
-                            })
-                          });
-                          let flush_fn: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(|| {});
-                          let reg_cbs = close_cbs.clone();
-                          let reg_notified = notified.clone();
-                          let on_close_fn: std::rc::Rc<dyn Fn(std::rc::Rc<dyn Fn()>)> =
-                            std::rc::Rc::new(move |cb: std::rc::Rc<dyn Fn()>| {
-                              if reg_notified.get() {
-                                cb();
-                              } else {
-                                reg_cbs.borrow_mut().push(cb);
-                              }
-                            });
-                          let final_close = close_fn.clone();
-                          req_in_flight.set(req_in_flight.get().saturating_add(1));
-                          let stream_in_flight_guard = __TermInFlightGuard {
-                            count: req_in_flight.clone(),
-                            notify: req_idle_notify.clone(),
-                          };
-                          tokio::task::spawn_local(async move {
-                            let _stream_guard = stream_in_flight_guard;
-                            req_stream_starter(
-                              producer,
-                              write_fn,
-                              write_async_fn,
-                              flush_fn,
-                              close_fn,
-                              on_close_fn,
-                            )
-                            .await;
-                            final_close();
-                          });
-                          let stream_body = http_body_util::StreamBody::new(__TermChunkStream {
-                            rx,
-                            _drop_tx: Some(drop_tx),
-                          });
-                          let reply = builder
-                            .body(http_body_util::Either::Right(stream_body))
-                            .unwrap_or_else(|_| {
-                              hyper::Response::new(http_body_util::Either::Left(
-                                http_body_util::Full::new(bytes::Bytes::new()),
-                              ))
-                            });
-                          return Ok::<_, std::convert::Infallible>(reply);
-                        }
-                        if let Some(done_cb) = completion_cb {
-                          done_cb();
-                        }
-                        let mut has_content_length = false;
-                        for pair in wire.headers.borrow().iter() {
-                          if pair.name.eq_ignore_ascii_case("content-length") {
-                            has_content_length = true;
-                          }
-                          if let (Ok(hname), Ok(hval)) = (
-                            hyper::header::HeaderName::from_bytes(pair.name.as_bytes()),
-                            hyper::header::HeaderValue::from_str(pair.value.as_str()),
-                          ) {
-                            builder = builder.header(hname, hval);
-                          }
-                        }
-                        let out_bytes = if wire.omit_body { Vec::new() } else { wire.body };
-                        if !wire.omit_body && !has_content_length {
-                          if let Ok(len_val) =
-                            hyper::header::HeaderValue::from_str(&out_bytes.len().to_string())
-                          {
-                            builder = builder.header(hyper::header::CONTENT_LENGTH, len_val);
-                          }
-                        }
-                        let reply = builder
-                          .body(http_body_util::Either::Left(http_body_util::Full::new(
-                            bytes::Bytes::from(out_bytes),
-                          )))
-                          .unwrap_or_else(|_| {
-                            hyper::Response::new(http_body_util::Either::Left(
-                              http_body_util::Full::new(bytes::Bytes::new()),
-                            ))
-                          });
-                        Ok::<_, std::convert::Infallible>(reply)
-                      }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                      .serve_connection(io, svc)
-                      .with_upgrades()
-                      .await;
-                  });
-                }
-              }
-            }
-            // Stop accepting new TCP connections first, then wait up to 10 seconds
-            // for active hyper handlers to finish gracefully before shutting down.
-            drop(listener);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-              while in_flight.get() > 0 {
-                idle_notify.notified().await;
-              }
-            })
-            .await;
-          });
-        }
-      }
+  fork
+    mark unsafe
+    rust-http.listen host
+      port
+      resolve-maximum-wire-bytes
+      dispatch
+      start-stream
+      ws-handlers
+      match-ws
+      make-ws-req
+      ws-check-origin
+      ws-open
+      ws-text
+      ws-bin
+      ws-close
+      ws-err
+
+  halt take
+    take problem
+
+    read problem
 
 # Merge `second` headers over `first` without mutating either
 # map.
@@ -841,10 +273,12 @@ task merge-headers, mark private
 
   walk keys(first)
     take site, name key
+
     set(out, key, get-or(first, key, ''))
 
   walk keys(second)
     take site, name key
+
     set(out, key, get-or(second, key, ''))
 
   back out
@@ -877,6 +311,7 @@ task collect-wire-headers, mark private
 
   walk keys(base-headers)
     take site, name key
+
     call push
       bind list, out
       bind item
@@ -886,6 +321,7 @@ task collect-wire-headers, mark private
 
   walk extra
     take site, name pair
+
     call push
       bind list, out
       bind item, pair
@@ -914,7 +350,9 @@ task fetch-rust-upstream
   fork test
     hook test, not(is-safe-upstream-url(target-url))
     hold
-      firm err-headers, single-header('content-type', 'text/plain; charset=utf-8')
+      firm err-headers
+        single-header('content-type', 'text/plain; charset=utf-8')
+
       flex no-extra, like list, like header-pair
         make list
 
@@ -937,6 +375,7 @@ task fetch-rust-upstream
       like text
       like text
     make hash
+
   flex failed-status, 0
   flex upstream-status, 502
   flex upstream-headers, make hash
@@ -953,7 +392,9 @@ task fetch-rust-upstream
         bind timeout, timeout-ms
         bind redirect, 'manual'
         wait true
+
     save upstream-status, exchange.status
+
     firm safe-names
       make list
         'content-type'
@@ -965,23 +406,29 @@ task fetch-rust-upstream
         'accept-ranges'
         'content-range'
         'expires'
+
     walk safe-names
       take site, name header-name
 
       fork test
         hook test, has(exchange.headers, header-name)
         hold
-          set(upstream-headers, header-name, get-or(exchange.headers, header-name, ''))
+          set upstream-headers
+            header-name
+            get-or(exchange.headers, header-name, '')
+
     fork test
       hook test, not(has(upstream-headers, 'content-type'))
       hold
         set(upstream-headers, 'content-type', 'application/octet-stream')
+
     fork test
       hook test, is-head
       hold
         cancel-exchange(exchange)
       miss
-        save upstream-bytes, read-exchange(exchange, maximum-decoded-bytes, wait true)
+        save upstream-bytes
+          read-exchange(exchange, maximum-decoded-bytes, wait true)
 
   halt take
     take problem
@@ -1003,7 +450,9 @@ task fetch-rust-upstream
         hold
           save message, 'Gateway Timeout'
 
-      firm err-headers, single-header('content-type', 'text/plain; charset=utf-8')
+      firm err-headers
+        single-header('content-type', 'text/plain; charset=utf-8')
+
       flex no-extra, like list, like header-pair
         make list
 
@@ -1065,6 +514,7 @@ task build-wire-response
   sift answer.upstream
     case some
       link spec
+
       back
         call fetch-rust-upstream
           bind target-url, spec.url
@@ -1074,6 +524,7 @@ task build-wire-response
           bind is-head, is-head
           bind given, given
           bind extra, extra
+          wait true
 
     case none
       read code
@@ -1091,7 +542,8 @@ task build-wire-response
         not(proxied)
         not(redirect)
     hold
-      firm sent, merge-headers(given, single-header('Vary', 'Accept-Encoding'))
+      firm sent
+        merge-headers(given, single-header('Vary', 'Accept-Encoding'))
 
       back
         make wire-response
@@ -1128,6 +580,7 @@ task build-wire-response
           bind is-head, is-head
           bind given, given
           bind extra, extra
+          wait true
 
   # 3xx redirect with target URL in body, preserving handler
   # headers and extra multi-value headers (e.g. Set-Cookie)
@@ -1140,7 +593,10 @@ task build-wire-response
           back
             make wire-response
               bind status, 400
-              bind headers, collect-wire-headers(single-header('Content-Type', 'text/plain; charset=utf-8'), extra)
+              bind headers
+                collect-wire-headers
+                  single-header('Content-Type', 'text/plain; charset=utf-8')
+                  extra
               bind body, from-text('invalid redirect location')
               bind omit-body, is-head
 
@@ -1156,12 +612,19 @@ task build-wire-response
   # static asset inferred by path extension. Only treat 2xx
   # payloads as base64-encoded binary assets so 404/error text
   # responses on `.png`/`.wasm` paths are never corrupted.
-  firm is-success-status, and(is-minimum(read(code), 200), is-below(read(code), 300))
+  firm is-success-status
+    and
+      is-minimum(read(code), 200)
+      is-below(read(code), 300)
 
   fork test
-    hook test, and(is-unequal(asset-content-type, ''), is-success-status)
+    hook test
+      and
+        is-unequal(asset-content-type, '')
+        is-success-status
     hold
-      firm sent, merge-headers(single-header('Content-Type', asset-content-type), given)
+      firm sent
+        merge-headers(single-header('Content-Type', asset-content-type), given)
 
       fork test
         hook test, asset-is-binary(extension)
@@ -1185,7 +648,8 @@ task build-wire-response
     hook test, answer-is-html(out)
     hold
       firm sent
-        merge-headers(single-header('Content-Type', 'text/html; charset=UTF-8'), given)
+        merge-headers single-header('Content-Type', 'text/html; charset=UTF-8')
+          given
 
       back
         make wire-response
@@ -1247,6 +711,7 @@ task run-rust-stream
 
   halt take
     take problem
+
     read problem
     stream-close(writer)
 
@@ -1297,8 +762,7 @@ form rust-managed-handle, mark shared
   link bound-port, like number
   link control, like dynamic
 
-bind rust-http-spawn-managed
-  mark private
+task rust-http-spawn-managed, mark private
   take host, like text
   take port, like u16
   take resolve-maximum-wire-bytes
@@ -1320,199 +784,76 @@ bind rust-http-spawn-managed
       like wire-response
   like rust-managed-handle
 
-  case rust
-    role rust
-      {
-        type __TermManagedTuple = (
-          std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::sync::Arc<std::sync::atomic::AtomicUsize>,
-          std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
-          std::sync::Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
-        );
-        let bind_host = ({host}).clone();
-        let bind_port = ({port}) as u16;
-        let std_listener = std::net::TcpListener::bind((bind_host.as_str(), bind_port))
-          .expect("rust serve-managed failed to bind TCP listener");
-        std_listener.set_nonblocking(true).ok();
-        let actual_port = std_listener.local_addr().map(|a| a.port() as i64).unwrap_or(bind_port as i64);
-        let draining = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let force_closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let idle_cond = std::sync::Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new()));
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let stop_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(stop_tx)));
-        let thread_draining = draining.clone();
-        let thread_force = force_closed.clone();
-        let thread_in_flight = in_flight.clone();
-        let thread_idle = idle_cond.clone();
-        let _limit_ref = ({resolve-maximum-wire-bytes}).clone();
-        let _dispatch_ref = ({dispatch}).clone();
-        std::thread::spawn(move || {
-          if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            let local = tokio::task::LocalSet::new();
-            local.block_on(&rt, async move {
-              let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else { return; };
-              tokio::pin!(stop_rx);
-              loop {
-                tokio::select! {
-                  _ = &mut stop_rx => {
-                    thread_draining.store(true, std::sync::atomic::Ordering::SeqCst);
-                    break;
-                  }
-                  accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue; };
-                    if thread_draining.load(std::sync::atomic::Ordering::SeqCst)
-                      || thread_force.load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                      drop(stream);
-                      continue;
-                    }
-                    let req_in_flight = thread_in_flight.clone();
-                    let req_idle = thread_idle.clone();
-                    tokio::task::spawn_local(async move {
-                      req_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                      let io = hyper_util::rt::TokioIo::new(stream);
-                      let svc = hyper::service::service_fn(move |_req: hyper::Request<hyper::body::Incoming>| async move {
-                        let reply = hyper::Response::builder()
-                          .status(hyper::StatusCode::OK)
-                          .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                          .body(http_body_util::Full::new(bytes::Bytes::from_static(b"ok")))
-                          .unwrap_or_else(|_| hyper::Response::new(http_body_util::Full::new(bytes::Bytes::new())));
-                        Ok::<_, std::convert::Infallible>(reply)
-                      });
-                      let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
-                      let prev = req_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                      if prev <= 1 {
-                        let _g = req_idle.0.lock().ok();
-                        req_idle.1.notify_all();
-                      }
-                    });
-                  }
-                }
-              }
-            });
-          }
-        });
-        let ctrl: __TermManagedTuple = (draining, force_closed, in_flight, stop_slot, idle_cond);
-        RustManagedHandle {
-          bound_port: actual_port,
-          control: std::rc::Rc::new(ctrl) as std::rc::Rc<dyn std::any::Any>,
-        }
-      }
-  case node
-    role typescript
-      ({ bound_port: Number({port}), control: { draining: false, forceClosed: false, inFlight: 0 } })
+  flex control, like dynamic
+    host
 
-bind rust-managed-stop-accepting
-  mark private
+  flex actual-port, 0
+
+  fork
+    mark unsafe
+    save control
+      rust-http.spawn-managed host, port, resolve-maximum-wire-bytes, dispatch
+
+    save actual-port, rust-http.managed-port(control)
+
+  halt take
+    take problem
+
+    read problem
+
+  back
+    make rust-managed-handle
+      bind bound-port, actual-port
+      bind control, control
+
+task rust-managed-stop-accepting, mark private
   take handle, like rust-managed-handle
   like void
 
-  case rust
-    role rust
-      {
-        type __TermManagedTuple = (
-          std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::sync::Arc<std::sync::atomic::AtomicUsize>,
-          std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
-          std::sync::Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
-        );
-        if let Some((draining, _, _, stop_slot, _)) = ({handle}).borrow().control.downcast_ref::<__TermManagedTuple>() {
-          draining.store(true, std::sync::atomic::Ordering::SeqCst);
-          if let Ok(mut guard) = stop_slot.lock() {
-            if let Some(tx) = guard.take() {
-              let _ = tx.send(());
-            }
-          }
-        }
-      }
-  case node
-    role typescript
-      (() => { if ({handle} && {handle}.control) { {handle}.control.draining = true; } })()
+  fork
+    mark unsafe
+    rust-http.managed-stop-accepting(handle.control)
 
-bind rust-managed-wait-idle
+  halt take
+    take problem
+
+    read problem
+
+task rust-managed-wait-idle
   mark private
   mark async
   take handle, like rust-managed-handle
   take deadline-milliseconds, like number
   like boolean
 
-  case rust
-    role rust
-      {
-        type __TermManagedTuple = (
-          std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::sync::Arc<std::sync::atomic::AtomicUsize>,
-          std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
-          std::sync::Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
-        );
-        let timeout_ms = ({deadline-milliseconds}).max(0) as u64;
-        if let Some((_, _, in_flight, _, idle_cond)) = ({handle}).borrow().control.downcast_ref::<__TermManagedTuple>() {
-          let start = std::time::Instant::now();
-          let limit = std::time::Duration::from_millis(timeout_ms);
-          let mut guard = match idle_cond.0.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-          };
-          while in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            let elapsed = start.elapsed();
-            if elapsed >= limit {
-              break;
-            }
-            let remaining = limit - elapsed;
-            let (next_guard, _) = match idle_cond.1.wait_timeout(guard, remaining) {
-              Ok(pair) => pair,
-              Err(e) => e.into_inner(),
-            };
-            guard = next_guard;
-          }
-          in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0
-        } else {
-          true
-        }
-      }
-  case node
-    role typescript
-      (async () => {
-        const deadline = Math.max(0, Number({deadline-milliseconds} ?? 0));
-        const ctrl = {handle} && {handle}.control ? {handle}.control : { inFlight: 0 };
-        if (ctrl.inFlight <= 0 || deadline === 0) return ctrl.inFlight <= 0;
-        return true;
-      })()
+  flex out, true
 
-bind rust-managed-force-close
-  mark private
+  fork
+    mark unsafe
+    save out
+      rust-http.managed-wait-idle handle.control
+        deadline-milliseconds
+        wait true
+
+  halt take
+    take problem
+
+    read problem
+
+  back out
+
+task rust-managed-force-close, mark private
   take handle, like rust-managed-handle
   like void
 
-  case rust
-    role rust
-      {
-        type __TermManagedTuple = (
-          std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::sync::Arc<std::sync::atomic::AtomicBool>,
-          std::sync::Arc<std::sync::atomic::AtomicUsize>,
-          std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
-          std::sync::Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
-        );
-        if let Some((draining, force_closed, _, stop_slot, idle_cond)) = ({handle}).borrow().control.downcast_ref::<__TermManagedTuple>() {
-          draining.store(true, std::sync::atomic::Ordering::SeqCst);
-          force_closed.store(true, std::sync::atomic::Ordering::SeqCst);
-          if let Ok(mut guard) = stop_slot.lock() {
-            if let Some(tx) = guard.take() {
-              let _ = tx.send(());
-            }
-          }
-          let _g = idle_cond.0.lock().ok();
-          idle_cond.1.notify_all();
-        }
-      }
-  case node
-    role typescript
-      (() => { if ({handle} && {handle}.control) { {handle}.control.draining = true; {handle}.control.forceClosed = true; } })()
+  fork
+    mark unsafe
+    rust-http.managed-force-close(handle.control)
+
+  halt take
+    take problem
+
+    read problem
 
 # Construct a managed `running-server` handle for a Rust HTTP
 # server on `port` supporting real graceful shutdown and
@@ -1542,6 +883,7 @@ task serve-managed
         like wire-response
 
         firm query-pairs, parse-urlencoded-pairs(raw-query)
+
         firm req
           make request
             bind method, method
@@ -1551,6 +893,7 @@ task serve-managed
             bind query, pairs-to-hash(query-pairs)
             bind query-pairs, query-pairs
             bind body-bytes, body-bytes
+
         firm answer
           with-render-scope
             task render-managed-route, mark async
@@ -1558,8 +901,16 @@ task serve-managed
 
               back dispatch-route(server, req)
             wait true
+
         firm limits, resolve-body-limits(server, method, path)
-        back build-wire-response(method, path, answer, limits.maximum-decoded-bytes, make none, wait true)
+
+        back
+          build-wire-response method
+            path
+            answer
+            limits.maximum-decoded-bytes
+            make none
+            wait true
 
   back
     make-managed-running-server
@@ -1746,11 +1097,14 @@ task serve-async-host-with-limits, mark private
             bind query, query
             bind query-pairs, query-pairs
             bind body-bytes, body-bytes
+
         firm request-scope, begin-http-request-scope(headers)
+
         flex answer
           make response
             bind status, 500
             bind body, 'internal error'
+
         flex failure, no-log-error()
 
         fork
@@ -1765,16 +1119,20 @@ task serve-async-host-with-limits, mark private
 
         halt take
           take problem
+
           save failure
             make some
-              bind value, make-http-log-error(problem.form, problem.code, problem.note)
+              bind value
+                make-http-log-error(problem.form, problem.code, problem.note)
 
         sift answer.stream
           case some
             link producer
+
             read producer
 
             firm stream-status, answer.status
+
             firm finish-scope
               make some
                 bind value
@@ -1794,6 +1152,7 @@ task serve-async-host-with-limits, mark private
                 answer
                 limits.maximum-decoded-bytes
                 finish-scope
+                wait true
 
           case none
             firm wire
@@ -1802,6 +1161,7 @@ task serve-async-host-with-limits, mark private
                 answer
                 limits.maximum-decoded-bytes
                 make none
+                wait true
 
             end-http-request-scope request-scope
               method

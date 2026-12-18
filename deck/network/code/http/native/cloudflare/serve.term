@@ -1,20 +1,25 @@
-# Cloudflare Workers HTTP transport (term-self-host-001-0731,
+# Cloudflare Workers HTTP transport via
+# `./runtime/cloudflare-http.ts` (term-self-host-001-0731,
 # ported from runtime/transport.ts). A Worker never listens:
 # `serve` answers a Web-standard
 # `{ fetch(request, env, context) }` handler and the Workers
 # runtime calls it per request. The handler turns the Web
 # Request into our `request`, runs the uniform trie router
 # (`handle-request`), and turns the `response` into a Web
-# Response, mirroring the node transport's tree/code, proxy
+# Response (including `ReadableStream` with `pull()`
+# backpressure), mirroring the node transport's tree/code, proxy
 # (status 1), redirect (3xx), asset and page handling
 # (../answer-kind). The Web objects are the host's, reached
-# through binds; every decision is Term. The emitted Worker
-# entry re-exports the handler as `export default`.
+# through `./runtime/cloudflare-http.ts`; every decision is
+# Term. The emitted Worker entry re-exports the handler as
+# `export default`.
 #
 # Static assets (`/base/**`) go to the Worker's ASSETS binding
 # (`env.ASSETS`), the `/base` prefix stripped, so
 # `/base/boot.js` maps to the `build/boot.js` the binding
 # serves: a Worker has no filesystem.
+bind cloudflare-http, name 'global:cloudflare-http'
+
 load ../../http
   find server
   find request
@@ -85,322 +90,176 @@ load @term/base/text-builder
 
 # the handler object the Workers runtime calls, each request
 # answered by `run`
-bind cloud-fetch-handler
+task cloud-fetch-handler
   take run
     like task
       take request, like dynamic
       take bindings, like dynamic
       like dynamic
       mark async
+      halt failure
   like dynamic
 
-  case cloudflare
-    role typescript
-      ((run: (request: Request, bindings: unknown) => Promise<Response>) => ({
-        fetch: (request: Request, bindings: unknown, _context: unknown): Promise<Response> =>
-          run(request, bindings),
-      }))({run})
+  back cloudflare-http.fetch-handler(run)
 
 # the router's answer, settled: `handle-request` is not async,
 # but the handler it calls may be (a page route's is), and then
 # what it hands back is a promise of the response. A plain
 # response settles to itself
-bind cloud-settle
-  mark async
+task cloud-settle, mark async
   take answer, like response
   like response
 
-  case cloudflare
-    role typescript
-      Promise.resolve({answer})
+  back cloudflare-http.settle(answer, wait true)
 
-bind cloud-request-url
+task cloud-request-url
   take request, like dynamic
   like dynamic
 
-  case cloudflare
-    role typescript
-      new URL(({request} as Request).url)
+  back cloudflare-http.request-address(request)
 
-bind cloud-url-path
+task cloud-url-path
   take url, like dynamic
   like text
 
-  case cloudflare
-    role typescript
-      ({url} as URL).pathname
+  back cloudflare-http.address-path(url)
 
-bind cloud-url-query
+task cloud-url-query
   take url, like dynamic
   like hash
     like text
     like text
 
-  case cloudflare
-    role typescript
-      new Map(({url} as URL).searchParams)
+  back cloudflare-http.address-query(url)
 
-bind cloud-url-query-pairs
+task cloud-url-query-pairs
   take url, like dynamic
   like list, like header-pair
 
-  case cloudflare
-    role typescript
-      Array.from(({url} as URL).searchParams.entries(), ([name, value]) => ({
-        name,
-        value,
-      }))
+  back cloudflare-http.address-query-pairs(url)
 
-bind cloud-request-method
+task cloud-request-method
   take request, like dynamic
   like text
 
-  case cloudflare
-    role typescript
-      ({request} as Request).method
+  back cloudflare-http.request-method(request)
 
 # the request's headers by lower-case name, as the Web Headers
 # give them
-bind cloud-request-headers
+task cloud-request-headers
   take request, like dynamic
   like hash
     like text
     like text
 
-  case cloudflare
-    role typescript
-      ((request: Request): Map<string, string> => {
-        const out = new Map<string, string>()
-        request.headers.forEach((value, name) => out.set(name.toLowerCase(), value))
-        return out
-      })({request})
+  back cloudflare-http.request-headers(request)
 
 # Read incoming request wire bytes with a hard byte budget
 # enforced chunk-by-chunk before buffering. Checks declared
 # Content-Length first for early 413 refusal.
-bind cloud-read-body-bounded
-  mark async
+task cloud-read-body-bounded, mark async
   take request, like dynamic
   take limit, like number
   like dynamic
 
-  case cloudflare
-    role typescript
-      (async (
-        request: Request,
-        limit: number,
-      ): Promise<{ tooLarge: boolean; bytes: Uint8Array }> => {
-        const rawLength = request.headers.get('content-length')
-        const declared = rawLength !== null ? Number(rawLength) : Number.NaN
-        if (limit > 0 && Number.isFinite(declared) && declared > limit) {
-          try {
-            await request.body?.cancel()
-          } catch {}
-          return { tooLarge: true, bytes: new Uint8Array(0) }
-        }
-        if (request.body === null) {
-          const buffer = new Uint8Array(await request.arrayBuffer())
-          if (limit > 0 && buffer.byteLength > limit) {
-            return { tooLarge: true, bytes: new Uint8Array(0) }
-          }
-          return { tooLarge: false, bytes: buffer }
-        }
-        const reader = request.body.getReader()
-        const parts: Uint8Array[] = []
-        let total = 0
-        try {
-          while (true) {
-            const { done, value } = await reader.read()
-            if (done) {
-              break
-            }
-            if (value && value.byteLength > 0) {
-              total += value.byteLength
-              if (limit > 0 && total > limit) {
-                try {
-                  await reader.cancel()
-                } catch {}
-                return { tooLarge: true, bytes: new Uint8Array(0) }
-              }
-              parts.push(value)
-            }
-          }
-        } finally {
-          try {
-            reader.releaseLock()
-          } catch {}
-        }
-        const merged = new Uint8Array(total)
-        let offset = 0
-        for (const part of parts) {
-          merged.set(part, offset)
-          offset += part.byteLength
-        }
-        return { tooLarge: false, bytes: merged }
-      })({request}, {limit})
+  back cloudflare-http.read-body-bounded(request, limit, wait true)
 
-bind cloud-body-too-large
+task cloud-body-too-large
   take read-result, like dynamic
   like boolean
 
-  case cloudflare
-    role typescript
-      Boolean(({read-result} as { tooLarge: boolean }).tooLarge)
+  back cloudflare-http.body-too-large(read-result)
 
-bind cloud-body-result-bytes
+task cloud-body-result-bytes
   take read-result, like dynamic
   like bytes
 
-  case cloudflare
-    role typescript
-      ({read-result} as { bytes: Uint8Array }).bytes
+  back cloudflare-http.body-result-bytes(read-result)
 
-bind cloud-bytes-text
+task cloud-bytes-text
   take bytes, like bytes
   like text
 
-  case cloudflare
-    role typescript
-      new TextDecoder().decode({bytes})
+  back cloudflare-http.bytes-text(bytes)
 
 # the ASSETS binding, or nothing when the Worker has none
-bind cloud-assets
+task cloud-assets
   take bindings, like dynamic
   like dynamic
 
-  case cloudflare
-    role typescript
-      ((bindings: { ASSETS?: { fetch?: unknown } } | null | undefined) =>
-        bindings && bindings.ASSETS && typeof bindings.ASSETS.fetch === 'function'
-          ? bindings.ASSETS
-          : null)({bindings} as { ASSETS?: { fetch?: unknown } })
+  back cloudflare-http.assets(bindings)
 
 # the asset the binding serves for the request, at its path with
 # `/base` taken off
-bind cloud-asset-fetch
-  mark async
+task cloud-asset-fetch, mark async
   take assets, like dynamic
   take request, like dynamic
   take url, like dynamic
   like dynamic
 
-  case cloudflare
-    role typescript
-      ((
-        assets: { fetch(request: Request): Promise<Response> },
-        request: Request,
-        url: URL,
-      ): Promise<Response> => {
-        const method = request.method === 'HEAD' ? 'HEAD' : 'GET'
-        const stripped = url.pathname.slice('/base'.length) || '/'
-        if (
-          !stripped.startsWith('/') ||
-          stripped.startsWith('//') ||
-          stripped.startsWith('/\\') ||
-          stripped.includes('\\') ||
-          stripped.includes('..') ||
-          stripped.includes('\0')
-        ) {
-          return Promise.resolve(new Response('Bad Request', { status: 400 }))
-        }
-        const target = new URL(url.origin)
-        target.pathname = stripped
-        target.search = url.search
-        if (target.origin !== url.origin) {
-          return Promise.resolve(new Response('Bad Request', { status: 400 }))
-        }
-        const cleanHeaders = new Headers()
-        for (const allowed of ['accept', 'accept-encoding', 'if-none-match', 'if-modified-since', 'range']) {
-          const val = request.headers.get(allowed)
-          if (val !== null) {
-            cleanHeaders.set(allowed, val)
-          }
-        }
-        return assets.fetch(new Request(target.toString(), { method, headers: cleanHeaders }))
-      })({assets} as { fetch(request: Request): Promise<Response> }, {request}, {url})
+  back cloudflare-http.asset-fetch(assets, request, url, wait true)
 
-bind cloud-is-absent
+task cloud-is-absent
   take value, like dynamic
   like boolean
 
-  case cloudflare
-    role typescript
-      ({value} == null)
+  back cloudflare-http.is-absent(value)
 
-bind cloud-encoding-word
+task cloud-encoding-word
   take value, like text
   like text
 
-  case cloudflare
-    role typescript
-      {value}.toLowerCase().trim()
+  back cloudflare-http.encoding-word(value)
 
-bind cloud-bytes-length
+task cloud-bytes-length
   take bytes, like bytes
   like number
 
-  case cloudflare
-    role typescript
-      {bytes}.byteLength
+  back cloudflare-http.bytes-length(bytes)
 
 # one 32 KiB piece of the bytes from `at` as a binary string,
 # small enough to spread as arguments
-bind cloud-bytes-piece
+task cloud-bytes-piece
   take bytes, like bytes
   take at, like number
   like text
 
-  case cloudflare
-    role typescript
-      ((bytes: Uint8Array, at: number): string =>
-        String.fromCharCode(...bytes.subarray(at, at + 32768)))({bytes}, {at})
+  back cloudflare-http.bytes-piece(bytes, at)
 
-bind cloud-binary-base64
+task cloud-binary-base64
   take binary, like text
   like text
 
-  case cloudflare
-    role typescript
-      btoa({binary})
+  back cloudflare-http.binary-base64(binary)
 
-bind cloud-base64-binary
+task cloud-base64-binary
   take text, like text
   like text
 
-  case cloudflare
-    role typescript
-      atob({text})
+  back cloudflare-http.base64-binary(text)
 
-bind cloud-make-bytes
+task cloud-make-bytes
   take length, like number
   like dynamic
 
-  case cloudflare
-    role typescript
-      new Uint8Array({length})
+  back cloudflare-http.make-bytes(length)
 
-bind cloud-text-length
+task cloud-text-length
   take text, like text
   like number
 
-  case cloudflare
-    role typescript
-      {text}.length
+  back cloudflare-http.text-length(text)
 
 # the byte at `at` set from the binary string's code unit there
-bind cloud-set-byte
+task cloud-set-byte
   take bytes, like dynamic
   take at, like number
   take binary, like text
   like void
 
-  case cloudflare
-    role typescript
-      ((bytes: Uint8Array, at: number, binary: string): void => {
-        bytes[at] = binary.charCodeAt(at)
-      })({bytes} as Uint8Array, {at}, {binary})
+  cloudflare-http.set-byte(bytes, at, binary)
 
-bind cloud-answer
+task cloud-answer
   take body, like dynamic
   take status, like number
   take headers
@@ -410,31 +269,15 @@ bind cloud-answer
   take extra, like list, like header-pair
   like dynamic
 
-  case cloudflare
-    role typescript
-      ((
-        body: BodyInit | null,
-        status: number,
-        headers: Map<string, string>,
-        extra: Array<{ name: string; value: string }>,
-      ): Response => {
-        const out = new Headers()
-        for (const [name, value] of headers) {
-          out.set(name, value)
-        }
-        for (const pair of extra) {
-          out.append(pair.name, pair.value)
-        }
-        return new Response(body, { status, headers: out })
-      })({body} as BodyInit | null, {status}, {headers}, {extra})
+  back cloudflare-http.answer(body, status, headers, extra)
 
 # Build a streaming Web `Response` backed by a
 # `ReadableStream<Uint8Array>` with UTF-8 `TextEncoder`,
-# `pull`-driven backpressure for `write-async`, hard-capped sync
-# compatibility writes, `HEAD` producer suppression, once-only
-# `cancel()` / `close()` cleanup, and deferred request-scope
-# completion.
-bind cloud-stream-answer
+# `pull()`-driven backpressure for `write-async`, hard-capped
+# sync compatibility writes, `HEAD` producer suppression,
+# once-only `cancel()` / `close()` cleanup, and deferred
+# request-scope completion.
+task cloud-stream-answer
   take status, like number
   take is-head, like boolean
   take headers
@@ -464,174 +307,19 @@ bind cloud-stream-answer
   take on-complete, like task, like void
   like dynamic
 
-  case cloudflare
-    role typescript
-      ((
-        status: number,
-        isHead: boolean,
-        headers: Map<string, string>,
-        extra: Array<{ name: string; value: string }>,
-        runProducer: any,
-        onComplete: () => void,
-      ): Response => {
-        const out = new Headers()
-        for (const [name, value] of headers) {
-          if (name.toLowerCase() !== 'content-length') {
-            out.set(name, value)
-          }
-        }
-        for (const pair of extra) {
-          if (pair.name.toLowerCase() !== 'content-length') {
-            out.append(pair.name, pair.value)
-          }
-        }
-        const contentType = (out.get('content-type') ?? '').toLowerCase()
-        if (contentType.includes('text/event-stream') && !out.has('cache-control')) {
-          out.set('Cache-Control', 'no-cache, no-transform')
-        }
-        let completed = false
-        const finishOnce = (): void => {
-          if (completed) {
-            return
-          }
-          completed = true
-          try {
-            onComplete()
-          } catch {}
-        }
-        if (isHead) {
-          finishOnce()
-          return new Response(null, { status, headers: out })
-        }
-        const encoder = new TextEncoder()
-        const maxSyncBufferedBytes = 262144
-        let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null
-        let closed = false
-        let notified = false
-        let demandAvailable = false
-        const closeHandlers: Array<() => void> = []
-        const pullWaiters: Array<(ok: boolean) => void> = []
-        const wakePullWaiters = (ok: boolean): void => {
-          for (const resolve of pullWaiters.splice(0)) {
-            resolve(ok)
-          }
-        }
-        const notifyClose = (): void => {
-          if (notified) {
-            return
-          }
-          notified = true
-          closed = true
-          wakePullWaiters(false)
-          for (const handler of closeHandlers.splice(0)) {
-            try {
-              handler()
-            } catch {}
-          }
-          finishOnce()
-        }
-        const readable = new ReadableStream<Uint8Array>(
-          {
-            start(controller) {
-              ctrl = controller
-            },
-            pull() {
-              demandAvailable = true
-              wakePullWaiters(true)
-            },
-            cancel() {
-              notifyClose()
-            },
-          },
-          new ByteLengthQueuingStrategy({ highWaterMark: 65536 }),
-        )
-        const writeFn = (chunk: string): void => {
-          if (closed || !ctrl) {
-            return
-          }
-          const encoded = encoder.encode(chunk)
-          const desired = ctrl.desiredSize
-          if (desired !== null && desired - encoded.byteLength < -maxSyncBufferedBytes) {
-            try {
-              ctrl.close()
-            } catch {}
-            notifyClose()
-            return
-          }
-          try {
-            ctrl.enqueue(encoded)
-          } catch {
-            notifyClose()
-          }
-        }
-        const writeAsyncFn = async (chunk: string): Promise<boolean> => {
-          if (closed || !ctrl) {
-            return false
-          }
-          const encoded = encoder.encode(chunk)
-          while (!closed && ctrl !== null) {
-            const desired = ctrl.desiredSize
-            if (demandAvailable && (desired === null || desired > 0)) {
-              break
-            }
-            const ok = await new Promise<boolean>((resolve) => {
-              if (closed || !ctrl) {
-                resolve(false)
-                return
-              }
-              pullWaiters.push(resolve)
-            })
-            if (!ok) {
-              return false
-            }
-          }
-          if (closed || !ctrl) {
-            return false
-          }
-          try {
-            ctrl.enqueue(encoded)
-            if (ctrl.desiredSize !== null && ctrl.desiredSize <= 0) {
-              demandAvailable = false
-            }
-            return true
-          } catch {
-            notifyClose()
-            return false
-          }
-        }
-        const flushFn = (): void => {}
-        const closeFn = (): void => {
-          if (closed) {
-            notifyClose()
-            return
-          }
-          closed = true
-          try {
-            ctrl?.close()
-          } catch {}
-          notifyClose()
-        }
-        const onCloseFn = (handler: () => void): void => {
-          if (notified) {
-            try {
-              handler()
-            } catch {}
-          } else {
-            closeHandlers.push(handler)
-          }
-        }
-        Promise.resolve()
-          .then(() => runProducer(writeFn, writeAsyncFn, flushFn, closeFn, onCloseFn))
-          .catch(() => closeFn())
-        return new Response(readable, { status, headers: out })
-      })({status}, {is-head}, {headers}, {extra}, {run-producer}, {on-complete})
+  back
+    cloudflare-http.stream-answer status
+      is-head
+      headers
+      extra
+      run-producer
+      on-complete
 
 # Fetch an upstream resource and stream it through this Worker
 # origin, preserving exact upstream status and safe end-to-end
 # headers (`Content-Type`, `ETag`, `Cache-Control`, etc.) and
 # mapping timeouts/outages to 504/502.
-bind cloud-fetch-upstream
-  mark async
+task cloud-fetch-upstream, mark async
   take target-url, like text
   take method, like text
   take timeout-ms, like number
@@ -643,96 +331,29 @@ bind cloud-fetch-upstream
   take extra, like list, like header-pair
   like dynamic
 
-  case cloudflare
-    role typescript
-      (async (
-        targetUrl: string,
-        method: string,
-        timeoutMs: number,
-        isHead: boolean,
-        given: Map<string, string>,
-        extra: Array<{ name: string; value: string }>,
-      ): Promise<Response> => {
-        const controller = new AbortController()
-        let timedOut = false
-        const timer = timeoutMs > 0
-          ? setTimeout(() => {
-              timedOut = true
-              controller.abort()
-            }, timeoutMs)
-          : null
-        try {
-          const upstream = await fetch(targetUrl, {
-            method: isHead ? 'HEAD' : method || 'GET',
-            redirect: 'manual',
-            signal: controller.signal,
-          })
-          const out = new Headers()
-          const safeHeaders = [
-            'content-type',
-            'etag',
-            'cache-control',
-            'last-modified',
-            'vary',
-            'content-disposition',
-            'accept-ranges',
-            'content-range',
-            'expires',
-          ]
-          for (const headerName of safeHeaders) {
-            const headerValue = upstream.headers.get(headerName)
-            if (headerValue !== null) {
-              out.set(headerName, headerValue)
-            }
-          }
-          if (!out.has('content-type')) {
-            out.set('content-type', 'application/octet-stream')
-          }
-          for (const [name, value] of given) {
-            out.set(name, value)
-          }
-          for (const pair of extra) {
-            out.append(pair.name, pair.value)
-          }
-          if (isHead) {
-            try {
-              await upstream.body?.cancel()
-            } catch {}
-            return new Response(null, { status: upstream.status, headers: out })
-          }
-          return new Response(upstream.body, { status: upstream.status, headers: out })
-        } catch {
-          const status = timedOut ? 504 : 502
-          const message = timedOut ? 'Gateway Timeout' : 'Bad Gateway'
-          return new Response(message, {
-            status,
-            headers: { 'content-type': 'text/plain; charset=utf-8' },
-          })
-        } finally {
-          if (timer !== null) {
-            clearTimeout(timer)
-          }
-        }
-      })({target-url}, {method}, {timeout-ms}, {is-head}, {given}, {extra})
+  back
+    cloudflare-http.fetch-upstream target-url
+      method
+      timeout-ms
+      is-head
+      given
+      extra
+      wait true
 
-bind cloud-text-body
+task cloud-text-body
   take text, like text
   like dynamic
 
-  case cloudflare
-    role typescript
-      {text}
+  back cloudflare-http.text-body(text)
 
-bind cloud-no-body
+task cloud-no-body
   like dynamic
 
-  case cloudflare
-    role typescript
-      null
+  back cloudflare-http.no-body()
 
 # `second`'s headers over `first`'s, as a JavaScript spread lays
 # them: a name keeps its first place, the later value
-bind cloud-headers-over
+task cloud-headers-over
   take first
     like hash
       like text
@@ -745,9 +366,7 @@ bind cloud-headers-over
     like text
     like text
 
-  case cloudflare
-    role typescript
-      new Map([...{first}, ...{second}])
+  back cloudflare-http.headers-over(first, second)
 
 # the bytes as base64, a piece at a time (Workers have `btoa`,
 # not node's Buffer)
@@ -763,7 +382,9 @@ task bytes-base64, mark private
     hook test, is-below(at, length)
     hook hold
       firm piece, cloud-bytes-piece(bytes, at)
+
       binary.append(piece)
+
       save at, add(at, 32768)
 
   back cloud-binary-base64(binary.finish())
@@ -807,129 +428,70 @@ form cloudflare-managed-server
   link handler, like dynamic
   link running, like running-server
 
-bind cloud-drain-gate
+task cloud-drain-gate
   take run
     like task
       take request, like dynamic
       take bindings, like dynamic
       like dynamic
       mark async
+      halt failure
   take on-begin, like task, like void
   take on-end, like task, like void
   take on-reject, like task, like void
   like dynamic
 
-  case cloudflare
-    role typescript
-      ((
-        run: (request: Request, bindings: unknown) => Promise<Response>,
-        onBegin: () => void,
-        onEnd: () => void,
-        onReject: () => void,
-      ) => {
-        let draining = false
-        let inFlight = 0
-        const idleWaiters: Array<() => void> = []
-        const wakeIdle = (): void => {
-          if (inFlight === 0) {
-            for (const resolve of idleWaiters.splice(0)) {
-              resolve()
-            }
-          }
-        }
-        const handler = {
-          fetch: async (request: Request, bindings: unknown, _context: unknown): Promise<Response> => {
-            if (draining) {
-              onReject()
-              return new Response('Service Unavailable', {
-                status: 503,
-                headers: {
-                  'content-type': 'text/plain; charset=utf-8',
-                  connection: 'close',
-                },
-              })
-            }
-            inFlight += 1
-            onBegin()
-            try {
-              return await run(request, bindings)
-            } finally {
-              inFlight = Math.max(0, inFlight - 1)
-              onEnd()
-              wakeIdle()
-            }
-          },
-        }
-        return {
-          handler,
-          stopAccepting: (): void => {
-            draining = true
-          },
-          waitIdle: async (deadlineMs: number): Promise<boolean> => {
-            if (inFlight === 0) {
-              return true
-            }
-            const waitLimit = Math.max(0, deadlineMs)
-            if (waitLimit === 0) {
-              return inFlight === 0
-            }
-            return await new Promise<boolean>((resolve) => {
-              let settled = false
-              const timer = setTimeout(() => {
-                if (!settled) {
-                  settled = true
-                  resolve(inFlight === 0)
-                }
-              }, waitLimit)
-              const onIdle = (): void => {
-                if (!settled) {
-                  settled = true
-                  clearTimeout(timer)
-                  resolve(true)
-                }
-              }
-              idleWaiters.push(onIdle)
-            })
-          },
-          forceClose: (): void => {
-            draining = true
-          },
-        }
-      })({run}, {on-begin}, {on-end}, {on-reject})
+  back cloudflare-http.drain-gate(run, on-begin, on-end, on-reject)
 
-bind cloud-gate-handler
+task cloud-gate-handler
   take gate, like dynamic
   like dynamic
 
-  case cloudflare
-    role typescript
-      ({gate} as { handler: unknown }).handler
+  back cloudflare-http.gate-handler(gate)
 
-bind cloud-gate-stop
+task cloud-gate-stop
   take gate, like dynamic
   like void
 
-  case cloudflare
-    role typescript
-      ({gate} as { stopAccepting: () => void }).stopAccepting()
+  fork
+    mark unsafe
+    cloudflare-http.gate-stop(gate)
 
-bind cloud-gate-wait
-  mark async
+  halt take
+    take problem
+
+    read problem
+
+task cloud-gate-wait, mark async
   take gate, like dynamic
   take deadline-ms, like number
   like boolean
 
-  case cloudflare
-    role typescript
-      ({gate} as { waitIdle: (ms: number) => Promise<boolean> }).waitIdle({deadline-ms})
+  flex out, true
 
-bind cloud-gate-force
+  fork
+    mark unsafe
+    save out, cloudflare-http.gate-wait(gate, deadline-ms, wait true)
+
+  halt take
+    take problem
+
+    read problem
+
+  back out
+
+task cloud-gate-force
   take gate, like dynamic
   like void
 
-  case cloudflare
-    role typescript
-      ({gate} as { forceClose: () => void }).forceClose()
+  fork
+    mark unsafe
+    cloudflare-http.gate-force(gate)
+
+  halt take
+    take problem
+
+    read problem
 
 task serve
   take server, like server
@@ -999,6 +561,7 @@ task serve-managed-with-websockets
           like void
 
           firm skip, 0
+
   firm gate
     call cloud-drain-gate
       bind run
@@ -1031,19 +594,22 @@ task serve-managed-with-websockets
         task record-cloud-reject
           like void
 
-          save running.rejected-during-drain, add(running.rejected-during-drain, 1)
+          save running.rejected-during-drain
+            add(running.rejected-during-drain, 1)
 
   save running.stop-accepting
     task stop-cloud-accepting
       like void
 
       cloud-gate-stop(gate)
+
   save running.wait-idle
     task wait-cloud-idle, mark async
       take deadline-milliseconds, like number
       like boolean
 
       back cloud-gate-wait(gate, deadline-milliseconds)
+
   save running.force-close
     task force-cloud-close
       like void
@@ -1075,7 +641,6 @@ task answer-fetch
 
   firm url, cloud-request-url(incoming)
   firm path, cloud-url-path(url)
-
   firm method, cloud-request-method(incoming)
 
   fork test
@@ -1088,6 +653,7 @@ task answer-fetch
         hook test, not(is-safe-cloudflare-asset-path(path))
         hold
           flex none, make hash
+
           flex no-extra, like list, like header-pair
             make list
 
@@ -1100,10 +666,12 @@ task answer-fetch
             is-unequal(method, 'HEAD')
         hold
           flex none, make hash
+
           flex no-extra, like list, like header-pair
             make list
 
-          back cloud-answer(cloud-text-body('method not allowed'), 405, none, no-extra)
+          back
+            cloud-answer(cloud-text-body('method not allowed'), 405, none, no-extra)
 
       firm assets, cloud-assets(bindings)
 
@@ -1111,6 +679,7 @@ task answer-fetch
         hook test, cloud-is-absent(assets)
         hold
           flex none, make hash
+
           flex no-extra, like list, like header-pair
             make list
 
@@ -1148,12 +717,18 @@ task answer-fetch
             hook test, not(is-websocket-origin-allowed(matched-ws.value, probe-req))
             hold
               flex none, make hash
+
               flex no-extra, like list, like header-pair
                 make list
 
-              back cloud-answer(cloud-text-body('forbidden websocket origin'), 403, none, no-extra)
+              back
+                cloud-answer cloud-text-body('forbidden websocket origin')
+                  403
+                  none
+                  no-extra
 
           back upgrade-cloudflare-websocket(matched-ws.value, probe-req)
+
         case none
           read path
 
@@ -1168,12 +743,14 @@ task answer-fetch
         is-unequal(method, 'GET')
         is-unequal(method, 'HEAD')
     hold
-      firm read-result, cloud-read-body-bounded(incoming, limits.maximum-wire-bytes)
+      firm read-result
+        cloud-read-body-bounded(incoming, limits.maximum-wire-bytes)
 
       fork test
         hook test, cloud-body-too-large(read-result)
         hold
           flex none, make hash
+
           flex no-extra, like list, like header-pair
             make list
 
@@ -1194,6 +771,7 @@ task answer-fetch
                 'zstd'
             hold
               flex none, make hash
+
               flex no-extra, like list, like header-pair
                 make list
 
@@ -1222,6 +800,7 @@ task answer-fetch
     make response
       bind status, 500
       bind body, 'internal error'
+
   flex failure, no-log-error()
 
   fork
@@ -1235,17 +814,21 @@ task answer-fetch
         bind query, query-map
         bind query-pairs, query-pairs
         bind body-bytes, body-bytes
+
     save answer, cloud-settle(dispatch-route(server, incoming-req))
 
   halt take
     take problem
+
     save failure
       make some
-        bind value, make-http-log-error(problem.form, problem.code, problem.note)
+        bind value
+          make-http-log-error(problem.form, problem.code, problem.note)
 
   sift answer.stream
     case some
       link producer
+
       firm stream-status, answer.status
 
       back
@@ -1259,12 +842,19 @@ task answer-fetch
             task complete-cloud-stream-scope
               like void
 
-              end-http-request-scope request-scope
-                method
-                path
-                stream-status
-                headers
-                failure
+              fork
+                mark unsafe
+                end-http-request-scope request-scope
+                  method
+                  path
+                  stream-status
+                  headers
+                  failure
+
+              halt take
+                take problem
+
+                read problem
 
     case none
       end-http-request-scope request-scope
@@ -1337,6 +927,7 @@ task start-cloud-stream, mark private
 
           halt take
             take problem
+
             read problem
             stream-close(writer)
       bind on-complete, on-complete
@@ -1470,12 +1061,17 @@ task web-answer
 
   # a body carrying a known asset extension gets its content
   # type (parity with node; the ASSETS binding above is the main
-  # asset path, this covers router-served file bytes). Only treat
-  # 2xx payloads as base64-encoded binary assets so 404/error text
-  # responses on `.png`/`.wasm` paths never crash `atob`.
+  # asset path, this covers router-served file bytes). Only
+  # treat 2xx payloads as base64-encoded binary assets so
+  # 404/error text responses on `.png`/`.wasm` paths never crash
+  # `atob`.
   firm extension, answer-path-extension(path)
   firm type, asset-type(extension)
-  firm is-success-status, and(is-minimum(read(code), 200), is-below(read(code), 300))
+
+  firm is-success-status
+    and
+      is-minimum(read(code), 200)
+      is-below(read(code), 300)
 
   fork test
     hook test, and(is-unequal(type, ''), is-success-status)

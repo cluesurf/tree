@@ -91,4 +91,30 @@ const assetHost = {
       'wasm',
     ].includes(extension)
   },
+
+  workingFolder(): string {
+    return process.cwd()
+  },
+
+  lastDot(value: string): number {
+    return value.lastIndexOf('.')
+  },
+
+  lowerTail(value: string, at: number): string {
+    return value.slice(at).toLowerCase()
+  },
+
+  fileByteLength(stat: { size?: number } | null | undefined): number {
+    return Number(stat?.size ?? 0)
+  },
+
+  base64Of(bytes: { toString(encoding: string): string }): string {
+    return bytes.toString('base64')
+  },
+
+  byteLengthOfBuffer(
+    bytes: { byteLength?: number; length?: number } | null | undefined,
+  ): number {
+    return Number(bytes?.byteLength ?? bytes?.length ?? 0)
+  },
 }

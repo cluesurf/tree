@@ -2,6 +2,72 @@
 // `@tree/display/view/render`.
 // Bound via `bind render-host, name 'global:render-host'` in `../render-host.term`.
 const renderHost = {
+  canHydrate(): boolean {
+    return typeof document !== 'undefined'
+  },
+
+  hasTemplateDom(): boolean {
+    return (
+      typeof document !== 'undefined' &&
+      typeof document.createElement === 'function' &&
+      'content' in document.createElement('template')
+    )
+  },
+
+  setHydrating(active: boolean): boolean {
+    ;(globalThis as Record<string, unknown>).__term_hydrating = active
+    return active
+  },
+
+  utf16Length(value: string): number {
+    return value.length
+  },
+
+  hasFirstChild(node: any): boolean {
+    return Boolean(node && node.handle && node.handle.firstChild)
+  },
+
+  getFirstChild(node: any, fallback: any): any {
+    return node && node.handle && node.handle.firstChild
+      ? { handle: node.handle.firstChild }
+      : fallback
+  },
+
+  nodeKind(node: any): number {
+    return node && node.handle && typeof node.handle.nodeType === 'number'
+      ? node.handle.nodeType
+      : 0
+  },
+
+  tagName(node: any): string {
+    return node &&
+      node.handle &&
+      node.handle.nodeType === 1 &&
+      typeof node.handle.nodeName === 'string'
+      ? node.handle.nodeName.toLowerCase()
+      : ''
+  },
+
+  nodeText(node: any): string {
+    return node && node.handle && typeof node.handle.textContent === 'string'
+      ? node.handle.textContent
+      : ''
+  },
+
+  sameNode(a: any, b: any): boolean {
+    return a.handle === b.handle
+  },
+
+  parentIs(child: any, parent: any): boolean {
+    return Boolean(
+      child &&
+        child.handle &&
+        parent &&
+        parent.handle &&
+        child.handle.parentNode === parent.handle,
+    )
+  },
+
   hasNextSibling(parent: any, node: any): boolean {
     void parent
     const n = node && node.handle

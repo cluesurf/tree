@@ -1,17 +1,11 @@
-# Node database impl: Postgres-backed, conforming to the
-# abstract API in ../../postgres. node:module is docked straight
-# and the `pg` driver's calls are declarative bindings, one host
-# expression each, inlined at the use site, so no runtime shim
-# is linked and the driver and its connection plumbing never
-# appear in userland.
+# Node database impl: Postgres-backed via
+# `./runtime/postgres-tx.ts`, conforming to the abstract API in
+# `../postgres`.
 #
 # `pg` is required when a program CONNECTS, not when the module
 # loads: a program whose imports reach the db module only for a
-# form (the blog's `post`, drawn in a terminal with a store that
-# keeps nothing) never touches a database, and requiring the
-# driver at load made it fail where `pg` is not installed
-# (terminal-target-0005, 2026-10-03).
-bind node-module, name 'node:module'
+# form never touches a database, and requiring the driver at
+# load would fail where `pg` is not installed.
 bind postgres-tx, name 'global:postgres-tx'
 
 load @term/base/maybe
@@ -23,202 +17,25 @@ load @term/base/result
 load ../postgres
   find row
 
-bind module-address
-  like text
-
-  case node
-    text 'import.meta.url'
-
-# the one pool a program connects, kept in the module's own cell
-# alongside an AsyncLocalStorage for active transactions
-bind make-cell
-  like dynamic
-
-  case node
-    text '(\{ pool: null as any, tx: new (process.getBuiltinModule(\'node:async_hooks\') as typeof import(\'node:async_hooks\')).AsyncLocalStorage<any>() \})'
-
-bind cell-pool
-  take cell, like dynamic
-  like dynamic
-
-  case node
-    role typescript
-      ({cell}).pool
-
-# active transaction client when inside `with-transaction`,
-# otherwise the shared pool
-bind cell-runner
-  take cell, like dynamic
-  like dynamic
-
-  case node
-    role typescript
-      (({cell}).tx.getStore() ?? ({cell}).pool)
-
-bind put-cell-pool
-  take cell, like dynamic
-  take pool, like dynamic
-  like dynamic
-
-  case node
-    role typescript
-      (({cell}).pool = {pool})
-
-bind require-driver
-  take require, like dynamic
-  like dynamic
-
-  case node
-    role typescript
-      ({require})("pg")
-
-bind open-pool
-  take driver, like dynamic
-  take config, like dynamic
-  like dynamic
-
-  case node
-    role typescript
-      new ({driver}).Pool({config})
-
-bind url-config
-  take url, like text
-  like dynamic
-
-  case node
-    role typescript
-      ({ connectionString: {url} })
-
-bind empty-config
-  like dynamic
-
-  case node
-    text '(\{\})'
-
-bind pool-query
-  take pool, like dynamic
-  take sql, like text
-  take params, like dynamic
-  like dynamic
-
-  case node
-    role typescript
-      ({pool}).query({sql}, {params})
-
-bind result-rows
-  take result, like dynamic
-  like list
-
-  case node
-    role typescript
-      ({result}).rows
-
-bind host-field
-  take row, like dynamic
-  take name, like text
-  like dynamic
-
-  case node
-    role typescript
-      ({row})?.[{name}]
-
-bind is-host-null
-  take value, like dynamic
-  like boolean
-
-  case node
-    role typescript
-      ({value} == null)
-
-bind host-text
-  take value, like dynamic
-  like text
-
-  case node
-    role typescript
-      String({value})
-
-bind host-is-number
-  take value, like dynamic
-  like boolean
-
-  case node
-    role typescript
-      ((v: unknown): boolean => typeof v === 'number' ? Number.isFinite(v) : typeof v === 'bigint' ? true : typeof v === 'string' ? v.trim() !== '' && Number.isFinite(Number(v)) : false)({value})
-
-bind host-number
-  take value, like dynamic
-  like number
-
-  case node
-    role typescript
-      Number({value})
-
-bind host-is-boolean
-  take value, like dynamic
-  like boolean
-
-  case node
-    role typescript
-      ((v: unknown): boolean => typeof v === 'boolean' || v === 1 || v === 0 || v === 'true' || v === 'false' || v === 't' || v === 'f')({value})
-
-bind host-boolean
-  take value, like dynamic
-  like boolean
-
-  case node
-    role typescript
-      ((v: unknown): boolean => v === true || v === 1 || v === 'true' || v === 't')({value})
-
-bind pool-with-transaction
-  mark async
-  take cell, like dynamic
-  take work, like dynamic
-  like dynamic
-
-  case node
-    role typescript
-      postgresTx.withTransaction({cell}, {work})
-
-bind pool-with-transaction-decision
-  mark async
-  take cell, like dynamic
-  take work, like dynamic
-  take should-commit, like dynamic
-  like dynamic
-
-  case node
-    role typescript
-      postgresTx.withTransactionDecision({cell}, {work}, {should-commit})
-
-firm connection, make-cell()
+firm connection, postgres-tx.make-cell()
 
 task connect, mark async
   take url, like text
 
-  firm driver, require-driver(node-module.create-require(module-address()))
-  flex config, empty-config()
-
-  fork test
-    hook test, is-unequal(url, '')
-    hold
-      save config, url-config(url)
-
-  put-cell-pool(connection, open-pool(driver, config))
+  postgres-tx.connect(connection, url)
 
 task query, mark async
   take sql, like text
   take params, like list, like unknown
   like list
 
-  firm result, pool-query(cell-runner(connection), sql, params, wait true)
-  back result-rows(result)
+  back postgres-tx.query(connection, sql, params, wait true)
 
 task run, mark async
   take sql, like text
   take params, like list, like unknown
 
-  pool-query cell-runner(connection), sql, params, wait true
+  postgres-tx.run(connection, sql, params, wait true)
 
 # a field as text, empty when the row has none
 task field, mark async
@@ -226,13 +43,13 @@ task field, mark async
   take name, like text
   like text
 
-  firm value, host-field(row, read name)
+  firm value, postgres-tx.host-field(row, read name)
 
   fork test
-    hook test, is-host-null(value)
+    hook test, postgres-tx.is-null(value)
     hold back ''
 
-  back host-text(value)
+  back postgres-tx.as-text(value)
 
 # NULL-safe text decoder: returns `none` for SQL NULL or missing
 # column instead of coercing to empty text
@@ -241,13 +58,13 @@ task field-maybe, mark async
   take name, like text
   like maybe, like text
 
-  firm value, host-field(row, read name)
+  firm value, postgres-tx.host-field(row, read name)
 
   fork test
-    hook test, is-host-null(value)
+    hook test, postgres-tx.is-null(value)
     hold back make none
 
-  firm decoded, host-text(value)
+  firm decoded, postgres-tx.as-text(value)
   back make some, bind value, decoded
 
 # NULL-safe numeric decoder: returns `some(number)` for finite
@@ -257,16 +74,16 @@ task field-number, mark async
   take name, like text
   like maybe, like number
 
-  firm value, host-field(row, read name)
+  firm value, postgres-tx.host-field(row, read name)
 
   fork test
     hook test
       or
-        is-host-null(value)
-        not(host-is-number(value))
+        postgres-tx.is-null(value)
+        not(postgres-tx.is-number(value))
     hold back make none
 
-  firm decoded, host-number(value)
+  firm decoded, postgres-tx.as-number(value)
   back make some, bind value, decoded
 
 # NULL-safe boolean decoder: returns `some(boolean)` for
@@ -277,16 +94,16 @@ task field-boolean, mark async
   take name, like text
   like maybe, like boolean
 
-  firm value, host-field(row, read name)
+  firm value, postgres-tx.host-field(row, read name)
 
   fork test
     hook test
       or
-        is-host-null(value)
-        not(host-is-boolean(value))
+        postgres-tx.is-null(value)
+        not(postgres-tx.is-boolean(value))
     hold back make none
 
-  firm decoded, host-boolean(value)
+  firm decoded, postgres-tx.as-boolean(value)
   back make some, bind value, decoded
 
 # Run `work` inside a dedicated `pool.connect()` client
@@ -305,7 +122,7 @@ task with-transaction, mark async
       like t
   like t
 
-  back pool-with-transaction(connection, work)
+  back postgres-tx.with-transaction(connection, work, wait true)
 
 # Run `work` inside a dedicated PostgreSQL client transaction
 # that commits ONLY when `work` returns `okay` and rolls back on
@@ -321,7 +138,7 @@ task with-transaction-decision, mark async
   like result t e
 
   back
-    call pool-with-transaction-decision
+    postgres-tx.with-transaction-decision
       bind cell, connection
       bind work, work
       bind should-commit
@@ -332,14 +149,16 @@ task with-transaction-decision, mark async
           sift outcome
             case okay
               link value
-              read value
 
+              read value
               back true
+
             case error
               link reason
-              read reason
 
+              read reason
               back false
+      wait true
 
 # a row here is a plain value, so there is nothing to let go
 # (native-dom-0029: `release` frees a row in a cask's page)

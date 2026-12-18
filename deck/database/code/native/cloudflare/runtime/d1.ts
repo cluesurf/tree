@@ -19,8 +19,53 @@ type D1Cell = {
 }
 
 const d1 = {
+  makeCell(): D1Cell {
+    return { database: null }
+  },
+
   setCell(cell: D1Cell, binding: D1Binding): void {
     cell.database = binding
+  },
+
+  hostField(row: unknown, name: string): unknown {
+    return (row as Record<string, unknown> | null | undefined)?.[name]
+  },
+
+  isNull(value: unknown): boolean {
+    return value == null
+  },
+
+  asText(value: unknown): string {
+    return String(value)
+  },
+
+  isNumber(value: unknown): boolean {
+    if (typeof value === 'number') return Number.isFinite(value)
+    if (typeof value === 'bigint') return true
+    if (typeof value === 'string') {
+      return value.trim() !== '' && Number.isFinite(Number(value))
+    }
+    return false
+  },
+
+  asNumber(value: unknown): number {
+    return Number(value)
+  },
+
+  isBoolean(value: unknown): boolean {
+    return (
+      typeof value === 'boolean' ||
+      value === 1 ||
+      value === 0 ||
+      value === 'true' ||
+      value === 'false' ||
+      value === 't' ||
+      value === 'f'
+    )
+  },
+
+  asBoolean(value: unknown): boolean {
+    return value === true || value === 1 || value === 'true' || value === 't'
   },
 
   async query(

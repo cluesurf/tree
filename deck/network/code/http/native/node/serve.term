@@ -1,13 +1,18 @@
-# Node HTTP transport over node:http (term-self-host-001-0731,
-# ported from runtime/transport.ts, which wrapped hono and
-# @hono/node-server). `serve` listens on the port; each request is turned into our
+# Node HTTP transport over node:http via
+# `./runtime/node-http.ts` (term-self-host-001-0731, ported from
+# runtime/transport.ts, which wrapped hono and @hono/node-server).
+# `serve` listens on the port; each request is turned into our
 # `request`, run through the uniform trie router
 # (`handle-request`), and its `response` written back as hono
-# wrote it: the same status, headers and bytes. The socket and
-# the request and response objects are the host's, reached
-# through binds; every decision about the answer (tree/code, the
-# proxy, a redirect, an asset's type, an HTML page) is Term
-# (../answer-kind).
+# wrote it: the same status, headers and bytes. Streaming
+# flushes via `flushHeaders` and separates normal
+# `incoming.complete` EOF from premature disconnect. The socket
+# and the request and response objects are the host's, reached
+# through `./runtime/node-http.ts`; every decision about the
+# answer (tree/code, the proxy, a redirect, an asset's type, an
+# HTML page) is Term (../answer-kind).
+bind node-http, name 'global:node-http'
+
 load ../../http
   find server
   find request
@@ -79,316 +84,200 @@ firm tree-code-pack-above, 256
 # a node:http server answering every request through `run`,
 # listening on `port` (returns the `http.Server` handle so
 # WebSocket upgrades can attach to it)
-bind node-listen
+task node-listen
   take run
     like task
       mark async
       take incoming, like dynamic
       take outgoing, like dynamic
+      halt failure
   take port, like number
   like dynamic
 
-  case node
-    role typescript
-      (process.getBuiltinModule('node:http') as typeof import('node:http'))
-        .createServer((incoming, outgoing) => {
-          void {run}(incoming, outgoing)
-        })
-        .listen({port})
+  back node-http.listen(run, port)
 
 # in dev, `Cache-Control: no-store` on every answer, so the
 # browser never serves a stale `look.css`, `boot.js` or page
 # after a hot reload. Production keeps normal caching
 # (content-hashed asset names do the busting there)
-bind node-is-production
+task node-is-production
   like boolean
 
-  case node
-    role typescript
-      process.env.NODE_ENV === 'production'
+  flex out, false
+
+  fork
+    mark unsafe
+    save out, node-http.is-production()
+
+  halt take
+    take problem
+
+    read problem
+
+  back out
 
 # the request's address as @hono/node-server read it: an
 # absolute form as given, else under its Host
-bind node-incoming-url
+task node-incoming-url
   take incoming, like dynamic
   like dynamic
 
-  case node
-    role typescript
-      ((incoming: { url?: string; headers: { host?: string } }): URL => {
-        const path = incoming.url || '/'
-        try {
-          if (/^https?:\/\//.test(path)) {
-            return new URL(path)
-          }
-          const rawHost = String(incoming.headers?.host || 'localhost')
-          const safeHost = /[\r\n\0\s@\/\\]/.test(rawHost) ? 'localhost' : rawHost
-          const safePath = path.startsWith('/') && !path.startsWith('//') ? path : '/'
-          return new URL(safePath, `http://${safeHost}`)
-        } catch {
-          return new URL('http://localhost/')
-        }
-      })({incoming})
+  back node-http.incoming-address(incoming)
 
-bind node-url-path
+task node-url-path
   take url, like dynamic
   like text
 
-  case node
-    role typescript
-      ({url} as URL).pathname
+  back node-http.address-path(url)
 
 # the query string decoded, the last of a repeated name kept, as
 # `new Map(url.searchParams)` keeps it
-bind node-url-query
+task node-url-query
   take url, like dynamic
   like hash
     like text
     like text
 
-  case node
-    role typescript
-      new Map(({url} as URL).searchParams)
+  back node-http.address-query(url)
 
 # the ordered multi-value query pairs preserving repeated keys
 # (`?tag=a&tag=b`)
-bind node-url-query-pairs
+task node-url-query-pairs
   take url, like dynamic
   like list, like header-pair
 
-  case node
-    role typescript
-      Array.from(({url} as URL).searchParams.entries(), ([name, value]) => ({
-        name,
-        value,
-      }))
+  back node-http.address-query-pairs(url)
 
-bind node-incoming-method
+task node-incoming-method
   take incoming, like dynamic
   like text
 
-  case node
-    role typescript
-      String(({incoming} as { method?: string }).method ?? 'GET')
+  back node-http.incoming-method(incoming)
 
 # the request's headers by lower-case name, repeated ones
 # joined, as a Fetch `Headers` built from the raw pairs gives
 # them (sorted by name)
-bind node-incoming-headers
+task node-incoming-headers
   take incoming, like dynamic
   like hash
     like text
     like text
 
-  case node
-    role typescript
-      ((raw: string[]): Map<string, string> => {
-        const out = new Map<string, string>()
-        for (let at = 0; at + 1 < raw.length; at += 2) {
-          const name = raw[at]!
-          if (name.startsWith(':')) {
-            continue
-          }
-          const lower = name.toLowerCase()
-          const value = raw[at + 1]!
-          const existing = out.get(lower)
-          if (existing !== undefined) {
-            out.set(lower, lower === 'cookie' ? `${existing}; ${value}` : `${existing}, ${value}`)
-          } else {
-            out.set(lower, value)
-          }
-        }
-        return out
-      })(({incoming} as { rawHeaders: string[] }).rawHeaders)
+  back node-http.incoming-headers(incoming)
 
 # Read the request's wire body bytes with a hard byte budget
 # enforced before buffering. Checks declared Content-Length
 # first for immediate refusal, then counts every chunk as it
 # arrives.
-bind node-read-body-bounded
-  mark async
+task node-read-body-bounded, mark async
   take incoming, like dynamic
   take limit, like number
   like dynamic
 
-  case node
-    role typescript
-      (async (
-        incoming: AsyncIterable<Buffer> & { headers?: Record<string, string | string[] | undefined> },
-        limit: number,
-      ): Promise<{ tooLarge: boolean; bytes: Uint8Array }> => {
-        const rawLength = incoming.headers?.['content-length']
-        const declared = typeof rawLength === 'string' ? Number(rawLength) : Number.NaN
-        if (limit > 0 && Number.isFinite(declared) && declared > limit) {
-          return { tooLarge: true, bytes: new Uint8Array(0) }
-        }
-        const parts: Buffer[] = []
-        let total = 0
-        for await (const chunk of incoming) {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-          total += buf.byteLength
-          if (limit > 0 && total > limit) {
-            return { tooLarge: true, bytes: new Uint8Array(0) }
-          }
-          parts.push(buf)
-        }
-        const merged = Buffer.concat(parts, total)
-        return {
-          tooLarge: false,
-          bytes: new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength),
-        }
-      })({incoming}, {limit})
+  back node-http.read-body-bounded(incoming, limit, wait true)
 
-bind node-body-too-large
+task node-body-too-large
   take read-result, like dynamic
   like boolean
 
-  case node
-    role typescript
-      Boolean(({read-result} as { tooLarge: boolean }).tooLarge)
+  back node-http.body-too-large(read-result)
 
-bind node-body-result-bytes
+task node-body-result-bytes
   take read-result, like dynamic
   like bytes
 
-  case node
-    role typescript
-      ({read-result} as { bytes: Uint8Array }).bytes
+  back node-http.body-result-bytes(read-result)
 
 # the body as UTF-8 text, as a Fetch body's `text()` reads it (a
 # byte-order mark dropped)
-bind node-bytes-text
+task node-bytes-text
   take bytes, like bytes
   like text
 
-  case node
-    role typescript
-      new TextDecoder().decode({bytes})
+  back node-http.bytes-text(bytes)
 
-bind node-bytes-base64
+task node-bytes-base64
   take bytes, like bytes
   like text
 
-  case node
-    role typescript
-      Buffer.from({bytes}.buffer, {bytes}.byteOffset, {bytes}.byteLength).toString('base64')
+  back node-http.bytes-base64(bytes)
 
-bind node-base64-bytes
+task node-base64-bytes
   take text, like text
   like dynamic
 
-  case node
-    role typescript
-      Buffer.from({text}, 'base64')
+  back node-http.base64-bytes(text)
 
-bind node-bytes-length
+task node-bytes-length
   take bytes, like dynamic
   like number
 
-  case node
-    role typescript
-      ({bytes} as Uint8Array).byteLength
+  back node-http.bytes-length(bytes)
 
-bind node-encoding-word
+task node-encoding-word
   take value, like text
   like text
 
-  case node
-    role typescript
-      {value}.toLowerCase().trim()
+  back node-http.encoding-word(value)
 
 # Zstandard came to node:zlib in node 22.15: on an older node
 # there is none, read as such, never a raise at load
-bind node-has-zstd
+task node-has-zstd
   like boolean
 
-  case node
-    role typescript
-      typeof (process.getBuiltinModule('node:zlib') as { zstdCompressSync?: unknown }).zstdCompressSync === 'function'
+  back node-http.has-zstd()
 
 # the body unpacked, or nothing when it is past the limit or not
 # Zstandard at all
-bind node-zstd-unpack
+task node-zstd-unpack
   take bytes, like bytes
   take limit, like number
   like dynamic
 
-  case node
-    role typescript
-      ((bytes: Uint8Array, limit: number): Uint8Array | undefined => {
-        try {
-          const zlib = process.getBuiltinModule('node:zlib') as unknown as {
-            zstdDecompressSync: (packed: Uint8Array, options: { maxOutputLength: number }) => Buffer
-          }
-          const out = zlib.zstdDecompressSync(bytes, { maxOutputLength: limit })
-          return new Uint8Array(out.buffer, out.byteOffset, out.byteLength)
-        } catch {
-          return undefined
-        }
-      })({bytes}, {limit})
+  back node-http.zstd-unpack(bytes, limit)
 
-bind node-as-bytes
+task node-as-bytes
   take value, like dynamic
   like bytes
 
-  case node
-    role typescript
-      {value} as Uint8Array
+  back node-http.as-bytes(value)
 
-bind node-zstd-pack
+task node-zstd-pack
   take bytes, like dynamic
   like dynamic
 
-  case node
-    role typescript
-      (process.getBuiltinModule('node:zlib') as unknown as {
-        zstdCompressSync: (plain: Buffer) => Buffer
-      }).zstdCompressSync({bytes} as Buffer)
+  back node-http.zstd-pack(bytes)
 
 # the router's answer, settled: `handle-request` is not async,
 # but the handler it calls may be (a page route's is), and then
 # what it hands back is a promise of the response. A plain
 # response settles to itself
-bind node-settle
-  mark async
+task node-settle, mark async
   take answer, like response
   like response
 
-  case node
-    role typescript
-      Promise.resolve({answer})
+  back node-http.settle(answer, wait true)
 
-bind node-is-absent
+task node-is-absent
   take value, like dynamic
   like boolean
 
-  case node
-    role typescript
-      ({value} == null)
+  back node-http.is-absent(value)
 
 # whether an Accept-Encoding takes zstd, one with `q=0` refusing
 # it
-bind node-accepts-zstd
+task node-accepts-zstd
   take accept, like text
   like boolean
 
-  case node
-    role typescript
-      {accept}
-        .toLowerCase()
-        .split(',')
-        .some((part: string) => {
-          const trimmed = part.trim()
-          return trimmed.split(';')[0] === 'zstd' && !/;\s*q=0(\.0*)?\s*$/.test(trimmed)
-        })
+  back node-http.accepts-zstd(accept)
 
 # Stream an upstream resource response onto `outgoing`,
 # preserving exact upstream status and safe end-to-end headers
 # (`Content-Type`, `ETag`, `Cache-Control`, etc.), applying
 # timeout mapping (`504` on timeout, `502` on upstream outage),
 # and returning the final HTTP status code written to the wire.
-bind node-write-upstream
-  mark async
+task node-write-upstream, mark async
   take incoming, like dynamic
   take outgoing, like dynamic
   take target-url, like text
@@ -401,159 +290,30 @@ bind node-write-upstream
   take extra, like list, like header-pair
   like number
 
-  case node
-    role typescript
-      (async (
-        incoming: any,
-        outgoing: any,
-        targetUrl: string,
-        method: string,
-        timeoutMs: number,
-        given: Map<string, string>,
-        extra: Array<{ name: string; value: string }>,
-      ): Promise<number> => {
-        const isHead = String(incoming?.method ?? '').toUpperCase() === 'HEAD'
-        const controller = new AbortController()
-        let timedOut = false
-        const timer = timeoutMs > 0
-          ? setTimeout(() => {
-              timedOut = true
-              controller.abort()
-            }, timeoutMs)
-          : null
-        const onClientClose = (): void => {
-          if (!outgoing.writableFinished) {
-            controller.abort()
-          }
-        }
-        if (typeof outgoing?.on === 'function') {
-          outgoing.on('close', onClientClose)
-        }
-        try {
-          const upstream = await fetch(targetUrl, {
-            method: isHead ? 'HEAD' : method || 'GET',
-            redirect: 'manual',
-            signal: controller.signal,
-          })
-          const record: Record<string, string | string[]> = {}
-          const pushHeader = (name: string, value: string): void => {
-            const lower = name.toLowerCase()
-            const found = Object.keys(record).find((key) => key.toLowerCase() === lower)
-            if (found !== undefined) {
-              const previous = record[found]!
-              record[found] = Array.isArray(previous)
-                ? [...previous, value]
-                : [previous, value]
-            } else {
-              record[name] = value
-            }
-          }
-          const safeHeaders = [
-            'content-type',
-            'etag',
-            'cache-control',
-            'last-modified',
-            'vary',
-            'content-disposition',
-            'accept-ranges',
-            'content-range',
-            'expires',
-          ]
-          for (const headerName of safeHeaders) {
-            const headerValue = upstream.headers.get(headerName)
-            if (headerValue !== null) {
-              record[headerName] = headerValue
-            }
-          }
-          if (record['content-type'] === undefined) {
-            record['content-type'] = 'application/octet-stream'
-          }
-          for (const [name, value] of given) {
-            record[name] = value
-          }
-          for (const pair of extra) {
-            pushHeader(pair.name, pair.value)
-          }
-          outgoing.writeHead(upstream.status, record)
-          if (isHead || !upstream.body) {
-            try {
-              await upstream.body?.cancel()
-            } catch {}
-            outgoing.end()
-            return upstream.status
-          }
-          const reader = upstream.body.getReader()
-          try {
-            while (!outgoing.writableEnded && !outgoing.destroyed) {
-              const { done, value } = await reader.read()
-              if (done) {
-                break
-              }
-              if (value && value.byteLength > 0) {
-                const ok = outgoing.write(value)
-                if (!ok) {
-                  await new Promise<void>((resolve) => {
-                    const cleanup = (): void => {
-                      outgoing.off?.('drain', onEvent)
-                      outgoing.off?.('close', onEvent)
-                      outgoing.off?.('error', onEvent)
-                    }
-                    const onEvent = (): void => {
-                      cleanup()
-                      resolve()
-                    }
-                    outgoing.on?.('drain', onEvent)
-                    outgoing.on?.('close', onEvent)
-                    outgoing.on?.('error', onEvent)
-                  })
-                }
-              }
-            }
-          } finally {
-            try {
-              reader.releaseLock()
-            } catch {}
-          }
-          if (!outgoing.writableEnded) {
-            outgoing.end()
-          }
-          return upstream.status
-        } catch {
-          const status = timedOut ? 504 : 502
-          const message = timedOut ? 'Gateway Timeout' : 'Bad Gateway'
-          if (!outgoing.headersSent) {
-            outgoing.writeHead(status, { 'content-type': 'text/plain; charset=UTF-8' })
-          }
-          if (!outgoing.writableEnded) {
-            outgoing.end(message)
-          }
-          return status
-        } finally {
-          if (timer !== null) {
-            clearTimeout(timer)
-          }
-          outgoing.off?.('close', onClientClose)
-        }
-      })({incoming}, {outgoing}, {target-url}, {method}, {timeout-ms}, {given}, {extra})
+  back
+    node-http.write-upstream incoming
+      outgoing
+      target-url
+      method
+      timeout-ms
+      given
+      extra
+      wait true
 
-bind node-text-body
+task node-text-body
   take text, like text
   like dynamic
 
-  case node
-    role typescript
-      {text}
+  back node-http.text-body(text)
 
-bind node-no-body
+task node-no-body
   like dynamic
 
-  case node
-    role typescript
-      null
+  back node-http.no-body()
 
 # `second`'s headers over `first`'s, as a JavaScript spread lays
 # them: a name keeps its first place, the later value
-bind node-headers-over
+task node-headers-over
   take first
     like hash
       like text
@@ -566,9 +326,7 @@ bind node-headers-over
     like text
     like text
 
-  case node
-    role typescript
-      new Map([...{first}, ...{second}])
+  back node-http.headers-over(first, second)
 
 # the answer written as @hono/node-server wrote hono's: the
 # headers in the order given, then any extra repeated header
@@ -576,7 +334,7 @@ bind node-headers-over
 # string[] for Node's writeHead), the body's length unless one
 # was given, then the body (text as UTF-8, or bytes). A HEAD is
 # answered with the headers alone (body null, so no length)
-bind node-write
+task node-write
   take outgoing, like dynamic
   take status, like number
   take headers
@@ -587,68 +345,22 @@ bind node-write
   take body, like dynamic
   like void
 
-  case node
-    role typescript
-      ((
-        outgoing: {
-          req?: { method?: string }
-          headersSent?: boolean
-          writableEnded?: boolean
-          destroyed?: boolean
-          writeHead: (status: number, headers: Record<string, string | string[]>) => void
-          end: (body?: string | Uint8Array) => void
-        },
-        status: number,
-        headers: Map<string, string>,
-        extra: Array<{ name: string; value: string }>,
-        given: string | Uint8Array | null,
-      ): void => {
-        if (outgoing.headersSent || outgoing.writableEnded || outgoing.destroyed) {
-          return
-        }
-        const body = outgoing.req?.method === 'HEAD' ? null : given
-        const record: Record<string, string | string[]> = {}
-        const pushHeader = (name: string, value: string): void => {
-          const lower = name.toLowerCase()
-          const found = Object.keys(record).find((key) => key.toLowerCase() === lower)
-          if (found !== undefined) {
-            const previous = record[found]!
-            record[found] = Array.isArray(previous)
-              ? [...previous, value]
-              : [previous, value]
-          } else {
-            record[name] = value
-          }
-        }
-        for (const [name, value] of headers) {
-          record[name] = value
-        }
-        for (const pair of extra) {
-          pushHeader(pair.name, pair.value)
-        }
-        if (
-          body !== null &&
-          !Object.keys(record).some((name) => name.toLowerCase() === 'content-length')
-        ) {
-          record['content-length'] = String(
-            typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength,
-          )
-        }
-        outgoing.writeHead(status, record)
-        if (body === null) {
-          outgoing.end()
-        } else {
-          outgoing.end(body)
-        }
-      })({outgoing}, {status}, {headers}, {extra}, {body})
+  fork
+    mark unsafe
+    node-http.write(outgoing, status, headers, extra, body)
 
-# Flush headers immediately without `Content-Length` and stream
-# UTF-8 chunks live with awaited `drain` backpressure,
-# hard-capped sync compatibility writes, separation of normal
-# `req.complete` EOF from premature abort/response close,
-# once-only disconnect cleanup, and deferred request-scope
-# completion.
-bind node-write-stream
+  halt take
+    take problem
+
+    read problem
+
+# Flush headers immediately without `Content-Length` via
+# `flushHeaders` and stream UTF-8 chunks live with awaited
+# `drain` backpressure, hard-capped sync compatibility writes,
+# separation of normal `incoming.complete` EOF from premature
+# abort/response close, once-only disconnect cleanup, and
+# deferred request-scope completion.
+task node-write-stream
   take incoming, like dynamic
   take outgoing, like dynamic
   take status, like number
@@ -679,228 +391,20 @@ bind node-write-stream
   take on-complete, like task, like void
   like void
 
-  case node
-    role typescript
-      ((
-        incoming: any,
-        outgoing: any,
-        status: number,
-        headers: Map<string, string>,
-        extra: Array<{ name: string; value: string }>,
-        runProducer: any,
-        onComplete: () => void,
-      ): void => {
-        const record: Record<string, string | string[]> = {}
-        const pushHeader = (name: string, value: string): void => {
-          const lower = name.toLowerCase()
-          const found = Object.keys(record).find((key) => key.toLowerCase() === lower)
-          if (found !== undefined) {
-            const previous = record[found]!
-            record[found] = Array.isArray(previous)
-              ? [...previous, value]
-              : [previous, value]
-          } else {
-            record[name] = value
-          }
-        }
-        for (const [name, value] of headers) {
-          if (name.toLowerCase() !== 'content-length') {
-            record[name] = value
-          }
-        }
-        for (const pair of extra) {
-          if (pair.name.toLowerCase() !== 'content-length') {
-            pushHeader(pair.name, pair.value)
-          }
-        }
-        const contentTypeKey = Object.keys(record).find(
-          (key) => key.toLowerCase() === 'content-type',
-        )
-        const contentTypeValue = contentTypeKey
-          ? String(record[contentTypeKey]).toLowerCase()
-          : ''
-        if (contentTypeValue.includes('text/event-stream')) {
-          if (!Object.keys(record).some((key) => key.toLowerCase() === 'cache-control')) {
-            record['Cache-Control'] = 'no-cache, no-transform'
-          }
-          if (!Object.keys(record).some((key) => key.toLowerCase() === 'connection')) {
-            record['Connection'] = 'keep-alive'
-          }
-        }
-        outgoing.writeHead(status, record)
-        if (typeof outgoing.flushHeaders === 'function') {
-          outgoing.flushHeaders()
-        }
-        let completed = false
-        const finishOnce = (): void => {
-          if (completed) {
-            return
-          }
-          completed = true
-          try {
-            onComplete()
-          } catch {}
-        }
-        if (String(incoming?.method ?? '').toUpperCase() === 'HEAD') {
-          outgoing.end()
-          finishOnce()
-          return
-        }
-        let closed = false
-        let notified = false
-        let syncBufferedBytes = 0
-        const maxSyncBufferedBytes = 262144
-        const closeHandlers: Array<() => void> = []
-        const drainWaiters: Array<(ok: boolean) => void> = []
-        const wakeDrainWaiters = (ok: boolean): void => {
-          for (const resolve of drainWaiters.splice(0)) {
-            resolve(ok)
-          }
-        }
-        const notifyClose = (): void => {
-          if (notified) {
-            return
-          }
-          notified = true
-          closed = true
-          wakeDrainWaiters(false)
-          for (const handler of closeHandlers.splice(0)) {
-            try {
-              handler()
-            } catch {}
-          }
-        }
-        if (typeof incoming?.on === 'function') {
-          incoming.on('aborted', notifyClose)
-          incoming.on('close', () => {
-            if (!incoming.complete) {
-              notifyClose()
-            }
-          })
-        }
-        if (typeof outgoing?.on === 'function') {
-          outgoing.on('drain', () => {
-            syncBufferedBytes = 0
-            wakeDrainWaiters(true)
-          })
-          outgoing.on('finish', () => {
-            finishOnce()
-          })
-          outgoing.on('close', () => {
-            if (!outgoing.writableFinished) {
-              notifyClose()
-            }
-            finishOnce()
-          })
-          outgoing.on('error', () => {
-            notifyClose()
-            finishOnce()
-          })
-        }
-        const writeFn = (chunk: string): void => {
-          if (closed || outgoing.writableEnded) {
-            return
-          }
-          const chunkBytes = Buffer.byteLength(chunk)
-          const buffered =
-            typeof outgoing.writableLength === 'number'
-              ? outgoing.writableLength
-              : syncBufferedBytes
-          if (buffered + chunkBytes > maxSyncBufferedBytes) {
-            notifyClose()
-            if (!outgoing.writableEnded) {
-              try {
-                outgoing.end()
-              } catch {}
-            }
-            return
-          }
-          try {
-            const accepted = outgoing.write(chunk)
-            if (accepted === false) {
-              syncBufferedBytes += chunkBytes
-            } else {
-              syncBufferedBytes = 0
-            }
-          } catch {
-            notifyClose()
-          }
-        }
-        const writeAsyncFn = async (chunk: string): Promise<boolean> => {
-          if (closed || outgoing.writableEnded) {
-            return false
-          }
-          let accepted = false
-          try {
-            accepted = outgoing.write(chunk) !== false
-          } catch {
-            notifyClose()
-            return false
-          }
-          if (accepted) {
-            return true
-          }
-          return await new Promise<boolean>((resolve) => {
-            if (closed || outgoing.writableEnded) {
-              resolve(false)
-              return
-            }
-            let settled = false
-            const done = (ok: boolean): void => {
-              if (settled) {
-                return
-              }
-              settled = true
-              outgoing.off?.('drain', onDrain)
-              outgoing.off?.('close', onAbort)
-              outgoing.off?.('error', onAbort)
-              resolve(ok)
-            }
-            const onDrain = (): void => done(true)
-            const onAbort = (): void => done(false)
-            drainWaiters.push(done)
-            outgoing.on?.('drain', onDrain)
-            outgoing.on?.('close', onAbort)
-            outgoing.on?.('error', onAbort)
-          })
-        }
-        const flushFn = (): void => {
-          if (!closed && !outgoing.writableEnded) {
-            if (typeof outgoing.flush === 'function') {
-              outgoing.flush()
-            } else if (typeof outgoing.flushHeaders === 'function') {
-              outgoing.flushHeaders()
-            }
-          }
-        }
-        const closeFn = (): void => {
-          closed = true
-          notifyClose()
-          if (!outgoing.writableEnded) {
-            try {
-              outgoing.end()
-            } catch {}
-          }
-          finishOnce()
-        }
-        const onCloseFn = (handler: () => void): void => {
-          if (notified) {
-            try {
-              handler()
-            } catch {}
-          } else {
-            closeHandlers.push(handler)
-          }
-        }
-        Promise.resolve()
-          .then(() => runProducer(writeFn, writeAsyncFn, flushFn, closeFn, onCloseFn))
-          .catch(() => closeFn())
-          .finally(() => {
-            if (outgoing.writableEnded || closed) {
-              finishOnce()
-            }
-          })
-      })({incoming}, {outgoing}, {status}, {headers}, {extra}, {run-producer}, {on-complete})
+  fork
+    mark unsafe
+    node-http.write-stream incoming
+      outgoing
+      status
+      headers
+      extra
+      run-producer
+      on-complete
+
+  halt take
+    take problem
+
+    read problem
 
 # the dev header alone, or nothing in production
 task dev-headers, mark private
@@ -948,175 +452,76 @@ task typed-dev, mark private
 # stops accepting new connections first, rejects any late
 # keep-alive requests with 503, waits up to a monotonic deadline
 # for active handlers to finish, and closes cleanly.
-bind node-listen-managed
+task node-listen-managed
   take run
     like task
       mark async
       take incoming, like dynamic
       take outgoing, like dynamic
+      halt failure
   take port, like number
   take on-begin, like task, like void
   take on-end, like task, like void
   take on-reject, like task, like void
   like dynamic
 
-  case node
-    role typescript
-      ((
-        run: (incoming: any, outgoing: any) => Promise<void>,
-        port: number,
-        onBegin: () => void,
-        onEnd: () => void,
-        onReject: () => void,
-      ) => {
-        const httpMod = process.getBuiltinModule('node:http') as typeof import('node:http')
-        let draining = false
-        let inFlight = 0
-        const idleWaiters: Array<() => void> = []
-        const wakeIdle = (): void => {
-          if (inFlight === 0) {
-            for (const resolve of idleWaiters.splice(0)) {
-              resolve()
-            }
-          }
-        }
-        const server = httpMod.createServer((incoming, outgoing) => {
-          if (draining) {
-            onReject()
-            outgoing.writeHead(503, {
-              'content-type': 'text/plain; charset=utf-8',
-              connection: 'close',
-            })
-            outgoing.end('Service Unavailable')
-            return
-          }
-          inFlight += 1
-          onBegin()
-          let finished = false
-          const completeOnce = (): void => {
-            if (finished) {
-              return
-            }
-            finished = true
-            inFlight = Math.max(0, inFlight - 1)
-            onEnd()
-            wakeIdle()
-          }
-          outgoing.once('finish', completeOnce)
-          outgoing.once('close', completeOnce)
-          void Promise.resolve()
-            .then(() => run(incoming, outgoing))
-            .catch(() => undefined)
-            .finally(() => {
-              if (outgoing.writableEnded || outgoing.destroyed) {
-                completeOnce()
-              }
-            })
-        })
-        server.listen(port)
-        const currentPort = (): number => {
-          const address = server.address()
-          return address !== null && typeof address === 'object' && typeof address.port === 'number'
-            ? address.port
-            : port
-        }
-        return {
-          server,
-          get port(): number {
-            return currentPort()
-          },
-          stopAccepting: (): void => {
-            draining = true
-            try {
-              server.close()
-            } catch {}
-            if (typeof (server as { closeIdleConnections?: () => void }).closeIdleConnections === 'function') {
-              try {
-                ;(server as { closeIdleConnections: () => void }).closeIdleConnections()
-              } catch {}
-            }
-          },
-          waitIdle: async (deadlineMs: number): Promise<boolean> => {
-            if (inFlight === 0) {
-              return true
-            }
-            const waitLimit = Math.max(0, deadlineMs)
-            if (waitLimit === 0) {
-              return inFlight === 0
-            }
-            return await new Promise<boolean>((resolve) => {
-              let settled = false
-              const timer = setTimeout(() => {
-                if (!settled) {
-                  settled = true
-                  resolve(inFlight === 0)
-                }
-              }, waitLimit)
-              const onIdle = (): void => {
-                if (!settled) {
-                  settled = true
-                  clearTimeout(timer)
-                  resolve(true)
-                }
-              }
-              idleWaiters.push(onIdle)
-            })
-          },
-          forceClose: (): void => {
-            draining = true
-            if (typeof (server as { closeAllConnections?: () => void }).closeAllConnections === 'function') {
-              try {
-                ;(server as { closeAllConnections: () => void }).closeAllConnections()
-              } catch {}
-            }
-            try {
-              server.close()
-            } catch {}
-          },
-        }
-      })({run}, {port}, {on-begin}, {on-end}, {on-reject})
+  back node-http.listen-managed(run, port, on-begin, on-end, on-reject)
 
-bind node-managed-server
+task node-managed-server
   take managed, like dynamic
   like dynamic
 
-  case node
-    role typescript
-      ({managed} as { server: unknown }).server
+  back node-http.managed-server(managed)
 
-bind node-managed-port
+task node-managed-port
   take managed, like dynamic
   like number
 
-  case node
-    role typescript
-      ({managed} as { port: number }).port
+  back node-http.managed-port(managed)
 
-bind node-managed-stop-accepting
+task node-managed-stop-accepting
   take managed, like dynamic
   like void
 
-  case node
-    role typescript
-      ({managed} as { stopAccepting: () => void }).stopAccepting()
+  fork
+    mark unsafe
+    node-http.managed-stop-accepting(managed)
 
-bind node-managed-wait-idle
-  mark async
+  halt take
+    take problem
+
+    read problem
+
+task node-managed-wait-idle, mark async
   take managed, like dynamic
   take deadline-ms, like number
   like boolean
 
-  case node
-    role typescript
-      ({managed} as { waitIdle: (ms: number) => Promise<boolean> }).waitIdle({deadline-ms})
+  flex out, true
 
-bind node-managed-force-close
+  fork
+    mark unsafe
+    save out, node-http.managed-wait-idle(managed, deadline-ms, wait true)
+
+  halt take
+    take problem
+
+    read problem
+
+  back out
+
+task node-managed-force-close
   take managed, like dynamic
   like void
 
-  case node
-    role typescript
-      ({managed} as { forceClose: () => void }).forceClose()
+  fork
+    mark unsafe
+    node-http.managed-force-close(managed)
+
+  halt take
+    take problem
+
+    read problem
 
 task serve
   take server, like server
@@ -1194,6 +599,7 @@ task serve-managed-with-websockets
           like void
 
           firm skip, 0
+
   firm managed
     call node-listen-managed
       bind run
@@ -1226,20 +632,24 @@ task serve-managed-with-websockets
         task record-reject
           like void
 
-          save running.rejected-during-drain, add(running.rejected-during-drain, 1)
+          save running.rejected-during-drain
+            add(running.rejected-during-drain, 1)
 
   save running.port, node-managed-port(managed)
+
   save running.stop-accepting
     task stop-node-accepting
       like void
 
       node-managed-stop-accepting(managed)
+
   save running.wait-idle
     task wait-node-idle, mark async
       take deadline-milliseconds, like number
       like boolean
 
       back node-managed-wait-idle(managed, deadline-milliseconds)
+
   save running.force-close
     task force-node-close
       like void
@@ -1277,6 +687,7 @@ task answer-incoming
 
   halt take
     take problem
+
     flex plain, make hash
 
     plain.set('content-type', 'text/plain; charset=UTF-8')
@@ -1284,7 +695,11 @@ task answer-incoming
     flex no-extra, like list, like header-pair
       make list
 
-    node-write outgoing, 500, plain, no-extra, node-text-body('Internal Server Error')
+    node-write outgoing
+      500
+      plain
+      no-extra
+      node-text-body('Internal Server Error')
 
 # the request read with counted wire-byte limits, then answered,
 # or refused before the handler sees it: 413 for wire/decoded
@@ -1315,7 +730,8 @@ task answer-request
         is-unequal(method, 'GET')
         is-unequal(method, 'HEAD')
     hold
-      firm read-result, node-read-body-bounded(incoming, limits.maximum-wire-bytes)
+      firm read-result
+        node-read-body-bounded(incoming, limits.maximum-wire-bytes)
 
       fork test
         hook test, node-body-too-large(read-result)
@@ -1368,7 +784,12 @@ task answer-request
       flex no-extra, like list, like header-pair
         make list
 
-      node-write(outgoing, refused, dev-headers(), no-extra, node-text-body(''))
+      node-write outgoing
+        refused
+        dev-headers()
+        no-extra
+        node-text-body('')
+
       emit-http-request-log method
         path
         refused
@@ -1385,10 +806,12 @@ task answer-request
       call yield-async-frame, wait true
 
       firm request-scope, begin-http-request-scope(headers)
+
       flex answer
         make response
           bind status, 500
           bind body, 'internal error'
+
       flex failure, no-log-error()
 
       fork
@@ -1402,17 +825,21 @@ task answer-request
             bind query, node-url-query(url)
             bind query-pairs, node-url-query-pairs(url)
             bind body-bytes, body-bytes
+
         save answer, node-settle(dispatch-route(server, incoming-req))
 
       halt take
         take problem
+
         save failure
           make some
-            bind value, make-http-log-error(problem.form, problem.code, problem.note)
+            bind value
+              make-http-log-error(problem.form, problem.code, problem.note)
 
       sift answer.stream
         case some
           link producer
+
           firm sent, with-dev(answer.headers)
           firm stream-status, answer.status
 
@@ -1427,17 +854,25 @@ task answer-request
               task complete-stream-scope
                 like void
 
-                end-http-request-scope request-scope
-                  method
-                  path
-                  stream-status
-                  headers
-                  failure
+                fork
+                  mark unsafe
+                  end-http-request-scope request-scope
+                    method
+                    path
+                    stream-status
+                    headers
+                    failure
+
+                halt take
+                  take problem
+
+                  read problem
 
           back
 
         case none
-          firm written-status, write-answer(incoming, outgoing, path, headers, answer)
+          firm written-status
+            write-answer(incoming, outgoing, path, headers, answer)
 
           end-http-request-scope request-scope
             method
@@ -1509,6 +944,7 @@ task start-node-stream, mark private
 
         halt take
           take problem
+
           read problem
           stream-close(writer)
     bind on-complete, on-complete
@@ -1544,7 +980,12 @@ task write-answer
       fork test
         hook test, not(is-safe-upstream-url(spec.url))
         hold
-          node-write(outgoing, 403, typed-dev('text/plain; charset=UTF-8'), extra, node-text-body('forbidden upstream url'))
+          node-write outgoing
+            403
+            typed-dev('text/plain; charset=UTF-8')
+            extra
+            node-text-body('forbidden upstream url')
+
           back 403
 
       back
@@ -1564,7 +1005,11 @@ task write-answer
   firm proxied, is-equal(read(code), 1)
   firm extension, answer-path-extension(path)
   firm type, asset-type(extension)
-  firm is-success-status, and(is-minimum(read(code), 200), is-below(read(code), 300))
+
+  firm is-success-status
+    and
+      is-minimum(read(code), 200)
+      is-below(read(code), 300)
 
   fork test
     # tree/code: the body is base64 inside the program and bytes
@@ -1590,7 +1035,12 @@ task write-answer
         not(proxied)
         not(and(redirect, is-unequal(out, '')))
     hold
-      node-write(outgoing, read(code), with-dev(given), extra, node-text-body(out))
+      node-write outgoing
+        read(code)
+        with-dev(given)
+        extra
+        node-text-body(out)
+
       back read code
     # migration fallback for legacy status-1 proxy producers
     hook test, and(proxied, is-unequal(out, ''))
@@ -1598,7 +1048,12 @@ task write-answer
       fork test
         hook test, not(is-safe-upstream-url(out))
         hold
-          node-write(outgoing, 403, typed-dev('text/plain; charset=UTF-8'), extra, node-text-body('forbidden upstream url'))
+          node-write outgoing
+            403
+            typed-dev('text/plain; charset=UTF-8')
+            extra
+            node-text-body('forbidden upstream url')
+
           back 403
 
       back
@@ -1619,7 +1074,12 @@ task write-answer
       fork test
         hook test, not(is-safe-redirect-location(out))
         hold
-          node-write(outgoing, 400, typed-dev('text/plain; charset=UTF-8'), extra, node-text-body('invalid redirect location'))
+          node-write outgoing
+            400
+            typed-dev('text/plain; charset=UTF-8')
+            extra
+            node-text-body('invalid redirect location')
+
           back 400
 
       flex loc, make hash
@@ -1666,7 +1126,12 @@ task write-answer
       back read code
     # JSON and plain text go out as text/plain
     hook miss
-      node-write(outgoing, read(code), with-dev(given), extra, node-text-body(out))
+      node-write outgoing
+        read(code)
+        with-dev(given)
+        extra
+        node-text-body(out)
+
       back read code
 
 # a tree/code answer: its bytes, packed with Zstandard when the

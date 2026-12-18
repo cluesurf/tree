@@ -2,6 +2,10 @@
 // `<global:native-notification>`. The Notification API, shown only with the grant (request-permission notification).
 
 export const nativeNotification = {
+  show(title: string, body: string): void {
+    new Notification(title, { body })
+  },
+
   // shown, not-determined, denied, unavailable or failed
   async post(title: string, body: string): Promise<string> {
     if (typeof Notification === 'undefined') {

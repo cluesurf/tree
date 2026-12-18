@@ -4,6 +4,21 @@
 //
 // Bound via `bind browser-host, name 'global:browser-host'` in `../host.term`.
 const browserHost = {
+  launchAsync(work: () => Promise<unknown>): void {
+    void work()
+  },
+
+  createHeadStage(): {
+    title: string | null
+    meta: Array<{ attribute: string; name: string; content: string }>
+  } {
+    return { title: null, meta: [] }
+  },
+
+  isPresent(value: unknown): boolean {
+    return Boolean(value)
+  },
+
   ensureTermRoot(body: any): any {
     if (typeof document === 'undefined') {
       return body

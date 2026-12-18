@@ -1,377 +1,11 @@
-# Swift MySQL native backend wrapping `MySQLNIO`
-# (`MySQLConnection.connect`, `TLSConfiguration`, parameterized
-# `?` `MySQLData` queries, and `BEGIN` / `COMMIT` / `ROLLBACK`
-# transaction control). Conforms to the exact host surface
-# shared with `native/node/mysql`, `native/rust/mysql`, and
-# `native/kotlin/mysql`.
+# Swift MySQL native backend backed by `./runtime/mysql.swift`,
+# wrapping `MySQLNIO` (`MySQLConnection.connect`,
+# `TLSConfiguration`, parameterized `?` `MySQLData` queries, and
+# `BEGIN` / `COMMIT` / `ROLLBACK` transaction control).
+bind mysql, name 'global:mysql'
+
 load @term/base/list
   find list
-
-bind swift-mysql-connect
-  mark async
-  take host, like text
-  take port, like number
-  take user, like text
-  take password, like text
-  take database, like text
-  take tls, like boolean
-  take max-connections, like number
-  take connect-timeout-milliseconds, like number
-  like dynamic
-
-  case swift
-    role swift
-      await { () async -> Any in
-        let state = NSMutableDictionary()
-        state["host"] = {host}
-        state["port"] = Int({port})
-        state["user"] = {user}
-        state["password"] = {password}
-        state["database"] = {database}
-        state["tls"] = {tls}
-        state["maxConnections"] = Int({max-connections})
-        state["connectTimeoutMilliseconds"] = Int({connect-timeout-milliseconds})
-        state["error"] = ""
-        state["errorCode"] = ""
-        state["sqlState"] = ""
-        state["closed"] = false
-        #if canImport(MySQLNIO) && canImport(NIOCore) && canImport(NIOPosix) && canImport(NIOSSL)
-        do {
-          let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-          let tlsConfig: TLSConfiguration? = {tls} ? TLSConfiguration.makeClientConfiguration() : nil
-          let addr = try SocketAddress.makeAddressResolvingHost({host}, port: Int({port}))
-          let conn = try await MySQLConnection.connect(
-            to: addr,
-            username: {user},
-            database: {database},
-            password: {password},
-            tlsConfiguration: tlsConfig,
-            on: group.next()
-          ).get()
-          state["group"] = group
-          state["conn"] = conn
-        } catch {
-          state["error"] = String(describing: error)
-          state["errorCode"] = "connection_failed"
-          state["sqlState"] = "08S01"
-        }
-        #else
-        state["error"] = "MySQLNIO is not linked in this Swift build"
-        state["errorCode"] = "driver_unavailable"
-        state["sqlState"] = "08001"
-        #endif
-        return state
-      }()
-
-bind swift-mysql-close
-  mark async
-  take handle, like dynamic
-  like void
-
-  case swift
-    role swift
-      await { () async -> Void in
-        guard let state = ({handle}) as? NSMutableDictionary else { return }
-        state["closed"] = true
-        #if canImport(MySQLNIO) && canImport(NIOPosix)
-        if let conn = state["conn"] as? MySQLConnection {
-          try? await conn.close().get()
-          state.removeObject(forKey: "conn")
-        }
-        if let group = state["group"] as? MultiThreadedEventLoopGroup {
-          try? await group.shutdownGracefully()
-          state.removeObject(forKey: "group")
-        }
-        #endif
-      }()
-
-bind swift-mysql-query
-  mark async
-  take handle, like dynamic
-  take sql, like text
-  take parameters, like list, like unknown
-  like list, like dynamic
-
-  case swift
-    role swift
-      await { () async -> [Any] in
-        guard let state = ({handle}) as? NSMutableDictionary else { return [] }
-        state["error"] = ""
-        state["errorCode"] = ""
-        state["sqlState"] = ""
-        #if canImport(MySQLNIO)
-        guard let conn = state["conn"] as? MySQLConnection else {
-          state["error"] = "MySQL connection is not open"
-          state["errorCode"] = "not_connected"
-          state["sqlState"] = "08003"
-          return []
-        }
-        do {
-          let binds: [MySQLData] = ({parameters}).map { item in
-            if let s = item as? String { return MySQLData(string: s) }
-            if let n = item as? Int64 { return MySQLData(int: Int(n)) }
-            if let d = item as? Double { return MySQLData(double: d) }
-            if let b = item as? Bool { return MySQLData(bool: b) }
-            return MySQLData.null
-          }
-          let rows = try await conn.query({sql}, binds).get()
-          return rows.map { row in
-            var dict: [String: Any?] = [:]
-            for col in row.columnDefinitions {
-              dict[col.name] = row.column(col.name)?.string
-            }
-            return dict
-          }
-        } catch {
-          state["error"] = String(describing: error)
-          state["errorCode"] = "query_failed"
-          state["sqlState"] = "HY000"
-          return []
-        }
-        #else
-        state["error"] = "MySQLNIO is not linked in this Swift build"
-        state["errorCode"] = "driver_unavailable"
-        state["sqlState"] = "08001"
-        return []
-        #endif
-      }()
-
-bind swift-mysql-execute
-  mark async
-  take handle, like dynamic
-  take sql, like text
-  take parameters, like list, like unknown
-  like dynamic
-
-  case swift
-    role swift
-      await { () async -> Any in
-        guard let state = ({handle}) as? NSMutableDictionary else { return ["affectedRows": 0, "insertId": 0, "warningCount": 0] }
-        state["error"] = ""
-        state["errorCode"] = ""
-        state["sqlState"] = ""
-        #if canImport(MySQLNIO)
-        guard let conn = state["conn"] as? MySQLConnection else {
-          state["error"] = "MySQL connection is not open"
-          state["errorCode"] = "not_connected"
-          state["sqlState"] = "08003"
-          return ["affectedRows": 0, "insertId": 0, "warningCount": 0]
-        }
-        do {
-          let binds: [MySQLData] = ({parameters}).map { item in
-            if let s = item as? String { return MySQLData(string: s) }
-            if let n = item as? Int64 { return MySQLData(int: Int(n)) }
-            if let d = item as? Double { return MySQLData(double: d) }
-            if let b = item as? Bool { return MySQLData(bool: b) }
-            return MySQLData.null
-          }
-          var affected: Int64 = 0
-          var insertId: Int64 = 0
-          _ = try await conn.query({sql}, binds, onMetadata: { meta in
-            affected = Int64(meta.affectedRows)
-            insertId = Int64(meta.lastInsertID ?? 0)
-          }).get()
-          return ["affectedRows": affected, "insertId": insertId, "warningCount": Int64(0)]
-        } catch {
-          state["error"] = String(describing: error)
-          state["errorCode"] = "execute_failed"
-          state["sqlState"] = "HY000"
-          return ["affectedRows": 0, "insertId": 0, "warningCount": 0]
-        }
-        #else
-        state["error"] = "MySQLNIO is not linked in this Swift build"
-        state["errorCode"] = "driver_unavailable"
-        state["sqlState"] = "08001"
-        return ["affectedRows": 0, "insertId": 0, "warningCount": 0]
-        #endif
-      }()
-
-bind swift-mysql-result-affected
-  take raw, like dynamic
-  like number
-
-  case swift
-    role swift
-      (({raw}) as? [String: Int64])?["affectedRows"] ?? 0
-
-bind swift-mysql-result-insert-id
-  take raw, like dynamic
-  like number
-
-  case swift
-    role swift
-      (({raw}) as? [String: Int64])?["insertId"] ?? 0
-
-bind swift-mysql-result-warnings
-  take raw, like dynamic
-  like number
-
-  case swift
-    role swift
-      (({raw}) as? [String: Int64])?["warningCount"] ?? 0
-
-bind swift-mysql-checkout
-  mark async
-  take handle, like dynamic
-  like dynamic
-
-  case swift
-    role swift
-      ({handle})
-
-bind swift-mysql-release
-  mark async
-  take handle, like dynamic
-  like void
-
-  case swift
-    role swift
-      { let _ = ({handle}) }()
-
-bind swift-mysql-begin
-  mark async
-  take handle, like dynamic
-  like void
-
-  case swift
-    role swift
-      await { () async -> Void in
-        #if canImport(MySQLNIO)
-        if let state = ({handle}) as? NSMutableDictionary, let conn = state["conn"] as? MySQLConnection {
-          do { _ = try await conn.simpleQuery("BEGIN").get() } catch {
-            state["error"] = String(describing: error)
-            state["errorCode"] = "transaction_begin_failed"
-            state["sqlState"] = "25000"
-          }
-        }
-        #endif
-      }()
-
-bind swift-mysql-commit
-  mark async
-  take handle, like dynamic
-  like void
-
-  case swift
-    role swift
-      await { () async -> Void in
-        #if canImport(MySQLNIO)
-        if let state = ({handle}) as? NSMutableDictionary, let conn = state["conn"] as? MySQLConnection {
-          do { _ = try await conn.simpleQuery("COMMIT").get() } catch {
-            state["error"] = String(describing: error)
-            state["errorCode"] = "transaction_commit_failed"
-            state["sqlState"] = "25000"
-          }
-        }
-        #endif
-      }()
-
-bind swift-mysql-rollback
-  mark async
-  take handle, like dynamic
-  like void
-
-  case swift
-    role swift
-      await { () async -> Void in
-        #if canImport(MySQLNIO)
-        if let state = ({handle}) as? NSMutableDictionary, let conn = state["conn"] as? MySQLConnection {
-          do { _ = try await conn.simpleQuery("ROLLBACK").get() } catch {
-            state["error"] = String(describing: error)
-            state["errorCode"] = "transaction_rollback_failed"
-            state["sqlState"] = "25000"
-          }
-        }
-        #endif
-      }()
-
-bind swift-mysql-take-error
-  take handle, like dynamic
-  like text
-
-  case swift
-    role swift
-      { () -> String in guard let s = ({handle}) as? NSMutableDictionary else { return "" }; let m = (s["error"] as? String) ?? ""; s["error"] = ""; return m }()
-
-bind swift-mysql-take-error-code
-  take handle, like dynamic
-  like text
-
-  case swift
-    role swift
-      { () -> String in guard let s = ({handle}) as? NSMutableDictionary else { return "" }; let c = (s["errorCode"] as? String) ?? ""; s["errorCode"] = ""; return c }()
-
-bind swift-mysql-take-sql-state
-  take handle, like dynamic
-  like text
-
-  case swift
-    role swift
-      { () -> String in guard let s = ({handle}) as? NSMutableDictionary else { return "" }; let st = (s["sqlState"] as? String) ?? ""; s["sqlState"] = ""; return st }()
-
-bind swift-mysql-has-field
-  take row, like dynamic
-  take name, like text
-  like boolean
-
-  case swift
-    role swift
-      (({row}) as? [String: String?])?[({name})].flatMap { $0 } != nil
-
-bind swift-mysql-field
-  take row, like dynamic
-  take name, like text
-  like text
-
-  case swift
-    role swift
-      (({row}) as? [String: String?])?[({name})].flatMap { $0 } ?? ""
-
-bind swift-mysql-is-number
-  take row, like dynamic
-  take name, like text
-  like boolean
-
-  case swift
-    role swift
-      { () -> Bool in guard let s = (({row}) as? [String: String?])?[({name})].flatMap({ $0 })?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty, let d = Double(s) else { return false }; return d.isFinite }()
-
-bind swift-mysql-to-number
-  take row, like dynamic
-  take name, like text
-  like number
-
-  case swift
-    role swift
-      { () -> Int64 in guard let s = (({row}) as? [String: String?])?[({name})].flatMap({ $0 })?.trimmingCharacters(in: .whitespacesAndNewlines) else { return 0 }; return Int64(s) ?? Int64(Double(s) ?? 0) }()
-
-bind swift-mysql-is-boolean
-  take row, like dynamic
-  take name, like text
-  like boolean
-
-  case swift
-    role swift
-      { () -> Bool in guard let s = (({row}) as? [String: String?])?[({name})].flatMap({ $0 })?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }; return s == "true" || s == "false" || s == "t" || s == "f" || s == "1" || s == "0" }()
-
-bind swift-mysql-to-boolean
-  take row, like dynamic
-  take name, like text
-  like boolean
-
-  case swift
-    role swift
-      { () -> Bool in guard let s = (({row}) as? [String: String?])?[({name})].flatMap({ $0 })?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }; return s == "true" || s == "t" || s == "1" }()
-
-bind swift-mysql-make-row
-  take keys, like list, like text
-  take values, like list, like text
-  take present, like list, like boolean
-  like dynamic
-
-  case swift
-    role swift
-      { () -> Any in var dict: [String: String?] = [:]; for idx in 0..<({keys}).count { dict[({keys})[idx]] = ({present})[idx] ? ({values})[idx] : nil }; return dict }()
 
 task mysql-host-connect, mark async
   take host, like text
@@ -385,7 +19,7 @@ task mysql-host-connect, mark async
   like dynamic
 
   back
-    call swift-mysql-connect
+    mysql.connect
       bind host, host
       bind port, port
       bind user, user
@@ -400,9 +34,7 @@ task mysql-host-close, mark async
   take handle, like dynamic
   like void
 
-  call swift-mysql-close
-    bind handle, handle
-    wait true
+  mysql.close(handle, wait true)
 
 task mysql-host-query, mark async
   take handle, like dynamic
@@ -410,12 +42,7 @@ task mysql-host-query, mark async
   take parameters, like list, like unknown
   like list, like dynamic
 
-  back
-    call swift-mysql-query
-      bind handle, handle
-      bind sql, sql
-      bind parameters, parameters
-      wait true
+  back mysql.query(handle, sql, parameters, wait true)
 
 task mysql-host-execute, mark async
   take handle, like dynamic
@@ -423,131 +50,115 @@ task mysql-host-execute, mark async
   take parameters, like list, like unknown
   like dynamic
 
-  back
-    call swift-mysql-execute
-      bind handle, handle
-      bind sql, sql
-      bind parameters, parameters
-      wait true
+  back mysql.execute(handle, sql, parameters, wait true)
 
 task mysql-host-result-affected
   take raw, like dynamic
   like number
 
-  back swift-mysql-result-affected(raw)
+  back mysql.result-affected(raw)
 
 task mysql-host-result-insert-id
   take raw, like dynamic
   like number
 
-  back swift-mysql-result-insert-id(raw)
+  back mysql.result-insert-id(raw)
 
 task mysql-host-result-warnings
   take raw, like dynamic
   like number
 
-  back swift-mysql-result-warnings(raw)
+  back mysql.result-warnings(raw)
 
 task mysql-host-checkout, mark async
   take handle, like dynamic
   like dynamic
 
-  back
-    call swift-mysql-checkout
-      bind handle, handle
-      wait true
+  back mysql.checkout(handle, wait true)
 
 task mysql-host-release, mark async
   take handle, like dynamic
   like void
 
-  call swift-mysql-release
-    bind handle, handle
-    wait true
+  mysql.release(handle, wait true)
 
 task mysql-host-begin, mark async
   take handle, like dynamic
   like void
 
-  call swift-mysql-begin
-    bind handle, handle
-    wait true
+  mysql.begin(handle, wait true)
 
 task mysql-host-commit, mark async
   take handle, like dynamic
   like void
 
-  call swift-mysql-commit
-    bind handle, handle
-    wait true
+  mysql.commit(handle, wait true)
 
 task mysql-host-rollback, mark async
   take handle, like dynamic
   like void
 
-  call swift-mysql-rollback
-    bind handle, handle
-    wait true
+  mysql.rollback(handle, wait true)
 
 task mysql-host-take-error
   take handle, like dynamic
   like text
 
-  back swift-mysql-take-error(handle)
+  back mysql.take-error(handle)
 
 task mysql-host-take-error-code
   take handle, like dynamic
   like text
 
-  back swift-mysql-take-error-code(handle)
+  back mysql.take-error-code(handle)
 
 task mysql-host-take-sql-state
   take handle, like dynamic
   like text
 
-  back swift-mysql-take-sql-state(handle)
+  back mysql.takeSqlState(handle)
 
 task mysql-host-has-field
   take row, like dynamic
   take name, like text
   like boolean
 
-  back swift-mysql-has-field(row, name)
+  back mysql.has-field(row, name)
 
 task mysql-host-field
   take row, like dynamic
   take name, like text
   like text
 
-  back swift-mysql-field(row, name)
+  back mysql.field(row, name)
 
 task mysql-host-is-number
   take row, like dynamic
   take name, like text
   like boolean
 
-  back swift-mysql-is-number(row, name)
+  back mysql.is-number(row, name)
 
 task mysql-host-to-number
   take row, like dynamic
   take name, like text
   like number
 
-  back swift-mysql-to-number(row, name)
+  back mysql.to-number(row, name)
 
 task mysql-host-is-boolean
   take row, like dynamic
   take name, like text
   like boolean
 
-  back swift-mysql-is-boolean(row, name)
+  back mysql.is-boolean(row, name)
 
 task mysql-host-to-boolean
   take row, like dynamic
   take name, like text
   like boolean
 
-  back swift-mysql-to-boolean(row, name)
+  back mysql.to-boolean(row, name)
 
 task mysql-host-make-row
   take keys, like list, like text
@@ -555,4 +166,4 @@ task mysql-host-make-row
   take present, like list, like boolean
   like dynamic
 
-  back swift-mysql-make-row(keys, values, present)
+  back mysql.make-row(keys, values, present)

@@ -21,10 +21,109 @@ const htmlHost = {
     return g.__term_html_tree_render_scope ?? null
   },
 
-  runInRenderScope<R>(storage: any, scope: any, work: () => R): R {
+  storageStash<T>(storage: any, fallback: T): T {
+    return (
+      (storage && typeof storage.getStore === 'function'
+        ? storage.getStore()
+        : undefined) ?? fallback
+    )
+  },
+
+  async runInRenderScope<R>(
+    storage: any,
+    scope: any,
+    work: () => Promise<R>,
+  ): Promise<R> {
+    return storage && typeof storage.run === 'function'
+      ? await storage.run(scope, work)
+      : await work()
+  },
+
+  startInRenderScope<R>(storage: any, scope: any, work: () => R): R {
     return storage && typeof storage.run === 'function'
       ? storage.run(scope, work)
       : work()
+  },
+
+  htmlMode(): string {
+    return (
+      (typeof process !== 'undefined' && process.env
+        ? process.env.TERM_HTML ?? process.env.SEED_HTML
+        : undefined) ?? ''
+    )
+  },
+
+  isProduction(): boolean {
+    return typeof process !== 'undefined' && process.env
+      ? process.env.NODE_ENV === 'production'
+      : false
+  },
+
+  workingDirectory(): string {
+    return typeof process !== 'undefined' && typeof process.cwd === 'function'
+      ? process.cwd()
+      : ''
+  },
+
+  bakedGlobal(name: string): unknown {
+    return (globalThis as Record<string, unknown>)[name]
+  },
+
+  isPresent(value: unknown): boolean {
+    return Boolean(value)
+  },
+
+  nullValue(): null {
+    return null
+  },
+
+  parseJson(value: string): unknown {
+    return JSON.parse(value)
+  },
+
+  jsonText(value: unknown): string {
+    return JSON.stringify(value)
+  },
+
+  hasImports(value: any): boolean {
+    return Boolean(
+      value && value.imports && Object.keys(value.imports).length,
+    )
+  },
+
+  assetName(
+    manifest: Record<string, string> | null | undefined,
+    logical: string,
+  ): string {
+    return (manifest && manifest[logical]) || logical
+  },
+
+  indent(depth: number): string {
+    return '  '.repeat(depth)
+  },
+
+  escapeText(value: unknown): string {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+  },
+
+  escapeAttribute(value: unknown): string {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+  },
+
+  escapeScriptJson(value: unknown): string {
+    return String(value ?? '')
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026')
+      .split(String.fromCharCode(0x2028))
+      .join('\\u2028')
+      .split(String.fromCharCode(0x2029))
+      .join('\\u2029')
   },
 
   readScopedSheetList(val: any): string[] {

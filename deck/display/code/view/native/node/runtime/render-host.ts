@@ -1,6 +1,68 @@
 // Node in-memory DOM hydration and cursor helpers for `@tree/display/view/render`.
 // Bound via `bind render-host, name 'global:render-host'` in `../render-host.term`.
 const renderHost = {
+  setHydrating(active: boolean): boolean {
+    ;(globalThis as Record<string, unknown>).__term_hydrating = active
+    return active
+  },
+
+  utf16Length(value: string): number {
+    return value.length
+  },
+
+  hasFirstChild(node: any): boolean {
+    return Boolean(
+      node &&
+        node.handle &&
+        node.handle.children &&
+        node.handle.children.length > 0,
+    )
+  },
+
+  getFirstChild(node: any, fallback: any): any {
+    return node &&
+      node.handle &&
+      node.handle.children &&
+      node.handle.children.length > 0
+      ? node.handle.children[0]
+      : fallback
+  },
+
+  nodeKind(node: any): number {
+    return node && node.handle
+      ? node.handle.tag === ''
+        ? 3
+        : node.handle.tag === '!--'
+          ? 8
+          : 1
+      : 0
+  },
+
+  tagName(node: any): string {
+    return node && node.handle && typeof node.handle.tag === 'string'
+      ? node.handle.tag.toLowerCase()
+      : ''
+  },
+
+  nodeText(node: any): string {
+    return node && node.handle && typeof node.handle.text === 'string'
+      ? node.handle.text
+      : ''
+  },
+
+  sameNode(a: any, b: any): boolean {
+    return a.handle === b.handle
+  },
+
+  parentIs(child: any, parent: any): boolean {
+    return Boolean(
+      parent &&
+        parent.handle &&
+        Array.isArray(parent.handle.children) &&
+        parent.handle.children.some((c: any) => c.handle === child.handle),
+    )
+  },
+
   hasNextSibling(parent: any, node: any): boolean {
     const p = parent && parent.handle
     const n = node && node.handle

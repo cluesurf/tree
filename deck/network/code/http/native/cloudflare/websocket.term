@@ -1,6 +1,9 @@
 # Cloudflare Workers WebSocket server transport wrapping native
-# `new WebSocketPair()` (`status: 101, webSocket: client`,
-# `server.accept()`). Zero hand-rolled RFC 6455 binary framing.
+# `new WebSocketPair()` (`status: 101`, `webSocket: client`,
+# `server.accept()`) via `./runtime/cloudflare-websocket.ts`.
+# Zero hand-rolled RFC 6455 binary framing.
+bind cloudflare-websocket, name 'global:cloudflare-websocket'
+
 load ../../http
   find request
 
@@ -16,72 +19,67 @@ load ../../websocket
 
 # Allocate a Cloudflare `WebSocketPair` and accept the server
 # side.
-bind cloud-make-ws-pair
+task cloud-make-ws-pair
   like dynamic
 
-  case cloudflare
-    role typescript
-      (() => {
-        const PairCtor = (globalThis as any).WebSocketPair;
-        if (typeof PairCtor !== 'function') {
-          throw new Error('WebSocketPair is not available in this runtime');
-        }
-        const pair = new PairCtor();
-        const client = pair[0];
-        const server = pair[1];
-        server.accept();
-        return { client, server };
-      })()
+  back cloudflare-websocket.make-pair()
 
-bind cloud-pair-server
+task cloud-pair-server
   take pair, like dynamic
   like dynamic
 
-  case cloudflare
-    role typescript
-      ({pair} as any).server
+  back cloudflare-websocket.pair-server(pair)
 
-bind cloud-pair-response
+task cloud-pair-response
   take pair, like dynamic
   like dynamic
 
-  case cloudflare
-    role typescript
-      new Response(null, { status: 101, webSocket: ({pair} as any).client } as any)
+  back cloudflare-websocket.pair-response(pair)
 
-bind cloud-ws-send-text
+task cloud-ws-send-text
   take ws, like dynamic
   take data, like text
   like void
 
-  case cloudflare
-    role typescript
-      ({ws} as any).send({data})
+  fork
+    mark unsafe
+    cloudflare-websocket.send-text(ws, data)
 
-bind cloud-ws-send-bytes
+  halt take
+    take problem
+
+    read problem
+
+task cloud-ws-send-bytes
   take ws, like dynamic
   take data, like bytes
   like void
 
-  case cloudflare
-    role typescript
-      ({ws} as any).send({data})
+  fork
+    mark unsafe
+    cloudflare-websocket.send-bytes(ws, data)
 
-bind cloud-ws-close
+  halt take
+    take problem
+
+    read problem
+
+task cloud-ws-close
   take ws, like dynamic
   take code, like number
   take reason, like text
   like void
 
-  case cloudflare
-    role typescript
-      ((ws: any, code: number, reason: string): void => {
-        try {
-          ws.close(code, reason);
-        } catch {}
-      })({ws}, {code}, {reason})
+  fork
+    mark unsafe
+    cloudflare-websocket.close(ws, code, reason)
 
-bind cloud-ws-wire-events
+  halt take
+    take problem
+
+    read problem
+
+task cloud-ws-wire-events
   take ws, like dynamic
   take on-text
     like task
@@ -102,32 +100,14 @@ bind cloud-ws-wire-events
       like void
   like void
 
-  case cloudflare
-    role typescript
-      ((ws: any, onText: (d: string) => void, onBin: (d: Uint8Array) => void, onClosed: (c: number, r: string) => void, onErr: (m: string) => void): void => {
-        ws.addEventListener('message', (ev: any) => {
-          const raw = ev?.data;
-          if (typeof raw === 'string') {
-            onText(raw);
-            return;
-          }
-          if (raw instanceof ArrayBuffer) {
-            onBin(new Uint8Array(raw));
-            return;
-          }
-          if (ArrayBuffer.isView(raw)) {
-            onBin(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
-            return;
-          }
-          onText(String(raw ?? ''));
-        });
-        ws.addEventListener('close', (ev: any) => {
-          onClosed(Number(ev?.code ?? 1000), String(ev?.reason ?? ''));
-        });
-        ws.addEventListener('error', (ev: any) => {
-          onErr(String(ev?.message ?? ev?.error?.message ?? 'websocket error'));
-        });
-      })({ws}, {on-text}, {on-bin}, {on-closed}, {on-err})
+  fork
+    mark unsafe
+    cloudflare-websocket.wire-events ws, on-text, on-bin, on-closed, on-err
+
+  halt take
+    take problem
+
+    read problem
 
 # Upgrade an incoming Cloudflare Workers request into a
 # `status: 101` WebSocket `Response` backed by `WebSocketPair`,
@@ -139,6 +119,7 @@ task upgrade-cloudflare-websocket
 
   firm pair, cloud-make-ws-pair()
   firm server-ws, cloud-pair-server(pair)
+
   firm sock
     call make-websocket-socket
       bind path, req.path
@@ -190,6 +171,6 @@ task upgrade-cloudflare-websocket
         like void
 
         dispatch-websocket-error(sock, message)
-  dispatch-websocket-open(upgrade, sock, req)
 
+  dispatch-websocket-open(upgrade, sock, req)
   back cloud-pair-response(pair)
