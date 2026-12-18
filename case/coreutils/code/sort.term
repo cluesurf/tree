@@ -1,0 +1,881 @@
+# Byte-lexicographic (LC_ALL=C) line sorter matching GNU sort
+# and Zerolang sort.hex. Uses adaptive iterative MSD radix sort
+# with common-prefix skip and stable insertion sort for byte
+# sorting, plus stable bottom-up mergesort for -n numeric sort,
+# all over zero-copy line byte offsets into one flat octet
+# buffer.
+
+load @term/base/bytes
+  find bytes
+  find byte-at-or
+  find length, name byte-length
+  find slice, name slice-bytes
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @term/base/console
+  find write-bytes
+  find error
+
+load @term/base/file/blocking
+  find read-bytes
+  find read-input
+  find exists
+  find path-kind
+
+load @term/base/list
+  find list
+
+load @term/base/process/current
+  find read, name read-process
+  find exit, name exit-process
+
+load @term/base/text
+  find starts-with
+  find rune-count
+  find split
+  find substring
+
+form sort-options
+  link reverse, like boolean
+  link numeric, like boolean
+  link unique, like boolean
+  link stable, like boolean
+  link operands, like list, like text
+  link invalid-flag, like text
+
+form numeric-span
+  link negative, like boolean
+  link integer-start, like number
+  link integer-end, like number
+  link fraction-start, like number
+  link fraction-end, like number
+  link is-zero, like boolean
+
+# Read -r, -n, -u, -s, combined clusters, --, and file paths.
+task read-sort-options, mark private
+  take arguments, like list, like text
+  like sort-options
+
+  flex reverse, false
+  flex numeric, false
+  flex unique, false
+  flex stable, false
+
+  flex operands, like list, like text
+    make list
+
+  flex stop-flags, false
+  flex invalid-flag, ''
+
+  walk arguments
+    take token
+
+    fork
+      case stop-flags
+        operands.push(token)
+      case is-equal(token, '--')
+        save stop-flags, true
+      case
+        and
+          starts-with(token, '-')
+          is-above(rune-count(token), 1)
+
+        firm cluster, substring(token, 1, rune-count(token))
+
+        walk split(cluster, '')
+          take flag
+
+          sift flag
+            case 'r'
+              save reverse, true
+            case 'n'
+              save numeric, true
+            case 'u'
+              save unique, true
+            case 's'
+              save stable, true
+            miss
+              case is-equal(invalid-flag, '')
+                save invalid-flag, flag
+      miss
+        operands.push(token)
+
+  back
+    make sort-options
+      bind reverse, reverse
+      bind numeric, numeric
+      bind unique, unique
+      bind stable, stable
+      bind operands, operands
+      bind invalid-flag, invalid-flag
+
+# Compare two line slices in exact unsigned byte order
+# (LC_ALL=C). Returns -1 if left < right, 0 if equal, 1 if left >
+# right.
+task compare-byte-ranges, mark private
+  take buffer, like bytes
+  take left-start, like number
+  take left-end, like number
+  take right-start, like number
+  take right-end, like number
+  like number
+
+  firm left-length, subtract(left-end, left-start)
+  firm right-length, subtract(right-end, right-start)
+  flex limit, left-length
+
+  case is-below(right-length, limit)
+    save limit, right-length
+
+  flex offset, 0
+
+  walk case, is-below(offset, limit)
+    firm left-byte, byte-at-or(buffer, add(left-start, offset), 0)
+    firm right-byte, byte-at-or(buffer, add(right-start, offset), 0)
+
+    case is-below(left-byte, right-byte)
+      back subtract(0, 1)
+    case is-above(left-byte, right-byte)
+      back 1
+
+    save offset, add(offset, 1)
+
+  case is-below(left-length, right-length)
+    back subtract(0, 1)
+  case is-above(left-length, right-length)
+    back 1
+
+  back 0
+
+# Adaptive iterative MSD radix sort (257 buckets: 0 =
+# end-of-line, 1..256 = octet + 1) with common-prefix skip and
+# stable insertion sort for runs of <= 24 lines. Borrows
+# `buffer`, `starts`, and `ends` as flat slices with zero
+# per-line allocation.
+task sort-byte-indices
+  mark private
+  mark roam
+  take buffer, like bytes
+  take starts, like list, like number
+  take ends, like list, like number
+  take reverse, like boolean
+  like list, like number
+
+  firm line-count, starts.length
+
+  flex order, like list, like number
+    make list
+
+  flex scratch, like list, like number
+    make list
+
+  flex initial-index, 0
+
+  walk case, is-below(initial-index, line-count)
+    order.push(initial-index)
+    scratch.push(initial-index)
+
+    save initial-index, add(initial-index, 1)
+
+  case is-maximum(line-count, 1)
+    back order
+
+  flex counts, like list, like number
+    make list
+
+  flex offsets, like list, like number
+    make list
+
+  flex bucket-init, 0
+
+  walk case, is-below(bucket-init, 257)
+    counts.push(0)
+    offsets.push(0)
+
+    save bucket-init, add(bucket-init, 1)
+
+  flex stack-low, like list, like number
+    make list
+
+  flex stack-high, like list, like number
+    make list
+
+  flex stack-depth, like list, like number
+    make list
+
+  stack-low.push(0)
+  stack-high.push(line-count)
+  stack-depth.push(0)
+
+  walk case, is-above(stack-low.length, 0)
+    firm low, stack-low.pop()
+    firm high, stack-high.pop()
+    firm depth, stack-depth.pop()
+    firm span-size, subtract(high, low)
+
+    fork
+      case is-maximum(span-size, 24)
+        flex outer, add(low, 1)
+
+        walk case, is-below(outer, high)
+          firm candidate, order.get(outer)
+          firm candidate-start, starts.get(candidate)
+          firm candidate-end, ends.get(candidate)
+          firm candidate-offset, add(candidate-start, depth)
+          firm candidate-remaining, subtract(candidate-end, candidate-offset)
+          flex insert-at, outer
+          flex shifting, true
+
+          walk case, and(shifting, is-above(insert-at, low))
+            firm prior-slot, subtract(insert-at, 1)
+            firm prior-line, order.get(prior-slot)
+            firm prior-start, starts.get(prior-line)
+            firm prior-end, ends.get(prior-line)
+            firm prior-offset, add(prior-start, depth)
+            firm prior-remaining, subtract(prior-end, prior-offset)
+            flex limit, prior-remaining
+
+            case is-below(candidate-remaining, limit)
+              save limit, candidate-remaining
+
+            flex offset, 0
+            flex relation, 0
+
+            walk case
+              and
+                is-equal(relation, 0)
+                is-below(offset, limit)
+
+              firm left-byte, byte-at-or(buffer, add(prior-offset, offset), 0)
+              firm right-byte, byte-at-or(buffer, add(candidate-offset, offset), 0)
+
+              fork
+                case is-below(left-byte, right-byte)
+                  save relation, subtract(0, 1)
+                case is-above(left-byte, right-byte)
+                  save relation, 1
+                miss
+                  save offset, add(offset, 1)
+
+            case is-equal(relation, 0)
+              fork
+                case is-below(prior-remaining, candidate-remaining)
+                  save relation, subtract(0, 1)
+                case is-above(prior-remaining, candidate-remaining)
+                  save relation, 1
+
+            case reverse
+              save relation, subtract(0, relation)
+
+            fork
+              case is-above(relation, 0)
+                save order.{insert-at}, prior-line
+                save insert-at, prior-slot
+              miss
+                save shifting, false
+
+          save order.{insert-at}, candidate
+          save outer, add(outer, 1)
+      miss
+        flex scan, low
+        flex first-key, subtract(0, 1)
+        flex distinct-buckets, 0
+
+        walk case, is-below(scan, high)
+          firm line-identifier, order.get(scan)
+          firm byte-position, add(starts.get(line-identifier), depth)
+          flex bucket, 0
+
+          case is-below(byte-position, ends.get(line-identifier))
+            save bucket, add(byte-at-or(buffer, byte-position, 0), 1)
+
+          case is-equal(first-key, subtract(0, 1))
+            save first-key, bucket
+
+          firm previous-count, counts.get(bucket)
+
+          case is-equal(previous-count, 0)
+            save distinct-buckets, add(distinct-buckets, 1)
+
+          save counts.{bucket}, add(previous-count, 1)
+          save scan, add(scan, 1)
+
+        fork
+          case is-equal(distinct-buckets, 1)
+            save counts.{first-key}, 0
+
+            case is-above(first-key, 0)
+              stack-low.push(low)
+              stack-high.push(high)
+              stack-depth.push(add(depth, 1))
+          miss
+            flex running, low
+
+            fork
+              case reverse
+                flex bucket-index, 256
+
+                walk case, is-minimum(bucket-index, 0)
+                  save offsets.{bucket-index}, running
+                  save running, add(running, counts.get(bucket-index))
+                  save bucket-index, subtract(bucket-index, 1)
+              miss
+                flex bucket-index, 0
+
+                walk case, is-below(bucket-index, 257)
+                  save offsets.{bucket-index}, running
+                  save running, add(running, counts.get(bucket-index))
+                  save bucket-index, add(bucket-index, 1)
+
+            flex scatter, low
+
+            walk case, is-below(scatter, high)
+              firm line-identifier, order.get(scatter)
+              firm byte-position, add(starts.get(line-identifier), depth)
+              flex bucket, 0
+
+              case is-below(byte-position, ends.get(line-identifier))
+                save bucket, add(byte-at-or(buffer, byte-position, 0), 1)
+
+              firm target-slot, offsets.get(bucket)
+              save scratch.{target-slot}, line-identifier
+              save offsets.{bucket}, add(target-slot, 1)
+              save scatter, add(scatter, 1)
+
+            flex copy-index, low
+
+            walk case, is-below(copy-index, high)
+              save order.{copy-index}, scratch.get(copy-index)
+              save copy-index, add(copy-index, 1)
+
+            save counts.0, 0
+            flex child-bucket, 1
+
+            walk case, is-below(child-bucket, 257)
+              firm bucket-size, counts.get(child-bucket)
+
+              case is-above(bucket-size, 0)
+                save counts.{child-bucket}, 0
+
+                case is-above(bucket-size, 1)
+                  firm bucket-end, offsets.get(child-bucket)
+                  firm bucket-start, subtract(bucket-end, bucket-size)
+
+                  stack-low.push(bucket-start)
+                  stack-high.push(bucket-end)
+                  stack-depth.push(add(depth, 1))
+
+              save child-bucket, add(child-bucket, 1)
+
+  back order
+
+# Parse a leading POSIX numeric key directly over the byte
+# buffer.
+task parse-numeric-span
+  mark private
+  mark roam
+  take buffer, like bytes
+  take line-start, like number
+  take line-end, like number
+  like numeric-span
+
+  flex cursor, line-start
+
+  walk case, is-below(cursor, line-end)
+    firm octet, byte-at-or(buffer, cursor, 0)
+
+    case and(is-unequal(octet, 32), is-unequal(octet, 9))
+      back
+        parse-numeric-from
+          bind buffer, buffer
+          bind start, cursor
+          bind limit, line-end
+
+    save cursor, add(cursor, 1)
+
+  back
+    make numeric-span
+      bind negative, false
+      bind integer-start, line-end
+      bind integer-end, line-end
+      bind fraction-start, line-end
+      bind fraction-end, line-end
+      bind is-zero, true
+
+task parse-numeric-from
+  mark private
+  mark roam
+  take buffer, like bytes
+  take start, like number
+  take limit, like number
+  like numeric-span
+
+  flex cursor, start
+  flex negative, false
+
+  case is-below(cursor, limit)
+    case is-equal(byte-at-or(buffer, cursor, 0), 45)
+      save negative, true
+      save cursor, add(cursor, 1)
+
+  flex scanning-zeros, true
+
+  walk case, and(scanning-zeros, is-below(cursor, limit))
+    fork
+      case is-equal(byte-at-or(buffer, cursor, 0), 48)
+        save cursor, add(cursor, 1)
+      miss
+        save scanning-zeros, false
+
+  firm integer-start, cursor
+  flex scanning-integer, true
+
+  walk case, and(scanning-integer, is-below(cursor, limit))
+    firm octet, byte-at-or(buffer, cursor, 0)
+
+    fork
+      case and(is-minimum(octet, 48), is-maximum(octet, 57))
+        save cursor, add(cursor, 1)
+      miss
+        save scanning-integer, false
+
+  firm integer-end, cursor
+
+  flex fraction-start, cursor
+  flex fraction-end, cursor
+
+  case is-below(cursor, limit)
+    case is-equal(byte-at-or(buffer, cursor, 0), 46)
+      save cursor, add(cursor, 1)
+      save fraction-start, cursor
+      flex scanning-fraction, true
+
+      walk case, and(scanning-fraction, is-below(cursor, limit))
+        firm octet, byte-at-or(buffer, cursor, 0)
+
+        fork
+          case and(is-minimum(octet, 48), is-maximum(octet, 57))
+            save cursor, add(cursor, 1)
+          miss
+            save scanning-fraction, false
+
+      save fraction-end, cursor
+      flex trimming, true
+
+      walk case
+        and
+          trimming
+          is-above(fraction-end, fraction-start)
+
+        firm tail, byte-at-or(buffer, subtract(fraction-end, 1), 0)
+
+        fork
+          case is-equal(tail, 48)
+            save fraction-end, subtract(fraction-end, 1)
+          miss
+            save trimming, false
+
+  firm zero-value
+    and
+      is-equal(integer-start, integer-end)
+      is-equal(fraction-start, fraction-end)
+
+  back
+    make numeric-span
+      bind negative, and(negative, not(zero-value))
+      bind integer-start, integer-start
+      bind integer-end, integer-end
+      bind fraction-start, fraction-start
+      bind fraction-end, fraction-end
+      bind is-zero, zero-value
+
+task compare-numeric-spans, mark private
+  take buffer, like bytes
+  take left, like numeric-span
+  take right, like numeric-span
+  like number
+
+  case and(left.is-zero, right.is-zero)
+    back 0
+  case and(left.negative, not(right.negative))
+    back subtract(0, 1)
+  case and(not(left.negative), right.negative)
+    back 1
+
+  firm left-digits, subtract(left.integer-end, left.integer-start)
+  firm right-digits, subtract(right.integer-end, right.integer-start)
+  flex magnitude, 0
+
+  fork
+    case is-below(left-digits, right-digits)
+      save magnitude, subtract(0, 1)
+    case is-above(left-digits, right-digits)
+      save magnitude, 1
+    miss
+      save magnitude
+        compare-byte-ranges
+          bind buffer, buffer
+          bind left-start, left.integer-start
+          bind left-end, left.integer-end
+          bind right-start, right.integer-start
+          bind right-end, right.integer-end
+
+      case is-equal(magnitude, 0)
+        save magnitude
+          compare-byte-ranges
+            bind buffer, buffer
+            bind left-start, left.fraction-start
+            bind left-end, left.fraction-end
+            bind right-start, right.fraction-start
+            bind right-end, right.fraction-end
+
+  case left.negative
+    back subtract(0, magnitude)
+
+  back magnitude
+
+# Compare two indexed lines according to active sort flags.
+task compare-lines
+  mark private
+  mark roam
+  take buffer, like bytes
+  take starts, like list, like number
+  take ends, like list, like number
+  take left-index, like number
+  take right-index, like number
+  take numeric, like boolean
+  take reverse, like boolean
+  take stable, like boolean
+  take key-only, like boolean
+  like number
+
+  firm left-start, starts.get(left-index)
+  firm left-end, ends.get(left-index)
+  firm right-start, starts.get(right-index)
+  firm right-end, ends.get(right-index)
+  flex result, 0
+
+  fork
+    case numeric
+      firm left-key
+        parse-numeric-span
+          bind buffer, buffer
+          bind line-start, left-start
+          bind line-end, left-end
+
+      firm right-key
+        parse-numeric-span
+          bind buffer, buffer
+          bind line-start, right-start
+          bind line-end, right-end
+
+      save result
+        compare-numeric-spans
+          bind buffer, buffer
+          bind left, left-key
+          bind right, right-key
+
+      case
+        and
+          is-equal(result, 0)
+          not(key-only)
+          not(stable)
+
+        save result
+          compare-byte-ranges
+            bind buffer, buffer
+            bind left-start, left-start
+            bind left-end, left-end
+            bind right-start, right-start
+            bind right-end, right-end
+    miss
+      save result
+        compare-byte-ranges
+          bind buffer, buffer
+          bind left-start, left-start
+          bind left-end, left-end
+          bind right-start, right-start
+          bind right-end, right-end
+
+  case reverse
+    back subtract(0, result)
+
+  back result
+
+# Bottom-up stable merge pass used by -n numeric sorting.
+task merge-pass
+  mark private
+  mark roam
+  take buffer, like bytes
+  take starts, like list, like number
+  take ends, like list, like number
+  take order, like list, like number
+  take width, like number
+  take numeric, like boolean
+  take reverse, like boolean
+  take stable, like boolean
+  like list, like number
+
+  firm total, order.length
+  firm step, add(width, width)
+
+  flex merged, like list, like number
+    make list
+
+  flex low, 0
+
+  walk case, is-below(low, total)
+    flex middle, add(low, width)
+
+    case is-above(middle, total)
+      save middle, total
+
+    flex high, add(middle, width)
+
+    case is-above(high, total)
+      save high, total
+
+    flex left-cursor, low
+    flex right-cursor, middle
+
+    walk case
+      and
+        is-below(left-cursor, middle)
+        is-below(right-cursor, high)
+
+      firm left-line, order.get(left-cursor)
+      firm right-line, order.get(right-cursor)
+
+      firm relation
+        compare-lines
+          bind buffer, buffer
+          bind starts, starts
+          bind ends, ends
+          bind left-index, left-line
+          bind right-index, right-line
+          bind numeric, numeric
+          bind reverse, reverse
+          bind stable, stable
+          bind key-only, false
+
+      fork
+        case is-above(relation, 0)
+          merged.push(right-line)
+
+          save right-cursor, add(right-cursor, 1)
+        miss
+          merged.push(left-line)
+
+          save left-cursor, add(left-cursor, 1)
+
+    walk case, is-below(left-cursor, middle)
+      merged.push(order.get(left-cursor))
+
+      save left-cursor, add(left-cursor, 1)
+
+    walk case, is-below(right-cursor, high)
+      merged.push(order.get(right-cursor))
+
+      save right-cursor, add(right-cursor, 1)
+
+    save low, add(low, step)
+
+  back merged
+
+# Read one file or concatenate multiple inputs into one byte
+# buffer.
+task read-all-inputs, mark private
+  take targets, like list, like text
+  like bytes
+
+  case is-equal(targets.length, 1)
+    firm sole-operand, targets.get(0)
+
+    case is-equal(sole-operand, '-')
+      back read-input()
+
+    case not(exists(sole-operand))
+      error('sort: cannot read: {sole-operand}: No such file or directory')
+      exit-process(2)
+
+    firm kind, path-kind(sole-operand)
+
+    sift kind
+      case directory
+        error('sort: read failed: {sole-operand}: Is a directory')
+        exit-process(2)
+      miss back read-bytes(sole-operand)
+
+  firm input-builder, make-byte-builder()
+
+  walk targets
+    take operand
+
+    fork
+      case is-equal(operand, '-')
+        firm chunk, read-input()
+        firm chunk-length, byte-length(chunk)
+
+        case is-above(chunk-length, 0)
+          input-builder.append(chunk)
+
+          case is-unequal(byte-at-or(chunk, subtract(chunk-length, 1), 0), 10)
+            input-builder.append-byte(10)
+      miss
+        case not(exists(operand))
+          error('sort: cannot read: {operand}: No such file or directory')
+          exit-process(2)
+
+        firm kind, path-kind(operand)
+
+        sift kind
+          case directory
+            error('sort: read failed: {operand}: Is a directory')
+            exit-process(2)
+
+          miss
+            firm chunk, read-bytes(operand)
+            firm chunk-length, byte-length(chunk)
+
+            case is-above(chunk-length, 0)
+              input-builder.append(chunk)
+
+              case is-unequal(byte-at-or(chunk, subtract(chunk-length, 1), 0), 10)
+                input-builder.append-byte(10)
+
+  back input-builder.finish()
+
+task main, mark roam
+  like void
+
+  firm current, read-process()
+  firm options, read-sort-options(current.arguments)
+
+  case is-unequal(options.invalid-flag, '')
+    error('sort: invalid option -- \'{options.invalid-flag}\'')
+    exit-process(2)
+
+    back
+
+  flex targets, options.operands
+
+  case is-equal(targets.length, 0)
+    targets.push('-')
+
+  firm buffer, read-all-inputs(targets)
+  firm total-bytes, byte-length(buffer)
+
+  case is-equal(total-bytes, 0)
+    back
+
+  # Index line boundaries [start, end) without decoding or
+  # copying
+  flex starts, like list, like number
+    make list
+
+  flex ends, like list, like number
+    make list
+
+  flex line-start, 0
+  flex scan-index, 0
+
+  walk case, is-below(scan-index, total-bytes)
+    case is-equal(byte-at-or(buffer, scan-index, 0), 10)
+      starts.push(line-start)
+      ends.push(scan-index)
+
+      save line-start, add(scan-index, 1)
+
+    save scan-index, add(scan-index, 1)
+
+  case is-below(line-start, total-bytes)
+    starts.push(line-start)
+    ends.push(total-bytes)
+
+  firm line-count, starts.length
+
+  flex order, like list, like number
+    make list
+
+  fork
+    case options.numeric
+      flex index-init, 0
+
+      walk case, is-below(index-init, line-count)
+        order.push(index-init)
+
+        save index-init, add(index-init, 1)
+
+      flex width, 1
+      firm effective-stable, or(options.stable, options.unique)
+
+      walk case, is-below(width, line-count)
+        save order
+          merge-pass
+            bind buffer, buffer
+            bind starts, starts
+            bind ends, ends
+            bind order, order
+            bind width, width
+            bind numeric, true
+            bind reverse, options.reverse
+            bind stable, effective-stable
+
+        save width, add(width, width)
+    miss
+      save order
+        sort-byte-indices
+          bind buffer, buffer
+          bind starts, starts
+          bind ends, ends
+          bind reverse, options.reverse
+
+  # Stream all sorted lines into one output buffer and write
+  # once
+  firm output-builder, make-byte-builder()
+
+  output-builder.reserve(add(total-bytes, 1))
+
+  flex has-previous, false
+  flex previous-line, 0
+
+  walk order
+    take line-index
+
+    flex should-emit, true
+
+    case and(options.unique, has-previous)
+      firm duplicate-check
+        compare-lines
+          bind buffer, buffer
+          bind starts, starts
+          bind ends, ends
+          bind left-index, previous-line
+          bind right-index, line-index
+          bind numeric, options.numeric
+          bind reverse, options.reverse
+          bind stable, true
+          bind key-only, true
+
+      case is-equal(duplicate-check, 0)
+        save should-emit, false
+
+    case should-emit
+      firm range-start, starts.get(line-index)
+      firm range-end, ends.get(line-index)
+
+      output-builder.append
+        slice-bytes
+          bind value, buffer
+          bind start, range-start
+          bind end, range-end
+
+      output-builder.append-byte(10)
+
+      save previous-line, line-index
+      save has-previous, true
+
+  write-bytes(output-builder.finish())

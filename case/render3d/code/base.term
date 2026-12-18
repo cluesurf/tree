@@ -1,0 +1,1417 @@
+# Physically based multi-bounce Monte Carlo path tracer in pure
+# Term 4.0 with zero raw hex, zero inline foreign code, and a
+# self-contained lossless 24-bit RGB image encoder.
+#
+# Renders four hero spheres (crystal Fresnel/Snell glass with
+# Beer-Lambert volume absorption and transmitted floor caustic,
+# mirror chrome, brushed microfacet gold at roughness 0.14, and
+# warm terracotta matte) on an analytically anti-aliased
+# infinite checkerboard beneath a golden-hour Rayleigh/Mie sky
+# dome with ACES filmic tone mapping and IEC 61966-2-1 sRGB
+# encoding.
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find multiply-32
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @term/base/environment
+  find variable
+
+load @term/base/file
+  find write-bytes
+
+load @term/base/float
+  find absolute
+  find cosine
+  find exponent
+  find power
+  find round-down
+  find sine
+  find square-root
+  find tau
+  find to-decimal
+  find to-number
+
+load @term/base/text
+  find rune-code-at
+  find rune-count
+
+form vector
+  link x, like float
+  link y, like float
+  link z, like float
+
+form color
+  link red, like float
+  link green, like float
+  link blue, like float
+
+form sphere
+  link center, like vector
+  link radius, like float
+  link material, like number
+
+form surface-hit
+  link distance, like float
+  link material, like number
+  link point, like vector
+  link normal, like vector
+
+form image-writer, mark shared
+  link builder, like byte-builder
+  link checksum-table, like list, like number
+  link chunk-checksum, like number
+  link adler-low, like number
+  link adler-high, like number
+  link remaining-raw, like number
+  link block-remaining, like number
+
+task vector-add
+  take left, like vector
+  take right, like vector
+  like vector
+
+  back
+    make vector
+      bind x, add(left.x, right.x)
+      bind y, add(left.y, right.y)
+      bind z, add(left.z, right.z)
+
+task vector-subtract
+  take left, like vector
+  take right, like vector
+  like vector
+
+  back
+    make vector
+      bind x, subtract(left.x, right.x)
+      bind y, subtract(left.y, right.y)
+      bind z, subtract(left.z, right.z)
+
+task vector-scale
+  take value, like vector
+  take factor, like float
+  like vector
+
+  back
+    make vector
+      bind x, multiply(value.x, factor)
+      bind y, multiply(value.y, factor)
+      bind z, multiply(value.z, factor)
+
+task dot-product
+  take left, like vector
+  take right, like vector
+  like float
+
+  firm xy-sum, add(multiply(left.x, right.x), multiply(left.y, right.y))
+  back add(xy-sum, multiply(left.z, right.z))
+
+task cross-product
+  take left, like vector
+  take right, like vector
+  like vector
+
+  firm cross-x
+    subtract(multiply(left.y, right.z), multiply(left.z, right.y))
+
+  firm cross-y
+    subtract(multiply(left.z, right.x), multiply(left.x, right.z))
+
+  firm cross-z
+    subtract(multiply(left.x, right.y), multiply(left.y, right.x))
+
+  back
+    make vector
+      bind x, cross-x
+      bind y, cross-y
+      bind z, cross-z
+
+task normalize
+  take value, like vector
+  like vector
+
+  firm length, square-root(dot-product(value, value))
+
+  case is-below(length, 0.0000001)
+    back
+      make vector
+        bind x, 0.0
+        bind y, 1.0
+        bind z, 0.0
+
+  back vector-scale(value, divide(1.0, length))
+
+task reflect-vector
+  take incoming, like vector
+  take normal, like vector
+  like vector
+
+  firm projection, multiply(2.0, dot-product(incoming, normal))
+  back vector-subtract(incoming, vector-scale(normal, projection))
+
+task color-add
+  take left, like color
+  take right, like color
+  like color
+
+  back
+    make color
+      bind red, add(left.red, right.red)
+      bind green, add(left.green, right.green)
+      bind blue, add(left.blue, right.blue)
+
+task color-multiply
+  take left, like color
+  take right, like color
+  like color
+
+  back
+    make color
+      bind red, multiply(left.red, right.red)
+      bind green, multiply(left.green, right.green)
+      bind blue, multiply(left.blue, right.blue)
+
+task color-scale
+  take value, like color
+  take factor, like float
+  like color
+
+  back
+    make color
+      bind red, multiply(value.red, factor)
+      bind green, multiply(value.green, factor)
+      bind blue, multiply(value.blue, factor)
+
+task clamp-unit
+  take value, like float
+  like float
+
+  case is-below(value, 0.0)
+    back 0.0
+  case is-above(value, 1.0)
+    back 1.0
+
+  back value
+
+task fifth-power
+  take value, like float
+  like float
+
+  firm squared, multiply(value, value)
+  back multiply(multiply(squared, squared), value)
+
+task advance-random
+  take state, like number
+  like number
+
+  firm stepped, add(multiply-32(state, 747796405), 2891336453)
+  back bitwise-and(stepped, 4294967295)
+
+task random-unit
+  take state, like number
+  like float
+
+  firm shift, add(unsigned-shift-right(state, 28), 4)
+
+  firm mixed
+    bitwise-exclusive-or(unsigned-shift-right(state, shift), state)
+
+  firm word, bitwise-and(multiply-32(mixed, 277803737), 4294967295)
+
+  firm folded
+    bitwise-and bitwise-exclusive-or(unsigned-shift-right(word, 22), word)
+      4294967295
+
+  back multiply(to-decimal(folded), 0.00000000023283064365386963)
+
+task build-spheres
+  like list, like sphere
+
+  flex spheres, like list, like sphere
+    make list
+
+  firm glass-center
+    make vector
+      bind x, 0.0
+      bind y, 0.92
+      bind z, 0.12
+
+  spheres.push
+    make sphere
+      bind center, glass-center
+      bind radius, 0.92
+      bind material, 1
+
+  firm chrome-center
+    make vector
+      bind x, -1.72
+      bind y, 0.78
+      bind z, -0.52
+
+  spheres.push
+    make sphere
+      bind center, chrome-center
+      bind radius, 0.78
+      bind material, 2
+
+  firm gold-center
+    make vector
+      bind x, 1.74
+      bind y, 0.78
+      bind z, -0.5
+
+  spheres.push
+    make sphere
+      bind center, gold-center
+      bind radius, 0.78
+      bind material, 3
+
+  firm terracotta-center
+    make vector
+      bind x, 1.38
+      bind y, 0.38
+      bind z, 1.36
+
+  spheres.push
+    make sphere
+      bind center, terracotta-center
+      bind radius, 0.38
+      bind material, 4
+
+  back spheres
+
+task evaluate-sky
+  take direction, like vector
+  take include-disk, like boolean
+  like color
+
+  firm elevation, clamp-unit(multiply(direction.y, 1.45))
+  firm inverse-elevation, subtract(1.0, elevation)
+
+  firm horizon-blend
+    multiply(fifth-power(inverse-elevation), inverse-elevation)
+
+  firm inverse-blend, subtract(1.0, horizon-blend)
+
+  flex red
+    add(multiply(0.11, inverse-blend), multiply(1.14, horizon-blend))
+
+  flex green
+    add(multiply(0.25, inverse-blend), multiply(0.68, horizon-blend))
+
+  flex blue
+    add(multiply(0.65, inverse-blend), multiply(0.36, horizon-blend))
+
+  firm sun-projection
+    add add(multiply(direction.x, -0.27), multiply(direction.y, 0.3))
+      multiply(direction.z, -0.9149316914393118)
+
+  firm alignment, clamp-unit(sun-projection)
+  firm squared, multiply(alignment, alignment)
+  firm fourth, multiply(squared, squared)
+  firm eighth, multiply(fourth, fourth)
+  firm sixteenth, multiply(eighth, eighth)
+  firm thirty-second, multiply(sixteenth, sixteenth)
+  firm sixty-fourth, multiply(thirty-second, thirty-second)
+  firm glow, add(multiply(0.54, eighth), multiply(2.9, sixty-fourth))
+
+  save red, add(red, multiply(glow, 1.44))
+  save green, add(green, multiply(glow, 0.88))
+  save blue, add(blue, multiply(glow, 0.42))
+
+  case and(include-disk, is-above(alignment, 0.99962))
+    firm edge, clamp-unit(multiply(subtract(alignment, 0.99962), 6500.0))
+    save red, add(red, multiply(34.0, edge))
+    save green, add(green, multiply(24.0, edge))
+    save blue, add(blue, multiply(13.5, edge))
+
+  case is-below(direction.y, 0.0)
+    firm ground-blend, clamp-unit(multiply(subtract(0.0, direction.y), 3.0))
+    firm keep, subtract(1.0, ground-blend)
+    save red, add(multiply(red, keep), multiply(0.2, ground-blend))
+    save green, add(multiply(green, keep), multiply(0.18, ground-blend))
+    save blue, add(multiply(blue, keep), multiply(0.17, ground-blend))
+
+  back
+    make color
+      bind red, red
+      bind green, green
+      bind blue, blue
+
+task checker-integral
+  take coordinate, like float
+  like float
+
+  firm scaled, multiply(coordinate, 0.5)
+  firm whole, round-down(scaled)
+  firm excess, multiply(2.0, subtract(subtract(scaled, whole), 0.5))
+
+  case is-above(excess, 0.0)
+    back add(whole, excess)
+
+  back whole
+
+task evaluate-checker-albedo
+  take point, like vector
+  take distance, like float
+  like color
+
+  firm scaled-distance, clamp-unit(multiply(distance, 0.008))
+  firm filter-width, add(0.001, multiply(0.94, scaled-distance))
+  firm inverse-span, divide(0.5, filter-width)
+
+  firm delta-x
+    subtract checker-integral(add(point.x, filter-width))
+      checker-integral(subtract(point.x, filter-width))
+
+  firm delta-z
+    subtract checker-integral(add(point.z, filter-width))
+      checker-integral(subtract(point.z, filter-width))
+
+  firm wave-x
+    subtract(multiply(2.0, multiply(delta-x, inverse-span)), 1.0)
+
+  firm wave-z
+    subtract(multiply(2.0, multiply(delta-z, inverse-span)), 1.0)
+
+  firm tile-mix, subtract(0.5, multiply(0.5, multiply(wave-x, wave-z)))
+  firm keep, subtract(1.0, tile-mix)
+
+  back
+    make color
+      bind red, add(multiply(0.07, keep), multiply(0.84, tile-mix))
+      bind green, add(multiply(0.09, keep), multiply(0.79, tile-mix))
+      bind blue, add(multiply(0.135, keep), multiply(0.7, tile-mix))
+
+task trace-scene
+  take origin, like vector
+  take direction, like vector
+  take spheres, like list, like sphere
+  like surface-hit
+
+  flex closest, 1000000.0
+  flex hit-material, -1
+
+  flex hit-center
+    make vector
+      bind x, 0.0
+      bind y, 0.0
+      bind z, 0.0
+
+  flex hit-radius, 1.0
+
+  case is-above(absolute(direction.y), 0.00001)
+    firm plane-distance, divide(subtract(0.0, origin.y), direction.y)
+
+    case
+      and
+        is-above(plane-distance, 0.0005)
+        is-below(plane-distance, 140.0)
+
+      save closest, plane-distance
+      save hit-material, 0
+
+  walk spheres
+    take item
+
+    firm offset, vector-subtract(origin, item.center)
+    firm half-projection, dot-product(offset, direction)
+    firm radius-squared, multiply(item.radius, item.radius)
+
+    firm constant-term
+      subtract(dot-product(offset, offset), radius-squared)
+
+    firm discriminant
+      subtract(multiply(half-projection, half-projection), constant-term)
+
+    case is-minimum(discriminant, 0.0)
+      firm root, square-root(discriminant)
+      firm negative-projection, subtract(0.0, half-projection)
+      flex candidate, subtract(negative-projection, root)
+
+      case is-maximum(candidate, 0.0005)
+        save candidate, add(negative-projection, root)
+
+      case
+        and
+          is-above(candidate, 0.0005)
+          is-below(candidate, closest)
+
+        save closest, candidate
+        save hit-material, item.material
+        save hit-center, item.center
+        save hit-radius, item.radius
+
+  firm point, vector-add(origin, vector-scale(direction, closest))
+
+  flex normal
+    make vector
+      bind x, 0.0
+      bind y, 1.0
+      bind z, 0.0
+
+  case is-above(hit-material, 0)
+    firm shifted, vector-subtract(point, hit-center)
+    save normal, vector-scale(shifted, divide(1.0, hit-radius))
+
+  back
+    make surface-hit
+      bind distance, closest
+      bind material, hit-material
+      bind point, point
+      bind normal, normal
+
+task evaluate-sun-transmission
+  take origin, like vector
+  take light-direction, like vector
+  take spheres, like list, like sphere
+  like color
+
+  firm shadow-hit
+    trace-scene
+      bind origin, origin
+      bind direction, light-direction
+      bind spheres, spheres
+
+  case is-below(shadow-hit.material, 0)
+    back
+      make color
+        bind red, 1.0
+        bind green, 1.0
+        bind blue, 1.0
+
+  case is-equal(shadow-hit.material, 1)
+    firm glass, spheres.get(0)
+    firm to-glass, vector-subtract(glass.center, origin)
+    firm along, dot-product(to-glass, light-direction)
+    firm distance-squared, dot-product(to-glass, to-glass)
+
+    firm perpendicular-squared
+      subtract(distance-squared, multiply(along, along))
+
+    firm radius-squared, multiply(glass.radius, glass.radius)
+
+    firm radial
+      clamp-unit(subtract(1.0, divide(perpendicular-squared, radius-squared)))
+
+    firm radial-cubed, multiply(multiply(radial, radial), radial)
+    firm gain, add(0.12, multiply(2.95, radial-cubed))
+
+    back
+      make color
+        bind red, multiply(0.72, gain)
+        bind green, multiply(0.98, gain)
+        bind blue, multiply(0.94, gain)
+
+  back
+    make color
+      bind red, 0.0
+      bind green, 0.0
+      bind blue, 0.0
+
+task tangent-for-normal
+  take normal, like vector
+  like vector
+
+  flex axis
+    make vector
+      bind x, 0.0
+      bind y, 1.0
+      bind z, 0.0
+
+  case is-minimum(absolute(normal.y), 0.92)
+    save axis
+      make vector
+        bind x, 1.0
+        bind y, 0.0
+        bind z, 0.0
+
+  back normalize(cross-product(axis, normal))
+
+task sample-hemisphere
+  take normal, like vector
+  take first-random, like float
+  take second-random, like float
+  like vector
+
+  firm tangent, tangent-for-normal(normal)
+  firm bitangent, cross-product(normal, tangent)
+  firm azimuth, multiply(tau(), first-random)
+  firm radius, square-root(second-random)
+  firm local-z, square-root(subtract(1.0, second-random))
+
+  firm tangent-part
+    vector-scale(tangent, multiply(radius, cosine(azimuth)))
+
+  firm bitangent-part
+    vector-scale(bitangent, multiply(radius, sine(azimuth)))
+
+  firm horizontal, vector-add(tangent-part, bitangent-part)
+  back normalize(vector-add(horizontal, vector-scale(normal, local-z)))
+
+task sample-microfacet-half
+  take normal, like vector
+  take alpha, like float
+  take first-random, like float
+  take second-random, like float
+  like vector
+
+  firm tangent, tangent-for-normal(normal)
+  firm bitangent, cross-product(normal, tangent)
+  firm alpha-squared, multiply(alpha, alpha)
+
+  firm weight
+    add(1.0, multiply(subtract(alpha-squared, 1.0), first-random))
+
+  firm cosine-theta
+    square-root(divide(subtract(1.0, first-random), weight))
+
+  firm sine-squared
+    clamp-unit(subtract(1.0, multiply(cosine-theta, cosine-theta)))
+
+  firm sine-theta, square-root(sine-squared)
+  firm azimuth, multiply(tau(), second-random)
+
+  firm tangent-part
+    vector-scale(tangent, multiply(sine-theta, cosine(azimuth)))
+
+  firm bitangent-part
+    vector-scale(bitangent, multiply(sine-theta, sine(azimuth)))
+
+  firm horizontal, vector-add(tangent-part, bitangent-part)
+
+  back
+    normalize(vector-add(horizontal, vector-scale(normal, cosine-theta)))
+
+task jitter-sun-direction
+  take first-random, like float
+  take second-random, like float
+  like vector
+
+  firm angle, multiply(tau(), first-random)
+  firm radius, multiply(0.024, square-root(second-random))
+  firm offset-x, multiply(radius, cosine(angle))
+  firm offset-y, multiply(radius, sine(angle))
+
+  firm sun-x
+    add -0.27, add(multiply(-0.9591, offset-x), multiply(-0.0849, offset-y))
+
+  firm sun-y, add(0.3, multiply(0.9539, offset-y))
+
+  firm sun-z
+    add -0.9149316914393118
+      add(multiply(0.283, offset-x), multiply(-0.2877, offset-y))
+
+  back
+    normalize
+      make vector
+        bind x, sun-x
+        bind y, sun-y
+        bind z, sun-z
+
+task conductor-fresnel
+  take base-reflectance, like color
+  take cosine-angle, like float
+  like color
+
+  firm fifth, fifth-power(clamp-unit(subtract(1.0, cosine-angle)))
+  firm red-delta, subtract(1.0, base-reflectance.red)
+  firm green-delta, subtract(1.0, base-reflectance.green)
+  firm blue-delta, subtract(1.0, base-reflectance.blue)
+
+  back
+    make color
+      bind red, add(base-reflectance.red, multiply(red-delta, fifth))
+      bind green, add(base-reflectance.green, multiply(green-delta, fifth))
+      bind blue, add(base-reflectance.blue, multiply(blue-delta, fifth))
+
+task microfacet-distribution
+  take normal-dot-half, like float
+  take alpha, like float
+  like float
+
+  firm alpha-squared, multiply(alpha, alpha)
+  firm dot-squared, multiply(normal-dot-half, normal-dot-half)
+  firm term, add(multiply(dot-squared, subtract(alpha-squared, 1.0)), 1.0)
+  firm denominator, multiply(3.141592653589793, multiply(term, term))
+
+  back divide(alpha-squared, denominator)
+
+task evaluate-floor-reflection
+  take origin, like vector
+  take direction, like vector
+  take spheres, like list, like sphere
+  like color
+
+  firm hit
+    trace-scene
+      bind origin, origin
+      bind direction, direction
+      bind spheres, spheres
+
+  sift hit.material
+    case 1
+      firm reflected, reflect-vector(direction, hit.normal)
+
+      firm aqua
+        make color
+          bind red, 0.78
+          bind green, 0.94
+          bind blue, 0.96
+
+      back color-multiply(aqua, evaluate-sky(reflected, false))
+
+    case 2
+      firm reflected, reflect-vector(direction, hit.normal)
+      back color-scale(evaluate-sky(reflected, false), 0.92)
+
+    case 3
+      firm reflected, reflect-vector(direction, hit.normal)
+
+      firm gold
+        make color
+          bind red, 1.0
+          bind green, 0.72
+          bind blue, 0.28
+
+      back color-multiply(gold, evaluate-sky(reflected, false))
+
+    case 4
+      firm terracotta
+        make color
+          bind red, 0.84
+          bind green, 0.3
+          bind blue, 0.12
+
+      back color-scale(terracotta, 0.48)
+
+    miss back evaluate-sky(direction, false)
+
+task trace-path
+  take initial-origin, like vector
+  take initial-direction, like vector
+  take initial-seed, like number
+  take low-discrepancy-first, like float
+  take low-discrepancy-second, like float
+  take spheres, like list, like sphere
+  like color
+
+  flex origin, initial-origin
+  flex direction, initial-direction
+  flex seed, initial-seed
+
+  flex radiance
+    make color
+      bind red, 0.0
+      bind green, 0.0
+      bind blue, 0.0
+
+  flex throughput
+    make color
+      bind red, 1.0
+      bind green, 1.0
+      bind blue, 1.0
+
+  firm sun-radiance
+    make color
+      bind red, 6.4
+      bind green, 4.6
+      bind blue, 2.8
+
+  flex bounce, 0
+  flex active, true
+  flex specular-path, true
+
+  walk case, and(active, is-below(bounce, 6))
+    firm hit
+      trace-scene
+        bind origin, origin
+        bind direction, direction
+        bind spheres, spheres
+
+    fork
+      case is-below(hit.material, 0)
+        firm sky, evaluate-sky(direction, specular-path)
+        flex contribution, color-multiply(throughput, sky)
+
+        case is-above(bounce, 0)
+          firm clamped-red
+            multiply(12.0, clamp-unit(divide(contribution.red, 12.0)))
+
+          firm clamped-green
+            multiply(12.0, clamp-unit(divide(contribution.green, 12.0)))
+
+          firm clamped-blue
+            multiply(12.0, clamp-unit(divide(contribution.blue, 12.0)))
+
+          save contribution
+            make color
+              bind red, clamped-red
+              bind green, clamped-green
+              bind blue, clamped-blue
+
+        save radiance, color-add(radiance, contribution)
+        save active, false
+      miss
+        save seed, advance-random(seed)
+        flex random-first, random-unit(seed)
+        save seed, advance-random(seed)
+        flex random-second, random-unit(seed)
+        save seed, advance-random(seed)
+        firm random-third, random-unit(seed)
+
+        case is-equal(bounce, 0)
+          save random-first, low-discrepancy-first
+          save random-second, low-discrepancy-second
+
+        firm surface-origin
+          vector-add(hit.point, vector-scale(hit.normal, 0.001))
+
+        firm light-sample, jitter-sun-direction(random-first, random-second)
+        firm sun-dot, dot-product(hit.normal, light-sample)
+
+        sift hit.material
+          case 1
+            firm view-dot, dot-product(direction, hit.normal)
+            flex face-normal, hit.normal
+            flex index-ratio, 0.6666666666666666
+            flex cosine-theta, subtract(0.0, view-dot)
+            flex entering, true
+
+            case is-above(view-dot, 0.0)
+              save face-normal, vector-scale(hit.normal, -1.0)
+              save index-ratio, 1.5
+              save cosine-theta, view-dot
+              save entering, false
+
+              firm absorption
+                make color
+                  bind red, exponent(multiply(-0.28, hit.distance))
+                  bind green, exponent(multiply(-0.05, hit.distance))
+                  bind blue, exponent(multiply(-0.075, hit.distance))
+
+              save throughput, color-multiply(throughput, absorption)
+
+            firm fresnel-tail, fifth-power(subtract(1.0, cosine-theta))
+            firm fresnel, add(0.04, multiply(0.96, fresnel-tail))
+            firm ratio-squared, multiply(index-ratio, index-ratio)
+            firm sine-term, subtract(1.0, multiply(cosine-theta, cosine-theta))
+            firm sin-squared, multiply(ratio-squared, sine-term)
+
+            case and(entering, is-above(sun-dot, 0.0))
+              firm half-vector, normalize(vector-subtract(light-sample, direction))
+              firm normal-dot-half, clamp-unit(dot-product(face-normal, half-vector))
+              firm distribution, microfacet-distribution(normal-dot-half, 0.016)
+              firm glint, multiply(fresnel, multiply(0.2, distribution))
+
+              firm scaled
+                color-multiply(throughput, color-scale(sun-radiance, glint))
+
+              save radiance, color-add(radiance, scaled)
+
+            firm glass-offset, vector-scale(face-normal, 0.0008)
+
+            fork
+              case
+                or
+                  is-above(sin-squared, 1.0)
+                  is-below(random-third, fresnel)
+
+                save direction, reflect-vector(direction, face-normal)
+                save origin, vector-add(hit.point, glass-offset)
+              miss
+                firm cosine-out, square-root(subtract(1.0, sin-squared))
+
+                firm normal-scale
+                  subtract(multiply(index-ratio, cosine-theta), cosine-out)
+
+                firm scaled-incoming, vector-scale(direction, index-ratio)
+                firm scaled-normal, vector-scale(face-normal, normal-scale)
+                save direction, normalize(vector-add(scaled-incoming, scaled-normal))
+                save origin, vector-subtract(hit.point, glass-offset)
+
+            save specular-path, true
+
+          case 2
+            firm chrome-base
+              make color
+                bind red, 0.92
+                bind green, 0.94
+                bind blue, 0.97
+
+            firm view-cosine
+              clamp-unit(subtract(0.0, dot-product(direction, hit.normal)))
+
+            firm fresnel-tint, conductor-fresnel(chrome-base, view-cosine)
+
+            firm micro-half
+              sample-microfacet-half
+                bind normal, hit.normal
+                bind alpha, 0.001
+                bind first-random, random-first
+                bind second-random, random-second
+
+            case is-above(sun-dot, 0.0)
+              firm visibility
+                evaluate-sun-transmission
+                  bind origin, surface-origin
+                  bind light-direction, light-sample
+                  bind spheres, spheres
+
+              firm half-vector, normalize(vector-subtract(light-sample, direction))
+              firm normal-dot-half, clamp-unit(dot-product(hit.normal, half-vector))
+
+              firm gain
+                multiply(0.05, microfacet-distribution(normal-dot-half, 0.02))
+
+              firm tinted, color-multiply(fresnel-tint, visibility)
+              firm direct, color-multiply(tinted, color-scale(sun-radiance, gain))
+              save radiance, color-add(radiance, color-multiply(throughput, direct))
+
+            save throughput, color-multiply(throughput, fresnel-tint)
+            save direction, reflect-vector(direction, micro-half)
+            save origin, surface-origin
+            save specular-path, true
+
+          case 3
+            firm gold-base
+              make color
+                bind red, 1.0
+                bind green, 0.72
+                bind blue, 0.28
+
+            firm alpha, 0.068
+
+            firm micro-half
+              sample-microfacet-half
+                bind normal, hit.normal
+                bind alpha, alpha
+                bind first-random, random-first
+                bind second-random, random-second
+
+            firm view-dot-half
+              clamp-unit(subtract(0.0, dot-product(direction, micro-half)))
+
+            firm fresnel-tint, conductor-fresnel(gold-base, view-dot-half)
+
+            case is-above(sun-dot, 0.0)
+              firm visibility
+                evaluate-sun-transmission
+                  bind origin, surface-origin
+                  bind light-direction, light-sample
+                  bind spheres, spheres
+
+              firm half-vector, normalize(vector-subtract(light-sample, direction))
+              firm normal-dot-half, clamp-unit(dot-product(hit.normal, half-vector))
+              firm distribution, microfacet-distribution(normal-dot-half, alpha)
+              firm gain, multiply(0.32, multiply(distribution, sun-dot))
+              firm tinted, color-multiply(fresnel-tint, visibility)
+              firm direct, color-multiply(tinted, color-scale(sun-radiance, gain))
+              save radiance, color-add(radiance, color-multiply(throughput, direct))
+
+            firm bounced, reflect-vector(direction, micro-half)
+
+            fork
+              case is-above(dot-product(bounced, hit.normal), 0.001)
+                save throughput, color-multiply(throughput, fresnel-tint)
+                save direction, bounced
+                save origin, surface-origin
+                save specular-path, false
+              miss
+                save active, false
+
+          case 4
+            firm terracotta
+              make color
+                bind red, 0.84
+                bind green, 0.3
+                bind blue, 0.12
+
+            case is-above(sun-dot, 0.0)
+              firm visibility
+                evaluate-sun-transmission
+                  bind origin, surface-origin
+                  bind light-direction, light-sample
+                  bind spheres, spheres
+
+              firm lambert, divide(sun-dot, 3.141592653589793)
+              firm tinted, color-multiply(terracotta, visibility)
+              firm direct, color-multiply(tinted, color-scale(sun-radiance, lambert))
+              save radiance, color-add(radiance, color-multiply(throughput, direct))
+
+            save throughput, color-multiply(throughput, terracotta)
+
+            save direction
+              sample-hemisphere
+                bind normal, hit.normal
+                bind first-random, random-first
+                bind second-random, random-second
+
+            save origin, surface-origin
+            save specular-path, false
+
+          miss
+            firm tile-albedo, evaluate-checker-albedo(hit.point, hit.distance)
+            firm squared-distance, multiply(hit.distance, hit.distance)
+            firm fog, subtract(1.0, exponent(multiply(-0.0005, squared-distance)))
+
+            case is-equal(bounce, 0)
+              firm haze
+                make color
+                  bind red, 1.1
+                  bind green, 0.7
+                  bind blue, 0.4
+
+              firm fog-color, color-scale(haze, fog)
+
+              save radiance
+                color-add(radiance, color-multiply(throughput, fog-color))
+
+              save throughput, color-scale(throughput, subtract(1.0, fog))
+
+            firm view-cosine
+              clamp-unit(subtract(0.0, dot-product(direction, hit.normal)))
+
+            firm fresnel-tail, fifth-power(subtract(1.0, view-cosine))
+            firm floor-fresnel, add(0.025, multiply(0.16, fresnel-tail))
+
+            case is-equal(bounce, 0)
+              firm floor-half
+                sample-microfacet-half
+                  bind normal, hit.normal
+                  bind alpha, 0.028
+                  bind first-random, random-first
+                  bind second-random, random-second
+
+              firm reflected, reflect-vector(direction, floor-half)
+
+              firm reflection-color
+                evaluate-floor-reflection
+                  bind origin, surface-origin
+                  bind direction, reflected
+                  bind spheres, spheres
+
+              firm glossy, color-scale(reflection-color, floor-fresnel)
+              save radiance, color-add(radiance, color-multiply(throughput, glossy))
+
+            case is-above(sun-dot, 0.0)
+              firm visibility
+                evaluate-sun-transmission
+                  bind origin, surface-origin
+                  bind light-direction, light-sample
+                  bind spheres, spheres
+
+              firm diffuse-share, subtract(1.0, floor-fresnel)
+              firm lambert, divide(sun-dot, 3.141592653589793)
+              firm diffuse-weight, multiply(diffuse-share, lambert)
+              firm tinted, color-multiply(tile-albedo, visibility)
+
+              firm direct
+                color-multiply(tinted, color-scale(sun-radiance, diffuse-weight))
+
+              save radiance, color-add(radiance, color-multiply(throughput, direct))
+
+            firm diffuse-albedo
+              color-scale(tile-albedo, subtract(1.0, floor-fresnel))
+
+            save throughput, color-multiply(throughput, diffuse-albedo)
+
+            save direction
+              sample-hemisphere
+                bind normal, hit.normal
+                bind first-random, random-first
+                bind second-random, random-second
+
+            save origin, surface-origin
+            save specular-path, false
+
+    save bounce, add(bounce, 1)
+
+  case active
+    firm fallback-sky, color-scale(evaluate-sky(direction, false), 0.55)
+
+    save radiance
+      color-add(radiance, color-multiply(throughput, fallback-sky))
+
+  back radiance
+
+task encode-channel-byte
+  take channel, like float
+  like number
+
+  firm exposed, multiply(channel, 0.9)
+  firm numerator, multiply(exposed, add(multiply(2.51, exposed), 0.03))
+
+  firm denominator
+    add(multiply(exposed, add(multiply(2.43, exposed), 0.59)), 0.14)
+
+  firm mapped, clamp-unit(divide(numerator, denominator))
+  flex gamma, 0.0
+
+  fork
+    case is-maximum(mapped, 0.0031308)
+      save gamma, multiply(12.92, mapped)
+    miss
+      firm lifted, power(mapped, 0.4166666666666667)
+      save gamma, subtract(multiply(1.055, lifted), 0.055)
+
+  firm quantized, to-number(add(multiply(gamma, 255.0), 0.5))
+
+  case is-below(quantized, 0)
+    back 0
+  case is-above(quantized, 255)
+    back 255
+
+  back quantized
+
+task build-checksum-table
+  like list, like number
+
+  flex table, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, 256)
+    flex value, index
+    flex bit-index, 0
+
+    walk case, is-below(bit-index, 8)
+      fork
+        case is-equal(bitwise-and(value, 1), 1)
+          firm shifted, unsigned-shift-right(value, 1)
+          save value, bitwise-exclusive-or(shifted, 3988292384)
+        miss
+          save value, unsigned-shift-right(value, 1)
+
+      save bit-index, add(bit-index, 1)
+
+    table.push(value)
+
+    save index, add(index, 1)
+
+  back table
+
+task write-big-endian-32
+  take builder, like byte-builder
+  take value, like number
+  like void
+
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 24), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 16), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+  builder.append-byte(bitwise-and(value, 255))
+
+task write-checked-byte
+  take writer, like image-writer
+  take byte-value, like number
+  like void
+
+  firm masked, bitwise-and(byte-value, 255)
+  firm xored, bitwise-exclusive-or(writer.chunk-checksum, masked)
+  firm lookup, bitwise-and(xored, 255)
+  firm shifted, unsigned-shift-right(writer.chunk-checksum, 8)
+  firm table-entry, writer.checksum-table.get(lookup)
+
+  writer.builder.append-byte(masked)
+
+  save writer.chunk-checksum, bitwise-exclusive-or(shifted, table-entry)
+
+task write-checked-32
+  take writer, like image-writer
+  take value, like number
+  like void
+
+  write-checked-byte(writer, unsigned-shift-right(value, 24))
+  write-checked-byte(writer, unsigned-shift-right(value, 16))
+  write-checked-byte(writer, unsigned-shift-right(value, 8))
+  write-checked-byte(writer, value)
+
+task write-deflate-byte
+  take writer, like image-writer
+  take byte-value, like number
+  like void
+
+  case is-equal(writer.block-remaining, 0)
+    flex block-length, writer.remaining-raw
+    flex block-header, 1
+
+    case is-above(block-length, 65535)
+      save block-length, 65535
+      save block-header, 0
+
+    firm complement, bitwise-exclusive-or(block-length, 65535)
+
+    write-checked-byte(writer, block-header)
+    write-checked-byte(writer, bitwise-and(block-length, 255))
+    write-checked-byte(writer, unsigned-shift-right(block-length, 8))
+    write-checked-byte(writer, bitwise-and(complement, 255))
+    write-checked-byte(writer, unsigned-shift-right(complement, 8))
+
+    save writer.block-remaining, block-length
+
+  write-checked-byte(writer, byte-value)
+
+  save writer.remaining-raw, subtract(writer.remaining-raw, 1)
+  save writer.block-remaining, subtract(writer.block-remaining, 1)
+  flex next-low, add(writer.adler-low, byte-value)
+
+  case is-minimum(next-low, 65521)
+    save next-low, subtract(next-low, 65521)
+
+  flex next-high, add(writer.adler-high, next-low)
+
+  case is-minimum(next-high, 65521)
+    save next-high, subtract(next-high, 65521)
+
+  save writer.adler-low, next-low
+  save writer.adler-high, next-high
+
+task read-positive-integer
+  take name, like text
+  take fallback, like number
+  like number
+
+  firm raw, variable(name)
+  firm length, rune-count(raw)
+
+  case is-equal(length, 0)
+    back fallback
+
+  flex total, 0
+  flex index, 0
+
+  walk case, is-below(index, length)
+    firm code, rune-code-at(raw, index)
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back fallback
+
+    save total, add(multiply(total, 10), subtract(code, 48))
+    save index, add(index, 1)
+
+  case is-above(total, 0)
+    back total
+
+  back fallback
+
+task run, mark async
+  like void
+
+  firm width, read-positive-integer('TERM_RENDER3D_WIDTH', 1024)
+  firm height, read-positive-integer('TERM_RENDER3D_HEIGHT', 1024)
+  firm samples, read-positive-integer('TERM_RENDER3D_SAMPLES', 16)
+  firm raw-output, variable('TERM_RENDER3D_OUTPUT')
+  flex output-path, 'term-render3d.png'
+
+  case is-unequal(raw-output, '')
+    save output-path, raw-output
+
+  firm spheres, build-spheres()
+  firm raw-size, multiply(height, add(1, multiply(width, 3)))
+  firm block-count, divide(add(raw-size, 65534), 65535)
+  firm image-data-length, add(6, add(raw-size, multiply(block-count, 5)))
+  firm builder, make-byte-builder()
+
+  builder.reserve(add(image-data-length, 64))
+
+  firm writer
+    make image-writer
+      bind builder, builder
+      bind checksum-table, build-checksum-table()
+      bind chunk-checksum, 4294967295
+      bind adler-low, 1
+      bind adler-high, 0
+      bind remaining-raw, raw-size
+      bind block-remaining, 0
+
+  builder.append-byte(137)
+  builder.append-byte(80)
+  builder.append-byte(78)
+  builder.append-byte(71)
+  builder.append-byte(13)
+  builder.append-byte(10)
+  builder.append-byte(26)
+  builder.append-byte(10)
+  write-big-endian-32(builder, 13)
+  write-checked-byte(writer, 73)
+  write-checked-byte(writer, 72)
+  write-checked-byte(writer, 68)
+  write-checked-byte(writer, 82)
+  write-checked-32(writer, width)
+  write-checked-32(writer, height)
+  write-checked-byte(writer, 8)
+  write-checked-byte(writer, 2)
+  write-checked-byte(writer, 0)
+  write-checked-byte(writer, 0)
+  write-checked-byte(writer, 0)
+
+  firm header-checksum
+    bitwise-exclusive-or(writer.chunk-checksum, 4294967295)
+
+  write-big-endian-32(builder, header-checksum)
+  write-big-endian-32(builder, image-data-length)
+
+  save writer.chunk-checksum, 4294967295
+
+  write-checked-byte(writer, 73)
+  write-checked-byte(writer, 68)
+  write-checked-byte(writer, 65)
+  write-checked-byte(writer, 84)
+  write-checked-byte(writer, 120)
+  write-checked-byte(writer, 1)
+
+  firm camera-origin
+    make vector
+      bind x, 0.0
+      bind y, 1.36
+      bind z, 6.25
+
+  firm camera-target
+    make vector
+      bind x, 0.0
+      bind y, 1.12
+      bind z, -0.1
+
+  firm camera-forward
+    normalize(vector-subtract(camera-target, camera-origin))
+
+  firm world-up
+    make vector
+      bind x, 0.0
+      bind y, 1.0
+      bind z, 0.0
+
+  firm camera-right, normalize(cross-product(camera-forward, world-up))
+  firm camera-up, cross-product(camera-right, camera-forward)
+  firm aspect, divide(to-decimal(width), to-decimal(height))
+  firm half-height, 0.435
+  firm half-width, multiply(half-height, aspect)
+  firm inverse-width, divide(1.0, to-decimal(width))
+  firm inverse-height, divide(1.0, to-decimal(height))
+  firm inverse-samples, divide(1.0, to-decimal(samples))
+  flex grid-side, to-number(square-root(to-decimal(samples)))
+
+  case is-below(grid-side, 1)
+    save grid-side, 1
+
+  firm inverse-grid, divide(1.0, to-decimal(grid-side))
+  flex row, 0
+
+  walk case, is-below(row, height)
+    write-deflate-byte(writer, 0)
+
+    flex column, 0
+
+    walk case, is-below(column, width)
+      firm base-hash
+        add(multiply(row, 1973), add(multiply(column, 9277), 26699))
+
+      flex seed, advance-random(base-hash)
+      save seed, advance-random(seed)
+      firm shift-first, random-unit(seed)
+      save seed, advance-random(seed)
+      firm shift-second, random-unit(seed)
+      flex total-red, 0.0
+      flex total-green, 0.0
+      flex total-blue, 0.0
+      flex sample, 0
+
+      walk case, is-below(sample, samples)
+        save seed, advance-random(seed)
+        firm jitter-x, random-unit(seed)
+        save seed, advance-random(seed)
+        firm jitter-y, random-unit(seed)
+        firm stratum-x, modulo(sample, grid-side)
+        firm stratum-y, modulo(divide(sample, grid-side), grid-side)
+
+        firm offset-x
+          multiply(add(to-decimal(stratum-x), jitter-x), inverse-grid)
+
+        firm offset-y
+          multiply(add(to-decimal(stratum-y), jitter-y), inverse-grid)
+
+        firm normalized-x
+          multiply(add(to-decimal(column), offset-x), inverse-width)
+
+        firm normalized-y
+          multiply(add(to-decimal(row), offset-y), inverse-height)
+
+        firm screen-u, subtract(multiply(2.0, normalized-x), 1.0)
+        firm screen-v, subtract(1.0, multiply(2.0, normalized-y))
+
+        firm right-step
+          vector-scale(camera-right, multiply(screen-u, half-width))
+
+        firm up-step, vector-scale(camera-up, multiply(screen-v, half-height))
+        firm combined-offset, vector-add(right-step, up-step)
+
+        firm ray-direction
+          normalize(vector-add(camera-forward, combined-offset))
+
+        firm sample-float, to-decimal(add(sample, 1))
+
+        firm shifted-first
+          add(shift-first, multiply(sample-float, 0.7548776662466927))
+
+        firm shifted-second
+          add(shift-second, multiply(sample-float, 0.5698402909980532))
+
+        firm low-first, subtract(shifted-first, round-down(shifted-first))
+        firm low-second, subtract(shifted-second, round-down(shifted-second))
+        save seed, advance-random(seed)
+
+        firm sampled
+          trace-path
+            bind initial-origin, camera-origin
+            bind initial-direction, ray-direction
+            bind initial-seed, seed
+            bind low-discrepancy-first, low-first
+            bind low-discrepancy-second, low-second
+            bind spheres, spheres
+
+        save total-red, add(total-red, sampled.red)
+        save total-green, add(total-green, sampled.green)
+        save total-blue, add(total-blue, sampled.blue)
+        save sample, add(sample, 1)
+
+      firm final-red
+        encode-channel-byte(multiply(total-red, inverse-samples))
+
+      firm final-green
+        encode-channel-byte(multiply(total-green, inverse-samples))
+
+      firm final-blue
+        encode-channel-byte(multiply(total-blue, inverse-samples))
+
+      write-deflate-byte(writer, final-red)
+      write-deflate-byte(writer, final-green)
+      write-deflate-byte(writer, final-blue)
+
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  firm adler-checksum
+    add(multiply(writer.adler-high, 65536), writer.adler-low)
+
+  write-checked-32(writer, adler-checksum)
+
+  firm data-checksum
+    bitwise-exclusive-or(writer.chunk-checksum, 4294967295)
+
+  write-big-endian-32(builder, data-checksum)
+  write-big-endian-32(builder, 0)
+  builder.append-byte(73)
+  builder.append-byte(69)
+  builder.append-byte(78)
+  builder.append-byte(68)
+  write-big-endian-32(builder, 2923585666)
+  write-bytes(output-path, builder.finish(), wait true)

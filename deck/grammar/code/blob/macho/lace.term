@@ -1,7 +1,8 @@
-# Symmetric Apple Mach-O 32-bit, 64-bit, and Universal Fat Binary
-# serializer powered by `@term/base/lace/bytes`. Writes headers,
-# load commands, segments, sections, symbols, and fat architecture
-# slices directly into a shared `byte-sink`.
+# Declarative `lace` Apple Mach-O 32-bit, 64-bit, and Universal
+# Fat Binary serializer. Uses native `lace <name>, mark bytes`
+# declarations for endian-aware words, Mach-O headers, and
+# Universal Fat headers/slices, paired with backward-compatible
+# `@term/base/lace/bytes` wrappers.
 mark stable
 
 load @term/base/bytes
@@ -15,6 +16,7 @@ load @term/base/lace/bytes
   find finish-bytes
   find finish-octet-list
   find make-byte-sink
+  find write-bytes
   find write-octet-list
   find write-u16-be
   find write-u16-le
@@ -37,6 +39,85 @@ load ./form
   find macho-section
   find macho-symbol
 
+# ---- Declarative Binary `lace` Mach-O Emitters ----
+
+lace macho-u16-bytes, mark bytes
+  take value, like number
+  take little-endian, like boolean
+
+  fork test, little-endian
+    hold
+      u16-le value
+    miss
+      u16-be value
+
+lace macho-u32-bytes, mark bytes
+  take value, like number
+  take little-endian, like boolean
+
+  fork test, little-endian
+    hold
+      u32-le value
+    miss
+      u32-be value
+
+lace macho-address-bytes, mark bytes
+  take value, like number
+  take is-64-bit, like boolean
+  take little-endian, like boolean
+
+  fork test, is-64-bit
+    hold
+      fork test, little-endian
+        hold
+          u64-le value
+        miss
+          u64-be value
+    miss
+      lace macho-u32-bytes(value, little-endian)
+
+lace macho-header-bytes, mark bytes
+  take header, like macho-header
+
+  u32-be header.magic
+  lace macho-u32-bytes(header.cpu-type, header.little-endian)
+  lace macho-u32-bytes(header.cpu-subtype, header.little-endian)
+  lace macho-u32-bytes(header.file-type, header.little-endian)
+  lace macho-u32-bytes(header.load-command-count, header.little-endian)
+  lace macho-u32-bytes(header.load-commands-size, header.little-endian)
+  lace macho-u32-bytes(header.flags, header.little-endian)
+
+  fork test, header.is-64-bit
+    hold
+      lace macho-u32-bytes(header.reserved, header.little-endian)
+
+lace macho-fat-header-bytes, mark bytes
+  take magic, like number
+  take slice-count, like number
+
+  u32-be magic
+  u32-be slice-count
+
+lace macho-fat-slice-bytes, mark bytes
+  take slice, like macho-fat-slice
+  take is-64-bit, like boolean
+
+  u32-be slice.cpu-type
+  u32-be slice.cpu-subtype
+
+  fork test, is-64-bit
+    hold
+      u64-be slice.file-offset
+      u64-be slice.size
+      u32-be slice.alignment
+      u32-be slice.reserved
+    miss
+      u32-be slice.file-offset
+      u32-be slice.size
+      u32-be slice.alignment
+
+# ---- Backward-Compatible Streaming & Render Wrappers ----
+
 # Write a 16-bit integer respecting Mach-O endianness.
 task write-macho-u16, mark private
   take sink, like byte-sink
@@ -44,11 +125,7 @@ task write-macho-u16, mark private
   take little-endian, like boolean
   like byte-sink
 
-  sift little-endian
-    case true
-      back write-u16-le(sink, value)
-    case false
-      back write-u16-be(sink, value)
+  back write-bytes(sink, lace macho-u16-bytes(value, little-endian))
 
 # Write a 32-bit integer respecting Mach-O endianness.
 task write-macho-u32, mark private
@@ -57,11 +134,7 @@ task write-macho-u32, mark private
   take little-endian, like boolean
   like byte-sink
 
-  sift little-endian
-    case true
-      back write-u32-le(sink, value)
-    case false
-      back write-u32-be(sink, value)
+  back write-bytes(sink, lace macho-u32-bytes(value, little-endian))
 
 # Write a 32-bit or 64-bit address/size respecting Mach-O bit width and endianness.
 task write-macho-address, mark private
@@ -71,15 +144,7 @@ task write-macho-address, mark private
   take little-endian, like boolean
   like byte-sink
 
-  sift is-64-bit
-    case true
-      sift little-endian
-        case true
-          back write-u64-le(sink, value)
-        case false
-          back write-u64-be(sink, value)
-    case false
-      back write-macho-u32(sink, value, little-endian)
+  back write-bytes(sink, lace macho-address-bytes(value, is-64-bit, little-endian))
 
 # Write a null-padded 16-byte fixed Mach-O segment or section name.
 task write-macho-fixed-name, mark private
@@ -89,6 +154,19 @@ task write-macho-fixed-name, mark private
 
   firm raw, from-text(name)
   firm total, bytes-length(raw)
+
+  fork test, is-equal(total, 0)
+    hold
+      flex zero-index, 0
+
+      walk test
+        hook test, is-below(zero-index, 16)
+        hook step
+          write-u8(sink, 0)
+          save zero-index, add(zero-index, 1)
+
+      back sink
+
   flex index, 0
 
   walk test
@@ -96,7 +174,7 @@ task write-macho-fixed-name, mark private
     hook step
       sift is-below(index, total)
         case true
-          write-u8(sink, byte-at-or(raw, index, 0))
+          write-u8(sink, modulo(byte-at-or(raw, index, 0), 256))
         case false
           write-u8(sink, 0)
       save index, add(index, 1)
@@ -109,21 +187,7 @@ task write-macho-header-into
   take header, like macho-header
   like byte-sink
 
-  write-u32-be(sink, header.magic)
-  write-macho-u32(sink, header.cpu-type, header.little-endian)
-  write-macho-u32(sink, header.cpu-subtype, header.little-endian)
-  write-macho-u32(sink, header.file-type, header.little-endian)
-  write-macho-u32(sink, header.load-command-count, header.little-endian)
-  write-macho-u32(sink, header.load-commands-size, header.little-endian)
-  write-macho-u32(sink, header.flags, header.little-endian)
-
-  sift header.is-64-bit
-    case true
-      write-macho-u32(sink, header.reserved, header.little-endian)
-    case false
-      back sink
-
-  back sink
+  back write-bytes(sink, lace macho-header-bytes(header))
 
 # Write one Mach-O 32-bit or 64-bit section descriptor into `sink`.
 task write-macho-section-into
@@ -310,24 +374,11 @@ task write-macho-fat-binary-into
   take container, like macho-fat-binary
   like byte-sink
 
-  write-u32-be(sink, container.magic)
-  write-u32-be(sink, container.slices.length)
+  write-bytes(sink, lace macho-fat-header-bytes(container.magic, container.slices.length))
 
   walk container.slices
     take slice
-    write-u32-be(sink, slice.cpu-type)
-    write-u32-be(sink, slice.cpu-subtype)
-
-    sift container.is-64-bit
-      case true
-        write-u64-be(sink, slice.file-offset)
-        write-u64-be(sink, slice.size)
-        write-u32-be(sink, slice.alignment)
-        write-u32-be(sink, slice.reserved)
-      case false
-        write-u32-be(sink, slice.file-offset)
-        write-u32-be(sink, slice.size)
-        write-u32-be(sink, slice.alignment)
+    write-bytes(sink, lace macho-fat-slice-bytes(slice, container.is-64-bit))
 
   back sink
 
@@ -343,9 +394,14 @@ task write-macho-binary-into
     take command
     write-macho-load-command-into(sink, command, binary.header.is-64-bit, binary.header.little-endian)
 
-  walk binary.symbols
-    take symbol
-    write-macho-symbol-into(sink, symbol, binary.header.is-64-bit, binary.header.little-endian)
+  firm empty-symbols, like list, like macho-symbol
+    make list
+
+  fork test, not(is-equal(binary.symbols, empty-symbols))
+    hold
+      walk binary.symbols
+        take symbol
+        write-macho-symbol-into(sink, symbol, binary.header.is-64-bit, binary.header.little-endian)
 
   back sink
 
