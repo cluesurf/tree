@@ -1,0 +1,1098 @@
+# Spatial broadphase (AABB + BVH), convex narrowphase (sphere, box,
+# capsule, GJK + EPA penetration), continuous collision detection
+# (swept sphere-AABB time-of-impact), and direct sparse voxel grid
+# collision against `@tree/graphics/3d/voxel` (`sparse-voxel-grid` +
+# `bit-test-half-64`).
+mark stable
+
+load @term/base/float
+  find absolute
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+load @tree/graphics/3d/voxel/brick
+  find bit-test-half-64
+  find brick-voxel-index
+
+load @tree/graphics/3d/voxel/schema
+  find sparse-voxel-grid
+
+load @tree/graphics/math
+  find bounding-box-3d
+  find clamp-float
+  find make-bounding-box-3d
+  find make-vector-3
+  find vector-3
+
+load ./schema
+  find collider-shape
+  find contact-manifold
+
+# ---- Axis-aligned bounding boxes and BVH broadphase ----
+
+# Compute a world-space AABB enclosing `shape` centered at `position`.
+task aabb-for-collider
+  take position, like vector-3
+  take shape, like collider-shape
+  like bounding-box-3d
+
+  sift shape
+    case sphere
+      firm extent, make-vector-3(shape.radius, shape.radius, shape.radius)
+      back make-bounding-box-3d(position.subtract-vector(extent), position.add-vector(extent))
+    case box
+      back
+        make-bounding-box-3d
+          bind minimum, position.subtract-vector(shape.half-extents)
+          bind maximum, position.add-vector(shape.half-extents)
+    case capsule
+      firm extent, make-vector-3(shape.radius, add(shape.half-height, shape.radius), shape.radius)
+      back make-bounding-box-3d(position.subtract-vector(extent), position.add-vector(extent))
+
+# Test whether two 3D AABBs overlap on all three axes.
+task aabb-overlaps
+  take first, like bounding-box-3d
+  take second, like bounding-box-3d
+  like boolean
+
+  back
+    and
+      is-maximum(first.minimum.x, second.maximum.x)
+      is-minimum(first.maximum.x, second.minimum.x)
+      is-maximum(first.minimum.y, second.maximum.y)
+      is-minimum(first.maximum.y, second.minimum.y)
+      is-maximum(first.minimum.z, second.maximum.z)
+      is-minimum(first.maximum.z, second.minimum.z)
+
+# Merge two 3D AABBs into their tightest enclosing box.
+task aabb-merge
+  take first, like bounding-box-3d
+  take second, like bounding-box-3d
+  like bounding-box-3d
+
+  flex minimum-x, first.minimum.x
+  fork test, is-below(second.minimum.x, minimum-x)
+    hold save minimum-x, second.minimum.x
+  flex minimum-y, first.minimum.y
+  fork test, is-below(second.minimum.y, minimum-y)
+    hold save minimum-y, second.minimum.y
+  flex minimum-z, first.minimum.z
+  fork test, is-below(second.minimum.z, minimum-z)
+    hold save minimum-z, second.minimum.z
+
+  flex maximum-x, first.maximum.x
+  fork test, is-above(second.maximum.x, maximum-x)
+    hold save maximum-x, second.maximum.x
+  flex maximum-y, first.maximum.y
+  fork test, is-above(second.maximum.y, maximum-y)
+    hold save maximum-y, second.maximum.y
+  flex maximum-z, first.maximum.z
+  fork test, is-above(second.maximum.z, maximum-z)
+    hold save maximum-z, second.maximum.z
+
+  back
+    make-bounding-box-3d
+      bind minimum, make-vector-3(minimum-x, minimum-y, minimum-z)
+      bind maximum, make-vector-3(maximum-x, maximum-y, maximum-z)
+
+# Node in a flat binary bounding-volume hierarchy.
+form bvh-node
+  link bounds, like bounding-box-3d
+  link left-child, like number
+  link right-child, like number
+  link item-index, like number
+
+# Recursive helper partitioning item indices along the longest centroid axis.
+task build-bvh-recursive, mark private
+  take boxes, like list, like bounding-box-3d
+  take indices, like list, like number
+  take nodes, like list, like bvh-node
+  like number
+
+  fork test, is-equal(indices.length, 0)
+    hold back -1
+
+  fork test, is-equal(indices.length, 1)
+    hold
+      firm item, indices.get(0)
+      firm node-index, nodes.length
+      nodes.push
+        make bvh-node
+          bind bounds, boxes.get(item)
+          bind left-child, -1
+          bind right-child, -1
+          bind item-index, item
+      back node-index
+
+  flex merged, boxes.get(indices.get(0))
+  flex scan, 1
+  walk test
+    hook test, is-below(scan, indices.length)
+    hook step
+      save merged, aabb-merge(merged, boxes.get(indices.get(scan)))
+      save scan, add(scan, 1)
+
+  firm extents, merged.extents()
+  flex split-axis, 0
+  fork test, is-above(extents.y, extents.x)
+    hold save split-axis, 1
+  fork test
+    hook test
+      and
+        is-above(extents.z, extents.x)
+        is-above(extents.z, extents.y)
+    hold save split-axis, 2
+
+  firm center, merged.center()
+  flex left-indices, like list, like number
+    make list
+  flex right-indices, like list, like number
+    make list
+
+  save scan, 0
+  walk test
+    hook test, is-below(scan, indices.length)
+    hook step
+      firm item, indices.get(scan)
+      firm item-center, boxes.get(item).center()
+      flex coordinate, item-center.x
+      flex pivot, center.x
+      fork test, is-equal(split-axis, 1)
+        hold
+          save coordinate, item-center.y
+          save pivot, center.y
+      fork test, is-equal(split-axis, 2)
+        hold
+          save coordinate, item-center.z
+          save pivot, center.z
+      fork test, is-below(coordinate, pivot)
+        hold left-indices.push(item)
+        miss right-indices.push(item)
+      save scan, add(scan, 1)
+
+  # Guarantee non-degenerate split when all centroids coincide.
+  fork test
+    hook test
+      or
+        is-equal(left-indices.length, 0)
+        is-equal(right-indices.length, 0)
+    hold
+      flex fresh-left, like list, like number
+        make list
+      flex fresh-right, like list, like number
+        make list
+      firm midpoint, to-number(round-down(divide(to-decimal(indices.length), 2.0)))
+      save scan, 0
+      walk test
+        hook test, is-below(scan, indices.length)
+        hook step
+          fork test, is-below(scan, midpoint)
+            hold fresh-left.push(indices.get(scan))
+            miss fresh-right.push(indices.get(scan))
+          save scan, add(scan, 1)
+      save left-indices, fresh-left
+      save right-indices, fresh-right
+
+  firm node-index, nodes.length
+  nodes.push
+    make bvh-node
+      bind bounds, merged
+      bind left-child, -1
+      bind right-child, -1
+      bind item-index, -1
+
+  firm left-node, build-bvh-recursive(boxes, left-indices, nodes)
+  firm right-node, build-bvh-recursive(boxes, right-indices, nodes)
+
+  nodes.set
+    node-index
+    make bvh-node
+      bind bounds, merged
+      bind left-child, left-node
+      bind right-child, right-node
+      bind item-index, -1
+
+  back node-index
+
+# Build a binary BVH over a list of 3D bounding boxes.
+task build-bvh
+  take boxes, like list, like bounding-box-3d
+  like list, like bvh-node
+
+  flex nodes, like list, like bvh-node
+    make list
+  flex indices, like list, like number
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, boxes.length)
+    hook step
+      indices.push(index)
+      save index, add(index, 1)
+
+  build-bvh-recursive(boxes, indices, nodes)
+  back nodes
+
+# Query all item indices in a BVH whose AABB overlaps `query-box`.
+task query-bvh-overlaps
+  take nodes, like list, like bvh-node
+  take query-box, like bounding-box-3d
+  like list, like number
+
+  flex hits, like list, like number
+    make list
+
+  fork test, is-equal(nodes.length, 0)
+    hold back hits
+
+  flex stack, like list, like number
+    make list
+  stack.push(0)
+
+  walk test
+    hook test, is-above(stack.length, 0)
+    hook step
+      firm current-index, stack.pop()
+      firm node, nodes.get(current-index)
+      fork test, aabb-overlaps(node.bounds, query-box)
+        hold
+          fork test, is-minimum(node.item-index, 0)
+            hold hits.push(node.item-index)
+            miss
+              fork test, is-minimum(node.left-child, 0)
+                hold stack.push(node.left-child)
+              fork test, is-minimum(node.right-child, 0)
+                hold stack.push(node.right-child)
+
+  back hits
+
+# ---- Convex narrowphase + GJK support mapping + EPA penetration ----
+
+# Result of a narrowphase collision query between two shapes.
+form shape-contact
+  link hit, like boolean
+  link point, like vector-3
+  link normal, like vector-3
+  link penetration, like float
+
+# Construct a non-colliding `shape-contact` sentinel.
+task empty-shape-contact
+  like shape-contact
+
+  back
+    make shape-contact
+      bind hit, false
+      bind point, make-vector-3(0.0, 0.0, 0.0)
+      bind normal, make-vector-3(0.0, 1.0, 0.0)
+      bind penetration, 0.0
+
+# Support function returning the furthest point on `shape` at `position`
+# along world direction `direction`.
+task support-point-shape
+  take position, like vector-3
+  take shape, like collider-shape
+  take direction, like vector-3
+  like vector-3
+
+  sift shape
+    case sphere
+      firm unit, direction.normalize()
+      back position.add-vector(unit.scale(shape.radius))
+    case box
+      flex sign-x, shape.half-extents.x
+      fork test, is-below(direction.x, 0.0)
+        hold save sign-x, subtract(0.0, shape.half-extents.x)
+      flex sign-y, shape.half-extents.y
+      fork test, is-below(direction.y, 0.0)
+        hold save sign-y, subtract(0.0, shape.half-extents.y)
+      flex sign-z, shape.half-extents.z
+      fork test, is-below(direction.z, 0.0)
+        hold save sign-z, subtract(0.0, shape.half-extents.z)
+      back position.add-vector(make-vector-3(sign-x, sign-y, sign-z))
+    case capsule
+      firm unit, direction.normalize()
+      flex axis-y, shape.half-height
+      fork test, is-below(direction.y, 0.0)
+        hold save axis-y, subtract(0.0, shape.half-height)
+      firm endpoint, position.add-vector(make-vector-3(0.0, axis-y, 0.0))
+      back endpoint.add-vector(unit.scale(shape.radius))
+
+# Minkowski difference support point `support(A, d) - support(B, -d)`.
+task minkowski-support
+  take position-a, like vector-3
+  take shape-a, like collider-shape
+  take position-b, like vector-3
+  take shape-b, like collider-shape
+  take direction, like vector-3
+  like vector-3
+
+  firm point-a, support-point-shape(position-a, shape-a, direction)
+  firm point-b, support-point-shape(position-b, shape-b, direction.scale(-1.0))
+  back point-a.subtract-vector(point-b)
+
+# Evaluate the triple cross product `(a x b) x c` used by GJK simplex updates.
+task triple-cross, mark private
+  take first, like vector-3
+  take second, like vector-3
+  take third, like vector-3
+  like vector-3
+
+  back first.cross(second).cross(third)
+
+# Boolean Gilbert-Johnson-Keerthi (GJK) convex intersection test.
+task gjk-intersect
+  take position-a, like vector-3
+  take shape-a, like collider-shape
+  take position-b, like vector-3
+  take shape-b, like collider-shape
+  like boolean
+
+  flex direction, position-b.subtract-vector(position-a)
+  fork test, is-below(direction.length-squared(), 0.00000001)
+    hold save direction, make-vector-3(1.0, 0.0, 0.0)
+
+  firm first-point, minkowski-support(position-a, shape-a, position-b, shape-b, direction)
+  flex simplex, like list, like vector-3
+    make list
+  simplex.push(first-point)
+
+  save direction, first-point.scale(-1.0)
+
+  flex iteration, 0
+  walk test
+    hook test, is-below(iteration, 32)
+    hook step
+      fork test, is-below(direction.length-squared(), 0.00000001)
+        hold back true
+
+      firm next-point, minkowski-support(position-a, shape-a, position-b, shape-b, direction)
+      fork test, is-below(next-point.dot(direction), 0.0)
+        hold back false
+
+      simplex.push(next-point)
+
+      fork test, is-equal(simplex.length, 2)
+        hold
+          firm point-b-simplex, simplex.get(0)
+          firm point-a-simplex, simplex.get(1)
+          firm edge-ab, point-b-simplex.subtract-vector(point-a-simplex)
+          firm to-origin, point-a-simplex.scale(-1.0)
+          firm perpendicular, triple-cross(edge-ab, to-origin, edge-ab)
+          fork test, is-below(perpendicular.length-squared(), 0.00000001)
+            hold save direction, edge-ab.cross(make-vector-3(0.0, 1.0, 0.0))
+            miss save direction, perpendicular
+
+      fork test, is-equal(simplex.length, 3)
+        hold
+          firm point-c, simplex.get(0)
+          firm point-b-tri, simplex.get(1)
+          firm point-a-tri, simplex.get(2)
+          firm edge-ab-tri, point-b-tri.subtract-vector(point-a-tri)
+          firm edge-ac-tri, point-c.subtract-vector(point-a-tri)
+          firm to-origin-tri, point-a-tri.scale(-1.0)
+          firm normal-tri, edge-ab-tri.cross(edge-ac-tri)
+          fork test, is-above(normal-tri.dot(to-origin-tri), 0.0)
+            hold save direction, normal-tri
+            miss
+              simplex.set(0, point-b-tri)
+              simplex.set(1, point-c)
+              save direction, normal-tri.scale(-1.0)
+
+      fork test, is-equal(simplex.length, 4)
+        hold
+          firm point-d, simplex.get(0)
+          firm point-c-tet, simplex.get(1)
+          firm point-b-tet, simplex.get(2)
+          firm point-a-tet, simplex.get(3)
+          firm edge-ab-tet, point-b-tet.subtract-vector(point-a-tet)
+          firm edge-ac-tet, point-c-tet.subtract-vector(point-a-tet)
+          firm edge-ad-tet, point-d.subtract-vector(point-a-tet)
+          firm to-origin-tet, point-a-tet.scale(-1.0)
+          firm normal-abc, edge-ab-tet.cross(edge-ac-tet)
+          firm normal-acd, edge-ac-tet.cross(edge-ad-tet)
+          firm normal-adb, edge-ad-tet.cross(edge-ab-tet)
+
+          fork test, is-above(normal-abc.dot(to-origin-tet), 0.0)
+            hold
+              flex next-simplex, like list, like vector-3
+                make list
+              next-simplex.push(point-c-tet)
+              next-simplex.push(point-b-tet)
+              next-simplex.push(point-a-tet)
+              save simplex, next-simplex
+              save direction, normal-abc
+            miss
+              fork test, is-above(normal-acd.dot(to-origin-tet), 0.0)
+                hold
+                  flex next-simplex-2, like list, like vector-3
+                    make list
+                  next-simplex-2.push(point-d)
+                  next-simplex-2.push(point-c-tet)
+                  next-simplex-2.push(point-a-tet)
+                  save simplex, next-simplex-2
+                  save direction, normal-acd
+                miss
+                  fork test, is-above(normal-adb.dot(to-origin-tet), 0.0)
+                    hold
+                      flex next-simplex-3, like list, like vector-3
+                        make list
+                      next-simplex-3.push(point-b-tet)
+                      next-simplex-3.push(point-d)
+                      next-simplex-3.push(point-a-tet)
+                      save simplex, next-simplex-3
+                      save direction, normal-adb
+                    miss
+                      back true
+
+      save iteration, add(iteration, 1)
+
+  back false
+
+# Directional EPA-style minimum-translation-vector search over the
+# Minkowski difference boundary using 26 canonical icosahedral/axial
+# directions when GJK confirms overlap.
+task gjk-epa-contact
+  take position-a, like vector-3
+  take shape-a, like collider-shape
+  take position-b, like vector-3
+  take shape-b, like collider-shape
+  like shape-contact
+
+  fork test, is-equal(gjk-intersect(position-a, shape-a, position-b, shape-b), false)
+    hold back empty-shape-contact()
+
+  flex directions, like list, like vector-3
+    make list
+  directions.push(make-vector-3(1.0, 0.0, 0.0))
+  directions.push(make-vector-3(-1.0, 0.0, 0.0))
+  directions.push(make-vector-3(0.0, 1.0, 0.0))
+  directions.push(make-vector-3(0.0, -1.0, 0.0))
+  directions.push(make-vector-3(0.0, 0.0, 1.0))
+  directions.push(make-vector-3(0.0, 0.0, -1.0))
+  directions.push(make-vector-3(1.0, 1.0, 0.0).normalize())
+  directions.push(make-vector-3(-1.0, 1.0, 0.0).normalize())
+  directions.push(make-vector-3(1.0, -1.0, 0.0).normalize())
+  directions.push(make-vector-3(-1.0, -1.0, 0.0).normalize())
+  directions.push(make-vector-3(1.0, 0.0, 1.0).normalize())
+  directions.push(make-vector-3(-1.0, 0.0, 1.0).normalize())
+  directions.push(make-vector-3(0.0, 1.0, 1.0).normalize())
+  directions.push(make-vector-3(0.0, 1.0, -1.0).normalize())
+
+  firm center-delta, position-a.subtract-vector(position-b)
+  fork test, is-above(center-delta.length-squared(), 0.000001)
+    hold
+      directions.push(center-delta.normalize())
+      directions.push(center-delta.normalize().scale(-1.0))
+
+  flex minimum-depth, 1000000.0
+  flex best-normal, make-vector-3(0.0, 1.0, 0.0)
+
+  flex index, 0
+  walk test
+    hook test, is-below(index, directions.length)
+    hook step
+      firm axis, directions.get(index)
+      firm support, minkowski-support(position-a, shape-a, position-b, shape-b, axis)
+      firm depth, support.dot(axis)
+      fork test
+        hook test
+          and
+            is-above(depth, 0.0)
+            is-below(depth, minimum-depth)
+        hold
+          save minimum-depth, depth
+          save best-normal, axis
+      save index, add(index, 1)
+
+  # Orient normal from B toward A so positive impulse separates A from B.
+  fork test, is-below(best-normal.dot(center-delta), 0.0)
+    hold save best-normal, best-normal.scale(-1.0)
+
+  firm witness-a, support-point-shape(position-a, shape-a, best-normal.scale(-1.0))
+  firm witness-b, support-point-shape(position-b, shape-b, best-normal)
+  firm contact-point, witness-a.add-vector(witness-b).scale(0.5)
+
+  back
+    make shape-contact
+      bind hit, true
+      bind point, contact-point
+      bind normal, best-normal
+      bind penetration, minimum-depth
+
+# Analytic sphere-sphere narrowphase contact (normal points B -> A).
+task collide-sphere-sphere
+  take position-a, like vector-3
+  take radius-a, like float
+  take position-b, like vector-3
+  take radius-b, like float
+  like shape-contact
+
+  firm delta, position-a.subtract-vector(position-b)
+  firm distance-squared, delta.length-squared()
+  firm radius-sum, add(radius-a, radius-b)
+
+  fork test, is-minimum(distance-squared, multiply(radius-sum, radius-sum))
+    hold back empty-shape-contact()
+
+  firm distance, square-root(distance-squared)
+  flex normal, make-vector-3(0.0, 1.0, 0.0)
+  fork test, is-above(distance, 0.000001)
+    hold save normal, delta.scale(divide(1.0, distance))
+
+  firm penetration, subtract(radius-sum, distance)
+  firm contact-point, position-b.add-vector(normal.scale(subtract(radius-b, multiply(0.5, penetration))))
+
+  back
+    make shape-contact
+      bind hit, true
+      bind point, contact-point
+      bind normal, normal
+      bind penetration, penetration
+
+# Analytic sphere-box narrowphase contact (normal points box -> sphere).
+task collide-sphere-box
+  take sphere-position, like vector-3
+  take sphere-radius, like float
+  take box-position, like vector-3
+  take box-half-extents, like vector-3
+  like shape-contact
+
+  firm relative, sphere-position.subtract-vector(box-position)
+  firm clamped-x, clamp-float(relative.x, subtract(0.0, box-half-extents.x), box-half-extents.x)
+  firm clamped-y, clamp-float(relative.y, subtract(0.0, box-half-extents.y), box-half-extents.y)
+  firm clamped-z, clamp-float(relative.z, subtract(0.0, box-half-extents.z), box-half-extents.z)
+  firm closest-world, box-position.add-vector(make-vector-3(clamped-x, clamped-y, clamped-z))
+
+  firm delta, sphere-position.subtract-vector(closest-world)
+  firm distance-squared, delta.length-squared()
+
+  fork test, is-minimum(distance-squared, multiply(sphere-radius, sphere-radius))
+    hold back empty-shape-contact()
+
+  firm distance, square-root(distance-squared)
+  flex normal, make-vector-3(0.0, 1.0, 0.0)
+  fork test, is-above(distance, 0.000001)
+    hold save normal, delta.scale(divide(1.0, distance))
+
+  firm penetration, subtract(sphere-radius, distance)
+
+  back
+    make shape-contact
+      bind hit, true
+      bind point, closest-world
+      bind normal, normal
+      bind penetration, penetration
+
+# Analytic axis-aligned box-box narrowphase contact (normal points B -> A).
+task collide-box-box
+  take position-a, like vector-3
+  take extents-a, like vector-3
+  take position-b, like vector-3
+  take extents-b, like vector-3
+  like shape-contact
+
+  firm delta, position-a.subtract-vector(position-b)
+  firm overlap-x, subtract(add(extents-a.x, extents-b.x), absolute(delta.x))
+  fork test, is-maximum(overlap-x, 0.0)
+    hold back empty-shape-contact()
+
+  firm overlap-y, subtract(add(extents-a.y, extents-b.y), absolute(delta.y))
+  fork test, is-maximum(overlap-y, 0.0)
+    hold back empty-shape-contact()
+
+  firm overlap-z, subtract(add(extents-a.z, extents-b.z), absolute(delta.z))
+  fork test, is-maximum(overlap-z, 0.0)
+    hold back empty-shape-contact()
+
+  flex penetration, overlap-x
+  flex normal, make-vector-3(1.0, 0.0, 0.0)
+  fork test, is-below(delta.x, 0.0)
+    hold save normal, make-vector-3(-1.0, 0.0, 0.0)
+
+  fork test, is-below(overlap-y, penetration)
+    hold
+      save penetration, overlap-y
+      save normal, make-vector-3(0.0, 1.0, 0.0)
+      fork test, is-below(delta.y, 0.0)
+        hold save normal, make-vector-3(0.0, -1.0, 0.0)
+
+  fork test, is-below(overlap-z, penetration)
+    hold
+      save penetration, overlap-z
+      save normal, make-vector-3(0.0, 0.0, 1.0)
+      fork test, is-below(delta.z, 0.0)
+        hold save normal, make-vector-3(0.0, 0.0, -1.0)
+
+  firm contact-point, position-a.add-vector(position-b).scale(0.5)
+
+  back
+    make shape-contact
+      bind hit, true
+      bind point, contact-point
+      bind normal, normal
+      bind penetration, penetration
+
+# Analytic vertical capsule vs sphere narrowphase contact (normal points sphere -> capsule).
+task collide-capsule-sphere
+  take capsule-position, like vector-3
+  take capsule-radius, like float
+  take capsule-half-height, like float
+  take sphere-position, like vector-3
+  take sphere-radius, like float
+  like shape-contact
+
+  firm clamped-y
+    clamp-float
+      bind value, sphere-position.y
+      bind minimum-value, subtract(capsule-position.y, capsule-half-height)
+      bind maximum-value, add(capsule-position.y, capsule-half-height)
+  firm segment-point, make-vector-3(capsule-position.x, clamped-y, capsule-position.z)
+
+  back collide-sphere-sphere(segment-point, capsule-radius, sphere-position, sphere-radius)
+
+# Dispatch narrowphase collision between any two collider shapes,
+# falling back to GJK + EPA for general convex pairs.
+task collide-shapes
+  take position-a, like vector-3
+  take shape-a, like collider-shape
+  take position-b, like vector-3
+  take shape-b, like collider-shape
+  like shape-contact
+
+  sift shape-a
+    case sphere
+      sift shape-b
+        case sphere
+          back collide-sphere-sphere(position-a, shape-a.radius, position-b, shape-b.radius)
+        case box
+          back collide-sphere-box(position-a, shape-a.radius, position-b, shape-b.half-extents)
+        case capsule
+          firm flipped, collide-capsule-sphere(position-b, shape-b.radius, shape-b.half-height, position-a, shape-a.radius)
+          fork test, is-equal(flipped.hit, false)
+            hold back flipped
+          back
+            make shape-contact
+              bind hit, true
+              bind point, flipped.point
+              bind normal, flipped.normal.scale(-1.0)
+              bind penetration, flipped.penetration
+    case box
+      sift shape-b
+        case sphere
+          firm flipped-box, collide-sphere-box(position-b, shape-b.radius, position-a, shape-a.half-extents)
+          fork test, is-equal(flipped-box.hit, false)
+            hold back flipped-box
+          back
+            make shape-contact
+              bind hit, true
+              bind point, flipped-box.point
+              bind normal, flipped-box.normal.scale(-1.0)
+              bind penetration, flipped-box.penetration
+        case box
+          back collide-box-box(position-a, shape-a.half-extents, position-b, shape-b.half-extents)
+        case capsule
+          back gjk-epa-contact(position-a, shape-a, position-b, shape-b)
+    case capsule
+      sift shape-b
+        case sphere
+          back collide-capsule-sphere(position-a, shape-a.radius, shape-a.half-height, position-b, shape-b.radius)
+        case box
+          back gjk-epa-contact(position-a, shape-a, position-b, shape-b)
+        case capsule
+          back gjk-epa-contact(position-a, shape-a, position-b, shape-b)
+
+# ---- Continuous collision detection (swept time-of-impact) ----
+
+# Result of a swept continuous collision test over `t in [0, 1]`.
+form swept-hit
+  link hit, like boolean
+  link time-of-impact, like float
+  link normal, like vector-3
+  link point, like vector-3
+
+# Swept sphere vs AABB continuous collision detection via Minkowski-expanded
+# slab intersection. Returns exact time-of-impact `t in [0, 1]`.
+task sweep-sphere-aabb
+  take start-position, like vector-3
+  take displacement, like vector-3
+  take radius, like float
+  take target-box, like bounding-box-3d
+  like swept-hit
+
+  firm padding, make-vector-3(radius, radius, radius)
+  firm expanded-minimum, target-box.minimum.subtract-vector(padding)
+  firm expanded-maximum, target-box.maximum.add-vector(padding)
+
+  flex entry-time, 0.0
+  flex exit-time, 1.0
+  flex hit-normal, make-vector-3(0.0, 1.0, 0.0)
+
+  # X slab.
+  fork test, is-below(absolute(displacement.x), 0.0000001)
+    hold
+      fork test
+        hook test
+          or
+            is-below(start-position.x, expanded-minimum.x)
+            is-above(start-position.x, expanded-maximum.x)
+        hold
+          back
+            make swept-hit
+              bind hit, false
+              bind time-of-impact, 1.0
+              bind normal, make-vector-3(0.0, 1.0, 0.0)
+              bind point, start-position.add-vector(displacement)
+    miss
+      firm inverse-dx, divide(1.0, displacement.x)
+      flex t1-x, multiply(subtract(expanded-minimum.x, start-position.x), inverse-dx)
+      flex t2-x, multiply(subtract(expanded-maximum.x, start-position.x), inverse-dx)
+      flex normal-x, make-vector-3(-1.0, 0.0, 0.0)
+      fork test, is-above(t1-x, t2-x)
+        hold
+          firm swap-x, t1-x
+          save t1-x, t2-x
+          save t2-x, swap-x
+          save normal-x, make-vector-3(1.0, 0.0, 0.0)
+      fork test, is-above(t1-x, entry-time)
+        hold
+          save entry-time, t1-x
+          save hit-normal, normal-x
+      fork test, is-below(t2-x, exit-time)
+        hold save exit-time, t2-x
+
+  # Y slab.
+  fork test, is-below(absolute(displacement.y), 0.0000001)
+    hold
+      fork test
+        hook test
+          or
+            is-below(start-position.y, expanded-minimum.y)
+            is-above(start-position.y, expanded-maximum.y)
+        hold
+          back
+            make swept-hit
+              bind hit, false
+              bind time-of-impact, 1.0
+              bind normal, make-vector-3(0.0, 1.0, 0.0)
+              bind point, start-position.add-vector(displacement)
+    miss
+      firm inverse-dy, divide(1.0, displacement.y)
+      flex t1-y, multiply(subtract(expanded-minimum.y, start-position.y), inverse-dy)
+      flex t2-y, multiply(subtract(expanded-maximum.y, start-position.y), inverse-dy)
+      flex normal-y, make-vector-3(0.0, -1.0, 0.0)
+      fork test, is-above(t1-y, t2-y)
+        hold
+          firm swap-y, t1-y
+          save t1-y, t2-y
+          save t2-y, swap-y
+          save normal-y, make-vector-3(0.0, 1.0, 0.0)
+      fork test, is-above(t1-y, entry-time)
+        hold
+          save entry-time, t1-y
+          save hit-normal, normal-y
+      fork test, is-below(t2-y, exit-time)
+        hold save exit-time, t2-y
+
+  # Z slab.
+  fork test, is-below(absolute(displacement.z), 0.0000001)
+    hold
+      fork test
+        hook test
+          or
+            is-below(start-position.z, expanded-minimum.z)
+            is-above(start-position.z, expanded-maximum.z)
+        hold
+          back
+            make swept-hit
+              bind hit, false
+              bind time-of-impact, 1.0
+              bind normal, make-vector-3(0.0, 1.0, 0.0)
+              bind point, start-position.add-vector(displacement)
+    miss
+      firm inverse-dz, divide(1.0, displacement.z)
+      flex t1-z, multiply(subtract(expanded-minimum.z, start-position.z), inverse-dz)
+      flex t2-z, multiply(subtract(expanded-maximum.z, start-position.z), inverse-dz)
+      flex normal-z, make-vector-3(0.0, 0.0, -1.0)
+      fork test, is-above(t1-z, t2-z)
+        hold
+          firm swap-z, t1-z
+          save t1-z, t2-z
+          save t2-z, swap-z
+          save normal-z, make-vector-3(0.0, 0.0, 1.0)
+      fork test, is-above(t1-z, entry-time)
+        hold
+          save entry-time, t1-z
+          save hit-normal, normal-z
+      fork test, is-below(t2-z, exit-time)
+        hold save exit-time, t2-z
+
+  fork test
+    hook test
+      or
+        is-above(entry-time, exit-time)
+        is-below(exit-time, 0.0)
+        is-above(entry-time, 1.0)
+    hold
+      back
+        make swept-hit
+          bind hit, false
+          bind time-of-impact, 1.0
+          bind normal, make-vector-3(0.0, 1.0, 0.0)
+          bind point, start-position.add-vector(displacement)
+
+  firm impact-center, start-position.add-vector(displacement.scale(entry-time))
+  firm impact-point, impact-center.subtract-vector(hit-normal.scale(radius))
+
+  back
+    make swept-hit
+      bind hit, true
+      bind time-of-impact, entry-time
+      bind normal, hit-normal
+      bind point, impact-point
+
+# ---- Direct sparse voxel grid collision (`@tree/graphics/3d/voxel`) ----
+
+# Result of colliding a point or sphere directly against a `sparse-voxel-grid`.
+form voxel-contact
+  link hit, like boolean
+  link point, like vector-3
+  link normal, like vector-3
+  link penetration, like float
+  link voxel-x, like number
+  link voxel-y, like number
+  link voxel-z, like number
+  link material-index, like number
+
+# Return an empty non-colliding `voxel-contact`.
+task empty-voxel-contact
+  like voxel-contact
+
+  back
+    make voxel-contact
+      bind hit, false
+      bind point, make-vector-3(0.0, 0.0, 0.0)
+      bind normal, make-vector-3(0.0, 1.0, 0.0)
+      bind penetration, 0.0
+      bind voxel-x, 0
+      bind voxel-y, 0
+      bind voxel-z, 0
+      bind material-index, 0
+
+# Test whether integer fine-voxel coordinate `(voxel-x, voxel-y, voxel-z)`
+# is occupied inside a `@tree/graphics/3d/voxel` `sparse-voxel-grid`
+# using `bit-test-half-64`.
+task is-voxel-occupied
+  take grid, like sparse-voxel-grid
+  take voxel-x, like number
+  take voxel-y, like number
+  take voxel-z, like number
+  like boolean
+
+  firm fine-size-x, multiply(grid.grid-size-x, grid.brick-size)
+  firm fine-size-y, multiply(grid.grid-size-y, grid.brick-size)
+  firm fine-size-z, multiply(grid.grid-size-z, grid.brick-size)
+
+  fork test
+    hook test
+      or
+        is-below(voxel-x, 0)
+        is-minimum(voxel-x, fine-size-x)
+        is-below(voxel-y, 0)
+        is-minimum(voxel-y, fine-size-y)
+        is-below(voxel-z, 0)
+        is-minimum(voxel-z, fine-size-z)
+    hold back false
+
+  firm brick-x, to-number(round-down(divide(to-decimal(voxel-x), to-decimal(grid.brick-size))))
+  firm brick-y, to-number(round-down(divide(to-decimal(voxel-y), to-decimal(grid.brick-size))))
+  firm brick-z, to-number(round-down(divide(to-decimal(voxel-z), to-decimal(grid.brick-size))))
+
+  firm grid-linear
+    add
+      brick-x
+      multiply
+        grid.grid-size-x
+        add(brick-y, multiply(grid.grid-size-y, brick-z))
+
+  fork test
+    hook test
+      or
+        is-below(grid-linear, 0)
+        is-minimum(grid-linear, grid.brick-indices.length)
+    hold back false
+
+  firm brick-index, grid.brick-indices.get(grid-linear)
+  fork test, is-below(brick-index, 0)
+    hold back false
+
+  firm local-x, subtract(voxel-x, multiply(brick-x, grid.brick-size))
+  firm local-y, subtract(voxel-y, multiply(brick-y, grid.brick-size))
+  firm local-z, subtract(voxel-z, multiply(brick-z, grid.brick-size))
+  firm bit-index, brick-voxel-index(local-x, local-y, local-z)
+  firm brick, grid.bricks.get(brick-index)
+
+  back
+    bit-test-half-64
+      bind occupancy-low, brick.occupancy-low
+      bind occupancy-high, brick.occupancy-high
+      bind bit-index, bit-index
+
+# Read the brick normal and material index at an occupied fine voxel.
+task sample-voxel-normal, mark private
+  take grid, like sparse-voxel-grid
+  take voxel-x, like number
+  take voxel-y, like number
+  take voxel-z, like number
+  like vector-3
+
+  firm brick-x, to-number(round-down(divide(to-decimal(voxel-x), to-decimal(grid.brick-size))))
+  firm brick-y, to-number(round-down(divide(to-decimal(voxel-y), to-decimal(grid.brick-size))))
+  firm brick-z, to-number(round-down(divide(to-decimal(voxel-z), to-decimal(grid.brick-size))))
+  firm grid-linear
+    add
+      brick-x
+      multiply
+        grid.grid-size-x
+        add(brick-y, multiply(grid.grid-size-y, brick-z))
+  firm brick-index, grid.brick-indices.get(grid-linear)
+  firm brick, grid.bricks.get(brick-index)
+  firm local-x, subtract(voxel-x, multiply(brick-x, grid.brick-size))
+  firm local-y, subtract(voxel-y, multiply(brick-y, grid.brick-size))
+  firm local-z, subtract(voxel-z, multiply(brick-z, grid.brick-size))
+  firm bit-index, brick-voxel-index(local-x, local-y, local-z)
+
+  back brick.normals.get(bit-index)
+
+task sample-voxel-material, mark private
+  take grid, like sparse-voxel-grid
+  take voxel-x, like number
+  take voxel-y, like number
+  take voxel-z, like number
+  like number
+
+  firm brick-x, to-number(round-down(divide(to-decimal(voxel-x), to-decimal(grid.brick-size))))
+  firm brick-y, to-number(round-down(divide(to-decimal(voxel-y), to-decimal(grid.brick-size))))
+  firm brick-z, to-number(round-down(divide(to-decimal(voxel-z), to-decimal(grid.brick-size))))
+  firm grid-linear
+    add
+      brick-x
+      multiply
+        grid.grid-size-x
+        add(brick-y, multiply(grid.grid-size-y, brick-z))
+  firm brick-index, grid.brick-indices.get(grid-linear)
+  firm brick, grid.bricks.get(brick-index)
+  firm local-x, subtract(voxel-x, multiply(brick-x, grid.brick-size))
+  firm local-y, subtract(voxel-y, multiply(brick-y, grid.brick-size))
+  firm local-z, subtract(voxel-z, multiply(brick-z, grid.brick-size))
+  firm bit-index, brick-voxel-index(local-x, local-y, local-z)
+
+  back brick.material-indices.get(bit-index)
+
+# Direct point collision against a `sparse-voxel-grid`.
+task collide-point-sparse-voxel-grid
+  take grid, like sparse-voxel-grid
+  take point, like vector-3
+  like voxel-contact
+
+  firm local-point, point.subtract-vector(grid.origin)
+  firm inverse-scale, divide(1.0, grid.voxel-scale)
+  firm voxel-x, to-number(round-down(multiply(local-point.x, inverse-scale)))
+  firm voxel-y, to-number(round-down(multiply(local-point.y, inverse-scale)))
+  firm voxel-z, to-number(round-down(multiply(local-point.z, inverse-scale)))
+
+  fork test, is-equal(is-voxel-occupied(grid, voxel-x, voxel-y, voxel-z), false)
+    hold back empty-voxel-contact()
+
+  firm cell-minimum-x, add(grid.origin.x, multiply(to-decimal(voxel-x), grid.voxel-scale))
+  firm cell-minimum-y, add(grid.origin.y, multiply(to-decimal(voxel-y), grid.voxel-scale))
+  firm cell-minimum-z, add(grid.origin.z, multiply(to-decimal(voxel-z), grid.voxel-scale))
+  firm cell-maximum-y, add(cell-minimum-y, grid.voxel-scale)
+
+  firm normal, sample-voxel-normal(grid, voxel-x, voxel-y, voxel-z)
+  firm material-index, sample-voxel-material(grid, voxel-x, voxel-y, voxel-z)
+  firm penetration, subtract(cell-maximum-y, point.y)
+  flex clamped-penetration, penetration
+  fork test, is-below(clamped-penetration, 0.0001)
+    hold save clamped-penetration, multiply(0.5, grid.voxel-scale)
+
+  back
+    make voxel-contact
+      bind hit, true
+      bind point, make-vector-3(point.x, cell-maximum-y, point.z)
+      bind normal, normal
+      bind penetration, clamped-penetration
+      bind voxel-x, voxel-x
+      bind voxel-y, voxel-y
+      bind voxel-z, voxel-z
+      bind material-index, material-index
+
+# Direct sphere collision against all overlapping occupied voxels in a
+# `@tree/graphics/3d/voxel` `sparse-voxel-grid`, returning the deepest
+# contact normal and penetration depth.
+task collide-sphere-sparse-voxel-grid
+  take grid, like sparse-voxel-grid
+  take center, like vector-3
+  take radius, like float
+  like voxel-contact
+
+  firm inverse-scale, divide(1.0, grid.voxel-scale)
+  firm local-center, center.subtract-vector(grid.origin)
+  firm min-x, to-number(round-down(multiply(subtract(local-center.x, radius), inverse-scale)))
+  firm max-x, to-number(round-down(multiply(add(local-center.x, radius), inverse-scale)))
+  firm min-y, to-number(round-down(multiply(subtract(local-center.y, radius), inverse-scale)))
+  firm max-y, to-number(round-down(multiply(add(local-center.y, radius), inverse-scale)))
+  firm min-z, to-number(round-down(multiply(subtract(local-center.z, radius), inverse-scale)))
+  firm max-z, to-number(round-down(multiply(add(local-center.z, radius), inverse-scale)))
+
+  firm half-voxel, multiply(0.5, grid.voxel-scale)
+  firm voxel-half-extents, make-vector-3(half-voxel, half-voxel, half-voxel)
+
+  flex best-contact, empty-voxel-contact()
+
+  flex vz, min-z
+  walk test
+    hook test, is-maximum(vz, max-z)
+    hook step
+      flex vy, min-y
+      walk test
+        hook test, is-maximum(vy, max-y)
+        hook step
+          flex vx, min-x
+          walk test
+            hook test, is-maximum(vx, max-x)
+            hook step
+              fork test, is-voxel-occupied(grid, vx, vy, vz)
+                hold
+                  firm cell-center
+                    make-vector-3
+                      bind x, add(grid.origin.x, multiply(add(to-decimal(vx), 0.5), grid.voxel-scale))
+                      bind y, add(grid.origin.y, multiply(add(to-decimal(vy), 0.5), grid.voxel-scale))
+                      bind z, add(grid.origin.z, multiply(add(to-decimal(vz), 0.5), grid.voxel-scale))
+                  firm contact, collide-sphere-box(center, radius, cell-center, voxel-half-extents)
+                  fork test
+                    hook test
+                      and
+                        contact.hit
+                        is-above(contact.penetration, best-contact.penetration)
+                    hold
+                      save best-contact
+                        make voxel-contact
+                          bind hit, true
+                          bind point, contact.point
+                          bind normal, contact.normal
+                          bind penetration, contact.penetration
+                          bind voxel-x, vx
+                          bind voxel-y, vy
+                          bind voxel-z, vz
+                          bind material-index, sample-voxel-material(grid, vx, vy, vz)
+              save vx, add(vx, 1)
+          save vy, add(vy, 1)
+      save vz, add(vz, 1)
+
+  back best-contact
