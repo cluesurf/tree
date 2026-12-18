@@ -1,0 +1,417 @@
+# Adjacent duplicate line filter matching GNU uniq and Zerolang
+# uniq.hex. Supports -c (%7d prefix), -d, -u, -i (ASCII
+# case-insensitive comparison), combined clusters, --, and
+# optional INPUT and OUTPUT operands (including `-`).
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find allocate
+  find byte-at-or
+  find bytes
+  find length, name byte-length
+  find slice, name slice-bytes
+
+load @term/base/console
+  find error
+  find write-bytes
+
+load @term/base/file
+  find write-bytes, name write-file-bytes
+
+load @term/base/file/blocking
+  find exists
+  find read-bytes
+  find read-input
+  find stat
+
+load @term/base/file/handle
+  find close
+  find open
+  find open-options
+
+load @term/base/list
+  find list
+
+load @term/base/process/current
+  find exit, name exit-process
+  find read, name read-process
+
+load @term/base/text
+  find rune-count
+  find split
+  find starts-with
+  find substring
+
+form uniq-options
+  link show-count, like boolean
+  link only-duplicates, like boolean
+  link only-unique, like boolean
+  link ignore-case, like boolean
+  link input-path, like text
+  link output-path, like text
+  link error-message, like text
+
+task make-uniq-error, mark private
+  take message, like text
+  like uniq-options
+
+  back
+    make uniq-options
+      bind show-count, false
+      bind only-duplicates, false
+      bind only-unique, false
+      bind ignore-case, false
+      bind input-path, ''
+      bind output-path, ''
+      bind error-message, message
+
+# Parse GNU uniq arguments (-c, -d, -u, -i, --, INPUT [OUTPUT]).
+task parse-uniq-arguments
+  take arguments, like list, like text
+  like uniq-options
+
+  flex show-count, false
+  flex only-duplicates, false
+  flex only-unique, false
+  flex ignore-case, false
+
+  flex operands, like list, like text
+    make list
+
+  flex stop-flags, false
+
+  walk arguments
+    take token
+
+    fork
+      case stop-flags
+        operands.push(token)
+      case is-equal(token, '--')
+        save stop-flags, true
+      case
+        and
+          starts-with(token, '-')
+          is-above(rune-count(token), 1)
+
+        firm cluster
+          substring
+            bind value, token
+            bind start-index, 1
+            bind end-index, rune-count(token)
+
+        walk split(cluster, '')
+          take flag
+
+          sift flag
+            case 'c'
+              save show-count, true
+            case 'd'
+              save only-duplicates, true
+            case 'u'
+              save only-unique, true
+            case 'i'
+              save ignore-case, true
+            miss back make-uniq-error('uniq: invalid option -- \'{flag}\'')
+      miss
+        operands.push(token)
+
+  case is-above(operands.length, 2)
+    firm extra, operands.get(2)
+    back make-uniq-error('uniq: extra operand \'{extra}\'')
+
+  flex input-path, '-'
+  flex output-path, '-'
+
+  case is-above(operands.length, 0)
+    save input-path, operands.get(0)
+
+  case is-above(operands.length, 1)
+    save output-path, operands.get(1)
+
+  back
+    make uniq-options
+      bind show-count, show-count
+      bind only-duplicates, only-duplicates
+      bind only-unique, only-unique
+      bind ignore-case, ignore-case
+      bind input-path, input-path
+      bind output-path, output-path
+      bind error-message, ''
+
+# Fold ASCII uppercase letters A..Z to a..z when
+# case-insensitive.
+task normalize-ascii-byte, mark private
+  take octet, like number
+  take ignore-case, like boolean
+  like number
+
+  case
+    and
+      ignore-case
+      is-minimum(octet, 65)
+      is-maximum(octet, 90)
+
+    back add(octet, 32)
+
+  back octet
+
+# Compare two line slices in `buffer` for equality.
+task lines-match
+  mark private
+  mark roam
+  take buffer, like bytes
+  take left-start, like number
+  take left-end, like number
+  take right-start, like number
+  take right-end, like number
+  take ignore-case, like boolean
+  like boolean
+
+  firm left-length, subtract(left-end, left-start)
+  firm right-length, subtract(right-end, right-start)
+
+  case is-unequal(left-length, right-length)
+    back false
+
+  flex offset, 0
+
+  walk case, is-below(offset, left-length)
+    firm left-octet
+      normalize-ascii-byte byte-at-or(buffer, add(left-start, offset), 0)
+        ignore-case
+
+    firm right-octet
+      normalize-ascii-byte byte-at-or(buffer, add(right-start, offset), 0)
+        ignore-case
+
+    case is-unequal(left-octet, right-octet)
+      back false
+
+    save offset, add(offset, 1)
+
+  back true
+
+# Append one run of `run-count` matching lines if allowed by
+# `-d` and `-u`, prefixing `%7d ` when `-c` is enabled.
+task emit-uniq-run
+  mark private
+  mark roam
+  take buffer, like bytes
+  take line-start, like number
+  take line-end, like number
+  take run-count, like number
+  take options, like uniq-options
+  take builder, like byte-builder
+  like void
+
+  case
+    and
+      options.only-duplicates
+      is-maximum(run-count, 1)
+
+    back
+
+  case and(options.only-unique, is-above(run-count, 1))
+    back
+
+  case options.show-count
+    firm count-text, '{run-count}'
+    flex spaces, subtract(7, rune-count(count-text))
+
+    walk case, is-above(spaces, 0)
+      builder.append-byte(32)
+
+      save spaces, subtract(spaces, 1)
+
+    builder.append-text(count-text)
+    builder.append-byte(32)
+
+  case is-below(line-start, line-end)
+    builder.append
+      slice-bytes
+        bind value, buffer
+        bind start, line-start
+        bind end, line-end
+
+  builder.append-byte(10)
+
+# Collapse adjacent duplicate lines in `buffer` per `options`.
+task filter-unique-bytes, mark roam
+  take buffer, like bytes
+  take options, like uniq-options
+  like bytes
+
+  firm total-bytes, byte-length(buffer)
+  firm builder, make-byte-builder()
+
+  case is-equal(total-bytes, 0)
+    back builder.finish()
+
+  flex has-run, false
+  flex run-start, 0
+  flex run-end, 0
+  flex run-count, 0
+  flex line-start, 0
+  flex scan-index, 0
+
+  walk case, is-below(scan-index, total-bytes)
+    case is-equal(byte-at-or(buffer, scan-index, 0), 10)
+      fork
+        case not(has-run)
+          save has-run, true
+          save run-start, line-start
+          save run-end, scan-index
+          save run-count, 1
+        case
+          lines-match
+            bind buffer, buffer
+            bind left-start, run-start
+            bind left-end, run-end
+            bind right-start, line-start
+            bind right-end, scan-index
+            bind ignore-case, options.ignore-case
+
+          save run-count, add(run-count, 1)
+        miss
+          emit-uniq-run
+            bind buffer, buffer
+            bind line-start, run-start
+            bind line-end, run-end
+            bind run-count, run-count
+            bind options, options
+            bind builder, builder
+
+          save run-start, line-start
+          save run-end, scan-index
+          save run-count, 1
+
+      save line-start, add(scan-index, 1)
+
+    save scan-index, add(scan-index, 1)
+
+  case is-below(line-start, total-bytes)
+    fork
+      case not(has-run)
+        save has-run, true
+        save run-start, line-start
+        save run-end, total-bytes
+        save run-count, 1
+      case
+        lines-match
+          bind buffer, buffer
+          bind left-start, run-start
+          bind left-end, run-end
+          bind right-start, line-start
+          bind right-end, total-bytes
+          bind ignore-case, options.ignore-case
+
+        save run-count, add(run-count, 1)
+      miss
+        emit-uniq-run
+          bind buffer, buffer
+          bind line-start, run-start
+          bind line-end, run-end
+          bind run-count, run-count
+          bind options, options
+          bind builder, builder
+
+        save run-start, line-start
+        save run-end, total-bytes
+        save run-count, 1
+
+  case has-run
+    emit-uniq-run
+      bind buffer, buffer
+      bind line-start, run-start
+      bind line-end, run-end
+      bind run-count, run-count
+      bind options, options
+      bind builder, builder
+
+  back builder.finish()
+
+# Write output bytes to `path`, verifying openability first.
+task write-uniq-output
+  mark private
+  mark async
+  take path, like text
+  take payload, like bytes
+  like boolean
+
+  flex succeeded, true
+
+  fork
+    mark unsafe
+    firm write-mode
+      make open-options
+        bind read, false
+        bind write, true
+        bind create, true
+        bind append, false
+        bind clear, true
+
+    firm handle, open(path, write-mode)
+
+    close(handle)
+    write-file-bytes(path, payload)
+
+  halt take
+    take problem
+
+    error('uniq: {path}: {problem.note}')
+
+    save succeeded, false
+
+  back succeeded
+
+task main
+  mark async
+  mark roam
+  like void
+
+  firm current, read-process()
+  firm options, parse-uniq-arguments(current.arguments)
+
+  case is-present(options.error-message)
+    error(options.error-message)
+    exit-process(1)
+
+    back
+
+  flex input-data, like bytes
+    allocate(0)
+
+  fork
+    case is-equal(options.input-path, '-')
+      save input-data, read-input()
+    case not(exists(options.input-path))
+      error('uniq: {options.input-path}: No such file or directory')
+      exit-process(1)
+
+      back
+    miss
+      firm path-status, stat(options.input-path)
+
+      sift path-status.kind
+        case directory
+          error('uniq: {options.input-path}: Is a directory')
+          exit-process(1)
+
+          back
+
+        miss save input-data, read-bytes(options.input-path)
+
+  firm filtered, filter-unique-bytes(input-data, options)
+
+  fork
+    case is-equal(options.output-path, '-')
+      case is-above(byte-length(filtered), 0)
+        write-bytes(filtered)
+    miss
+      firm wrote, write-uniq-output(options.output-path, filtered)
+
+      case not(wrote)
+        exit-process(1)

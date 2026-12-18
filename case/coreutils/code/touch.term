@@ -1,0 +1,328 @@
+# Create empty files or update file timestamps matching GNU
+# touch and Zerolang touch.hex. Supports -c (no-create), -a
+# (atime only), -m (mtime only), -h (no-dereference symlink),
+# --, and multiple operands. Creates files via @term/base
+# `write-new` without truncating existing files, and delegates
+# timestamp updates on existing entries to the host touch binary
+# because @term/base does not yet expose utimensat/lutimes.
+
+load @term/base/bytes
+  find to-text
+
+load @term/base/console
+  find error
+
+load @term/base/file/blocking
+  find exists
+  find path-kind
+
+load @term/base/file/create
+  find write-new
+
+load @term/base/list
+  find list
+
+load @term/base/process/current
+  find read, name read-process
+  find exit, name exit-process
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/text
+  find starts-with
+  find rune-count
+  find split
+  find substring
+
+form touch-options
+  link no-create, like boolean
+  link access-only, like boolean
+  link modify-only, like boolean
+  link no-dereference, like boolean
+  link operands, like list, like text
+  link invalid-flag, like text
+
+form touch-outcome
+  link exit-code, like number
+  link error-lines, like list, like text
+
+# Parse -c, -a, -m, -h, combined clusters, --, and file paths.
+task read-touch-options, mark private
+  take arguments, like list, like text
+  like touch-options
+
+  flex no-create, false
+  flex access-only, false
+  flex modify-only, false
+  flex no-dereference, false
+
+  flex operands, like list, like text
+    make list
+
+  flex stop-flags, false
+  flex invalid-flag, ''
+
+  walk arguments
+    take token
+
+    fork
+      case stop-flags
+        operands.push(token)
+      case is-equal(token, '--')
+        save stop-flags, true
+      case
+        and
+          starts-with(token, '-')
+          is-above(rune-count(token), 1)
+
+        firm cluster, substring(token, 1, rune-count(token))
+
+        walk split(cluster, '')
+          take flag
+
+          sift flag
+            case 'c'
+              save no-create, true
+            case 'a'
+              save access-only, true
+            case 'm'
+              save modify-only, true
+            case 'h'
+              save no-dereference, true
+            miss
+              case is-absent(invalid-flag)
+                save invalid-flag, flag
+      miss
+        operands.push(token)
+
+  back
+    make touch-options
+      bind no-create, no-create
+      bind access-only, access-only
+      bind modify-only, modify-only
+      bind no-dereference, no-dereference
+      bind operands, operands
+      bind invalid-flag, invalid-flag
+
+# Check whether an entry exists without following symlinks.
+task entry-exists-no-follow, mark private
+  take path, like text
+  like boolean
+
+  flex found, false
+
+  fork
+    mark unsafe
+    firm kind, path-kind(path)
+
+    sift kind
+      case file
+        save found, true
+      case directory
+        save found, true
+      case link
+        save found, true
+      case other
+        save found, true
+
+  halt take
+    take problem
+
+    save found, false
+
+  back found
+
+# Locate the host system touch executable for utimensat/lutimes
+# timestamp updates without risking PATH recursion.
+task locate-system-touch, mark private
+  like text
+
+  case exists('/usr/bin/touch')
+    back '/usr/bin/touch'
+  case exists('/bin/touch')
+    back '/bin/touch'
+
+  back ''
+
+# Update access and/or modification timestamps on an existing
+# path (file, directory, or symlink).
+task update-timestamps, mark private
+  take path, like text
+  take access-only, like boolean
+  take modify-only, like boolean
+  take no-dereference, like boolean
+  like text
+
+  firm host-touch, locate-system-touch()
+
+  case is-absent(host-touch)
+    back 'touch: host utimensat primitive unavailable for \'{path}\''
+
+  flex command-arguments, like list, like text
+    make list
+
+  command-arguments.push('-c')
+
+  case and(access-only, not(modify-only))
+    command-arguments.push('-a')
+
+  case and(modify-only, not(access-only))
+    command-arguments.push('-m')
+
+  case no-dereference
+    command-arguments.push('-h')
+
+  command-arguments.push('--')
+  command-arguments.push(path)
+
+  flex failure-note, ''
+
+  fork
+    mark unsafe
+    firm result
+      run-wait
+        bind command, host-touch
+        bind argument-list, command-arguments
+
+    case is-unequal(result.code, 0)
+      firm detail, to-text(result.error).trim()
+
+      fork
+        case is-present(detail)
+          save failure-note, detail
+        miss
+          save failure-note, 'touch: cannot touch \'{path}\''
+
+  halt take
+    take problem
+
+    save failure-note, 'touch: cannot touch \'{path}\': {problem.note}'
+
+  back failure-note
+
+# Process one file operand, returning empty text on success or a
+# diagnostic message on failure.
+task touch-one-operand, mark private
+  take operand, like text
+  take no-create, like boolean
+  take access-only, like boolean
+  take modify-only, like boolean
+  take no-dereference, like boolean
+  like text
+
+  case is-absent(operand)
+    back 'touch: cannot touch \'\': No such file or directory'
+
+  flex already-present, false
+
+  fork
+    case no-dereference
+      save already-present, entry-exists-no-follow(operand)
+    miss
+      save already-present, exists(operand)
+
+  case not(already-present)
+    case no-create
+      back ''
+    case no-dereference
+      back 'touch: cannot touch \'{operand}\': No such file or directory'
+
+    flex created, false
+    flex failure-note, ''
+
+    fork
+      mark unsafe
+      save created, write-new(operand, '')
+
+    halt take
+      take problem
+
+      save failure-note, problem.note
+
+    case is-present(failure-note)
+      back 'touch: cannot touch \'{operand}\': {failure-note}'
+    case created
+      back ''
+
+  back
+    update-timestamps
+      bind path, operand
+      bind access-only, access-only
+      bind modify-only, modify-only
+      bind no-dereference, no-dereference
+
+# Execute touch logic and return exit status and diagnostics.
+task run-touch
+  take arguments, like list, like text
+  like touch-outcome
+
+  firm options, read-touch-options(arguments)
+
+  flex error-lines, like list, like text
+    make list
+
+  case is-present(options.invalid-flag)
+    error-lines.push('touch: invalid option -- \'{options.invalid-flag}\'')
+
+    back
+      make touch-outcome
+        bind exit-code, 1
+        bind error-lines, error-lines
+
+  case is-absent(options.operands)
+    error-lines.push('touch: missing file operand')
+
+    back
+      make touch-outcome
+        bind exit-code, 1
+        bind error-lines, error-lines
+
+  flex had-failure, false
+
+  walk options.operands
+    take operand
+
+    firm diagnostic
+      touch-one-operand
+        bind operand, operand
+        bind no-create, options.no-create
+        bind access-only, options.access-only
+        bind modify-only, options.modify-only
+        bind no-dereference, options.no-dereference
+
+    case is-present(diagnostic)
+      error-lines.push(diagnostic)
+
+      save had-failure, true
+
+  flex exit-code, 0
+
+  case had-failure
+    save exit-code, 1
+
+  back
+    make touch-outcome
+      bind exit-code, exit-code
+      bind error-lines, error-lines
+
+task main
+  like void
+
+  firm current, read-process()
+  firm outcome, run-touch(current.arguments)
+
+  walk outcome.error-lines
+    take line
+
+    error(line)
+
+  case is-unequal(outcome.exit-code, 0)
+    exit-process(outcome.exit-code)
+
+# Entry alias for `term run` so transitive
+# `@term/base/process/run` does not shadow `main`.
+task boot
+  like void
+
+  main()

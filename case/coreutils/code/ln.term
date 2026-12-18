@@ -1,0 +1,594 @@
+# Create hard and symbolic links matching GNU ln and Zerolang
+# ln.hex. Supports -s (symbolic), -f (force), -n (no-dereference
+# destination symlink), --, single-operand CWD linking, and
+# multi-target directory linking. Protects against same-file
+# overwrite under -f and -sf without removing the source while
+# allowing -f onto a distinct hard link.
+
+load @term/base/console
+  find error
+
+load @term/base/file/blocking
+  find exists
+  find link-target
+  find path-kind
+  find resolve-real
+  find stat, name stat-path
+
+load @term/base/file/link
+  find make, name create-link
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/list
+  find list
+
+load @term/base/process/current
+  find read, name read-process
+  find exit, name exit-process
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find rune-count
+  find rune-at
+  find split
+  find substring
+
+form ln-options
+  link symbolic, like boolean
+  link force, like boolean
+  link no-dereference, like boolean
+  link operands, like list, like text
+  link invalid-flag, like text
+
+form ln-outcome
+  link exit-code, like number
+  link error-lines, like list, like text
+
+# Parse -s, -f, -n, combined clusters, --, and operands.
+task read-ln-options, mark private
+  take arguments, like list, like text
+  like ln-options
+
+  flex symbolic, false
+  flex force, false
+  flex no-dereference, false
+
+  flex operands, like list, like text
+    make list
+
+  flex stop-flags, false
+  flex invalid-flag, ''
+
+  walk arguments
+    take token
+
+    fork
+      case stop-flags
+        operands.push(token)
+      case is-equal(token, '--')
+        save stop-flags, true
+      case
+        and
+          starts-with(token, '-')
+          is-above(rune-count(token), 1)
+
+        firm cluster, substring(token, 1, rune-count(token))
+
+        walk split(cluster, '')
+          take flag
+
+          sift flag
+            case 's'
+              save symbolic, true
+            case 'f'
+              save force, true
+            case 'n'
+              save no-dereference, true
+            miss
+              case is-absent(invalid-flag)
+                save invalid-flag, flag
+      miss
+        operands.push(token)
+
+  back
+    make ln-options
+      bind symbolic, symbolic
+      bind force, force
+      bind no-dereference, no-dereference
+      bind operands, operands
+      bind invalid-flag, invalid-flag
+
+# Compute the final path segment (ignoring trailing slashes).
+task compute-base-name, mark private
+  take path, like text
+  like text
+
+  flex last-segment, ''
+
+  walk split(path, '/')
+    take segment
+
+    case is-present(segment)
+      save last-segment, segment
+
+  case is-absent(last-segment)
+    back '/'
+
+  back last-segment
+
+# Compute the parent directory of a path (ignoring trailing
+# slashes), returning '.' for bare filenames.
+task compute-parent-directory, mark private
+  take path, like text
+  like text
+
+  firm total, rune-count(path)
+
+  flex last-non-slash, subtract(0, 1)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case is-unequal(rune-at(path, index), '/')
+      save last-non-slash, index
+
+    save index, add(index, 1)
+
+  case is-below(last-non-slash, 0)
+    back '/'
+
+  firm basename-end, add(last-non-slash, 1)
+
+  flex last-slash, subtract(0, 1)
+  flex slash-index, 0
+
+  walk case, is-below(slash-index, basename-end)
+    case is-equal(rune-at(path, slash-index), '/')
+      save last-slash, slash-index
+
+    save slash-index, add(slash-index, 1)
+
+  case is-below(last-slash, 0)
+    back '.'
+
+  flex parent-non-slash, subtract(0, 1)
+  flex parent-index, 0
+
+  walk case, is-below(parent-index, last-slash)
+    case is-unequal(rune-at(path, parent-index), '/')
+      save parent-non-slash, parent-index
+
+    save parent-index, add(parent-index, 1)
+
+  case is-below(parent-non-slash, 0)
+    back '/'
+
+  back substring(path, 0, add(parent-non-slash, 1))
+
+# Join a directory path and child name with one slash separator.
+task join-directory-child, mark private
+  take directory, like text
+  take name, like text
+  like text
+
+  case ends-with(directory, '/')
+    back '{directory}{name}'
+
+  back '{directory}/{name}'
+
+# Probe lstat entry kind (`missing`, `file`, `directory`,
+# `link`, or `other`) without following symlinks.
+task probe-entry-kind, mark private
+  take path, like text
+  like text
+
+  case is-absent(path)
+    back 'missing'
+
+  flex label, 'missing'
+
+  fork
+    mark unsafe
+    firm kind, path-kind(path)
+
+    sift kind
+      case file
+        save label, 'file'
+      case directory
+        save label, 'directory'
+      case link
+        save label, 'link'
+      case other
+        save label, 'other'
+
+  halt take
+    take problem
+
+    save label, 'missing'
+
+  back label
+
+# Return true when `path` is an existing directory, following a
+# symlink unless `no-dereference` (-n) is set.
+task is-target-directory, mark private
+  take path, like text
+  take no-dereference, like boolean
+  like boolean
+
+  firm kind, probe-entry-kind(path)
+
+  case is-equal(kind, 'directory')
+    back true
+
+  case and(is-equal(kind, 'link'), not(no-dereference))
+    case exists(path)
+      flex points-to-directory, false
+
+      fork
+        mark unsafe
+        firm target-stat, stat-path(path)
+
+        sift target-stat.kind
+          case directory
+            save points-to-directory, true
+          miss save points-to-directory, false
+
+      halt take
+        take problem
+
+        save points-to-directory, false
+
+      back points-to-directory
+
+  back false
+
+# Resolve canonical real path, returning empty text on failure.
+task try-resolve-real, mark private
+  take path, like text
+  like text
+
+  flex resolved, ''
+
+  fork
+    mark unsafe
+    save resolved, resolve-real(path)
+
+  halt take
+    take problem
+
+    save resolved, ''
+
+  back resolved
+
+# Return true when two path spellings refer to the exact same
+# directory entry (identical canonical parent directory and
+# identical final basename). Distinct hard links in the same
+# directory have different basenames and return false.
+task is-same-directory-entry
+  take left-path, like text
+  take right-path, like text
+  like boolean
+
+  firm left-base, compute-base-name(left-path)
+  firm right-base, compute-base-name(right-path)
+
+  case is-unequal(left-base, right-base)
+    back false
+
+  firm left-parent, try-resolve-real(compute-parent-directory(left-path))
+
+  firm right-parent
+    try-resolve-real(compute-parent-directory(right-path))
+
+  case
+    or
+      is-absent(left-parent)
+      is-absent(right-parent)
+
+    back false
+
+  back is-equal(left-parent, right-parent)
+
+# Read followed inode number, or -1 on error.
+task try-read-inode, mark private
+  take path, like text
+  like float
+
+  flex inode-value, -1.0
+
+  fork
+    mark unsafe
+    firm record, stat-path(path)
+    save inode-value, record.inode
+
+  halt take
+    take problem
+
+    save inode-value, -1.0
+
+  back inode-value
+
+# Create one hard or symbolic link at `destination` pointing to
+# `target`, enforcing GNU same-file safety and post-verifying
+# creation.
+task create-one-link
+  mark private
+  mark async
+  take target, like text
+  take destination, like text
+  take symbolic, like boolean
+  take force, like boolean
+  like text
+
+  case or(is-absent(target), is-absent(destination))
+    back 'ln: invalid empty path operand'
+
+  firm destination-kind, probe-entry-kind(destination)
+  firm destination-exists, is-unequal(destination-kind, 'missing')
+
+  case not(symbolic)
+    firm target-kind, probe-entry-kind(target)
+
+    case is-equal(target-kind, 'missing')
+      back 'ln: failed to access \'{target}\': No such file or directory'
+    case is-equal(target-kind, 'directory')
+      back 'ln: \'{target}\': hard link not allowed for directory'
+
+    case destination-exists
+      case not(force)
+        back 'ln: failed to create hard link \'{destination}\': File exists'
+      case is-equal(destination-kind, 'directory')
+        back 'ln: \'{destination}\': cannot overwrite directory'
+      case is-same-directory-entry(target, destination)
+        back 'ln: \'{target}\' and \'{destination}\' are the same file'
+
+      case is-equal(target-kind, 'link')
+        firm target-real, try-resolve-real(target)
+        firm destination-real, try-resolve-real(destination)
+
+        case
+          and
+            is-present(target-real)
+            is-equal(target-real, destination-real)
+
+          back 'ln: \'{target}\' and \'{destination}\' are the same file'
+
+      flex remove-failure, ''
+
+      fork
+        mark unsafe
+        remove-all(destination)
+
+      halt take
+        take problem
+
+        save remove-failure, problem.note
+
+      case is-present(remove-failure)
+        back 'ln: cannot remove \'{destination}\': {remove-failure}'
+
+    firm target-inode, try-read-inode(target)
+
+    create-link
+      bind from, target
+      bind to, destination
+      bind hard, true
+      wait true
+
+    firm after-kind, probe-entry-kind(destination)
+
+    case is-equal(after-kind, 'missing')
+      back 'ln: failed to create hard link \'{destination}\' => \'{target}\''
+
+    case is-above(target-inode, 0.0)
+      firm destination-inode, try-read-inode(destination)
+
+      case is-unequal(destination-inode, target-inode)
+        back 'ln: failed to create hard link \'{destination}\' => \'{target}\''
+
+    back ''
+
+  # Symbolic link path.
+  case destination-exists
+    case not(force)
+      back 'ln: failed to create symbolic link \'{destination}\': File exists'
+    case is-equal(destination-kind, 'directory')
+      back 'ln: \'{destination}\': cannot overwrite directory'
+
+    case is-unequal(destination-kind, 'link')
+      firm destination-parent, compute-parent-directory(destination)
+      flex effective-target, join-directory-child(destination-parent, target)
+
+      case starts-with(target, '/')
+        save effective-target, target
+
+      case exists(effective-target)
+        firm same-entry, is-same-directory-entry(effective-target, destination)
+        firm target-real, try-resolve-real(effective-target)
+        firm destination-real, try-resolve-real(destination)
+
+        case
+          or
+            same-entry
+            and
+              is-present(target-real)
+              is-equal(target-real, destination-real)
+
+          back 'ln: \'{target}\' and \'{destination}\' are the same file'
+
+    flex remove-failure, ''
+
+    fork
+      mark unsafe
+      remove-all(destination)
+
+    halt take
+      take problem
+
+      save remove-failure, problem.note
+
+    case is-present(remove-failure)
+      back 'ln: cannot remove \'{destination}\': {remove-failure}'
+
+  create-link
+    bind from, target
+    bind to, destination
+    bind hard, false
+    wait true
+
+  firm after-kind, probe-entry-kind(destination)
+
+  case
+    or
+      is-unequal(after-kind, 'link')
+      is-unequal(link-target(destination), target)
+
+    back 'ln: failed to create symbolic link \'{destination}\' -> \'{target}\''
+
+  back ''
+
+# Execute ln asynchronously and return exit status and error
+# lines.
+task run-ln, mark async
+  take arguments, like list, like text
+  like ln-outcome
+
+  firm options, read-ln-options(arguments)
+
+  flex error-lines, like list, like text
+    make list
+
+  case is-present(options.invalid-flag)
+    error-lines.push('ln: invalid option -- \'{options.invalid-flag}\'')
+
+    back
+      make ln-outcome
+        bind exit-code, 1
+        bind error-lines, error-lines
+
+  firm operand-count, options.operands.length
+
+  sift operand-count
+    case 0
+      error-lines.push('ln: missing file operand')
+
+      back
+        make ln-outcome
+          bind exit-code, 1
+          bind error-lines, error-lines
+
+    case 1
+      firm target, options.operands.get(0)
+      firm destination, compute-base-name(target)
+
+      firm diagnostic
+        create-one-link
+          bind target, target
+          bind destination, destination
+          bind symbolic, options.symbolic
+          bind force, options.force
+
+      case is-present(diagnostic)
+        error-lines.push(diagnostic)
+
+        back
+          make ln-outcome
+            bind exit-code, 1
+            bind error-lines, error-lines
+
+      back
+        make ln-outcome
+          bind exit-code, 0
+          bind error-lines, error-lines
+
+    case 2
+      firm target, options.operands.get(0)
+      firm second, options.operands.get(1)
+      flex destination, second
+
+      case is-target-directory(second, options.no-dereference)
+        save destination
+          join-directory-child(second, compute-base-name(target))
+
+      firm diagnostic
+        create-one-link
+          bind target, target
+          bind destination, destination
+          bind symbolic, options.symbolic
+          bind force, options.force
+
+      case is-present(diagnostic)
+        error-lines.push(diagnostic)
+
+        back
+          make ln-outcome
+            bind exit-code, 1
+            bind error-lines, error-lines
+
+      back
+        make ln-outcome
+          bind exit-code, 0
+          bind error-lines, error-lines
+
+    miss
+      # Three or more operands: final operand must be an
+      # existing target directory.
+      firm directory-target, options.operands.get(subtract(operand-count, 1))
+
+      case not(is-target-directory(directory-target, options.no-dereference))
+        error-lines.push('ln: target \'{directory-target}\' is not a directory')
+
+        back
+          make ln-outcome
+            bind exit-code, 1
+            bind error-lines, error-lines
+
+      flex had-failure, false
+      flex index, 0
+      firm limit, subtract(operand-count, 1)
+
+      walk case, is-below(index, limit)
+        firm target, options.operands.get(index)
+
+        firm destination
+          join-directory-child(directory-target, compute-base-name(target))
+
+        firm diagnostic
+          create-one-link
+            bind target, target
+            bind destination, destination
+            bind symbolic, options.symbolic
+            bind force, options.force
+
+        case is-present(diagnostic)
+          error-lines.push(diagnostic)
+
+          save had-failure, true
+
+        save index, add(index, 1)
+
+      flex exit-code, 0
+
+      case had-failure
+        save exit-code, 1
+
+      back
+        make ln-outcome
+          bind exit-code, exit-code
+          bind error-lines, error-lines
+
+task main, mark async
+  like void
+
+  firm current, read-process()
+  firm outcome, run-ln(current.arguments)
+
+  walk outcome.error-lines
+    take line
+
+    error(line)
+
+  case is-unequal(outcome.exit-code, 0)
+    exit-process(outcome.exit-code)

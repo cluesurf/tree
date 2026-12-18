@@ -1,0 +1,520 @@
+# Byte translator, deleter, and squeezer matching GNU tr and
+# Zerolang tr.hex. Supports -d, -s, -c/-C, combined clusters,
+# --, ranges (a-z, 0-9), escape sequences (\n \t \r \a \b \f \v
+# \\ \OOO), and precomputed 256-byte lookup tables.
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name byte-length
+
+load @term/base/console
+  find error
+  find write-bytes
+
+load @term/base/file/blocking
+  find read-input
+
+load @term/base/list
+  find list
+
+load @term/base/process/current
+  find exit, name exit-process
+  find read, name read-process
+
+load @term/base/text
+  find rune-count
+  find split
+  find starts-with
+  find substring
+
+form tr-atom
+  link octet, like number
+  link escaped, like boolean
+
+form tr-set-parse
+  link octets, like list, like number
+  link error-message, like text
+
+form tr-program
+  link translate-table, like list, like number
+  link delete-table, like list, like boolean
+  link squeeze-table, like list, like boolean
+  link has-delete, like boolean
+  link has-squeeze, like boolean
+  link error-message, like text
+
+# Decode raw set text into atoms (unescaped bytes and escaped
+# literals or octal bytes).
+task tokenize-tr-set
+  mark private
+  mark roam
+  take source, like text
+  like list, like tr-atom
+
+  firm octets, from-text(source)
+  firm total, byte-length(octets)
+
+  flex atoms, like list, like tr-atom
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(octets, index, 0)
+
+    fork
+      case is-unequal(octet, 92)
+        atoms.push
+          make tr-atom
+            bind octet, octet
+            bind escaped, false
+
+        save index, add(index, 1)
+      case is-minimum(add(index, 1), total)
+        atoms.push
+          make tr-atom
+            bind octet, 92
+            bind escaped, true
+
+        save index, add(index, 1)
+      miss
+        firm next-octet, byte-at-or(octets, add(index, 1), 0)
+
+        fork
+          case
+            and
+              is-minimum(next-octet, 48)
+              is-maximum(next-octet, 55)
+
+            flex octal-value, subtract(next-octet, 48)
+            flex cursor, add(index, 2)
+            flex digit-count, 1
+            flex reading-octal, true
+
+            walk case
+              and
+                reading-octal
+                is-below(digit-count, 3)
+                is-below(cursor, total)
+
+              firm digit-octet, byte-at-or(octets, cursor, 0)
+
+              fork
+                case
+                  and
+                    is-minimum(digit-octet, 48)
+                    is-maximum(digit-octet, 55)
+
+                  firm candidate
+                    add(multiply(octal-value, 8), subtract(digit-octet, 48))
+
+                  fork
+                    case is-maximum(candidate, 255)
+                      save octal-value, candidate
+                      save digit-count, add(digit-count, 1)
+                      save cursor, add(cursor, 1)
+                    miss
+                      save reading-octal, false
+                miss
+                  save reading-octal, false
+
+            atoms.push
+              make tr-atom
+                bind octet, octal-value
+                bind escaped, true
+
+            save index, cursor
+          miss
+            flex decoded, next-octet
+
+            sift next-octet
+              case 97
+                save decoded, 7
+              case 98
+                save decoded, 8
+              case 102
+                save decoded, 12
+              case 110
+                save decoded, 10
+              case 114
+                save decoded, 13
+              case 116
+                save decoded, 9
+              case 118
+                save decoded, 11
+              case 92
+                save decoded, 92
+              miss save decoded, next-octet
+
+            atoms.push
+              make tr-atom
+                bind octet, decoded
+                bind escaped, true
+
+            save index, add(index, 2)
+
+  back atoms
+
+# Expand a GNU tr set specification including ranges (a-z, 0-9)
+# and escape sequences. Rejects reversed ranges such as z-a.
+task expand-tr-set
+  mark private
+  mark roam
+  take source, like text
+  like tr-set-parse
+
+  firm atoms, tokenize-tr-set(source)
+  firm total-atoms, atoms.length
+
+  flex expanded, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total-atoms)
+    firm first-atom, atoms.get(index)
+    flex is-range, false
+
+    case is-below(add(index, 2), total-atoms)
+      firm middle-atom, atoms.get(add(index, 1))
+
+      case
+        and
+          is-equal(middle-atom.octet, 45)
+          not(middle-atom.escaped)
+
+        save is-range, true
+
+    fork
+      case is-range
+        firm end-atom, atoms.get(add(index, 2))
+
+        case is-above(first-atom.octet, end-atom.octet)
+          back
+            make tr-set-parse
+              bind octets, expanded
+              bind error-message
+                'tr: range-endpoints are in reverse collating sequence order'
+
+        flex value, first-atom.octet
+
+        walk case, is-maximum(value, end-atom.octet)
+          expanded.push(value)
+
+          save value, add(value, 1)
+
+        save index, add(index, 3)
+      miss
+        expanded.push(first-atom.octet)
+
+        save index, add(index, 1)
+
+  back
+    make tr-set-parse
+      bind octets, expanded
+      bind error-message, ''
+
+task make-tr-error, mark private
+  take message, like text
+  like tr-program
+
+  flex empty-translate, like list, like number
+    make list
+
+  flex empty-delete, like list, like boolean
+    make list
+
+  flex empty-squeeze, like list, like boolean
+    make list
+
+  back
+    make tr-program
+      bind translate-table, empty-translate
+      bind delete-table, empty-delete
+      bind squeeze-table, empty-squeeze
+      bind has-delete, false
+      bind has-squeeze, false
+      bind error-message, message
+
+# Build the complement of `set-octets` over 0..255 in ascending
+# order.
+task complement-tr-set
+  mark private
+  mark roam
+  take set-octets, like list, like number
+  like list, like number
+
+  flex membership, like list, like boolean
+    make list
+
+  flex fill-index, 0
+
+  walk case, is-below(fill-index, 256)
+    membership.push(false)
+
+    save fill-index, add(fill-index, 1)
+
+  walk set-octets
+    take octet
+
+    save membership.{octet}, true
+
+  flex complemented, like list, like number
+    make list
+
+  flex byte-value, 0
+
+  walk case, is-below(byte-value, 256)
+    case not(membership.get(byte-value))
+      complemented.push(byte-value)
+
+    save byte-value, add(byte-value, 1)
+
+  back complemented
+
+# Parse GNU tr arguments and compile 256-entry lookup tables.
+task compile-tr-program, mark roam
+  take arguments, like list, like text
+  like tr-program
+
+  flex delete-mode, false
+  flex squeeze-mode, false
+  flex complement-mode, false
+
+  flex operands, like list, like text
+    make list
+
+  flex stop-flags, false
+
+  walk arguments
+    take token
+
+    fork
+      case stop-flags
+        operands.push(token)
+      case is-equal(token, '--')
+        save stop-flags, true
+      case
+        and
+          starts-with(token, '-')
+          is-above(rune-count(token), 1)
+
+        firm cluster
+          substring
+            bind value, token
+            bind start-index, 1
+            bind end-index, rune-count(token)
+
+        walk split(cluster, '')
+          take flag
+
+          sift flag
+            case 'd'
+              save delete-mode, true
+            case 's'
+              save squeeze-mode, true
+            case 'c'
+              save complement-mode, true
+            case 'C'
+              save complement-mode, true
+            miss back make-tr-error('tr: invalid option -- \'{flag}\'')
+      miss
+        operands.push(token)
+
+  firm operand-count, operands.length
+
+  case is-equal(operand-count, 0)
+    back make-tr-error('tr: missing operand')
+
+  case is-above(operand-count, 2)
+    firm extra, operands.get(2)
+    back make-tr-error('tr: extra operand \'{extra}\'')
+
+  case
+    and
+      delete-mode
+      not(squeeze-mode)
+      is-unequal(operand-count, 1)
+
+    back make-tr-error('tr: extra operand \'{operands.get(1)}\'')
+
+  case
+    and
+      delete-mode
+      squeeze-mode
+      is-unequal(operand-count, 2)
+
+    back make-tr-error('tr: missing operand after \'{operands.get(0)}\'')
+
+  case
+    and
+      not(delete-mode)
+      not(squeeze-mode)
+      is-unequal(operand-count, 2)
+
+    back make-tr-error('tr: missing operand after \'{operands.get(0)}\'')
+
+  firm parsed-first, expand-tr-set(operands.get(0))
+
+  case is-present(parsed-first.error-message)
+    back make-tr-error(parsed-first.error-message)
+
+  flex second-octets, like list, like number
+    make list
+
+  case is-equal(operand-count, 2)
+    firm parsed-second, expand-tr-set(operands.get(1))
+
+    case is-present(parsed-second.error-message)
+      back make-tr-error(parsed-second.error-message)
+
+    save second-octets, parsed-second.octets
+
+  flex first-octets, parsed-first.octets
+
+  case complement-mode
+    save first-octets, complement-tr-set(first-octets)
+
+  flex translate-table, like list, like number
+    make list
+
+  flex delete-table, like list, like boolean
+    make list
+
+  flex squeeze-table, like list, like boolean
+    make list
+
+  flex table-index, 0
+
+  walk case, is-below(table-index, 256)
+    translate-table.push(table-index)
+    delete-table.push(false)
+    squeeze-table.push(false)
+
+    save table-index, add(table-index, 1)
+
+  fork
+    case delete-mode
+      walk first-octets
+        take octet
+
+        save delete-table.{octet}, true
+
+      case squeeze-mode
+        walk second-octets
+          take octet
+
+          save squeeze-table.{octet}, true
+    case and(squeeze-mode, is-equal(operand-count, 1))
+      walk first-octets
+        take octet
+
+        save squeeze-table.{octet}, true
+    miss
+      case
+        and
+          is-above(first-octets.length, 0)
+          is-equal(second-octets.length, 0)
+
+        back
+          make-tr-error('tr: when not truncating set1, string2 must be non-empty')
+
+      case is-above(first-octets.length, 0)
+        firm second-length, second-octets.length
+        firm fallback-octet, second-octets.get(subtract(second-length, 1))
+        flex map-index, 0
+
+        walk case, is-below(map-index, first-octets.length)
+          firm source-octet, first-octets.get(map-index)
+          flex target-octet, fallback-octet
+
+          case is-below(map-index, second-length)
+            save target-octet, second-octets.get(map-index)
+
+          save translate-table.{source-octet}, target-octet
+          save map-index, add(map-index, 1)
+
+      case squeeze-mode
+        walk second-octets
+          take octet
+
+          save squeeze-table.{octet}, true
+
+  back
+    make tr-program
+      bind translate-table, translate-table
+      bind delete-table, delete-table
+      bind squeeze-table, squeeze-table
+      bind has-delete, delete-mode
+      bind has-squeeze, squeeze-mode
+      bind error-message, ''
+
+# Apply a compiled 256-byte lookup `program` to `buffer` in one
+# linear pass.
+task transform-tr-bytes, mark roam
+  take buffer, like bytes
+  take program, like tr-program
+  like bytes
+
+  firm total-bytes, byte-length(buffer)
+  firm builder, make-byte-builder()
+
+  builder.reserve(total-bytes)
+
+  flex has-previous, false
+  flex previous-octet, subtract(0, 1)
+  flex index, 0
+
+  walk case, is-below(index, total-bytes)
+    firm source-octet, byte-at-or(buffer, index, 0)
+    flex skip-octet, false
+
+    case program.has-delete
+      case program.delete-table.get(source-octet)
+        save skip-octet, true
+
+    case not(skip-octet)
+      firm mapped-octet, program.translate-table.get(source-octet)
+      flex suppress-repeat, false
+
+      case
+        and
+          program.has-squeeze
+          has-previous
+          is-equal(mapped-octet, previous-octet)
+          program.squeeze-table.get(mapped-octet)
+
+        save suppress-repeat, true
+
+      case not(suppress-repeat)
+        builder.append-byte(mapped-octet)
+
+        save previous-octet, mapped-octet
+        save has-previous, true
+
+    save index, add(index, 1)
+
+  back builder.finish()
+
+task main, mark roam
+  like void
+
+  firm current, read-process()
+  firm program, compile-tr-program(current.arguments)
+
+  case is-present(program.error-message)
+    error(program.error-message)
+    exit-process(1)
+
+    back
+
+  firm input-data, read-input()
+  firm transformed, transform-tr-bytes(input-data, program)
+
+  case is-above(byte-length(transformed), 0)
+    write-bytes(transformed)

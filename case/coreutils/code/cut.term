@@ -1,0 +1,788 @@
+# Field and byte extractor matching GNU cut and Zerolang
+# cut.hex. Supports -f, -b, -c, -d (attached or spaced), -s, --,
+# -, ranges (N, N-M, N-, -M), deduplicated ascending comma
+# lists, and multi-file input with POSIX error reporting.
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name byte-length
+  find slice, name slice-bytes
+
+load @term/base/console
+  find error
+  find write-bytes
+
+load @term/base/file/blocking
+  find exists
+  find read-bytes
+  find read-input
+  find stat
+
+load @term/base/list
+  find list
+
+load @term/base/process/current
+  find exit, name exit-process
+  find read, name read-process
+
+load @term/base/text
+  find rune-count
+  find split
+  find starts-with
+  find substring
+
+form cut-mode
+  case none
+  case byte
+  case field
+
+form cut-range
+  link start, like number
+  link end, like number
+  link open-end, like boolean
+
+form cut-options
+  link mode, like cut-mode
+  link ranges, like list, like cut-range
+  link delimiter, like number
+  link only-delimited, like boolean
+  link operands, like list, like text
+  link error-message, like text
+
+form positive-parse
+  link valid, like boolean
+  link value, like number
+
+form range-list-parse
+  link ranges, like list, like cut-range
+  link error-message, like text
+
+# Parse a strictly positive base-10 integer (>= 1).
+task parse-positive-index
+  mark private
+  mark roam
+  take source, like text
+  like positive-parse
+
+  firm octets, from-text(source)
+  firm total, byte-length(octets)
+
+  case is-equal(total, 0)
+    back
+      make positive-parse
+        bind valid, false
+        bind value, 0
+
+  flex value, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(octets, index, 0)
+
+    case or(is-below(octet, 48), is-above(octet, 57))
+      back
+        make positive-parse
+          bind valid, false
+          bind value, 0
+
+    save value, add(multiply(value, 10), subtract(octet, 48))
+    save index, add(index, 1)
+
+  case is-equal(value, 0)
+    back
+      make positive-parse
+        bind valid, false
+        bind value, 0
+
+  back
+    make positive-parse
+      bind valid, true
+      bind value, value
+
+# Sort ranges ascending by start and merge overlapping or
+# adjacent intervals so every selected position emits once in
+# order.
+task normalize-cut-ranges
+  mark private
+  mark roam
+  take input-ranges, like list, like cut-range
+  like list, like cut-range
+
+  flex sorted, like list, like cut-range
+    make list
+
+  walk input-ranges
+    take item
+
+    sorted.push(item)
+
+  flex outer, 1
+
+  walk case, is-below(outer, sorted.length)
+    firm current, sorted.get(outer)
+    flex insert-at, outer
+    flex shifting, true
+
+    walk case, and(shifting, is-above(insert-at, 0))
+      firm prior-slot, subtract(insert-at, 1)
+      firm prior, sorted.get(prior-slot)
+
+      firm moves-before
+        or
+          is-above(prior.start, current.start)
+          and
+            is-equal(prior.start, current.start)
+            or
+              and(prior.open-end, not(current.open-end))
+              and
+                not(prior.open-end)
+                not(current.open-end)
+                is-above(prior.end, current.end)
+
+      fork
+        case moves-before
+          save sorted.{insert-at}, prior
+          save insert-at, prior-slot
+        miss
+          save shifting, false
+
+    save sorted.{insert-at}, current
+    save outer, add(outer, 1)
+
+  flex merged, like list, like cut-range
+    make list
+
+  walk sorted
+    take next-range
+
+    fork
+      case is-equal(merged.length, 0)
+        merged.push(next-range)
+      miss
+        firm last-slot, subtract(merged.length, 1)
+        firm previous, merged.get(last-slot)
+
+        fork
+          case previous.open-end
+            save merged.{last-slot}, previous
+          case is-maximum(next-range.start, add(previous.end, 1))
+            flex combined-end, previous.end
+            firm combined-open, next-range.open-end
+
+            case
+              and
+                not(combined-open)
+                is-above(next-range.end, combined-end)
+
+              save combined-end, next-range.end
+
+            firm updated
+              make cut-range
+                bind start, previous.start
+                bind end, combined-end
+                bind open-end, combined-open
+
+            save merged.{last-slot}, updated
+          miss
+            merged.push(next-range)
+
+  back merged
+
+# Parse a comma-separated GNU cut range specification (N, N-M,
+# N-, -M) into sorted, merged ranges.
+task parse-cut-ranges
+  mark private
+  mark roam
+  take specification, like text
+  like range-list-parse
+
+  flex collected, like list, like cut-range
+    make list
+
+  case is-absent(specification)
+    back
+      make range-list-parse
+        bind ranges, collected
+        bind error-message, 'cut: invalid byte, character or field list'
+
+  firm parts, split(specification, ',')
+
+  walk parts
+    take part
+
+    case is-absent(part)
+      back
+        make range-list-parse
+          bind ranges, collected
+          bind error-message, 'cut: invalid byte, character or field list'
+
+    firm pieces, split(part, '-')
+
+    case is-above(pieces.length, 2)
+      back
+        make range-list-parse
+          bind ranges, collected
+          bind error-message, 'cut: invalid range: \'{part}\''
+
+    fork
+      case is-equal(pieces.length, 1)
+        firm parsed, parse-positive-index(part)
+
+        case not(parsed.valid)
+          back
+            make range-list-parse
+              bind ranges, collected
+              bind error-message, 'cut: fields are numbered from 1'
+
+        collected.push
+          make cut-range
+            bind start, parsed.value
+            bind end, parsed.value
+            bind open-end, false
+      miss
+        firm left-text, pieces.get(0)
+        firm right-text, pieces.get(1)
+
+        case and(is-absent(left-text), is-absent(right-text))
+          back
+            make range-list-parse
+              bind ranges, collected
+              bind error-message, 'cut: invalid range with no endpoint: -'
+
+        flex range-start, 1
+
+        case is-present(left-text)
+          firm parsed-left, parse-positive-index(left-text)
+
+          case not(parsed-left.valid)
+            back
+              make range-list-parse
+                bind ranges, collected
+                bind error-message, 'cut: invalid range: \'{part}\''
+
+          save range-start, parsed-left.value
+
+        fork
+          case is-absent(right-text)
+            collected.push
+              make cut-range
+                bind start, range-start
+                bind end, 0
+                bind open-end, true
+          miss
+            firm parsed-right, parse-positive-index(right-text)
+
+            case not(parsed-right.valid)
+              back
+                make range-list-parse
+                  bind ranges, collected
+                  bind error-message, 'cut: invalid range: \'{part}\''
+
+            case is-below(parsed-right.value, range-start)
+              back
+                make range-list-parse
+                  bind ranges, collected
+                  bind error-message, 'cut: invalid decreasing range'
+
+            collected.push
+              make cut-range
+                bind start, range-start
+                bind end, parsed-right.value
+                bind open-end, false
+
+  firm normalized, normalize-cut-ranges(collected)
+
+  back
+    make range-list-parse
+      bind ranges, normalized
+      bind error-message, ''
+
+task make-cut-error, mark private
+  take message, like text
+  like cut-options
+
+  flex empty-ranges, like list, like cut-range
+    make list
+
+  flex empty-operands, like list, like text
+    make list
+
+  back
+    make cut-options
+      bind mode, make none
+      bind ranges, empty-ranges
+      bind delimiter, 9
+      bind only-delimited, false
+      bind operands, empty-operands
+      bind error-message, message
+
+# Read GNU cut CLI arguments and validate all mode, delimiter,
+# and range constraints.
+task read-cut-options, mark roam
+  take arguments, like list, like text
+  like cut-options
+
+  flex mode, like cut-mode
+    make none
+
+  flex mode-count, 0
+  flex range-text, ''
+  flex delimiter-byte, 9
+  flex has-delimiter, false
+  flex only-delimited, false
+
+  flex operands, like list, like text
+    make list
+
+  flex stop-flags, false
+  flex argument-index, 0
+  firm total-arguments, arguments.length
+
+  walk case, is-below(argument-index, total-arguments)
+    firm token, arguments.get(argument-index)
+
+    fork
+      case stop-flags
+        operands.push(token)
+      case is-equal(token, '--')
+        save stop-flags, true
+      case
+        and
+          starts-with(token, '-')
+          is-above(rune-count(token), 1)
+
+        firm token-length, rune-count(token)
+        flex char-index, 1
+        flex consumed-rest, false
+
+        walk case
+          and
+            not(consumed-rest)
+            is-below(char-index, token-length)
+
+          firm flag
+            substring
+              bind value, token
+              bind start-index, char-index
+              bind end-index, add(char-index, 1)
+
+          sift flag
+            case 's'
+              save only-delimited, true
+              save char-index, add(char-index, 1)
+
+            case 'f'
+              save mode, make field
+              save mode-count, add(mode-count, 1)
+              save consumed-rest, true
+
+              fork
+                case is-below(add(char-index, 1), token-length)
+                  save range-text
+                    substring
+                      bind value, token
+                      bind start-index, add(char-index, 1)
+                      bind end-index, token-length
+                case is-below(add(argument-index, 1), total-arguments)
+                  save argument-index, add(argument-index, 1)
+                  save range-text, arguments.get(argument-index)
+                miss
+                  back make-cut-error('cut: option requires an argument -- \'f\'')
+
+            case 'b'
+              save mode, make byte
+              save mode-count, add(mode-count, 1)
+              save consumed-rest, true
+
+              fork
+                case is-below(add(char-index, 1), token-length)
+                  save range-text
+                    substring
+                      bind value, token
+                      bind start-index, add(char-index, 1)
+                      bind end-index, token-length
+                case is-below(add(argument-index, 1), total-arguments)
+                  save argument-index, add(argument-index, 1)
+                  save range-text, arguments.get(argument-index)
+                miss
+                  back make-cut-error('cut: option requires an argument -- \'b\'')
+
+            case 'c'
+              save mode, make byte
+              save mode-count, add(mode-count, 1)
+              save consumed-rest, true
+
+              fork
+                case is-below(add(char-index, 1), token-length)
+                  save range-text
+                    substring
+                      bind value, token
+                      bind start-index, add(char-index, 1)
+                      bind end-index, token-length
+                case is-below(add(argument-index, 1), total-arguments)
+                  save argument-index, add(argument-index, 1)
+                  save range-text, arguments.get(argument-index)
+                miss
+                  back make-cut-error('cut: option requires an argument -- \'c\'')
+
+            case 'd'
+              save has-delimiter, true
+              save consumed-rest, true
+              flex raw-delimiter, ''
+
+              fork
+                case is-below(add(char-index, 1), token-length)
+                  save raw-delimiter
+                    substring
+                      bind value, token
+                      bind start-index, add(char-index, 1)
+                      bind end-index, token-length
+                case is-below(add(argument-index, 1), total-arguments)
+                  save argument-index, add(argument-index, 1)
+                  save raw-delimiter, arguments.get(argument-index)
+                miss
+                  back make-cut-error('cut: option requires an argument -- \'d\'')
+
+              firm delimiter-octets, from-text(raw-delimiter)
+              firm delimiter-length, byte-length(delimiter-octets)
+
+              case is-above(delimiter-length, 1)
+                back make-cut-error('cut: the delimiter must be a single character')
+
+              fork
+                case is-equal(delimiter-length, 0)
+                  save delimiter-byte, 0
+                miss
+                  save delimiter-byte, byte-at-or(delimiter-octets, 0, 9)
+
+            miss back make-cut-error('cut: invalid option -- \'{flag}\'')
+      miss
+        operands.push(token)
+
+    save argument-index, add(argument-index, 1)
+
+  case is-equal(mode-count, 0)
+    back
+      make-cut-error 'cut: you must specify a list of bytes, characters, or fields'
+  case is-above(mode-count, 1)
+    back make-cut-error('cut: only one list may be specified')
+
+  sift mode
+    case byte
+      case has-delimiter
+        back make-cut-error('cut: delimiter only allowed with -f')
+      case only-delimited
+        back make-cut-error('cut: -s only allowed with -f')
+
+      firm parsed-byte-ranges, parse-cut-ranges(range-text)
+
+      case is-present(parsed-byte-ranges.error-message)
+        back make-cut-error(parsed-byte-ranges.error-message)
+
+      back
+        make cut-options
+          bind mode, mode
+          bind ranges, parsed-byte-ranges.ranges
+          bind delimiter, delimiter-byte
+          bind only-delimited, only-delimited
+          bind operands, operands
+          bind error-message, ''
+
+    miss
+      firm parsed-field-ranges, parse-cut-ranges(range-text)
+
+      case is-present(parsed-field-ranges.error-message)
+        back make-cut-error(parsed-field-ranges.error-message)
+
+      back
+        make cut-options
+          bind mode, mode
+          bind ranges, parsed-field-ranges.ranges
+          bind delimiter, delimiter-byte
+          bind only-delimited, only-delimited
+          bind operands, operands
+          bind error-message, ''
+
+# Emit selected byte spans for a single line
+# `[line-start, line-end)`.
+task emit-cut-bytes-line
+  mark private
+  mark roam
+  take buffer, like bytes
+  take line-start, like number
+  take line-end, like number
+  take ranges, like list, like cut-range
+  take builder, like byte-builder
+  like void
+
+  firm line-length, subtract(line-end, line-start)
+
+  walk ranges
+    take span
+
+    case is-maximum(span.start, line-length)
+      firm slice-start, add(line-start, subtract(span.start, 1))
+      flex slice-end, line-end
+
+      case not(span.open-end)
+        firm bounded-end, add(line-start, span.end)
+
+        case is-below(bounded-end, slice-end)
+          save slice-end, bounded-end
+
+      case is-below(slice-start, slice-end)
+        builder.append
+          slice-bytes
+            bind value, buffer
+            bind start, slice-start
+            bind end, slice-end
+
+  builder.append-byte(10)
+
+# Emit selected delimited fields for a single line
+# `[line-start, line-end)`.
+task emit-cut-fields-line
+  mark private
+  mark roam
+  take buffer, like bytes
+  take line-start, like number
+  take line-end, like number
+  take ranges, like list, like cut-range
+  take delimiter, like number
+  take only-delimited, like boolean
+  take builder, like byte-builder
+  like void
+
+  flex has-delimiter, false
+  flex probe-index, line-start
+
+  walk case
+    and
+      not(has-delimiter)
+      is-below(probe-index, line-end)
+
+    fork
+      case is-equal(byte-at-or(buffer, probe-index, 0), delimiter)
+        save has-delimiter, true
+      miss
+        save probe-index, add(probe-index, 1)
+
+  case not(has-delimiter)
+    case not(only-delimited)
+      case is-below(line-start, line-end)
+        builder.append
+          slice-bytes
+            bind value, buffer
+            bind start, line-start
+            bind end, line-end
+
+      builder.append-byte(10)
+
+    back
+
+  firm range-count, ranges.length
+
+  flex range-cursor, 0
+  flex field-index, 1
+  flex field-start, line-start
+  flex scan-index, line-start
+  flex emitted-any, false
+  flex finished, false
+
+  walk case, not(finished)
+    flex found-delimiter, false
+
+    walk case
+      and
+        not(found-delimiter)
+        is-below(scan-index, line-end)
+
+      fork
+        case is-equal(byte-at-or(buffer, scan-index, 0), delimiter)
+          save found-delimiter, true
+        miss
+          save scan-index, add(scan-index, 1)
+
+    firm field-end, scan-index
+    flex advancing-range, true
+
+    walk case
+      and
+        advancing-range
+        is-below(range-cursor, range-count)
+
+      firm active-range, ranges.get(range-cursor)
+
+      fork
+        case
+          and
+            not(active-range.open-end)
+            is-below(active-range.end, field-index)
+
+          save range-cursor, add(range-cursor, 1)
+        miss
+          save advancing-range, false
+
+    flex selected, false
+
+    case is-below(range-cursor, range-count)
+      firm current-range, ranges.get(range-cursor)
+
+      case
+        and
+          is-minimum(field-index, current-range.start)
+          or
+            current-range.open-end
+            is-maximum(field-index, current-range.end)
+
+        save selected, true
+
+    case selected
+      case emitted-any
+        builder.append-byte(delimiter)
+
+      case is-below(field-start, field-end)
+        builder.append
+          slice-bytes
+            bind value, buffer
+            bind start, field-start
+            bind end, field-end
+
+      save emitted-any, true
+
+    fork
+      case found-delimiter
+        save field-index, add(field-index, 1)
+        save scan-index, add(field-end, 1)
+        save field-start, scan-index
+      miss
+        save finished, true
+
+  builder.append-byte(10)
+
+# Apply parsed `options` to `buffer` and return the extracted
+# bytes.
+task cut-buffer, mark roam
+  take buffer, like bytes
+  take options, like cut-options
+  like bytes
+
+  firm total-bytes, byte-length(buffer)
+  firm builder, make-byte-builder()
+
+  case is-equal(total-bytes, 0)
+    back builder.finish()
+
+  flex line-start, 0
+  flex scan-index, 0
+
+  walk case, is-below(scan-index, total-bytes)
+    case is-equal(byte-at-or(buffer, scan-index, 0), 10)
+      sift options.mode
+        case byte
+          emit-cut-bytes-line
+            bind buffer, buffer
+            bind line-start, line-start
+            bind line-end, scan-index
+            bind ranges, options.ranges
+            bind builder, builder
+
+        case field
+          emit-cut-fields-line
+            bind buffer, buffer
+            bind line-start, line-start
+            bind line-end, scan-index
+            bind ranges, options.ranges
+            bind delimiter, options.delimiter
+            bind only-delimited, options.only-delimited
+            bind builder, builder
+
+        case none
+          builder.append-byte(10)
+
+      save line-start, add(scan-index, 1)
+
+    save scan-index, add(scan-index, 1)
+
+  case is-below(line-start, total-bytes)
+    sift options.mode
+      case byte
+        emit-cut-bytes-line
+          bind buffer, buffer
+          bind line-start, line-start
+          bind line-end, total-bytes
+          bind ranges, options.ranges
+          bind builder, builder
+
+      case field
+        emit-cut-fields-line
+          bind buffer, buffer
+          bind line-start, line-start
+          bind line-end, total-bytes
+          bind ranges, options.ranges
+          bind delimiter, options.delimiter
+          bind only-delimited, options.only-delimited
+          bind builder, builder
+
+      case none
+        builder.append-byte(10)
+
+  back builder.finish()
+
+task main, mark roam
+  like void
+
+  firm current, read-process()
+  firm options, read-cut-options(current.arguments)
+
+  case is-present(options.error-message)
+    error(options.error-message)
+    exit-process(1)
+
+    back
+
+  flex targets, options.operands
+
+  case is-equal(targets.length, 0)
+    targets.push('-')
+
+  flex had-failure, false
+
+  walk targets
+    take operand
+
+    fork
+      case is-equal(operand, '-')
+        firm data, read-input()
+        firm extracted, cut-buffer(data, options)
+
+        case is-above(byte-length(extracted), 0)
+          write-bytes(extracted)
+      case not(exists(operand))
+        error('cut: {operand}: No such file or directory')
+
+        save had-failure, true
+      miss
+        firm path-status, stat(operand)
+
+        sift path-status.kind
+          case directory
+            error('cut: {operand}: Is a directory')
+
+            save had-failure, true
+
+          miss
+            firm data, read-bytes(operand)
+            firm extracted, cut-buffer(data, options)
+
+            case is-above(byte-length(extracted), 0)
+              write-bytes(extracted)
+
+  case had-failure
+    exit-process(1)

@@ -1,15 +1,16 @@
 # Open-ocean physical simulator in Term 4.0.
 #
 # Synthesizes two 256x256 JONSWAP and Phillips wave cascades
-# with quantized 10-second periodic dispersion and radix-2 2D
-# inverse FFT, raymarches the choppy displaced heightfield using
-# 32x32 conservative block height bounds and 7-step bisection,
-# renders volumetric backlit cumulus clouds and cirrus over a
-# Rayleigh-Mie sky, shades deep sapphire troughs, backlit
-# emerald crest subsurface scattering, foreground capillary
-# ripples, dual-lobe Smith-GGX sun glint, lacy whitecap foam,
-# ACES Filmic tone mapping, exact IEC 61966-2-1 sRGB, and
-# encodes a lossless 24-bit PNG in parallel with homomorphic
+# with quantized 10-second periodic dispersion and a fused
+# L1-resident Radix-4 transposed 2D inverse FFT, raymarches the
+# choppy displaced heightfield using 32x32 conservative block
+# height bounds with empty-cell DDA skipping and 7-step
+# bisection, renders volumetric backlit cumulus clouds and
+# cirrus over a Rayleigh-Mie sky, shades deep sapphire troughs,
+# backlit emerald crest subsurface scattering, foreground
+# capillary ripples, dual-lobe Smith-GGX sun glint, lacy
+# whitecap foam, ACES Filmic tone mapping, exact IEC 61966-2-1
+# sRGB, and encodes a lossless 24-bit PNG with homomorphic
 # Adler-32 merging.
 
 load @term/base/bit
@@ -71,10 +72,6 @@ form plane-point
   link x, like float
   link z, like float
 
-form complex-grid
-  link real, like list, like float
-  link imaginary, like list, like float
-
 form cascade-settings
   link domain-length, like float
   link wind-speed, like float
@@ -88,10 +85,8 @@ form cascade-settings
 
 form ocean-cascade
   link height, like list, like float
-  link displacement-x, like list, like float
-  link displacement-z, like list, like float
-  link slope-x, like list, like float
-  link slope-z, like list, like float
+  link displacement, like list, like float
+  link slope, like list, like float
   link jacobian, like list, like float
   link minimum-height, like float
   link maximum-height, like float
@@ -102,6 +97,12 @@ form sky-query
   link include-sun-disk, like boolean
   link include-clouds, like boolean
 
+form horizon-constants
+  link rayleigh-red, like float
+  link rayleigh-green, like float
+  link rayleigh-blue, like float
+  link horizon-band, like float
+
 form band-slice
   link start-row, like number
   link band-rows, like number
@@ -111,6 +112,12 @@ form band-slice
 
 form band-packet
   link chunk-text, like text
+  link adler-low, like number
+  link adler-high, like number
+  link raw-length, like number
+
+form raw-band-packet
+  link payload, like bytes
   link adler-low, like number
   link adler-high, like number
   link raw-length, like number
@@ -140,6 +147,7 @@ task clamp-unit
 
   case is-below(value, 0.0)
     back 0.0
+
   case is-above(value, 1.0)
     back 1.0
 
@@ -152,27 +160,33 @@ task clamp-pair
 
   case is-below(value, bounds.x)
     back bounds.x
+
   case is-above(value, bounds.z)
     back bounds.z
 
   back value
 
-task mix-pair
-  take endpoints, like plane-point
+task mix-scalar
+  take start, like float
+  take finish, like float
   take factor, like float
   like float
 
-  back
-    add(endpoints.x, multiply(subtract(endpoints.z, endpoints.x), factor))
+  back add(start, multiply(subtract(finish, start), factor))
 
 task smooth-ramp
-  take bounds, like plane-point
+  take low, like float
+  take high, like float
   take value, like float
   like float
 
-  firm scaled
-    clamp-unit
-      divide(subtract(value, bounds.x), subtract(bounds.z, bounds.x))
+  case is-maximum(value, low)
+    back 0.0
+
+  case is-minimum(value, high)
+    back 1.0
+
+  firm scaled, divide(subtract(value, low), subtract(high, low))
 
   back
     multiply(multiply(scaled, scaled), subtract(3.0, multiply(2.0, scaled)))
@@ -207,9 +221,21 @@ task mix-color
 
   back
     make color
-      bind red, mix-pair(pair(first.red, second.red), factor)
-      bind green, mix-pair(pair(first.green, second.green), factor)
-      bind blue, mix-pair(pair(first.blue, second.blue), factor)
+      bind red
+        mix-scalar
+          bind start, first.red
+          bind finish, second.red
+          bind factor, factor
+      bind green
+        mix-scalar
+          bind start, first.green
+          bind finish, second.green
+          bind factor, factor
+      bind blue
+        mix-scalar
+          bind start, first.blue
+          bind finish, second.blue
+          bind factor, factor
 
 task fresnel-schlick
   take cosine-angle, like float
@@ -233,13 +259,9 @@ task ggx-distribution
 
   back divide(alpha-square, multiply(pi(), multiply(base, base)))
 
-task hash-lattice
-  take grid-x, like number
-  take grid-z, like number
+task hash-mixed
+  take mixed, like number
   like float
-
-  firm mixed
-    add(multiply-32(grid-x, 374761393), multiply-32(grid-z, 668265263))
 
   firm fold-one
     bitwise-exclusive-or(mixed, unsigned-shift-right(mixed, 13))
@@ -271,14 +293,22 @@ task value-noise
     multiply multiply(fraction-z, fraction-z)
       subtract(3.0, multiply(2.0, fraction-z))
 
-  firm bottom-left, hash-lattice(cell-x, cell-z)
-  firm bottom-right, hash-lattice(add(cell-x, 1), cell-z)
-  firm top-left, hash-lattice(cell-x, add(cell-z, 1))
-  firm top-right, hash-lattice(add(cell-x, 1), add(cell-z, 1))
-  firm bottom-edge, mix-pair(pair(bottom-left, bottom-right), blend-x)
-  firm top-edge, mix-pair(pair(top-left, top-right), blend-x)
+  firm hash-x-zero, multiply-32(cell-x, 374761393)
+  firm hash-x-one, multiply-32(add(cell-x, 1), 374761393)
+  firm hash-z-zero, multiply-32(cell-z, 668265263)
+  firm hash-z-one, multiply-32(add(cell-z, 1), 668265263)
+  firm bottom-left, hash-mixed(add(hash-x-zero, hash-z-zero))
+  firm bottom-right, hash-mixed(add(hash-x-one, hash-z-zero))
+  firm top-left, hash-mixed(add(hash-x-zero, hash-z-one))
+  firm top-right, hash-mixed(add(hash-x-one, hash-z-one))
 
-  back mix-pair(pair(bottom-edge, top-edge), blend-z)
+  firm bottom-edge
+    add(bottom-left, multiply(subtract(bottom-right, bottom-left), blend-x))
+
+  firm top-edge
+    add(top-left, multiply(subtract(top-right, top-left), blend-x))
+
+  back add(bottom-edge, multiply(subtract(top-edge, bottom-edge), blend-z))
 
 task fractal-cloud-noise
   take point, like plane-point
@@ -298,38 +328,83 @@ task fractal-cloud-noise
     value-noise add(multiply(point.x, 4.13), 29.1)
       add(multiply(point.z, 4.13), 19.4)
 
-  case is-maximum(octave-count, 3)
-    firm low, add(multiply(octave-one, 0.56), multiply(octave-two, 0.29))
-    back add(low, multiply(octave-three, 0.15))
+  back
+    add add(multiply(octave-one, 0.56), multiply(octave-two, 0.29))
+      multiply(octave-three, 0.15)
+
+task cloud-noise-3-threshold
+  take point, like plane-point
+  take threshold, like float
+  like float
+
+  firm octave-one, value-noise(point.x, point.z)
+  firm sum-one, multiply(octave-one, 0.56)
+
+  case is-maximum(add(sum-one, 0.44), threshold)
+    back 0.0
+
+  firm octave-two
+    value-noise add(multiply(point.x, 2.04), 13.7)
+      add(multiply(point.z, 2.04), 7.3)
+
+  firm sum-two, add(sum-one, multiply(octave-two, 0.29))
+
+  case is-maximum(add(sum-two, 0.15), threshold)
+    back 0.0
+
+  firm octave-three
+    value-noise add(multiply(point.x, 4.13), 29.1)
+      add(multiply(point.z, 4.13), 19.4)
+
+  back add(sum-two, multiply(octave-three, 0.15))
+
+task cloud-noise-5-threshold
+  take point, like plane-point
+  take threshold, like float
+  like float
+
+  firm octave-one, value-noise(point.x, point.z)
+  firm sum-one, multiply(octave-one, 0.43)
+
+  case is-maximum(add(sum-one, 0.57), threshold)
+    back 0.0
+
+  firm octave-two
+    value-noise add(multiply(point.x, 2.04), 13.7)
+      add(multiply(point.z, 2.04), 7.3)
+
+  firm sum-two, add(sum-one, multiply(octave-two, 0.25))
+
+  case is-maximum(add(sum-two, 0.32), threshold)
+    back 0.0
+
+  firm octave-three
+    value-noise add(multiply(point.x, 4.13), 29.1)
+      add(multiply(point.z, 4.13), 19.4)
+
+  firm sum-three, add(sum-two, multiply(octave-three, 0.15))
+
+  case is-maximum(add(sum-three, 0.17), threshold)
+    back 0.0
 
   firm octave-four
     value-noise add(multiply(point.x, 8.29), 53.9)
       add(multiply(point.z, 8.29), 41.2)
 
-  case is-maximum(octave-count, 4)
-    firm low-four
-      add(multiply(octave-one, 0.46), multiply(octave-two, 0.27))
+  firm sum-four, add(sum-three, multiply(octave-four, 0.10))
 
-    firm high-four
-      add(multiply(octave-three, 0.16), multiply(octave-four, 0.11))
-
-    back add(low-four, high-four)
+  case is-maximum(add(sum-four, 0.07), threshold)
+    back 0.0
 
   firm octave-five
     value-noise add(multiply(point.x, 16.71), 89.3)
       add(multiply(point.z, 16.71), 67.8)
 
-  firm low-five
-    add(multiply(octave-one, 0.43), multiply(octave-two, 0.25))
+  back add(sum-four, multiply(octave-five, 0.07))
 
-  firm mid-five
-    add(multiply(octave-three, 0.15), multiply(octave-four, 0.10))
+# ---- 256-point L1-resident Radix-4 (4^4 = 256) 1D inverse FFT ----
 
-  back add(add(low-five, mid-five), multiply(octave-five, 0.07))
-
-# ---- 256x256 Radix-2 Cooley-Tukey 2D inverse FFT ----
-
-task build-bit-reverse-table
+task build-base4-reverse-table
   like list, like number
 
   flex table, like list, like number
@@ -340,14 +415,14 @@ task build-bit-reverse-table
   walk case, is-below(index, 256)
     flex value, index
     flex reversed, 0
-    flex bit-step, 0
+    flex digit-step, 0
 
-    walk case, is-below(bit-step, 8)
+    walk case, is-below(digit-step, 4)
       save reversed
-        bitwise-or(shift-left(reversed, 1), bitwise-and(value, 1))
+        bitwise-or(shift-left(reversed, 2), bitwise-and(value, 3))
 
-      save value, unsigned-shift-right(value, 1)
-      save bit-step, add(bit-step, 1)
+      save value, unsigned-shift-right(value, 2)
+      save digit-step, add(digit-step, 1)
 
     table.push(reversed)
 
@@ -356,7 +431,6 @@ task build-bit-reverse-table
   back table
 
 task build-twiddle-table
-  take use-sine, like boolean
   like list, like float
 
   flex table, like list, like float
@@ -365,144 +439,150 @@ task build-twiddle-table
   firm step-angle, divide(tau(), 256.0)
   flex index, 0
 
-  walk case, is-below(index, 128)
+  walk case, is-below(index, 256)
     firm angle, multiply(to-decimal(index), step-angle)
 
-    firm entry
-      fork
-        case use-sine
-          sine(angle)
-        miss
-          cosine(angle)
-
-    table.push(entry)
+    table.push(cosine(angle))
+    table.push(sine(angle))
 
     save index, add(index, 1)
 
   back table
 
-task inverse-transform-2d
-  take input-real, like list, like float
-  take input-imaginary, like list, like float
-  take bit-reverse, like list, like number
-  take twiddle-cosine, like list, like float
-  take twiddle-sine, like list, like float
-  like complex-grid
+task transform-row-256
+  take row-buffer, like list, like float
+  take twiddle-table, like list, like float
+  like void
 
-  flex real-grid, like list, like float
-    make list
+  # Radix-4 stage 0 (span = 4, 64 groups, zero multiplications).
+  flex group-base, 0
 
-  flex imaginary-grid, like list, like float
-    make list
+  walk case, is-below(group-base, 512)
+    firm slot-0-real, group-base
+    firm slot-0-imaginary, bitwise-or(group-base, 1)
+    firm slot-1-real, bitwise-or(group-base, 2)
+    firm slot-1-imaginary, bitwise-or(group-base, 3)
+    firm slot-2-real, bitwise-or(group-base, 4)
+    firm slot-2-imaginary, bitwise-or(group-base, 5)
+    firm slot-3-real, bitwise-or(group-base, 6)
+    firm slot-3-imaginary, bitwise-or(group-base, 7)
 
-  flex copy-index, 0
+    firm a0-real, row-buffer.get(slot-0-real)
+    firm a0-imaginary, row-buffer.get(slot-0-imaginary)
+    firm a1-real, row-buffer.get(slot-1-real)
+    firm a1-imaginary, row-buffer.get(slot-1-imaginary)
+    firm a2-real, row-buffer.get(slot-2-real)
+    firm a2-imaginary, row-buffer.get(slot-2-imaginary)
+    firm a3-real, row-buffer.get(slot-3-real)
+    firm a3-imaginary, row-buffer.get(slot-3-imaginary)
 
-  walk case, is-below(copy-index, 65536)
-    real-grid.push(input-real.get(copy-index))
-    imaginary-grid.push(input-imaginary.get(copy-index))
+    firm t0-real, add(a0-real, a2-real)
+    firm t0-imaginary, add(a0-imaginary, a2-imaginary)
+    firm t1-real, subtract(a0-real, a2-real)
+    firm t1-imaginary, subtract(a0-imaginary, a2-imaginary)
+    firm t2-real, add(a1-real, a3-real)
+    firm t2-imaginary, add(a1-imaginary, a3-imaginary)
+    firm t3-real, subtract(a1-real, a3-real)
+    firm t3-imaginary, subtract(a1-imaginary, a3-imaginary)
 
-    save copy-index, add(copy-index, 1)
+    save row-buffer.{slot-0-real}, add(t0-real, t2-real)
+    save row-buffer.{slot-0-imaginary}, add(t0-imaginary, t2-imaginary)
+    save row-buffer.{slot-1-real}, subtract(t1-real, t3-imaginary)
+    save row-buffer.{slot-1-imaginary}, add(t1-imaginary, t3-real)
+    save row-buffer.{slot-2-real}, subtract(t0-real, t2-real)
+    save row-buffer.{slot-2-imaginary}, subtract(t0-imaginary, t2-imaginary)
+    save row-buffer.{slot-3-real}, add(t1-real, t3-imaginary)
+    save row-buffer.{slot-3-imaginary}, subtract(t1-imaginary, t3-real)
 
-  # Pass 0 transforms rows (stride 1), pass 1 transforms columns
-  # (stride 256).
-  flex pass-axis, 0
+    save group-base, add(group-base, 8)
 
-  walk case, is-below(pass-axis, 2)
-    firm element-stride
-      fork
-        case is-equal(pass-axis, 0)
-          1
-        miss
-          256
+  # Radix-4 stages 1, 2, 3 (spans 16, 64, 256) in place inside the
+  # 4 KiB L1-resident row buffer.
+  flex stage, 1
 
-    firm line-stride
-      fork
-        case is-equal(pass-axis, 0)
-          256
-        miss
-          1
+  walk case, is-below(stage, 4)
+    firm stage-twice, shift-left(stage, 1)
+    firm quarter-floats, shift-left(1, add(stage-twice, 1))
+    firm two-quarter, shift-left(quarter-floats, 1)
+    firm three-quarter, bitwise-or(two-quarter, quarter-floats)
+    firm block-shift, add(stage-twice, 3)
+    firm block-count, shift-left(1, subtract(6, stage-twice))
+    firm twiddle-step, shift-left(1, subtract(7, stage-twice))
+    flex block-index, 0
 
-    flex line-index, 0
+    walk case, is-below(block-index, block-count)
+      firm block-base, shift-left(block-index, block-shift)
+      flex pair-offset, 0
+      flex twiddle-one, 0
 
-    walk case, is-below(line-index, 256)
-      firm line-start, multiply(line-index, line-stride)
-      flex index, 0
+      walk case, is-below(pair-offset, quarter-floats)
+        firm slot-0, bitwise-or(block-base, pair-offset)
+        firm slot-1, bitwise-or(slot-0, quarter-floats)
+        firm slot-2, bitwise-or(slot-0, two-quarter)
+        firm slot-3, bitwise-or(slot-0, three-quarter)
 
-      walk case, is-below(index, 256)
-        firm partner, bit-reverse.get(index)
+        firm a0-real, row-buffer.get(slot-0)
+        firm a0-imaginary, row-buffer.get(bitwise-or(slot-0, 1))
 
-        case is-below(index, partner)
-          firm left-slot, add(line-start, multiply(index, element-stride))
-          firm right-slot, add(line-start, multiply(partner, element-stride))
-          firm saved-real, real-grid.get(left-slot)
-          firm saved-imaginary, imaginary-grid.get(left-slot)
-          save real-grid.{left-slot}, real-grid.get(right-slot)
-          save imaginary-grid.{left-slot}, imaginary-grid.get(right-slot)
-          save real-grid.{right-slot}, saved-real
-          save imaginary-grid.{right-slot}, saved-imaginary
+        firm cos-1, twiddle-table.get(twiddle-one)
+        firm sin-1, twiddle-table.get(bitwise-or(twiddle-one, 1))
+        firm raw-1-real, row-buffer.get(slot-1)
+        firm raw-1-imaginary, row-buffer.get(bitwise-or(slot-1, 1))
 
-        save index, add(index, 1)
+        firm a1-real
+          subtract(multiply(raw-1-real, cos-1), multiply(raw-1-imaginary, sin-1))
 
-      flex stage, 0
+        firm a1-imaginary
+          add(multiply(raw-1-real, sin-1), multiply(raw-1-imaginary, cos-1))
 
-      walk case, is-below(stage, 8)
-        firm half-span, shift-left(1, stage)
-        firm full-span, shift-left(half-span, 1)
-        firm twiddle-stride, shift-left(1, subtract(7, stage))
-        firm half-offset, multiply(half-span, element-stride)
-        flex block-index, 0
+        firm twiddle-two, shift-left(twiddle-one, 1)
+        firm cos-2, twiddle-table.get(twiddle-two)
+        firm sin-2, twiddle-table.get(bitwise-or(twiddle-two, 1))
+        firm raw-2-real, row-buffer.get(slot-2)
+        firm raw-2-imaginary, row-buffer.get(bitwise-or(slot-2, 1))
 
-        walk case, is-below(block-index, twiddle-stride)
-          firm block-start, multiply(block-index, full-span)
-          flex pair-offset, 0
-          flex twiddle-index, 0
+        firm a2-real
+          subtract(multiply(raw-2-real, cos-2), multiply(raw-2-imaginary, sin-2))
 
-          walk case, is-below(pair-offset, half-span)
-            firm cosine-weight, twiddle-cosine.get(twiddle-index)
-            firm sine-weight, twiddle-sine.get(twiddle-index)
-            firm offset-index, add(block-start, pair-offset)
-            firm upper-slot, add(line-start, multiply(offset-index, element-stride))
-            firm lower-slot, add(upper-slot, half-offset)
-            firm upper-real, real-grid.get(upper-slot)
-            firm upper-imaginary, imaginary-grid.get(upper-slot)
-            firm lower-real, real-grid.get(lower-slot)
-            firm lower-imaginary, imaginary-grid.get(lower-slot)
+        firm a2-imaginary
+          add(multiply(raw-2-real, sin-2), multiply(raw-2-imaginary, cos-2))
 
-            firm rotated-real
-              subtract multiply(lower-real, cosine-weight)
-                multiply(lower-imaginary, sine-weight)
+        firm twiddle-three, add(twiddle-two, twiddle-one)
+        firm cos-3, twiddle-table.get(twiddle-three)
+        firm sin-3, twiddle-table.get(bitwise-or(twiddle-three, 1))
+        firm raw-3-real, row-buffer.get(slot-3)
+        firm raw-3-imaginary, row-buffer.get(bitwise-or(slot-3, 1))
 
-            firm rotated-imaginary
-              add multiply(lower-real, sine-weight)
-                multiply(lower-imaginary, cosine-weight)
+        firm a3-real
+          subtract(multiply(raw-3-real, cos-3), multiply(raw-3-imaginary, sin-3))
 
-            save real-grid.{upper-slot}, add(upper-real, rotated-real)
+        firm a3-imaginary
+          add(multiply(raw-3-real, sin-3), multiply(raw-3-imaginary, cos-3))
 
-            save imaginary-grid.{upper-slot}
-              add(upper-imaginary, rotated-imaginary)
+        firm t0-real, add(a0-real, a2-real)
+        firm t0-imaginary, add(a0-imaginary, a2-imaginary)
+        firm t1-real, subtract(a0-real, a2-real)
+        firm t1-imaginary, subtract(a0-imaginary, a2-imaginary)
+        firm t2-real, add(a1-real, a3-real)
+        firm t2-imaginary, add(a1-imaginary, a3-imaginary)
+        firm t3-real, subtract(a1-real, a3-real)
+        firm t3-imaginary, subtract(a1-imaginary, a3-imaginary)
 
-            save real-grid.{lower-slot}, subtract(upper-real, rotated-real)
+        save row-buffer.{slot-0}, add(t0-real, t2-real)
+        save row-buffer.{bitwise-or(slot-0, 1)}, add(t0-imaginary, t2-imaginary)
+        save row-buffer.{slot-1}, subtract(t1-real, t3-imaginary)
+        save row-buffer.{bitwise-or(slot-1, 1)}, add(t1-imaginary, t3-real)
+        save row-buffer.{slot-2}, subtract(t0-real, t2-real)
+        save row-buffer.{bitwise-or(slot-2, 1)}, subtract(t0-imaginary, t2-imaginary)
+        save row-buffer.{slot-3}, add(t1-real, t3-imaginary)
+        save row-buffer.{bitwise-or(slot-3, 1)}, subtract(t1-imaginary, t3-real)
 
-            save imaginary-grid.{lower-slot}
-              subtract(upper-imaginary, rotated-imaginary)
+        save pair-offset, add(pair-offset, 2)
+        save twiddle-one, add(twiddle-one, twiddle-step)
 
-            save pair-offset, add(pair-offset, 1)
-            save twiddle-index, add(twiddle-index, twiddle-stride)
+      save block-index, add(block-index, 1)
 
-          save block-index, add(block-index, 1)
-
-        save stage, add(stage, 1)
-
-      save line-index, add(line-index, 1)
-
-    save pass-axis, add(pass-axis, 1)
-
-  back
-    make complex-grid
-      bind real, real-grid
-      bind imaginary, imaginary-grid
-
-# ---- Two-cascade JONSWAP and Phillips wave synthesis ----
+    save stage, add(stage, 1)
 
 task make-zero-grid
   take count, like number
@@ -520,138 +600,126 @@ task make-zero-grid
 
   back buffer
 
-task spectral-gaussian
-  take index-x, like number
-  take index-z, like number
-  take seed, like number
-  like plane-point
+task finish-real-columns
+  take transposed, like list, like float
+  take twiddle-table, like list, like float
+  like list, like float
 
-  firm raw-one
-    hash-lattice(add(index-x, seed), add(index-z, multiply-32(seed, 3)))
+  firm output, make-zero-grid(65536)
+  firm row-buffer, make-zero-grid(twiddle-table.length)
+  flex column-x, 0
 
-  firm uniform-one, add(multiply(raw-one, 0.999998), 0.000001)
+  walk case, is-below(column-x, 256)
+    firm source-base, shift-left(column-x, 9)
+    flex load-index, 0
 
-  firm uniform-two
-    hash-lattice add(index-x, multiply-32(seed, 7))
-      add(index-z, multiply-32(seed, 11))
+    walk case, is-below(load-index, 512)
+      save row-buffer.{load-index}
+        transposed.get(bitwise-or(source-base, load-index))
 
-  firm radius, square-root(multiply(-2.0, natural-logarithm(uniform-one)))
-  firm angle, multiply(tau(), uniform-two)
+      save load-index, add(load-index, 1)
 
-  back
-    pair(multiply(radius, cosine(angle)), multiply(radius, sine(angle)))
+    transform-row-256(row-buffer, twiddle-table)
 
-task jonswap-amplitude
-  take wave, like plane-point
-  take settings, like cascade-settings
-  like float
+    firm output-base, shift-left(column-x, 8)
+    flex grid-z, 0
 
-  firm wave-squared
-    add(multiply(wave.x, wave.x), multiply(wave.z, wave.z))
+    walk case, is-below(grid-z, 256)
+      save output.{bitwise-or(output-base, grid-z)}
+        row-buffer.get(shift-left(grid-z, 1))
 
-  firm wave-number, square-root(wave-squared)
+      save grid-z, add(grid-z, 1)
 
-  case
-    or
-      is-below(wave-number, settings.minimum-wave)
-      is-below(wave-number, 0.0001)
+    save column-x, add(column-x, 1)
 
-    back 0.0
+  back output
 
-  firm gravity, 9.81
+task finish-complex-columns
+  take transposed, like list, like float
+  take twiddle-table, like list, like float
+  take scale, like float
+  like list, like float
 
-  firm wind-length
-    divide(multiply(settings.wind-speed, settings.wind-speed), gravity)
+  firm output, make-zero-grid(131072)
+  firm row-buffer, make-zero-grid(twiddle-table.length)
+  firm apply-scale, is-unequal(scale, 1.0)
+  flex column-x, 0
 
-  firm dimensionless, multiply(wave-number, wind-length)
+  walk case, is-below(column-x, 256)
+    firm base-slot, shift-left(column-x, 9)
+    flex load-index, 0
 
-  firm phillips-decay
-    exponent(divide(-1.0, multiply(dimensionless, dimensionless)))
+    walk case, is-below(load-index, 512)
+      save row-buffer.{load-index}
+        transposed.get(bitwise-or(base-slot, load-index))
 
-  firm smooth-decay
-    exponent
-      multiply(subtract(0.0, settings.smoothing-length), wave-squared)
+      save load-index, add(load-index, 1)
 
-  firm phillips-top
-    multiply(multiply(settings.scale-factor, phillips-decay), smooth-decay)
+    transform-row-256(row-buffer, twiddle-table)
 
-  firm phillips
-    divide(phillips-top, multiply(wave-squared, wave-squared))
-
-  firm wind-dot
-    add multiply(wave.x, settings.wind-x), multiply(wave.z, settings.wind-z)
-
-  firm alignment, divide(wind-dot, wave-number)
-
-  firm aligned-power
-    add(0.15, multiply(0.85, multiply(alignment, alignment)))
-
-  firm direction-weight
     fork
-      case is-above(alignment, 0.0)
-        aligned-power
+      case apply-scale
+        flex store-scaled, 0
+
+        walk case, is-below(store-scaled, 512)
+          save output.{bitwise-or(base-slot, store-scaled)}
+            multiply(row-buffer.get(store-scaled), scale)
+
+          save store-scaled, add(store-scaled, 1)
+
       miss
-        multiply(0.12, aligned-power)
+        flex store-plain, 0
 
-  firm frequency, square-root(multiply(gravity, wave-number))
+        walk case, is-below(store-plain, 512)
+          save output.{bitwise-or(base-slot, store-plain)}
+            row-buffer.get(store-plain)
 
-  firm peak-frequency
-    divide(multiply(0.855, gravity), settings.wind-speed)
+          save store-plain, add(store-plain, 1)
 
-  firm peak-sigma
-    fork
-      case is-maximum(frequency, peak-frequency)
-        0.07
-      miss
-        0.09
+    save column-x, add(column-x, 1)
 
-  firm offset-ratio
-    divide subtract(frequency, peak-frequency)
-      multiply(peak-sigma, peak-frequency)
+  back output
 
-  firm bell
-    exponent(multiply(-0.5, multiply(offset-ratio, offset-ratio)))
-
-  firm peak-boost, exponent(multiply(bell, 0.8329091229351039))
-
-  firm energy
-    multiply multiply(multiply(0.5, phillips), direction-weight), peak-boost
-
-  back square-root(energy)
+# ---- Two-cascade JONSWAP and Phillips wave synthesis ----
 
 task compute-jacobian
-  take displacement-x, like list, like float
-  take displacement-z, like list, like float
+  take displacement, like list, like float
   take domain-length, like float
   like list, like float
 
   firm jacobian-grid, make-zero-grid(65536)
   firm inverse-two-step, divide(128.0, domain-length)
-  flex row, 0
+  flex column-x, 0
 
-  walk case, is-below(row, 256)
-    firm row-up, shift-left(bitwise-and(subtract(row, 1), 255), 8)
-    firm row-mid, shift-left(row, 8)
-    firm row-down, shift-left(bitwise-and(add(row, 1), 255), 8)
-    flex column, 0
+  walk case, is-below(column-x, 256)
+    firm left-base, shift-left(bitwise-and(subtract(column-x, 1), 255), 9)
+    firm mid-base, shift-left(column-x, 9)
+    firm right-base, shift-left(bitwise-and(add(column-x, 1), 255), 9)
+    firm out-base, shift-left(column-x, 8)
+    flex grid-z, 0
 
-    walk case, is-below(column, 256)
-      firm column-left, bitwise-and(subtract(column, 1), 255)
-      firm column-right, bitwise-and(add(column, 1), 255)
-      firm right-x, displacement-x.get(add(row-mid, column-right))
-      firm left-x, displacement-x.get(add(row-mid, column-left))
+    walk case, is-below(grid-z, 256)
+      firm z-slot, shift-left(grid-z, 1)
+      firm z-up-slot, shift-left(bitwise-and(subtract(grid-z, 1), 255), 1)
+      firm z-down-slot, shift-left(bitwise-and(add(grid-z, 1), 255), 1)
+
+      firm right-x, displacement.get(bitwise-or(right-base, z-slot))
+      firm left-x, displacement.get(bitwise-or(left-base, z-slot))
 
       firm derivative-axis-x
         multiply(subtract(right-x, left-x), inverse-two-step)
 
-      firm down-z, displacement-z.get(add(row-down, column))
-      firm up-z, displacement-z.get(add(row-up, column))
+      firm down-z
+        displacement.get(bitwise-or(bitwise-or(mid-base, z-down-slot), 1))
+
+      firm up-z
+        displacement.get(bitwise-or(bitwise-or(mid-base, z-up-slot), 1))
 
       firm derivative-axis-z
         multiply(subtract(down-z, up-z), inverse-two-step)
 
-      firm down-x, displacement-x.get(add(row-down, column))
-      firm up-x, displacement-x.get(add(row-up, column))
+      firm down-x, displacement.get(bitwise-or(mid-base, z-down-slot))
+      firm up-x, displacement.get(bitwise-or(mid-base, z-up-slot))
 
       firm derivative-cross
         multiply(subtract(down-x, up-x), inverse-two-step)
@@ -659,37 +727,62 @@ task compute-jacobian
       firm diagonal
         multiply(add(1.0, derivative-axis-x), add(1.0, derivative-axis-z))
 
-      save jacobian-grid.{add(row-mid, column)}
+      save jacobian-grid.{bitwise-or(out-base, grid-z)}
         subtract(diagonal, multiply(derivative-cross, derivative-cross))
 
-      save column, add(column, 1)
+      save grid-z, add(grid-z, 1)
 
-    save row, add(row, 1)
+    save column-x, add(column-x, 1)
 
   back jacobian-grid
 
 task synthesize-cascade
   take settings, like cascade-settings
   take phase-time, like float
-  take bit-reverse, like list, like number
-  take twiddle-cosine, like list, like float
-  take twiddle-sine, like list, like float
+  take base4-reverse, like list, like number
+  take twiddle-table, like list, like float
   like ocean-cascade
 
   firm cell-count, 65536
   firm initial-real, make-zero-grid(cell-count)
   firm initial-imaginary, make-zero-grid(cell-count)
-  firm height-real, make-zero-grid(cell-count)
-  firm height-imaginary, make-zero-grid(cell-count)
-  firm displacement-real, make-zero-grid(cell-count)
-  firm displacement-imaginary, make-zero-grid(cell-count)
-  firm slope-real, make-zero-grid(cell-count)
-  firm slope-imaginary, make-zero-grid(cell-count)
   firm wave-step, divide(tau(), settings.domain-length)
   firm base-omega, divide(tau(), 10.0)
+  firm gravity, 9.81
 
-  # Pass 1: evaluate initial spectrum h0(k) once per wave
-  # vector.
+  # Precompute cascade-invariant JONSWAP and seed constants once.
+  firm min-wave
+    fork
+      case is-above(settings.minimum-wave, 0.0001)
+        settings.minimum-wave
+      miss
+        0.0001
+
+  firm min-wave-squared, multiply(min-wave, min-wave)
+
+  firm wind-length
+    divide(multiply(settings.wind-speed, settings.wind-speed), gravity)
+
+  firm inverse-wind-length-squared
+    divide(-1.0, multiply(wind-length, wind-length))
+
+  firm negative-smoothing, subtract(0.0, settings.smoothing-length)
+  firm peak-frequency, divide(multiply(0.855, gravity), settings.wind-speed)
+  firm inverse-sigma-low, divide(1.0, multiply(0.07, peak-frequency))
+  firm inverse-sigma-high, divide(1.0, multiply(0.09, peak-frequency))
+  firm max-peak-frequency, multiply(peak-frequency, 1.8)
+
+  firm max-peak-wave
+    divide(multiply(max-peak-frequency, max-peak-frequency), gravity)
+
+  firm max-peak-wave-squared, multiply(max-peak-wave, max-peak-wave)
+  firm seed, settings.seed
+  firm seed-z-offset-one, multiply-32(seed, 3)
+  firm seed-x-offset-two, multiply-32(seed, 7)
+  firm seed-z-offset-two, multiply-32(seed, 11)
+  firm half-scale, multiply(0.5, settings.scale-factor)
+
+  # Pass 1: evaluate initial spectrum h0(k) once per wave vector.
   flex init-z, 0
 
   walk case, is-below(init-z, 256)
@@ -701,7 +794,11 @@ task synthesize-cascade
           subtract(init-z, 256)
 
     firm init-wave-z, multiply(to-decimal(signed-init-z), wave-step)
+    firm wave-z-squared, multiply(init-wave-z, init-wave-z)
+    firm wind-z-term, multiply(init-wave-z, settings.wind-z)
     firm init-row, shift-left(init-z, 8)
+    firm hash-z-one, multiply-32(add(init-z, seed-z-offset-one), 668265263)
+    firm hash-z-two, multiply-32(add(init-z, seed-z-offset-two), 668265263)
     flex init-x, 0
 
     walk case, is-below(init-x, 256)
@@ -713,27 +810,93 @@ task synthesize-cascade
             subtract(init-x, 256)
 
       firm init-wave-x, multiply(to-decimal(signed-init-x), wave-step)
+      firm wave-squared, add(multiply(init-wave-x, init-wave-x), wave-z-squared)
 
-      firm amplitude
-        jonswap-amplitude(pair(init-wave-x, init-wave-z), settings)
+      case is-minimum(wave-squared, min-wave-squared)
+        firm decay-argument
+          add divide(inverse-wind-length-squared, wave-squared)
+            multiply(negative-smoothing, wave-squared)
 
-      case is-above(amplitude, 0.0)
-        firm gaussian
-          spectral-gaussian
-            bind index-x, init-x
-            bind index-z, init-z
-            bind seed, settings.seed
+        # Skip ultra-damped high-k modes whose amplitude is < 1e-12 m.
+        case is-above(decay-argument, -32.0)
+          firm phillips
+            divide multiply(half-scale, exponent(decay-argument))
+              multiply(wave-squared, wave-squared)
 
-        firm init-slot, add(init-row, init-x)
-        save initial-real.{init-slot}, multiply(gaussian.x, amplitude)
-        save initial-imaginary.{init-slot}, multiply(gaussian.z, amplitude)
+          firm wind-dot, add(multiply(init-wave-x, settings.wind-x), wind-z-term)
+          firm alignment-squared, divide(multiply(wind-dot, wind-dot), wave-squared)
+          firm aligned-power, add(0.15, multiply(0.85, alignment-squared))
+
+          firm direction-weight
+            fork
+              case is-above(wind-dot, 0.0)
+                aligned-power
+              miss
+                multiply(0.12, aligned-power)
+
+          flex energy, multiply(phillips, direction-weight)
+
+          # Evaluate narrow JONSWAP peak boost only near the peak
+          # wave number (outside this band peak_boost is identically
+          # 1.0 to 64-bit IEEE-754 precision).
+          case is-below(wave-squared, max-peak-wave-squared)
+            firm wave-number, square-root(wave-squared)
+            firm frequency, square-root(multiply(gravity, wave-number))
+
+            firm inverse-sigma
+              fork
+                case is-maximum(frequency, peak-frequency)
+                  inverse-sigma-low
+                miss
+                  inverse-sigma-high
+
+            firm offset-ratio
+              multiply(subtract(frequency, peak-frequency), inverse-sigma)
+
+            firm offset-squared, multiply(offset-ratio, offset-ratio)
+
+            case is-below(offset-squared, 76.0)
+              firm bell, exponent(multiply(-0.5, offset-squared))
+
+              save energy
+                multiply(energy, exponent(multiply(bell, 0.8329091229351039)))
+
+          case is-above(energy, 0.0)
+            firm hash-x-one, multiply-32(add(init-x, seed), 374761393)
+            firm raw-one, hash-mixed(add(hash-x-one, hash-z-one))
+            firm uniform-one, add(multiply(raw-one, 0.999998), 0.000001)
+            firm hash-x-two, multiply-32(add(init-x, seed-x-offset-two), 374761393)
+            firm uniform-two, hash-mixed(add(hash-x-two, hash-z-two))
+
+            # Fuse sqrt(energy) * sqrt(-2 * ln(u1)) into one sqrt.
+            firm scaled-radius
+              square-root
+                multiply(energy, multiply(-2.0, natural-logarithm(uniform-one)))
+
+            firm angle, multiply(tau(), uniform-two)
+            firm init-slot, bitwise-or(init-row, init-x)
+
+            save initial-real.{init-slot}, multiply(scaled-radius, cosine(angle))
+
+            save initial-imaginary.{init-slot}
+              multiply(scaled-radius, sine(angle))
 
       save init-x, add(init-x, 1)
 
     save init-z, add(init-z, 1)
 
-  # Pass 2: combine h0(k) and h0*(-k) with quantized 10-second
-  # dispersion.
+  # Pass 2 fused with Pass 0 Radix-4 row IFFT and transposed
+  # base-4 reversed scatter into column-contiguous buffers.
+  firm height-transposed, make-zero-grid(131072)
+  firm displacement-transposed, make-zero-grid(131072)
+  firm slope-transposed, make-zero-grid(131072)
+  firm row-slots, twiddle-table.length
+  firm height-row, make-zero-grid(row-slots)
+  firm displacement-row, make-zero-grid(row-slots)
+  firm slope-row, make-zero-grid(row-slots)
+  firm is-zero-phase, is-equal(phase-time, 0.0)
+  firm inverse-base-omega, divide(1.0, base-omega)
+  firm phase-step, multiply(base-omega, phase-time)
   flex grid-z, 0
 
   walk case, is-below(grid-z, 256)
@@ -747,6 +910,7 @@ task synthesize-cascade
     firm mirror-z, bitwise-and(subtract(256, grid-z), 255)
     firm mirror-row, shift-left(mirror-z, 8)
     firm wave-z, multiply(to-decimal(signed-z), wave-step)
+    firm wave-z-squared, multiply(wave-z, wave-z)
     firm row-offset, shift-left(grid-z, 8)
     flex grid-x, 0
 
@@ -758,110 +922,158 @@ task synthesize-cascade
           miss
             subtract(grid-x, 256)
 
+      firm reversed-x, base4-reverse.get(grid-x)
+      firm row-real-slot, shift-left(reversed-x, 1)
+      firm row-imaginary-slot, bitwise-or(row-real-slot, 1)
+      firm slot, bitwise-or(row-offset, grid-x)
       firm mirror-x, bitwise-and(subtract(256, grid-x), 255)
+      firm mirror-slot, bitwise-or(mirror-row, mirror-x)
+
+      firm base-real, initial-real.get(slot)
+      firm base-imaginary, initial-imaginary.get(slot)
+      firm mirror-real, initial-real.get(mirror-slot)
+      firm mirror-imaginary, initial-imaginary.get(mirror-slot)
+
+      firm is-empty-mode
+        and
+          is-equal(base-real, 0.0)
+          is-equal(base-imaginary, 0.0)
+          is-equal(mirror-real, 0.0)
+          is-equal(mirror-imaginary, 0.0)
+
       firm wave-x, multiply(to-decimal(signed-x), wave-step)
+      firm wave-squared, add(multiply(wave-x, wave-x), wave-z-squared)
 
-      firm wave-number
-        square-root(add(multiply(wave-x, wave-x), multiply(wave-z, wave-z)))
+      fork
+        case
+          or
+            is-empty-mode
+            is-maximum(wave-squared, 0.00000001)
 
-      case is-above(wave-number, 0.0001)
-        firm slot, add(row-offset, grid-x)
-        firm mirror-slot, add(mirror-row, mirror-x)
-        firm base-real, initial-real.get(slot)
-        firm base-imaginary, initial-imaginary.get(slot)
-        firm mirror-real, initial-real.get(mirror-slot)
-        firm mirror-imaginary, initial-imaginary.get(mirror-slot)
+          save height-row.{row-real-slot}, 0.0
+          save height-row.{row-imaginary-slot}, 0.0
+          save displacement-row.{row-real-slot}, 0.0
+          save displacement-row.{row-imaginary-slot}, 0.0
+          save slope-row.{row-real-slot}, 0.0
+          save slope-row.{row-imaginary-slot}, 0.0
 
-        # Quantize dispersion frequency to exact 10.0-second
-        # harmonics.
-        firm raw-omega, square-root(multiply(9.81, wave-number))
-        firm harmonic-step, round-down(add(divide(raw-omega, base-omega), 0.5))
+        miss
+          firm wave-number, square-root(wave-squared)
+          flex spectrum-real, 0.0
+          flex spectrum-imaginary, 0.0
 
-        firm harmonic-clamped
           fork
-            case is-below(harmonic-step, 1.0)
-              1.0
+            case is-zero-phase
+              save spectrum-real, add(base-real, mirror-real)
+              save spectrum-imaginary, subtract(base-imaginary, mirror-imaginary)
+
             miss
-              harmonic-step
+              firm raw-omega, square-root(multiply(gravity, wave-number))
 
-        firm phase, multiply(multiply(harmonic-clamped, base-omega), phase-time)
-        firm phase-cosine, cosine(phase)
-        firm phase-sine, sine(phase)
-        firm base-cosine-real, multiply(base-real, phase-cosine)
-        firm base-sine-imaginary, multiply(base-imaginary, phase-sine)
-        firm mirror-cosine-real, multiply(mirror-real, phase-cosine)
-        firm mirror-sine-imaginary, multiply(mirror-imaginary, phase-sine)
+              firm harmonic-step
+                round-down(add(multiply(raw-omega, inverse-base-omega), 0.5))
 
-        firm spectrum-real
-          add subtract(base-cosine-real, base-sine-imaginary)
-            subtract(mirror-cosine-real, mirror-sine-imaginary)
+              firm harmonic-clamped
+                fork
+                  case is-below(harmonic-step, 1.0)
+                    1.0
+                  miss
+                    harmonic-step
 
-        firm base-sine-real, multiply(base-real, phase-sine)
-        firm base-cosine-imaginary, multiply(base-imaginary, phase-cosine)
+              firm phase, multiply(harmonic-clamped, phase-step)
+              firm phase-cosine, cosine(phase)
+              firm phase-sine, sine(phase)
 
-        firm mirror-negative-real
-          multiply(mirror-real, subtract(0.0, phase-sine))
+              firm sum-real, add(base-real, mirror-real)
+              firm diff-real, subtract(base-real, mirror-real)
+              firm sum-imaginary, add(base-imaginary, mirror-imaginary)
+              firm diff-imaginary, subtract(base-imaginary, mirror-imaginary)
 
-        firm mirror-cosine-imaginary, multiply(mirror-imaginary, phase-cosine)
+              save spectrum-real
+                subtract multiply(sum-real, phase-cosine)
+                  multiply(sum-imaginary, phase-sine)
 
-        firm spectrum-imaginary
-          add add(base-sine-real, base-cosine-imaginary)
-            subtract(mirror-negative-real, mirror-cosine-imaginary)
+              save spectrum-imaginary
+                add multiply(diff-real, phase-sine)
+                  multiply(diff-imaginary, phase-cosine)
 
-        save height-real.{slot}, spectrum-real
-        save height-imaginary.{slot}, spectrum-imaginary
+          save height-row.{row-real-slot}, spectrum-real
+          save height-row.{row-imaginary-slot}, spectrum-imaginary
 
-        # Pack horizontal displacements Dx + i Dz (+i k_hat h
-        # for sharp trochoidal crests).
-        firm inverse-wave, divide(1.0, wave-number)
-        firm unit-x, multiply(wave-x, inverse-wave)
-        firm unit-z, multiply(wave-z, inverse-wave)
-        firm shift-x-real, multiply(subtract(0.0, unit-x), spectrum-imaginary)
-        firm shift-x-imaginary, multiply(unit-x, spectrum-real)
-        firm shift-z-real, multiply(subtract(0.0, unit-z), spectrum-imaginary)
-        firm shift-z-imaginary, multiply(unit-z, spectrum-real)
-        save displacement-real.{slot}, subtract(shift-x-real, shift-z-imaginary)
-        save displacement-imaginary.{slot}, add(shift-x-imaginary, shift-z-real)
+          # Pack horizontal displacements Dx + i Dz (+i k_hat h).
+          firm inverse-wave, divide(1.0, wave-number)
+          firm unit-x, multiply(wave-x, inverse-wave)
+          firm unit-z, multiply(wave-z, inverse-wave)
 
-        # Pack surface slopes sx + i sz into one complex IFFT.
-        firm slope-x-real, multiply(subtract(0.0, wave-x), spectrum-imaginary)
-        firm slope-x-imaginary, multiply(wave-x, spectrum-real)
-        firm slope-z-real, multiply(subtract(0.0, wave-z), spectrum-imaginary)
-        firm slope-z-imaginary, multiply(wave-z, spectrum-real)
-        save slope-real.{slot}, subtract(slope-x-real, slope-z-imaginary)
-        save slope-imaginary.{slot}, add(slope-x-imaginary, slope-z-real)
+          save displacement-row.{row-real-slot}
+            subtract multiply(subtract(0.0, unit-x), spectrum-imaginary)
+              multiply(unit-z, spectrum-real)
+
+          save displacement-row.{row-imaginary-slot}
+            add multiply(unit-x, spectrum-real)
+              multiply(subtract(0.0, unit-z), spectrum-imaginary)
+
+          # Pack surface slopes sx + i sz into one complex IFFT.
+          save slope-row.{row-real-slot}
+            subtract multiply(subtract(0.0, wave-x), spectrum-imaginary)
+              multiply(wave-z, spectrum-real)
+
+          save slope-row.{row-imaginary-slot}
+            add multiply(wave-x, spectrum-real)
+              multiply(subtract(0.0, wave-z), spectrum-imaginary)
 
       save grid-x, add(grid-x, 1)
 
+    transform-row-256(height-row, twiddle-table)
+    transform-row-256(displacement-row, twiddle-table)
+    transform-row-256(slope-row, twiddle-table)
+
+    # Transpose-scatter rows at base-4 reversed row index so Pass 1
+    # runs unit-stride with zero second transpose.
+    firm reversed-z-slot, shift-left(base4-reverse.get(grid-z), 1)
+    flex scatter-x, 0
+
+    walk case, is-below(scatter-x, 256)
+      firm source-real, shift-left(scatter-x, 1)
+      firm source-imaginary, bitwise-or(source-real, 1)
+      firm target-real, bitwise-or(shift-left(scatter-x, 9), reversed-z-slot)
+      firm target-imaginary, bitwise-or(target-real, 1)
+
+      save height-transposed.{target-real}, height-row.get(source-real)
+
+      save height-transposed.{target-imaginary}
+        height-row.get(source-imaginary)
+
+      save displacement-transposed.{target-real}
+        displacement-row.get(source-real)
+
+      save displacement-transposed.{target-imaginary}
+        displacement-row.get(source-imaginary)
+
+      save slope-transposed.{target-real}, slope-row.get(source-real)
+
+      save slope-transposed.{target-imaginary}
+        slope-row.get(source-imaginary)
+
+      save scatter-x, add(scatter-x, 1)
+
     save grid-z, add(grid-z, 1)
 
-  firm height-out
-    inverse-transform-2d
-      bind input-real, height-real
-      bind input-imaginary, height-imaginary
-      bind bit-reverse, bit-reverse
-      bind twiddle-cosine, twiddle-cosine
-      bind twiddle-sine, twiddle-sine
+  # Pass 1: unit-stride column Radix-4 IFFTs returning unboxed grids
+  # in (x << 8) | z layout with fused choppiness scaling.
+  firm final-height, finish-real-columns(height-transposed, twiddle-table)
 
-  firm displacement-out
-    inverse-transform-2d
-      bind input-real, displacement-real
-      bind input-imaginary, displacement-imaginary
-      bind bit-reverse, bit-reverse
-      bind twiddle-cosine, twiddle-cosine
-      bind twiddle-sine, twiddle-sine
+  firm final-displacement
+    finish-complex-columns
+      bind transposed, displacement-transposed
+      bind twiddle-table, twiddle-table
+      bind scale, settings.choppiness
 
-  firm slope-out
-    inverse-transform-2d
-      bind input-real, slope-real
-      bind input-imaginary, slope-imaginary
-      bind bit-reverse, bit-reverse
-      bind twiddle-cosine, twiddle-cosine
-      bind twiddle-sine, twiddle-sine
-
-  firm final-height, height-out.real
-  firm final-displacement-x, displacement-out.real
-  firm final-displacement-z, displacement-out.imaginary
+  firm final-slope
+    finish-complex-columns
+      bind transposed, slope-transposed
+      bind twiddle-table, twiddle-table
+      bind scale, 1.0
 
   flex minimum-height, 1000.0
   flex maximum-height, -1000.0
@@ -876,27 +1088,16 @@ task synthesize-cascade
     case is-above(elevation, maximum-height)
       save maximum-height, elevation
 
-    save final-displacement-x.{cell-index}
-      multiply(final-displacement-x.get(cell-index), settings.choppiness)
-
-    save final-displacement-z.{cell-index}
-      multiply(final-displacement-z.get(cell-index), settings.choppiness)
-
     save cell-index, add(cell-index, 1)
 
   firm jacobian-grid
-    compute-jacobian
-      bind displacement-x, final-displacement-x
-      bind displacement-z, final-displacement-z
-      bind domain-length, settings.domain-length
+    compute-jacobian(final-displacement, settings.domain-length)
 
   back
     make ocean-cascade
       bind height, final-height
-      bind displacement-x, final-displacement-x
-      bind displacement-z, final-displacement-z
-      bind slope-x, slope-out.real
-      bind slope-z, slope-out.imaginary
+      bind displacement, final-displacement
+      bind slope, final-slope
       bind jacobian, jacobian-grid
       bind minimum-height, minimum-height
       bind maximum-height, maximum-height
@@ -907,36 +1108,37 @@ task dilate-block-bounds
   like list, like float
 
   firm dilated-blocks, make-zero-grid(1024)
-  flex out-z, 0
+  flex out-x, 0
 
-  walk case, is-below(out-z, 32)
-    flex out-x, 0
+  walk case, is-below(out-x, 32)
+    firm out-base, shift-left(out-x, 5)
+    flex out-z, 0
 
-    walk case, is-below(out-x, 32)
+    walk case, is-below(out-z, 32)
       flex neighbor-peak, -1000.0
-      flex offset-z, -1
+      flex offset-x, -1
 
-      walk case, is-maximum(offset-z, 1)
-        firm wrapped-z, bitwise-and(add(out-z, offset-z), 31)
-        flex offset-x, -1
+      walk case, is-maximum(offset-x, 1)
+        firm wrapped-x-base, shift-left(bitwise-and(add(out-x, offset-x), 31), 5)
+        flex offset-z, -1
 
-        walk case, is-maximum(offset-x, 1)
-          firm wrapped-x, bitwise-and(add(out-x, offset-x), 31)
-          firm candidate, raw-blocks.get(add(shift-left(wrapped-z, 5), wrapped-x))
+        walk case, is-maximum(offset-z, 1)
+          firm wrapped-z, bitwise-and(add(out-z, offset-z), 31)
+          firm candidate, raw-blocks.get(bitwise-or(wrapped-x-base, wrapped-z))
 
           case is-above(candidate, neighbor-peak)
             save neighbor-peak, candidate
 
-          save offset-x, add(offset-x, 1)
+          save offset-z, add(offset-z, 1)
 
-        save offset-z, add(offset-z, 1)
+        save offset-x, add(offset-x, 1)
 
-      save dilated-blocks.{add(shift-left(out-z, 5), out-x)}
+      save dilated-blocks.{bitwise-or(out-base, out-z)}
         add(add(neighbor-peak, detail-maximum), 0.25)
 
-      save out-x, add(out-x, 1)
+      save out-z, add(out-z, 1)
 
-    save out-z, add(out-z, 1)
+    save out-x, add(out-x, 1)
 
   back dilated-blocks
 
@@ -946,34 +1148,37 @@ task build-block-bounds
   like list, like float
 
   firm raw-blocks, make-zero-grid(1024)
-  flex block-z, 0
+  flex block-x, 0
 
-  walk case, is-below(block-z, 32)
-    flex block-x, 0
+  walk case, is-below(block-x, 32)
+    firm raw-base, shift-left(block-x, 5)
+    firm x-block-start, shift-left(block-x, 3)
+    flex block-z, 0
 
-    walk case, is-below(block-x, 32)
+    walk case, is-below(block-z, 32)
+      firm z-block-start, shift-left(block-z, 3)
       flex peak, -1000.0
-      flex local-z, 0
+      flex local-x, 0
 
-      walk case, is-below(local-z, 8)
-        firm row-offset, shift-left(add(shift-left(block-z, 3), local-z), 8)
-        flex local-x, 0
+      walk case, is-below(local-x, 8)
+        firm column-base, shift-left(bitwise-or(x-block-start, local-x), 8)
+        flex local-z, 0
 
-        walk case, is-below(local-x, 8)
-          firm column-slot, add(shift-left(block-x, 3), local-x)
-          firm sample, primary-height.get(add(row-offset, column-slot))
+        walk case, is-below(local-z, 8)
+          firm z-slot, bitwise-or(z-block-start, local-z)
+          firm sample, primary-height.get(bitwise-or(column-base, z-slot))
 
           case is-above(sample, peak)
             save peak, sample
 
-          save local-x, add(local-x, 1)
+          save local-z, add(local-z, 1)
 
-        save local-z, add(local-z, 1)
+        save local-x, add(local-x, 1)
 
-      save raw-blocks.{add(shift-left(block-z, 5), block-x)}, peak
-      save block-x, add(block-x, 1)
+      save raw-blocks.{bitwise-or(raw-base, block-z)}, peak
+      save block-z, add(block-z, 1)
 
-    save block-z, add(block-z, 1)
+    save block-x, add(block-x, 1)
 
   back dilate-block-bounds(raw-blocks, detail-maximum)
 
@@ -981,94 +1186,220 @@ task build-block-bounds
 
 task sample-bilinear
   take grid, like list, like float
-  take scaled, like plane-point
+  take scaled-x, like float
+  take scaled-z, like float
   like float
 
-  firm floor-x, round-down(scaled.x)
-  firm floor-z, round-down(scaled.z)
-  firm fraction-x, subtract(scaled.x, floor-x)
-  firm fraction-z, subtract(scaled.z, floor-z)
+  firm floor-x, round-down(scaled-x)
+  firm floor-z, round-down(scaled-z)
+  firm fraction-x, subtract(scaled-x, floor-x)
+  firm fraction-z, subtract(scaled-z, floor-z)
   firm start-x, bitwise-and(to-number(floor-x), 255)
   firm start-z, bitwise-and(to-number(floor-z), 255)
   firm next-x, bitwise-and(add(start-x, 1), 255)
   firm next-z, bitwise-and(add(start-z, 1), 255)
-  firm row-zero, shift-left(start-z, 8)
-  firm row-one, shift-left(next-z, 8)
-  firm bottom-left, grid.get(add(row-zero, start-x))
-  firm bottom-right, grid.get(add(row-zero, next-x))
-  firm top-left, grid.get(add(row-one, start-x))
-  firm top-right, grid.get(add(row-one, next-x))
-  firm edge-zero, mix-pair(pair(bottom-left, bottom-right), fraction-x)
-  firm edge-one, mix-pair(pair(top-left, top-right), fraction-x)
+  firm column-zero, shift-left(start-x, 8)
+  firm column-one, shift-left(next-x, 8)
+  firm bottom-left, grid.get(bitwise-or(column-zero, start-z))
+  firm bottom-right, grid.get(bitwise-or(column-one, start-z))
+  firm top-left, grid.get(bitwise-or(column-zero, next-z))
+  firm top-right, grid.get(bitwise-or(column-one, next-z))
 
-  back mix-pair(pair(edge-zero, edge-one), fraction-z)
+  firm edge-zero
+    add(bottom-left, multiply(subtract(bottom-right, bottom-left), fraction-x))
 
-task scale-point
-  take point, like plane-point
-  take factor, like float
+  firm edge-one
+    add(top-left, multiply(subtract(top-right, top-left), fraction-x))
+
+  back add(edge-zero, multiply(subtract(edge-one, edge-zero), fraction-z))
+
+task sample-bilinear-pair
+  take grid, like list, like float
+  take scaled-x, like float
+  take scaled-z, like float
   like plane-point
 
-  back pair(multiply(point.x, factor), multiply(point.z, factor))
+  firm floor-x, round-down(scaled-x)
+  firm floor-z, round-down(scaled-z)
+  firm fraction-x, subtract(scaled-x, floor-x)
+  firm fraction-z, subtract(scaled-z, floor-z)
+  firm start-x, bitwise-and(to-number(floor-x), 255)
+  firm start-z, bitwise-and(to-number(floor-z), 255)
+  firm next-x, bitwise-and(add(start-x, 1), 255)
+  firm next-z, bitwise-and(add(start-z, 1), 255)
+  firm column-zero, shift-left(start-x, 9)
+  firm column-one, shift-left(next-x, 9)
+  firm z-zero, shift-left(start-z, 1)
+  firm z-one, shift-left(next-z, 1)
+  firm slot-00, bitwise-or(column-zero, z-zero)
+  firm slot-10, bitwise-or(column-one, z-zero)
+  firm slot-01, bitwise-or(column-zero, z-one)
+  firm slot-11, bitwise-or(column-one, z-one)
 
-task sample-combined
-  take primary-grid, like list, like float
-  take detail-grid, like list, like float
+  firm x-00, grid.get(slot-00)
+  firm x-10, grid.get(slot-10)
+  firm x-01, grid.get(slot-01)
+  firm x-11, grid.get(slot-11)
+  firm x-edge-zero, add(x-00, multiply(subtract(x-10, x-00), fraction-x))
+  firm x-edge-one, add(x-01, multiply(subtract(x-11, x-01), fraction-x))
+
+  firm z-00, grid.get(bitwise-or(slot-00, 1))
+  firm z-10, grid.get(bitwise-or(slot-10, 1))
+  firm z-01, grid.get(bitwise-or(slot-01, 1))
+  firm z-11, grid.get(bitwise-or(slot-11, 1))
+  firm z-edge-zero, add(z-00, multiply(subtract(z-10, z-00), fraction-x))
+  firm z-edge-one, add(z-01, multiply(subtract(z-11, z-01), fraction-x))
+
+  back
+    pair
+      add(x-edge-zero, multiply(subtract(x-edge-one, x-edge-zero), fraction-z))
+      add(z-edge-zero, multiply(subtract(z-edge-one, z-edge-zero), fraction-z))
+
+task sample-combined-height
+  take primary-height, like list, like float
+  take detail-height, like list, like float
   take point, like plane-point
   like float
 
+  firm primary-scale, divide(256.0, 180.0)
+  firm detail-scale, divide(256.0, 23.0)
+
   firm primary-sample
-    sample-bilinear(primary-grid, scale-point(point, divide(256.0, 180.0)))
+    sample-bilinear
+      bind grid, primary-height
+      bind scaled-x, multiply(point.x, primary-scale)
+      bind scaled-z, multiply(point.z, primary-scale)
 
   firm detail-sample
-    sample-bilinear(detail-grid, scale-point(point, divide(256.0, 23.0)))
+    sample-bilinear
+      bind grid, detail-height
+      bind scaled-x, multiply(point.x, detail-scale)
+      bind scaled-z, multiply(point.z, detail-scale)
 
   back add(primary-sample, detail-sample)
 
 task invert-choppy-point
   take world-point, like plane-point
   take two-pass, like boolean
-  take primary-displacement-x, like list, like float
-  take primary-displacement-z, like list, like float
-  take detail-displacement-x, like list, like float
-  take detail-displacement-z, like list, like float
+  take primary-displacement, like list, like float
+  take detail-displacement, like list, like float
   like plane-point
 
-  firm shift-x-one
-    sample-combined
-      bind primary-grid, primary-displacement-x
-      bind detail-grid, detail-displacement-x
-      bind point, world-point
+  firm primary-scale, divide(256.0, 180.0)
+  firm detail-scale, divide(256.0, 23.0)
 
-  firm shift-z-one
-    sample-combined
-      bind primary-grid, primary-displacement-z
-      bind detail-grid, detail-displacement-z
-      bind point, world-point
+  firm primary-one
+    sample-bilinear-pair
+      bind grid, primary-displacement
+      bind scaled-x, multiply(world-point.x, primary-scale)
+      bind scaled-z, multiply(world-point.z, primary-scale)
+
+  firm detail-one
+    sample-bilinear-pair
+      bind grid, detail-displacement
+      bind scaled-x, multiply(world-point.x, detail-scale)
+      bind scaled-z, multiply(world-point.z, detail-scale)
 
   firm pass-one
-    pair subtract(world-point.x, shift-x-one)
-      subtract(world-point.z, shift-z-one)
+    pair subtract(world-point.x, add(primary-one.x, detail-one.x))
+      subtract(world-point.z, add(primary-one.z, detail-one.z))
 
   case not(two-pass)
     back pass-one
 
-  firm shift-x-two
-    sample-combined
-      bind primary-grid, primary-displacement-x
-      bind detail-grid, detail-displacement-x
-      bind point, pass-one
+  firm primary-two
+    sample-bilinear-pair
+      bind grid, primary-displacement
+      bind scaled-x, multiply(pass-one.x, primary-scale)
+      bind scaled-z, multiply(pass-one.z, primary-scale)
 
-  firm shift-z-two
-    sample-combined
-      bind primary-grid, primary-displacement-z
-      bind detail-grid, detail-displacement-z
-      bind point, pass-one
+  firm detail-two
+    sample-bilinear-pair
+      bind grid, detail-displacement
+      bind scaled-x, multiply(pass-one.x, detail-scale)
+      bind scaled-z, multiply(pass-one.z, detail-scale)
 
   back
-    pair subtract(world-point.x, shift-x-two)
-      subtract(world-point.z, shift-z-two)
+    pair subtract(world-point.x, add(primary-two.x, detail-two.x))
+      subtract(world-point.z, add(primary-two.z, detail-two.z))
 
 # ---- Volumetric sunlit cumulus clouds and Rayleigh-Mie sky ----
+
+task build-horizon-constants
+  like horizon-constants
+
+  firm zenith-factor, power(0.012, 0.44)
+  firm horizon-gap, subtract(1.0, zenith-factor)
+
+  firm horizon-band
+    multiply(multiply(horizon-gap, horizon-gap), horizon-gap)
+
+  back
+    make horizon-constants
+      bind rayleigh-red
+        mix-scalar
+          bind start, 0.22
+          bind finish, 0.010
+          bind factor, zenith-factor
+      bind rayleigh-green
+        mix-scalar
+          bind start, 0.36
+          bind finish, 0.072
+          bind factor, zenith-factor
+      bind rayleigh-blue
+        mix-scalar
+          bind start, 0.52
+          bind finish, 0.33
+          bind factor, zenith-factor
+      bind horizon-band, horizon-band
+
+task sample-horizon-sky
+  take direction-x, like float
+  take direction-z, like float
+  take sun, like vector
+  take constants, like horizon-constants
+  like color
+
+  firm raw-sun-dot
+    add
+      add(multiply(direction-x, sun.x), multiply(0.012, sun.y))
+      multiply(direction-z, sun.z)
+
+  firm sun-dot, clamp-unit(raw-sun-dot)
+  firm sun-square, multiply(sun-dot, sun-dot)
+  firm sun-fourth, multiply(sun-square, sun-square)
+  firm sun-sixth, multiply(sun-fourth, sun-square)
+  firm sun-twelfth, multiply(sun-sixth, sun-sixth)
+  firm sun-twenty-fourth, multiply(sun-twelfth, sun-twelfth)
+
+  firm mie-broad
+    multiply(multiply(sun-fourth, sun-dot), square-root(sun-dot))
+
+  firm mie-tight
+    multiply(multiply(sun-twenty-fourth, sun-twenty-fourth), sun-fourth)
+
+  firm horizon-glow, multiply(constants.horizon-band, sun-square)
+
+  back
+    make color
+      bind red
+        add
+          add
+            constants.rayleigh-red
+            add(multiply(mie-broad, 0.42), multiply(mie-tight, 1.35))
+          multiply(horizon-glow, 0.30)
+      bind green
+        add
+          add
+            constants.rayleigh-green
+            add(multiply(mie-broad, 0.25), multiply(mie-tight, 0.90))
+          multiply(horizon-glow, 0.18)
+      bind blue
+        add
+          add
+            constants.rayleigh-blue
+            add(multiply(mie-broad, 0.10), multiply(mie-tight, 0.44))
+          multiply(horizon-glow, 0.07)
 
 task sample-sky
   take query, like sky-query
@@ -1105,52 +1436,54 @@ task sample-sky
 
   firm horizon-glow, multiply(horizon-band, sun-square)
 
-  firm horizon-tint
-    make color
-      bind red, 0.22
-      bind green, 0.36
-      bind blue, 0.52
+  firm rayleigh-red
+    mix-scalar
+      bind start, 0.22
+      bind finish, 0.010
+      bind factor, zenith-factor
 
-  firm zenith-tint
-    make color
-      bind red, 0.010
-      bind green, 0.072
-      bind blue, 0.33
+  firm rayleigh-green
+    mix-scalar
+      bind start, 0.36
+      bind finish, 0.072
+      bind factor, zenith-factor
 
-  firm rayleigh
-    mix-color
-      bind first, horizon-tint
-      bind second, zenith-tint
+  firm rayleigh-blue
+    mix-scalar
+      bind start, 0.52
+      bind finish, 0.33
       bind factor, zenith-factor
 
   flex red
     add
-      add(rayleigh.red, add(multiply(mie-broad, 0.42), multiply(mie-tight, 1.35)))
+      add(rayleigh-red, add(multiply(mie-broad, 0.42), multiply(mie-tight, 1.35)))
       multiply(horizon-glow, 0.30)
 
   flex green
     add
-      add(rayleigh.green, add(multiply(mie-broad, 0.25), multiply(mie-tight, 0.90)))
+      add(rayleigh-green, add(multiply(mie-broad, 0.25), multiply(mie-tight, 0.90)))
       multiply(horizon-glow, 0.18)
 
   flex blue
     add
-      add(rayleigh.blue, add(multiply(mie-broad, 0.10), multiply(mie-tight, 0.44)))
+      add(rayleigh-blue, add(multiply(mie-broad, 0.10), multiply(mie-tight, 0.44)))
       multiply(horizon-glow, 0.07)
 
   case query.include-sun-disk
     firm angular-gap, subtract(sun-dot, 1.0)
-    firm corona, exponent(multiply(angular-gap, 480.0))
-    firm solar-disk, exponent(multiply(angular-gap, 7200.0))
 
-    save red
-      add(red, add(multiply(corona, 1.28), multiply(solar-disk, 32.0)))
+    case is-above(angular-gap, -0.09)
+      firm corona, exponent(multiply(angular-gap, 480.0))
+      firm solar-disk, exponent(multiply(angular-gap, 7200.0))
 
-    save green
-      add(green, add(multiply(corona, 0.90), multiply(solar-disk, 24.5)))
+      save red
+        add(red, add(multiply(corona, 1.28), multiply(solar-disk, 32.0)))
 
-    save blue
-      add(blue, add(multiply(corona, 0.48), multiply(solar-disk, 15.0)))
+      save green
+        add(green, add(multiply(corona, 0.90), multiply(solar-disk, 24.5)))
+
+      save blue
+        add(blue, add(multiply(corona, 0.48), multiply(solar-disk, 15.0)))
 
   # Sculpted backlit maritime cumulus clouds with cool bases and
   # golden rims.
@@ -1180,82 +1513,105 @@ task sample-sky
       pair add(cloud-horizontal, multiply(warp-x, 0.92))
         add(cloud-vertical, multiply(warp-z, 0.92))
 
-    firm cloud-octaves
+    firm base-cloud
       fork
         case query.include-sun-disk
-          5
+          cloud-noise-5-threshold(cloud-point, 0.49)
         miss
-          3
+          cloud-noise-3-threshold(cloud-point, 0.49)
 
-    firm base-cloud, fractal-cloud-noise(cloud-point, cloud-octaves)
-    firm cloud-density, smooth-ramp(pair(0.49, 0.67), base-cloud)
-    firm horizon-fade, smooth-ramp(pair(0.014, 0.15), elevation)
+    firm cloud-density
+      smooth-ramp
+        bind low, 0.49
+        bind high, 0.67
+        bind value, base-cloud
 
-    firm cumulus-alpha
-      multiply multiply(cloud-density, horizon-fade)
-        exponent(multiply(-0.085, dome-distance))
+    case is-above(cloud-density, 0.0)
+      firm horizon-fade
+        smooth-ramp
+          bind low, 0.014
+          bind high, 0.15
+          bind value, elevation
 
-    case is-above(cumulus-alpha, 0.002)
-      firm sun-point
-        pair add(cloud-point.x, multiply(sun.x, 0.30))
-          add(cloud-point.z, multiply(sun.z, 0.30))
+      firm cumulus-alpha
+        multiply multiply(cloud-density, horizon-fade)
+          exponent(multiply(-0.085, dome-distance))
 
-      firm shadow-octaves
-        fork
-          case query.include-sun-disk
-            3
-          miss
-            2
+      case is-above(cumulus-alpha, 0.002)
+        firm sun-point
+          pair add(cloud-point.x, multiply(sun.x, 0.30))
+            add(cloud-point.z, multiply(sun.z, 0.30))
 
-      firm sun-sample, fractal-cloud-noise(sun-point, shadow-octaves)
+        firm shadow-octaves
+          fork
+            case query.include-sun-disk
+              3
+            miss
+              2
 
-      firm lit-term
-        multiply
-          clamp-unit(add(multiply(subtract(base-cloud, sun-sample), 4.6), 0.45))
-          0.86
+        firm sun-sample, fractal-cloud-noise(sun-point, shadow-octaves)
 
-      firm direct-lit
-        clamp-unit(add(lit-term, multiply(subtract(1.0, cloud-density), 0.24)))
+        firm lit-term
+          multiply
+            clamp-unit(add(multiply(subtract(base-cloud, sun-sample), 4.6), 0.45))
+            0.86
 
-      firm rim-transmit, subtract(1.0, multiply(cloud-density, 0.60))
+        firm direct-lit
+          clamp-unit(add(lit-term, multiply(subtract(1.0, cloud-density), 0.24)))
 
-      firm silver-lining
-        multiply(multiply(multiply(sun-sixth, sun-dot), rim-transmit), 1.42)
+        firm rim-transmit, subtract(1.0, multiply(cloud-density, 0.60))
 
-      firm shadow-tint
-        make color
-          bind red, 0.13
-          bind green, 0.21
-          bind blue, 0.36
+        firm silver-lining
+          multiply(multiply(multiply(sun-sixth, sun-dot), rim-transmit), 1.42)
 
-      firm sunlit-tint
-        make color
-          bind red, 1.22
-          bind green, 1.08
-          bind blue, 0.90
+        firm shadow-tint
+          make color
+            bind red, 0.13
+            bind green, 0.21
+            bind blue, 0.36
 
-      firm lit-cloud
-        mix-color
-          bind first, shadow-tint
-          bind second, sunlit-tint
-          bind factor, direct-lit
+        firm sunlit-tint
+          make color
+            bind red, 1.22
+            bind green, 1.08
+            bind blue, 0.90
 
-      firm alpha, clamp-pair(cumulus-alpha, pair(0.0, 0.95))
+        firm lit-cloud
+          mix-color
+            bind first, shadow-tint
+            bind second, sunlit-tint
+            bind factor, direct-lit
 
-      save red
-        mix-pair pair(red, add(lit-cloud.red, multiply(silver-lining, 1.38)))
-          alpha
+        firm alpha
+          fork
+            case is-above(cumulus-alpha, 0.95)
+              0.95
+            miss
+              cumulus-alpha
 
-      save green
-        mix-pair
-          pair(green, add(lit-cloud.green, multiply(silver-lining, 0.94)))
-          alpha
+        save red
+          mix-scalar
+            bind start, red
+            bind finish, add(lit-cloud.red, multiply(silver-lining, 1.38))
+            bind factor, alpha
 
-      save blue
-        mix-pair pair(blue, add(lit-cloud.blue, multiply(silver-lining, 0.46)))
-          alpha
+        save green
+          mix-scalar
+            bind start, green
+            bind finish, add(lit-cloud.green, multiply(silver-lining, 0.94))
+            bind factor, alpha
 
-    case query.include-sun-disk
+        save blue
+          mix-scalar
+            bind start, blue
+            bind finish, add(lit-cloud.blue, multiply(silver-lining, 0.46))
+            bind factor, alpha
+
+    case
+      and
+        query.include-sun-disk
+        is-above(elevation, 0.08)
+
       firm scaled-x, multiply(direction.x, dome-distance)
       firm scaled-z, multiply(direction.z, dome-distance)
 
@@ -1263,17 +1619,41 @@ task sample-sky
         pair add(add(multiply(scaled-x, 0.32), multiply(scaled-z, 0.16)), 8.4)
           add(subtract(multiply(scaled-z, 0.92), multiply(scaled-x, 0.42)), 3.2)
 
-      firm cirrus-field, fractal-cloud-noise(cirrus-point, 3)
+      firm cirrus-field, cloud-noise-3-threshold(cirrus-point, 0.58)
 
-      firm cirrus-mask
-        multiply(smooth-ramp(pair(0.58, 0.78), cirrus-field), 0.26)
+      case is-above(cirrus-field, 0.58)
+        firm cirrus-mask
+          multiply
+            smooth-ramp
+              bind low, 0.58
+              bind high, 0.78
+              bind value, cirrus-field
+            0.26
 
-      firm cirrus-alpha
-        multiply(cirrus-mask, smooth-ramp(pair(0.08, 0.26), elevation))
+        firm cirrus-alpha
+          multiply cirrus-mask
+            smooth-ramp
+              bind low, 0.08
+              bind high, 0.26
+              bind value, elevation
 
-      save red, mix-pair(pair(red, 0.92), cirrus-alpha)
-      save green, mix-pair(pair(green, 0.88), cirrus-alpha)
-      save blue, mix-pair(pair(blue, 0.88), cirrus-alpha)
+        save red
+          mix-scalar
+            bind start, red
+            bind finish, 0.92
+            bind factor, cirrus-alpha
+
+        save green
+          mix-scalar
+            bind start, green
+            bind finish, 0.88
+            bind factor, cirrus-alpha
+
+        save blue
+          mix-scalar
+            bind start, blue
+            bind finish, 0.88
+            bind factor, cirrus-alpha
 
   back
     make color
@@ -1306,6 +1686,7 @@ task encode-srgb-byte
 
   case is-below(quantized, 0)
     back 0
+
   case is-above(quantized, 255)
     back 255
 
@@ -1330,19 +1711,16 @@ task shade-pixel
   take direction, like vector
   take camera, like vector
   take sun, like vector
+  take horizon-constants, like horizon-constants
   take height-limits, like plane-point
   take block-bounds, like list, like float
   take primary-height, like list, like float
-  take primary-displacement-x, like list, like float
-  take primary-displacement-z, like list, like float
-  take primary-slope-x, like list, like float
-  take primary-slope-z, like list, like float
+  take primary-displacement, like list, like float
+  take primary-slope, like list, like float
   take primary-jacobian, like list, like float
   take detail-height, like list, like float
-  take detail-displacement-x, like list, like float
-  take detail-displacement-z, like list, like float
-  take detail-slope-x, like list, like float
-  take detail-slope-z, like list, like float
+  take detail-displacement, like list, like float
+  take detail-slope, like list, like float
   take detail-jacobian, like list, like float
   like number
 
@@ -1375,6 +1753,42 @@ task shade-pixel
         3200.0
 
   firm block-scale, divide(32.0, 180.0)
+  firm block-size, divide(180.0, 32.0)
+
+  # Precompute ray inverse direction components for empty-cell
+  # conservative DDA skipping (zero divisions inside the march loop).
+  firm has-x-step
+    or
+      is-above(direction.x, 0.000001)
+      is-below(direction.x, -0.000001)
+
+  firm inverse-dir-x
+    fork
+      case has-x-step
+        divide(1.0, direction.x)
+      miss
+        0.0
+
+  firm has-z-step
+    or
+      is-above(direction.z, 0.000001)
+      is-below(direction.z, -0.000001)
+
+  firm inverse-dir-z
+    fork
+      case has-z-step
+        divide(1.0, direction.z)
+      miss
+        0.0
+
+  firm descending, is-below(direction.y, -0.000001)
+
+  firm inverse-dir-y
+    fork
+      case descending
+        divide(1.0, direction.y)
+      miss
+        0.0
 
   flex march-distance, start-distance
   flex previous-distance, start-distance
@@ -1390,37 +1804,98 @@ task shade-pixel
     firm sample-x, add(camera.x, multiply(direction.x, march-distance))
     firm sample-y, add(camera.y, multiply(direction.y, march-distance))
     firm sample-z, add(camera.z, multiply(direction.z, march-distance))
-    firm raw-block-x, to-number(round-down(multiply(sample-x, block-scale)))
-    firm raw-block-z, to-number(round-down(multiply(sample-z, block-scale)))
+    firm cell-x-floor, round-down(multiply(sample-x, block-scale))
+    firm cell-z-floor, round-down(multiply(sample-z, block-scale))
+    firm raw-block-x, to-number(cell-x-floor)
+    firm raw-block-z, to-number(cell-z-floor)
 
     firm block-slot
-      add shift-left(bitwise-and(raw-block-z, 31), 5)
-        bitwise-and(raw-block-x, 31)
+      bitwise-or shift-left(bitwise-and(raw-block-x, 31), 5)
+        bitwise-and(raw-block-z, 31)
 
-    case is-maximum(sample-y, block-bounds.get(block-slot))
-      firm material
-        invert-choppy-point
-          bind world-point, pair(sample-x, sample-z)
-          bind two-pass, is-maximum(march-distance, 85.0)
-          bind primary-displacement-x, primary-displacement-x
-          bind primary-displacement-z, primary-displacement-z
-          bind detail-displacement-x, detail-displacement-x
-          bind detail-displacement-z, detail-displacement-z
+    firm block-bound, block-bounds.get(block-slot)
 
-      firm water-y
-        sample-combined
-          bind primary-grid, primary-height
-          bind detail-grid, detail-height
-          bind point, material
+    fork
+      case is-maximum(sample-y, block-bound)
+        firm material
+          invert-choppy-point
+            bind world-point, pair(sample-x, sample-z)
+            bind two-pass, is-maximum(march-distance, 85.0)
+            bind primary-displacement, primary-displacement
+            bind detail-displacement, detail-displacement
 
-      case is-maximum(sample-y, water-y)
-        save hit-found, true
+        firm water-y
+          sample-combined-height
+            bind primary-height, primary-height
+            bind detail-height, detail-height
+            bind point, material
 
-    case not(hit-found)
-      save previous-distance, march-distance
+        fork
+          case is-maximum(sample-y, water-y)
+            save hit-found, true
+          miss
+            save previous-distance, march-distance
 
-      save march-distance
-        add(march-distance, add(0.09, multiply(0.015, march-distance)))
+            save march-distance
+              add(march-distance, add(0.09, multiply(0.015, march-distance)))
+
+      miss
+        # Ray is strictly above this 5.625m cell's conservative
+        # height ceiling: leap directly to the cell exit or ceiling
+        # entry while preserving a tight above-water bracket.
+        firm normal-step, add(0.09, multiply(0.015, march-distance))
+
+        firm exit-x
+          fork
+            case is-above(direction.x, 0.000001)
+              multiply
+                subtract(multiply(add(cell-x-floor, 1.0), block-size), sample-x)
+                inverse-dir-x
+            case is-below(direction.x, -0.000001)
+              multiply
+                subtract(multiply(cell-x-floor, block-size), sample-x)
+                inverse-dir-x
+            miss
+              1000000.0
+
+        firm exit-z
+          fork
+            case is-above(direction.z, 0.000001)
+              multiply
+                subtract(multiply(add(cell-z-floor, 1.0), block-size), sample-z)
+                inverse-dir-z
+            case is-below(direction.z, -0.000001)
+              multiply
+                subtract(multiply(cell-z-floor, block-size), sample-z)
+                inverse-dir-z
+            miss
+              1000000.0
+
+        firm exit-y
+          fork
+            case descending
+              multiply(subtract(block-bound, sample-y), inverse-dir-y)
+            miss
+              1000000.0
+
+        flex cell-jump, exit-x
+
+        case is-below(exit-z, cell-jump)
+          save cell-jump, exit-z
+
+        case is-below(exit-y, cell-jump)
+          save cell-jump, exit-y
+
+        fork
+          case is-above(cell-jump, normal-step)
+            save previous-distance
+              add(march-distance, subtract(cell-jump, 0.001))
+
+            save march-distance, add(march-distance, add(cell-jump, 0.001))
+
+          miss
+            save previous-distance, march-distance
+            save march-distance, add(march-distance, normal-step)
 
     save march-step, add(march-step, 1)
 
@@ -1454,15 +1929,13 @@ task shade-pixel
       invert-choppy-point
         bind world-point, middle-point
         bind two-pass, near-field
-        bind primary-displacement-x, primary-displacement-x
-        bind primary-displacement-z, primary-displacement-z
-        bind detail-displacement-x, detail-displacement-x
-        bind detail-displacement-z, detail-displacement-z
+        bind primary-displacement, primary-displacement
+        bind detail-displacement, detail-displacement
 
     firm middle-water
-      sample-combined
-        bind primary-grid, primary-height
-        bind detail-grid, detail-height
+      sample-combined-height
+        bind primary-height, primary-height
+        bind detail-height, detail-height
         bind point, middle-material
 
     fork
@@ -1484,55 +1957,72 @@ task shade-pixel
     invert-choppy-point
       bind world-point, hit-point
       bind two-pass, true
-      bind primary-displacement-x, primary-displacement-x
-      bind primary-displacement-z, primary-displacement-z
-      bind detail-displacement-x, detail-displacement-x
-      bind detail-displacement-z, detail-displacement-z
+      bind primary-displacement, primary-displacement
+      bind detail-displacement, detail-displacement
 
   # Cold surface fetch: distance-filtered slopes, foreground
   # capillary ripples, Jacobian.
-  firm primary-point, scale-point(material, divide(256.0, 180.0))
-  firm detail-point, scale-point(material, divide(256.0, 23.0))
+  firm primary-x, multiply(material.x, divide(256.0, 180.0))
+  firm primary-z, multiply(material.z, divide(256.0, 180.0))
+  firm detail-x, multiply(material.x, divide(256.0, 23.0))
+  firm detail-z, multiply(material.z, divide(256.0, 23.0))
   firm detail-fade, exponent(multiply(-0.0048, hit-distance))
 
+  firm primary-slope-pair
+    sample-bilinear-pair
+      bind grid, primary-slope
+      bind scaled-x, primary-x
+      bind scaled-z, primary-z
+
+  firm detail-slope-pair
+    sample-bilinear-pair
+      bind grid, detail-slope
+      bind scaled-x, detail-x
+      bind scaled-z, detail-z
+
   firm base-slope-x
-    add sample-bilinear(primary-slope-x, primary-point)
-      multiply(sample-bilinear(detail-slope-x, detail-point), detail-fade)
+    add(primary-slope-pair.x, multiply(detail-slope-pair.x, detail-fade))
 
   firm base-slope-z
-    add sample-bilinear(primary-slope-z, primary-point)
-      multiply(sample-bilinear(detail-slope-z, detail-point), detail-fade)
+    add(primary-slope-pair.z, multiply(detail-slope-pair.z, detail-fade))
 
-  firm ripple-fade, exponent(multiply(-0.036, hit-distance))
+  flex total-slope-x, base-slope-x
+  flex total-slope-z, base-slope-z
 
-  firm ripple-warp
-    multiply
-      subtract(value-noise(multiply(material.x, 4.4), multiply(material.z, 4.4)), 0.5)
-      1.6
+  case is-below(hit-distance, 320.0)
+    firm ripple-fade, exponent(multiply(-0.036, hit-distance))
 
-  firm wave-one
-    cosine
-      add(add(multiply(material.x, 9.5), multiply(material.z, 11.2)), ripple-warp)
+    firm ripple-warp
+      multiply
+        subtract(value-noise(multiply(material.x, 4.4), multiply(material.z, 4.4)), 0.5)
+        1.6
 
-  firm wave-two
-    cosine(subtract(multiply(material.x, 16.4), multiply(material.z, 13.1)))
+    firm wave-one
+      cosine
+        add(add(multiply(material.x, 9.5), multiply(material.z, 11.2)), ripple-warp)
 
-  firm wave-three
-    cosine(add(multiply(material.x, 27.3), multiply(material.z, 29.8)))
+    firm wave-two
+      cosine(subtract(multiply(material.x, 16.4), multiply(material.z, 13.1)))
 
-  firm micro-x
-    add add(multiply(wave-one, 0.024), multiply(wave-two, 0.015))
-      multiply(wave-three, 0.009)
+    firm wave-three
+      cosine(add(multiply(material.x, 27.3), multiply(material.z, 29.8)))
 
-  firm micro-z
-    add add(multiply(wave-one, 0.027), multiply(wave-two, -0.012))
-      multiply(wave-three, 0.010)
+    firm micro-x
+      add add(multiply(wave-one, 0.024), multiply(wave-two, 0.015))
+        multiply(wave-three, 0.009)
+
+    firm micro-z
+      add add(multiply(wave-one, 0.027), multiply(wave-two, -0.012))
+        multiply(wave-three, 0.010)
+
+    save total-slope-x, add(base-slope-x, multiply(ripple-fade, micro-x))
+    save total-slope-z, add(base-slope-z, multiply(ripple-fade, micro-z))
 
   firm raw-normal
     make vector
-      bind x, subtract(0.0, add(base-slope-x, multiply(ripple-fade, micro-x)))
+      bind x, subtract(0.0, total-slope-x)
       bind y, 1.0
-      bind z, subtract(0.0, add(base-slope-z, multiply(ripple-fade, micro-z)))
+      bind z, subtract(0.0, total-slope-z)
 
   firm normal, normalize-vector(raw-normal)
 
@@ -1572,40 +2062,57 @@ task shade-pixel
 
   # Deep sapphire troughs and backlit emerald-turquoise crest
   # subsurface scatter.
+  firm primary-jac
+    sample-bilinear
+      bind grid, primary-jacobian
+      bind scaled-x, primary-x
+      bind scaled-z, primary-z
+
+  firm detail-jac
+    sample-bilinear
+      bind grid, detail-jacobian
+      bind scaled-x, detail-x
+      bind scaled-z, detail-z
+
   firm combined-jacobian
-    add multiply(sample-bilinear(primary-jacobian, primary-point), 0.55)
-      multiply(sample-bilinear(detail-jacobian, detail-point), 0.45)
+    add(multiply(primary-jac, 0.55), multiply(detail-jac, 0.45))
 
   firm normal-dot-sun, clamp-unit(dot-vector(normal, sun))
+  flex subsurface, 0.0
 
-  firm raw-scatter
-    make vector
-      bind x, add(subtract(0.0, sun.x), multiply(normal.x, 0.42))
-      bind y, add(subtract(0.0, sun.y), multiply(normal.y, 0.42))
-      bind z, add(subtract(0.0, sun.z), multiply(normal.z, 0.42))
+  case is-above(hit-y, 0.22)
+    firm crest-height
+      smooth-ramp
+        bind low, 0.22
+        bind high, 1.95
+        bind value, hit-y
 
-  firm back-dot
-    clamp-unit(dot-vector(view, normalize-vector(raw-scatter)))
+    firm raw-scatter
+      make vector
+        bind x, add(subtract(0.0, sun.x), multiply(normal.x, 0.42))
+        bind y, add(subtract(0.0, sun.y), multiply(normal.y, 0.42))
+        bind z, add(subtract(0.0, sun.z), multiply(normal.z, 0.42))
 
-  firm back-power
-    multiply multiply(multiply(back-dot, back-dot), back-dot)
-      square-root(back-dot)
+    firm back-dot
+      clamp-unit(dot-vector(view, normalize-vector(raw-scatter)))
 
-  firm crest-height, smooth-ramp(pair(0.22, 1.95), hit-y)
+    firm back-power
+      multiply multiply(multiply(back-dot, back-dot), back-dot)
+        square-root(back-dot)
 
-  firm thin-crest
-    clamp-unit(multiply(subtract(1.08, combined-jacobian), 0.92))
+    firm thin-crest
+      clamp-unit(multiply(subtract(1.08, combined-jacobian), 0.92))
 
-  firm subsurface-shape
-    multiply(crest-height, add(0.58, multiply(thin-crest, 0.68)))
+    firm subsurface-shape
+      multiply(crest-height, add(0.58, multiply(thin-crest, 0.68)))
 
-  firm ambient-scatter
-    multiply(add(multiply(normal-dot-sun, 0.40), 0.24), 0.32)
+    firm ambient-scatter
+      multiply(add(multiply(normal-dot-sun, 0.40), 0.24), 0.32)
 
-  firm subsurface
-    multiply
-      multiply(subsurface-shape, add(multiply(back-power, 1.62), ambient-scatter))
-      exponent(multiply(-0.0038, hit-distance))
+    save subsurface
+      multiply
+        multiply(subsurface-shape, add(multiply(back-power, 1.62), ambient-scatter))
+        exponent(multiply(-0.0038, hit-distance))
 
   firm depth-lit, add(0.45, multiply(0.55, normal.y))
 
@@ -1668,65 +2175,87 @@ task shade-pixel
     multiply(divide(specular-top, specular-bottom), normal-dot-sun)
 
   # Multi-scale lacy whitecap crest foam with perforated seafoam
-  # lace and spindrift.
-  firm slope-steepness
-    add multiply(base-slope-x, base-slope-x)
-      multiply(base-slope-z, base-slope-z)
+  # lace and spindrift. Skip all four noise evaluations whenever
+  # crest-fold cannot possibly reach either smooth-ramp threshold.
+  flex foam-amount, 0.0
 
-  firm fold-signal
-    add(subtract(0.95, combined-jacobian), multiply(slope-steepness, 0.36))
+  case is-above(hit-y, 0.48)
+    firm slope-steepness
+      add multiply(base-slope-x, base-slope-x)
+        multiply(base-slope-z, base-slope-z)
 
-  firm crest-fold
-    multiply clamp-unit(multiply(fold-signal, 3.10))
-      smooth-ramp(pair(0.48, 1.48), hit-y)
+    firm fold-signal
+      add(subtract(0.95, combined-jacobian), multiply(slope-steepness, 0.36))
 
-  firm foam-low
-    multiply
-      value-noise(multiply(material.x, 2.4), multiply(material.z, 2.4))
-      0.36
+    case is-above(fold-signal, 0.0)
+      firm crest-fold
+        multiply clamp-unit(multiply(fold-signal, 3.10))
+          smooth-ramp
+            bind low, 0.48
+            bind high, 1.48
+            bind value, hit-y
 
-  firm foam-mid
-    multiply
-      value-noise(multiply(material.x, 7.1), multiply(material.z, 7.1))
-      0.34
+      case is-above(crest-fold, 0.01388)
+        firm foam-low
+          multiply
+            value-noise(multiply(material.x, 2.4), multiply(material.z, 2.4))
+            0.36
 
-  firm foam-high
-    multiply
-      value-noise(multiply(material.x, 18.5), multiply(material.z, 18.5))
-      0.30
+        firm foam-mid
+          multiply
+            value-noise(multiply(material.x, 7.1), multiply(material.z, 7.1))
+            0.34
 
-  firm foam-detail, add(add(foam-low, foam-mid), foam-high)
+        firm foam-high
+          multiply
+            value-noise(multiply(material.x, 18.5), multiply(material.z, 18.5))
+            0.30
 
-  firm crest-input
-    subtract add(multiply(crest-fold, 1.44), multiply(foam-detail, 0.88))
-      0.48
+        firm foam-detail, add(add(foam-low, foam-mid), foam-high)
 
-  firm crest-foam, smooth-ramp(pair(0.42, 0.72), crest-input)
+        firm crest-input
+          subtract add(multiply(crest-fold, 1.44), multiply(foam-detail, 0.88))
+            0.48
 
-  firm wind-along
-    add(multiply(material.x, 0.65), multiply(material.z, 0.76))
+        firm crest-foam
+          smooth-ramp
+            bind low, 0.42
+            bind high, 0.72
+            bind value, crest-input
 
-  firm wind-across
-    subtract(multiply(material.z, 0.65), multiply(material.x, 0.76))
+        flex spindrift, 0.0
 
-  firm streak-noise
-    value-noise(multiply(wind-along, 0.44), multiply(wind-across, 2.45))
+        case is-above(crest-fold, 0.13)
+          firm wind-along
+            add(multiply(material.x, 0.65), multiply(material.z, 0.76))
 
-  firm wisp-input
-    add(multiply(crest-fold, 0.76), multiply(streak-noise, 0.46))
+          firm wind-across
+            subtract(multiply(material.z, 0.65), multiply(material.x, 0.76))
 
-  firm spindrift
-    multiply(smooth-ramp(pair(0.56, 0.86), wisp-input), 0.34)
+          firm streak-noise
+            value-noise(multiply(wind-along, 0.44), multiply(wind-across, 2.45))
 
-  firm raw-foam
-    fork
-      case is-above(crest-foam, spindrift)
-        crest-foam
-      miss
-        spindrift
+          firm wisp-input
+            add(multiply(crest-fold, 0.76), multiply(streak-noise, 0.46))
 
-  firm foam-amount
-    multiply clamp-unit(raw-foam), exponent(multiply(-0.0008, hit-distance))
+          save spindrift
+            multiply
+              smooth-ramp
+                bind low, 0.56
+                bind high, 0.86
+                bind value, wisp-input
+              0.34
+
+        firm raw-foam
+          fork
+            case is-above(crest-foam, spindrift)
+              crest-foam
+            miss
+              spindrift
+
+        save foam-amount
+          multiply clamp-unit(raw-foam)
+            exponent(multiply(-0.0008, hit-distance))
 
   firm specular-damp, subtract(1.0, multiply(foam-amount, 0.88))
 
@@ -1762,32 +2291,34 @@ task shade-pixel
         bind second, thick-foam
         bind factor, foam-amount
 
-    save water-red, mix-pair(pair(water-red, foam-color.red), foam-amount)
+    save water-red
+      mix-scalar
+        bind start, water-red
+        bind finish, foam-color.red
+        bind factor, foam-amount
 
     save water-green
-      mix-pair(pair(water-green, foam-color.green), foam-amount)
+      mix-scalar
+        bind start, water-green
+        bind finish, foam-color.green
+        bind factor, foam-amount
 
     save water-blue
-      mix-pair(pair(water-blue, foam-color.blue), foam-amount)
+      mix-scalar
+        bind start, water-blue
+        bind finish, foam-color.blue
+        bind factor, foam-amount
 
-  # Atmospheric marine horizon haze.
+  # Atmospheric marine horizon haze using hoisted zenith constants.
   firm haze-factor
     subtract(1.0, exponent(multiply(-0.0016, hit-distance)))
 
-  firm horizon-direction
-    make vector
-      bind x, direction.x
-      bind y, 0.012
-      bind z, direction.z
-
-  firm horizon-request
-    make sky-query
-      bind direction, horizon-direction
+  firm horizon-color
+    sample-horizon-sky
+      bind direction-x, direction.x
+      bind direction-z, direction.z
       bind sun, sun
-      bind include-sun-disk, false
-      bind include-clouds, false
-
-  firm horizon-color, sample-sky(horizon-request)
+      bind constants, horizon-constants
 
   firm shaded-water
     make color
@@ -1833,6 +2364,27 @@ task build-checksum-table
 
   back table
 
+task crc-step
+  take checksum, like number
+  take octet, like number
+  take checksum-table, like list, like number
+  like number
+
+  firm table-index, bitwise-and(bitwise-exclusive-or(checksum, octet), 255)
+  firm lookup, checksum-table.get(table-index)
+
+  back bitwise-exclusive-or(unsigned-shift-right(checksum, 8), lookup)
+
+task append-big-endian-word
+  take builder, like byte-builder
+  take value, like number
+  like void
+
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 24), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 16), 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(value, 8), 255))
+  builder.append-byte(bitwise-and(value, 255))
+
 task make-png-stream
   take reserve-bytes, like number
   like png-stream
@@ -1854,16 +2406,7 @@ task write-raw-word
   take value, like number
   like void
 
-  stream.builder.append-byte
-    bitwise-and(unsigned-shift-right(value, 24), 255)
-
-  stream.builder.append-byte
-    bitwise-and(unsigned-shift-right(value, 16), 255)
-
-  stream.builder.append-byte
-    bitwise-and(unsigned-shift-right(value, 8), 255)
-
-  stream.builder.append-byte(bitwise-and(value, 255))
+  append-big-endian-word(stream.builder, value)
 
 task write-checked-byte
   take stream, like png-stream
@@ -1872,13 +2415,11 @@ task write-checked-byte
 
   stream.builder.append-byte(octet)
 
-  firm table-index
-    bitwise-and(bitwise-exclusive-or(stream.checksum, octet), 255)
-
-  firm lookup, stream.checksum-table.get(table-index)
-
   save stream.checksum
-    bitwise-exclusive-or(unsigned-shift-right(stream.checksum, 8), lookup)
+    crc-step
+      bind checksum, stream.checksum
+      bind octet, octet
+      bind checksum-table, stream.checksum-table
 
 task write-checked-word
   take stream, like png-stream
@@ -1911,16 +2452,6 @@ task finish-chunk
 
   write-raw-word stream, bitwise-exclusive-or(stream.checksum, 4294967295)
 
-task write-adler-byte
-  take stream, like png-stream
-  take octet, like number
-  like void
-
-  write-checked-byte(stream, octet)
-
-  save stream.adler-low, add(stream.adler-low, octet)
-  save stream.adler-high, add(stream.adler-high, stream.adler-low)
-
 task band-row-boundary
   take band-index, like number
   take band-count, like number
@@ -1929,22 +2460,26 @@ task band-row-boundary
 
   case is-equal(band-index, 0)
     back 0
+
   case is-minimum(band-index, band-count)
     back height
 
-  # Allocate 2 pure-sky bands (zero FFT), 9 horizon/mid-ocean
-  # bands, and 5 foreground bands.
-  firm fraction, divide(to-decimal(band-index), to-decimal(band-count))
+  # Allocate 2 pure-sky bands covering all 478 sky rows (zero FFT),
+  # then 16 equal-cost ocean bands weighted for uniform finish time.
+  firm sky-bands, 2
 
-  firm curved
-    fork
-      case is-below(fraction, 0.13)
-        multiply(fraction, 3.0)
-      case is-below(fraction, 0.69)
-        add(0.39, multiply(subtract(fraction, 0.13), 0.50))
-      miss
-        add(0.67, multiply(subtract(fraction, 0.69), 1.064516))
+  case is-maximum(band-index, sky-bands)
+    firm sky-fraction, divide(to-decimal(band-index), to-decimal(sky-bands))
 
+    firm sky-row
+      to-number(add(multiply(multiply(sky-fraction, 0.398), to-decimal(height)), 0.5))
+
+    back sky-row
+
+  firm ocean-index, subtract(band-index, sky-bands)
+  firm ocean-bands, subtract(band-count, sky-bands)
+  firm ocean-fraction, divide(to-decimal(ocean-index), to-decimal(ocean-bands))
+  firm curved, add(0.398, multiply(ocean-fraction, 0.602))
   firm boundary, to-number(add(multiply(curved, to-decimal(height)), 0.5))
 
   case is-above(boundary, height)
@@ -1952,10 +2487,10 @@ task band-row-boundary
 
   back boundary
 
-task encode-sky-band
+task encode-sky-band-raw
   take slice, like band-slice
   take sun, like vector
-  like band-packet
+  like raw-band-packet
 
   firm start-row, slice.start-row
   firm band-rows, slice.band-rows
@@ -1976,12 +2511,43 @@ task encode-sky-band
     divide(add(band-rows, subtract(rows-per-block, 1)), rows-per-block)
 
   firm payload-length, add(raw-band-bytes, multiply(block-count, 5))
-  firm stream, make-png-stream(add(payload-length, 16))
+  firm builder, make-byte-builder()
+  firm checksum-table, build-checksum-table()
 
-  begin-chunk
-    bind stream, stream
-    bind payload-length, payload-length
-    bind chunk-tag, 1229209940
+  builder.reserve(add(payload-length, 16))
+  append-big-endian-word(builder, payload-length)
+
+  flex checksum, 4294967295
+  flex adler-low, 1
+  flex adler-high, 0
+
+  builder.append-byte(73)
+  save checksum
+    crc-step
+      bind checksum, checksum
+      bind octet, 73
+      bind checksum-table, checksum-table
+
+  builder.append-byte(68)
+  save checksum
+    crc-step
+      bind checksum, checksum
+      bind octet, 68
+      bind checksum-table, checksum-table
+
+  builder.append-byte(65)
+  save checksum
+    crc-step
+      bind checksum, checksum
+      bind octet, 65
+      bind checksum-table, checksum-table
+
+  builder.append-byte(84)
+  save checksum
+    crc-step
+      bind checksum, checksum
+      bind octet, 84
+      bind checksum-table, checksum-table
 
   flex block-index, 0
 
@@ -2010,17 +2576,45 @@ task encode-sky-band
           0
 
     firm complement, bitwise-exclusive-or(block-bytes, 65535)
+    firm len-low, bitwise-and(block-bytes, 255)
+    firm len-high, bitwise-and(unsigned-shift-right(block-bytes, 8), 255)
+    firm comp-low, bitwise-and(complement, 255)
+    firm comp-high, bitwise-and(unsigned-shift-right(complement, 8), 255)
 
-    write-checked-byte(stream, final-flag)
-    write-checked-byte(stream, bitwise-and(block-bytes, 255))
+    builder.append-byte(final-flag)
+    save checksum
+      crc-step
+        bind checksum, checksum
+        bind octet, final-flag
+        bind checksum-table, checksum-table
 
-    write-checked-byte stream
-      bitwise-and(unsigned-shift-right(block-bytes, 8), 255)
+    builder.append-byte(len-low)
+    save checksum
+      crc-step
+        bind checksum, checksum
+        bind octet, len-low
+        bind checksum-table, checksum-table
 
-    write-checked-byte(stream, bitwise-and(complement, 255))
+    builder.append-byte(len-high)
+    save checksum
+      crc-step
+        bind checksum, checksum
+        bind octet, len-high
+        bind checksum-table, checksum-table
 
-    write-checked-byte stream
-      bitwise-and(unsigned-shift-right(complement, 8), 255)
+    builder.append-byte(comp-low)
+    save checksum
+      crc-step
+        bind checksum, checksum
+        bind octet, comp-low
+        bind checksum-table, checksum-table
+
+    builder.append-byte(comp-high)
+    save checksum
+      crc-step
+        bind checksum, checksum
+        bind octet, comp-high
+        bind checksum-table, checksum-table
 
     flex block-step, 0
 
@@ -2040,7 +2634,14 @@ task encode-sky-band
       firm vertical-depth-square
         add(multiply(ray-y, ray-y), multiply(ray-z, ray-z))
 
-      write-adler-byte(stream, 0)
+      builder.append-byte(0)
+      save checksum
+        crc-step
+          bind checksum, checksum
+          bind octet, 0
+          bind checksum-table, checksum-table
+
+      save adler-high, add(adler-high, adler-low)
 
       flex column, 0
 
@@ -2070,54 +2671,66 @@ task encode-sky-band
             bind include-clouds, true
 
         firm packed-color, pack-color(sample-sky(sky-request))
+        firm red-byte, bitwise-and(unsigned-shift-right(packed-color, 16), 255)
+        firm green-byte, bitwise-and(unsigned-shift-right(packed-color, 8), 255)
+        firm blue-byte, bitwise-and(packed-color, 255)
 
-        write-adler-byte stream
-          bitwise-and(unsigned-shift-right(packed-color, 16), 255)
+        builder.append-byte(red-byte)
+        save checksum
+          crc-step
+            bind checksum, checksum
+            bind octet, red-byte
+            bind checksum-table, checksum-table
 
-        write-adler-byte stream
-          bitwise-and(unsigned-shift-right(packed-color, 8), 255)
+        builder.append-byte(green-byte)
+        save checksum
+          crc-step
+            bind checksum, checksum
+            bind octet, green-byte
+            bind checksum-table, checksum-table
 
-        write-adler-byte(stream, bitwise-and(packed-color, 255))
+        builder.append-byte(blue-byte)
+        save checksum
+          crc-step
+            bind checksum, checksum
+            bind octet, blue-byte
+            bind checksum-table, checksum-table
 
+        firm after-red, add(adler-low, red-byte)
+        firm after-green, add(after-red, green-byte)
+        firm after-blue, add(after-green, blue-byte)
+
+        save adler-high
+          add(adler-high, add(add(after-red, after-green), after-blue))
+
+        save adler-low, after-blue
         save column, add(column, 1)
 
-      save stream.adler-low, modulo(stream.adler-low, 65521)
-      save stream.adler-high, modulo(stream.adler-high, 65521)
+      save adler-low, modulo(adler-low, 65521)
+      save adler-high, modulo(adler-high, 65521)
       save block-step, add(block-step, 1)
 
     save block-index, add(block-index, 1)
 
-  finish-chunk(stream)
+  append-big-endian-word(builder, bitwise-exclusive-or(checksum, 4294967295))
 
   back
-    make band-packet
-      bind chunk-text, to-base64(stream.builder.finish())
-      bind adler-low, stream.adler-low
-      bind adler-high, stream.adler-high
+    make raw-band-packet
+      bind payload, builder.finish()
+      bind adler-low, adler-low
+      bind adler-high, adler-high
       bind raw-length, raw-band-bytes
 
-task render-band-packet
-  take band-index, like number
-  take band-count, like number
-  take width, like number
-  take height, like number
+task render-ocean-band-raw
+  take slice, like band-slice
   take phase-time, like float
-  like band-packet
+  like raw-band-packet
 
-  firm start-row
-    band-row-boundary
-      bind band-index, band-index
-      bind band-count, band-count
-      bind height, height
-
-  firm end-row
-    band-row-boundary
-      bind band-index, add(band-index, 1)
-      bind band-count, band-count
-      bind height, height
-
-  firm band-rows, subtract(end-row, start-row)
-  firm is-last-band, is-equal(add(band-index, 1), band-count)
+  firm start-row, slice.start-row
+  firm band-rows, slice.band-rows
+  firm is-last-band, slice.is-last-band
+  firm width, slice.width
+  firm height, slice.height
 
   firm raw-sun
     make vector
@@ -2129,28 +2742,20 @@ task render-band-packet
 
   # Pure-sky bands never intersect the ocean heightfield, so
   # skip 2D FFT synthesis on those threads.
+  firm bottom-row, subtract(add(start-row, band-rows), 1)
+
   firm bottom-screen-y
     subtract 1.0
-      divide multiply(add(to-decimal(subtract(end-row, 1)), 0.5), 2.0)
-        to-decimal(height)
+      divide(multiply(add(to-decimal(bottom-row), 0.5), 2.0), to-decimal(height))
 
   firm bottom-ray-y
     add(multiply(bottom-screen-y, 0.990151), multiply(1.35, -0.140))
 
   case is-above(bottom-ray-y, 0.01)
-    firm sky-slice
-      make band-slice
-        bind start-row, start-row
-        bind band-rows, band-rows
-        bind is-last-band, is-last-band
-        bind width, width
-        bind height, height
+    back encode-sky-band-raw(slice, sun)
 
-    back encode-sky-band(sky-slice, sun)
-
-  firm bit-reverse, build-bit-reverse-table()
-  firm twiddle-cosine, build-twiddle-table(false)
-  firm twiddle-sine, build-twiddle-table(true)
+  firm base4-reverse, build-base4-reverse-table()
+  firm twiddle-table, build-twiddle-table()
 
   # Primary 180m deep swells and 23m wind chop with contractive
   # choppiness for smooth, artifact-free raymarch inversion.
@@ -2182,17 +2787,15 @@ task render-band-packet
     synthesize-cascade
       bind settings, primary-settings
       bind phase-time, phase-time
-      bind bit-reverse, bit-reverse
-      bind twiddle-cosine, twiddle-cosine
-      bind twiddle-sine, twiddle-sine
+      bind base4-reverse, base4-reverse
+      bind twiddle-table, twiddle-table
 
   firm detail
     synthesize-cascade
       bind settings, detail-settings
       bind phase-time, phase-time
-      bind bit-reverse, bit-reverse
-      bind twiddle-cosine, twiddle-cosine
-      bind twiddle-sine, twiddle-sine
+      bind base4-reverse, base4-reverse
+      bind twiddle-table, twiddle-table
 
   firm block-bounds
     build-block-bounds(primary.height, detail.maximum-height)
@@ -2200,6 +2803,8 @@ task render-band-packet
   firm height-limits
     pair subtract(add(primary.minimum-height, detail.minimum-height), 0.25)
       add(add(primary.maximum-height, detail.maximum-height), 0.25)
+
+  firm horizon-constants, build-horizon-constants()
 
   firm camera
     make vector
@@ -2215,7 +2820,7 @@ task render-band-packet
   firm aspect, divide(width-float, height-float)
 
   # Encode this band directly into a complete PNG IDAT chunk
-  # with CRC-32 and Adler-32.
+  # with local scalar CRC-32 and Adler-32.
   firm row-bytes, add(1, multiply(width, 3))
   firm raw-band-bytes, multiply(band-rows, row-bytes)
   firm rows-per-block, divide(65535, row-bytes)
@@ -2224,12 +2829,43 @@ task render-band-packet
     divide(add(band-rows, subtract(rows-per-block, 1)), rows-per-block)
 
   firm payload-length, add(raw-band-bytes, multiply(block-count, 5))
-  firm stream, make-png-stream(add(payload-length, 16))
+  firm builder, make-byte-builder()
+  firm checksum-table, build-checksum-table()
 
-  begin-chunk
-    bind stream, stream
-    bind payload-length, payload-length
-    bind chunk-tag, 1229209940
+  builder.reserve(add(payload-length, 16))
+  append-big-endian-word(builder, payload-length)
+
+  flex checksum, 4294967295
+  flex adler-low, 1
+  flex adler-high, 0
+
+  builder.append-byte(73)
+  save checksum
+    crc-step
+      bind checksum, checksum
+      bind octet, 73
+      bind checksum-table, checksum-table
+
+  builder.append-byte(68)
+  save checksum
+    crc-step
+      bind checksum, checksum
+      bind octet, 68
+      bind checksum-table, checksum-table
+
+  builder.append-byte(65)
+  save checksum
+    crc-step
+      bind checksum, checksum
+      bind octet, 65
+      bind checksum-table, checksum-table
+
+  builder.append-byte(84)
+  save checksum
+    crc-step
+      bind checksum, checksum
+      bind octet, 84
+      bind checksum-table, checksum-table
 
   flex block-index, 0
 
@@ -2258,17 +2894,45 @@ task render-band-packet
           0
 
     firm complement, bitwise-exclusive-or(block-bytes, 65535)
+    firm len-low, bitwise-and(block-bytes, 255)
+    firm len-high, bitwise-and(unsigned-shift-right(block-bytes, 8), 255)
+    firm comp-low, bitwise-and(complement, 255)
+    firm comp-high, bitwise-and(unsigned-shift-right(complement, 8), 255)
 
-    write-checked-byte(stream, final-flag)
-    write-checked-byte(stream, bitwise-and(block-bytes, 255))
+    builder.append-byte(final-flag)
+    save checksum
+      crc-step
+        bind checksum, checksum
+        bind octet, final-flag
+        bind checksum-table, checksum-table
 
-    write-checked-byte stream
-      bitwise-and(unsigned-shift-right(block-bytes, 8), 255)
+    builder.append-byte(len-low)
+    save checksum
+      crc-step
+        bind checksum, checksum
+        bind octet, len-low
+        bind checksum-table, checksum-table
 
-    write-checked-byte(stream, bitwise-and(complement, 255))
+    builder.append-byte(len-high)
+    save checksum
+      crc-step
+        bind checksum, checksum
+        bind octet, len-high
+        bind checksum-table, checksum-table
 
-    write-checked-byte stream
-      bitwise-and(unsigned-shift-right(complement, 8), 255)
+    builder.append-byte(comp-low)
+    save checksum
+      crc-step
+        bind checksum, checksum
+        bind octet, comp-low
+        bind checksum-table, checksum-table
+
+    builder.append-byte(comp-high)
+    save checksum
+      crc-step
+        bind checksum, checksum
+        bind octet, comp-high
+        bind checksum-table, checksum-table
 
     flex block-step, 0
 
@@ -2288,7 +2952,14 @@ task render-band-packet
       firm vertical-depth-square
         add(multiply(ray-y, ray-y), multiply(ray-z, ray-z))
 
-      write-adler-byte(stream, 0)
+      builder.append-byte(0)
+      save checksum
+        crc-step
+          bind checksum, checksum
+          bind octet, 0
+          bind checksum-table, checksum-table
+
+      save adler-high, add(adler-high, adler-low)
 
       flex column, 0
 
@@ -2315,51 +2986,109 @@ task render-band-packet
             bind direction, ray-direction
             bind camera, camera
             bind sun, sun
+            bind horizon-constants, horizon-constants
             bind height-limits, height-limits
             bind block-bounds, block-bounds
             bind primary-height, primary.height
-            bind primary-displacement-x, primary.displacement-x
-            bind primary-displacement-z, primary.displacement-z
-            bind primary-slope-x, primary.slope-x
-            bind primary-slope-z, primary.slope-z
+            bind primary-displacement, primary.displacement
+            bind primary-slope, primary.slope
             bind primary-jacobian, primary.jacobian
             bind detail-height, detail.height
-            bind detail-displacement-x, detail.displacement-x
-            bind detail-displacement-z, detail.displacement-z
-            bind detail-slope-x, detail.slope-x
-            bind detail-slope-z, detail.slope-z
+            bind detail-displacement, detail.displacement
+            bind detail-slope, detail.slope
             bind detail-jacobian, detail.jacobian
 
-        write-adler-byte stream
-          bitwise-and(unsigned-shift-right(packed-color, 16), 255)
+        firm red-byte, bitwise-and(unsigned-shift-right(packed-color, 16), 255)
+        firm green-byte, bitwise-and(unsigned-shift-right(packed-color, 8), 255)
+        firm blue-byte, bitwise-and(packed-color, 255)
 
-        write-adler-byte stream
-          bitwise-and(unsigned-shift-right(packed-color, 8), 255)
+        builder.append-byte(red-byte)
+        save checksum
+          crc-step
+            bind checksum, checksum
+            bind octet, red-byte
+            bind checksum-table, checksum-table
 
-        write-adler-byte(stream, bitwise-and(packed-color, 255))
+        builder.append-byte(green-byte)
+        save checksum
+          crc-step
+            bind checksum, checksum
+            bind octet, green-byte
+            bind checksum-table, checksum-table
 
+        builder.append-byte(blue-byte)
+        save checksum
+          crc-step
+            bind checksum, checksum
+            bind octet, blue-byte
+            bind checksum-table, checksum-table
+
+        firm after-red, add(adler-low, red-byte)
+        firm after-green, add(after-red, green-byte)
+        firm after-blue, add(after-green, blue-byte)
+
+        save adler-high
+          add(adler-high, add(add(after-red, after-green), after-blue))
+
+        save adler-low, after-blue
         save column, add(column, 1)
 
-      save stream.adler-low, modulo(stream.adler-low, 65521)
-      save stream.adler-high, modulo(stream.adler-high, 65521)
+      save adler-low, modulo(adler-low, 65521)
+      save adler-high, modulo(adler-high, 65521)
       save block-step, add(block-step, 1)
 
     save block-index, add(block-index, 1)
 
-  finish-chunk(stream)
+  append-big-endian-word(builder, bitwise-exclusive-or(checksum, 4294967295))
+
+  back
+    make raw-band-packet
+      bind payload, builder.finish()
+      bind adler-low, adler-low
+      bind adler-high, adler-high
+      bind raw-length, raw-band-bytes
+
+task render-band-packet
+  take band-index, like number
+  take band-count, like number
+  take width, like number
+  take height, like number
+  take phase-time, like float
+  like band-packet
+
+  firm start-row
+    band-row-boundary
+      bind band-index, band-index
+      bind band-count, band-count
+      bind height, height
+
+  firm end-row
+    band-row-boundary
+      bind band-index, add(band-index, 1)
+      bind band-count, band-count
+      bind height, height
+
+  firm slice
+    make band-slice
+      bind start-row, start-row
+      bind band-rows, subtract(end-row, start-row)
+      bind is-last-band, is-equal(add(band-index, 1), band-count)
+      bind width, width
+      bind height, height
+
+  firm raw, render-ocean-band-raw(slice, phase-time)
 
   back
     make band-packet
-      bind chunk-text, to-base64(stream.builder.finish())
-      bind adler-low, stream.adler-low
-      bind adler-high, stream.adler-high
-      bind raw-length, raw-band-bytes
+      bind chunk-text, to-base64(raw.payload)
+      bind adler-low, raw.adler-low
+      bind adler-high, raw.adler-high
+      bind raw-length, raw.raw-length
 
-task assemble-png
+task assemble-png-header
   take width, like number
   take height, like number
-  take packets, like list, like band-packet
-  like byte-builder
+  like png-stream
 
   firm estimated-size
     add(multiply(add(1, multiply(width, 3)), height), 4096)
@@ -2391,8 +3120,57 @@ task assemble-png
   write-checked-byte(stream, 1)
   finish-chunk(stream)
 
-  # Zero-copy append of each parallel band IDAT chunk +
-  # homomorphic Adler-32 merge.
+  back stream
+
+task finish-png-stream
+  take stream, like png-stream
+  take combined-low, like number
+  take combined-high, like number
+  like byte-builder
+
+  # Final IDAT chunk carrying the combined 4-byte Adler-32
+  # checksum + IEND chunk.
+  begin-chunk
+    bind stream, stream
+    bind payload-length, 4
+    bind chunk-tag, 1229209940
+
+  write-checked-word stream
+    bitwise-or(shift-left(combined-high, 16), combined-low)
+
+  finish-chunk(stream)
+  write-raw-word(stream, 0)
+  write-raw-word(stream, 1229278788)
+  write-raw-word(stream, 2923585666)
+
+  back stream.builder
+
+task assemble-single-png
+  take width, like number
+  take height, like number
+  take packet, like raw-band-packet
+  like byte-builder
+
+  firm stream, assemble-png-header(width, height)
+
+  stream.builder.append(packet.payload)
+
+  back
+    finish-png-stream
+      bind stream, stream
+      bind combined-low, packet.adler-low
+      bind combined-high, packet.adler-high
+
+task assemble-png
+  take width, like number
+  take height, like number
+  take packets, like list, like band-packet
+  like byte-builder
+
+  firm stream, assemble-png-header(width, height)
+
+  # Append each parallel band IDAT chunk + homomorphic Adler-32
+  # merge.
   flex combined-low, 1
   flex combined-high, 0
 
@@ -2413,22 +3191,11 @@ task assemble-png
       save combined-low, modulo(next-low, 65521)
       save combined-high, modulo(next-high, 65521)
 
-  # Final IDAT chunk carrying the combined 4-byte Adler-32
-  # checksum + IEND chunk.
-  begin-chunk
-    bind stream, stream
-    bind payload-length, 4
-    bind chunk-tag, 1229209940
-
-  write-checked-word stream
-    bitwise-or(shift-left(combined-high, 16), combined-low)
-
-  finish-chunk(stream)
-  write-raw-word(stream, 0)
-  write-raw-word(stream, 1229278788)
-  write-raw-word(stream, 2923585666)
-
-  back stream.builder
+  back
+    finish-png-stream
+      bind stream, stream
+      bind combined-low, combined-low
+      bind combined-high, combined-high
 
 # ---- Environment configuration and entry point ----
 
@@ -2442,6 +3209,8 @@ task read-integer-variable
 
   sift read-number(variable(name))
     case some
+      take value
+
       firm parsed, to-number(value)
 
       case is-above(parsed, 0)
@@ -2462,7 +3231,10 @@ task read-float-variable
 
   sift read-number(variable(name))
     case some
+      take value
+
       back value
+
     case none
       back fallback
 
@@ -2485,12 +3257,28 @@ task run, mark async
   firm cycle-count, round-down(divide(raw-time, 10.0))
   firm phase-time, subtract(raw-time, multiply(cycle-count, 10.0))
 
-  firm band-count
-    fork
-      case is-minimum(height, 128)
-        16
-      miss
-        1
+  case is-below(height, 128)
+    firm full-slice
+      make band-slice
+        bind start-row, 0
+        bind band-rows, height
+        bind is-last-band, true
+        bind width, width
+        bind height, height
+
+    firm single-packet, render-ocean-band-raw(full-slice, phase-time)
+
+    firm single-builder
+      assemble-single-png
+        bind width, width
+        bind height, height
+        bind packet, single-packet
+
+    write-bytes(output-path, single-builder.finish(), wait true)
+    log('rendered {width}x{height} ocean to {output-path}')
+    back
+
+  firm band-count, 18
 
   flex band-indices, like list, like number
     make list

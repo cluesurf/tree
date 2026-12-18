@@ -1,0 +1,475 @@
+# Create directories matching GNU mkdir and Zerolang mkdir.hex.
+# Supports -p (parents), -m OCTAL (000..7777 including sticky,
+# setgid, and setuid bits), --, multiple operands, and
+# continuing remaining operands after an error.
+
+load @term/base/console
+  find error
+
+load @term/base/file/blocking
+  find exists
+  find path-kind
+  find stat, name stat-path
+
+load @term/base/file/create
+  find make-folder
+  find make-new-folder
+
+load @term/base/file/permission
+  find write, name write-permission
+
+load @term/base/list
+  find list
+
+load @term/base/process/current
+  find read, name read-process
+  find exit, name exit-process
+
+load @term/base/text
+  find starts-with
+  find rune-count
+  find rune-at
+  find split
+  find substring
+
+form octal-mode
+  link valid, like boolean
+  link value, like number
+
+form mkdir-options
+  link create-parents, like boolean
+  link has-mode, like boolean
+  link mode, like number
+  link operands, like list, like text
+  link error-message, like text
+
+form mkdir-outcome
+  link exit-code, like number
+  link error-lines, like list, like text
+
+# Map one octal digit rune (`0`..`7`) to its integer value, or
+# -1 otherwise.
+task octal-digit-value, mark private
+  take symbol, like text
+  like number
+
+  sift symbol
+    case '0'
+      back 0
+    case '1'
+      back 1
+    case '2'
+      back 2
+    case '3'
+      back 3
+    case '4'
+      back 4
+    case '5'
+      back 5
+    case '6'
+      back 6
+    case '7'
+      back 7
+    miss back subtract(0, 1)
+
+# Decode a POSIX octal mode string (`000` through `7777`).
+task decode-octal-mode
+  take raw, like text
+  like octal-mode
+
+  case is-absent(raw)
+    back
+      make octal-mode
+        bind valid, false
+        bind value, 0
+
+  flex accumulator, 0
+
+  walk split(raw, '')
+    take symbol
+
+    firm digit, octal-digit-value(symbol)
+
+    case is-below(digit, 0)
+      back
+        make octal-mode
+          bind valid, false
+          bind value, 0
+
+    save accumulator, add(multiply(accumulator, 8), digit)
+
+    case is-above(accumulator, 4095)
+      back
+        make octal-mode
+          bind valid, false
+          bind value, 0
+
+  back
+    make octal-mode
+      bind valid, true
+      bind value, accumulator
+
+# Parse -p, -m OCTAL (separate or attached), combined clusters,
+# --, and directory operands.
+task read-mkdir-options, mark private
+  take arguments, like list, like text
+  like mkdir-options
+
+  flex create-parents, false
+  flex has-mode, false
+  flex mode-value, 0
+
+  flex operands, like list, like text
+    make list
+
+  flex stop-flags, false
+  flex expecting-mode, false
+  flex error-message, ''
+
+  walk arguments
+    take token
+
+    fork
+      case expecting-mode
+        save expecting-mode, false
+
+        case is-absent(error-message)
+          firm decoded, decode-octal-mode(token)
+
+          fork
+            case decoded.valid
+              save has-mode, true
+              save mode-value, decoded.value
+            miss
+              save error-message, 'mkdir: invalid mode \'{token}\''
+      case stop-flags
+        operands.push(token)
+      case is-equal(token, '--')
+        save stop-flags, true
+      case
+        and
+          starts-with(token, '-')
+          is-above(rune-count(token), 1)
+
+        firm cluster, substring(token, 1, rune-count(token))
+        flex capturing-mode, false
+        flex attached-mode, ''
+
+        walk split(cluster, '')
+          take flag
+
+          fork
+            case capturing-mode
+              save attached-mode, '{attached-mode}{flag}'
+            miss
+              sift flag
+                case 'p'
+                  save create-parents, true
+                case 'm'
+                  save capturing-mode, true
+                miss
+                  case is-absent(error-message)
+                    save error-message, 'mkdir: invalid option -- \'{flag}\''
+
+        case capturing-mode
+          fork
+            case is-present(attached-mode)
+              case is-absent(error-message)
+                firm decoded, decode-octal-mode(attached-mode)
+
+                fork
+                  case decoded.valid
+                    save has-mode, true
+                    save mode-value, decoded.value
+                  miss
+                    save error-message, 'mkdir: invalid mode \'{attached-mode}\''
+            miss
+              save expecting-mode, true
+      miss
+        operands.push(token)
+
+  case and(expecting-mode, is-absent(error-message))
+    save error-message, 'mkdir: option requires an argument -- \'m\''
+
+  back
+    make mkdir-options
+      bind create-parents, create-parents
+      bind has-mode, has-mode
+      bind mode, mode-value
+      bind operands, operands
+      bind error-message, error-message
+
+# Strip trailing slashes while preserving root `/`.
+task strip-trailing-slashes, mark private
+  take path, like text
+  like text
+
+  firm total, rune-count(path)
+
+  flex last-non-slash, subtract(0, 1)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case is-unequal(rune-at(path, index), '/')
+      save last-non-slash, index
+
+    save index, add(index, 1)
+
+  case is-below(last-non-slash, 0)
+    case is-above(total, 0)
+      back '/'
+
+    back ''
+
+  back substring(path, 0, add(last-non-slash, 1))
+
+# Compute parent directory prefix of a stripped path, or empty
+# text when the path has no slash separator.
+task parent-prefix, mark private
+  take clean-path, like text
+  like text
+
+  firm total, rune-count(clean-path)
+
+  flex last-slash, subtract(0, 1)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case is-equal(rune-at(clean-path, index), '/')
+      save last-slash, index
+
+    save index, add(index, 1)
+
+  case is-below(last-slash, 0)
+    back ''
+
+  flex parent-non-slash, subtract(0, 1)
+  flex scan-index, 0
+
+  walk case, is-below(scan-index, last-slash)
+    case is-unequal(rune-at(clean-path, scan-index), '/')
+      save parent-non-slash, scan-index
+
+    save scan-index, add(scan-index, 1)
+
+  case is-below(parent-non-slash, 0)
+    back '/'
+
+  back substring(clean-path, 0, add(parent-non-slash, 1))
+
+# Return `missing`, `directory`, or `non-directory` for a path.
+task inspect-target, mark private
+  take path, like text
+  like text
+
+  flex result, 'missing'
+
+  fork
+    mark unsafe
+    firm own-kind, path-kind(path)
+
+    sift own-kind
+      case directory
+        save result, 'directory'
+
+      case link
+        fork
+          case exists(path)
+            firm target-stat, stat-path(path)
+
+            sift target-stat.kind
+              case directory
+                save result, 'directory'
+              miss save result, 'non-directory'
+          miss
+            save result, 'non-directory'
+
+      miss save result, 'non-directory'
+
+  halt take
+    take problem
+
+    save result, 'missing'
+
+  back result
+
+# Create one directory operand, returning empty text on success
+# or a diagnostic message on failure.
+task create-one-directory
+  mark private
+  mark async
+  take operand, like text
+  take create-parents, like boolean
+  take has-mode, like boolean
+  take mode, like number
+  like text
+
+  case is-absent(operand)
+    back 'mkdir: cannot create directory \'\': No such file or directory'
+
+  firm clean-path, strip-trailing-slashes(operand)
+
+  case not(create-parents)
+    flex created, false
+    flex failure-note, ''
+
+    fork
+      mark unsafe
+      save created, make-new-folder(clean-path)
+
+    halt take
+      take problem
+
+      save failure-note, problem.note
+
+    case is-present(failure-note)
+      back 'mkdir: cannot create directory \'{operand}\': {failure-note}'
+    case not(created)
+      back 'mkdir: cannot create directory \'{operand}\': File exists'
+
+    case has-mode
+      write-permission(clean-path, mode, wait true)
+
+    back ''
+
+  firm existing, inspect-target(clean-path)
+
+  case is-equal(existing, 'directory')
+    back ''
+  case is-equal(existing, 'non-directory')
+    back 'mkdir: cannot create directory \'{operand}\': File exists'
+
+  case not(has-mode)
+    flex failure-note, ''
+
+    fork
+      mark unsafe
+      make-folder(clean-path)
+
+    halt take
+      take problem
+
+      save failure-note, problem.note
+
+    case is-present(failure-note)
+      back 'mkdir: cannot create directory \'{operand}\': {failure-note}'
+
+    back ''
+
+  # With `-p -m`, create ancestor directories using the default
+  # process umask and apply `-m` strictly to the newly created
+  # leaf directory.
+  firm parent, parent-prefix(clean-path)
+
+  case
+    and
+      is-present(parent)
+      is-unequal(parent, clean-path)
+
+    flex parent-failure, ''
+
+    fork
+      mark unsafe
+      make-folder(parent)
+
+    halt take
+      take problem
+
+      save parent-failure, problem.note
+
+    case is-present(parent-failure)
+      back 'mkdir: cannot create directory \'{operand}\': {parent-failure}'
+
+  flex leaf-created, false
+  flex leaf-failure, ''
+
+  fork
+    mark unsafe
+    save leaf-created, make-new-folder(clean-path)
+
+  halt take
+    take problem
+
+    save leaf-failure, problem.note
+
+  case is-present(leaf-failure)
+    back 'mkdir: cannot create directory \'{operand}\': {leaf-failure}'
+
+  case leaf-created
+    write-permission(clean-path, mode, wait true)
+
+  case not(leaf-created)
+    firm raced, inspect-target(clean-path)
+
+    case is-unequal(raced, 'directory')
+      back 'mkdir: cannot create directory \'{operand}\': File exists'
+
+  back ''
+
+# Execute mkdir asynchronously and return exit code and error
+# lines.
+task run-mkdir, mark async
+  take arguments, like list, like text
+  like mkdir-outcome
+
+  firm options, read-mkdir-options(arguments)
+
+  flex error-lines, like list, like text
+    make list
+
+  case is-present(options.error-message)
+    error-lines.push(options.error-message)
+
+    back
+      make mkdir-outcome
+        bind exit-code, 1
+        bind error-lines, error-lines
+
+  case is-absent(options.operands)
+    error-lines.push('mkdir: missing operand')
+
+    back
+      make mkdir-outcome
+        bind exit-code, 1
+        bind error-lines, error-lines
+
+  flex had-failure, false
+
+  walk options.operands
+    take operand
+
+    firm diagnostic
+      create-one-directory
+        bind operand, operand
+        bind create-parents, options.create-parents
+        bind has-mode, options.has-mode
+        bind mode, options.mode
+
+    case is-present(diagnostic)
+      error-lines.push(diagnostic)
+
+      save had-failure, true
+
+  flex exit-code, 0
+
+  case had-failure
+    save exit-code, 1
+
+  back
+    make mkdir-outcome
+      bind exit-code, exit-code
+      bind error-lines, error-lines
+
+task main, mark async
+  like void
+
+  firm current, read-process()
+  firm outcome, run-mkdir(current.arguments)
+
+  walk outcome.error-lines
+    take line
+
+    error(line)
+
+  case is-unequal(outcome.exit-code, 0)
+    exit-process(outcome.exit-code)
