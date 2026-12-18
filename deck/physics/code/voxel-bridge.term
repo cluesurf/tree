@@ -1,0 +1,1174 @@
+# Live Multiphysics <-> Voxel World Coupling Bridge for
+# `@tree/physics`.
+#
+# Couples wind-driven Cosserat conifer branch rods, XPBD backlit
+# fern fronds, MLS-MPM alpine snow and creek splash droplets,
+# and Blast-style weathered branch bond-graph fracture directly
+# against a shared `@tree/graphics/3d/voxel`
+# `sparse-voxel-grid`, and packs smooth 16-byte-aligned GPU
+# uniform payloads ready to upload straight into
+# `@tree/graphics/3d/voxel/host`'s `voxel-uniform-buffer`.
+mark stable
+
+load @term/base/float
+  find absolute
+  find arc-cosine
+  find square-root
+  find to-decimal
+
+load @term/base/list
+  find list
+
+load @tree/graphics/3d/voxel/brick
+  find insert-grid-brick
+  find make-empty-brick
+  find make-sparse-grid
+  find set-brick-voxel
+
+load @tree/graphics/3d/voxel/host
+  find create-uniform-buffer
+  find voxel-gpu-device
+  find voxel-uniform-buffer
+
+load @tree/graphics/3d/voxel/schema
+  find make-default-voxel-materials
+  find sparse-voxel-grid
+
+load @tree/graphics/math
+  find clamp-float
+  find identity-quaternion
+  find interpolate-float
+  find make-vector-3
+  find vector-3
+
+load ./schema
+  find collider-shape
+  find cosserat-rod-spec
+  find identity-matrix-3
+  find initialize-physics-state
+  find make-empty-physics-model
+  find make-rigid-body-spec
+  find mpm-particle-state
+  find physics-model
+  find physics-state
+  find rigid-body-spec
+  find rigid-body-state
+  find voxel-bond-spec
+  find voxel-element-spec
+  find wind-field-spec
+  find xpbd-bending-constraint
+  find xpbd-distance-constraint
+  find xpbd-particle-state
+  find zero-matrix-3
+
+load ./solver/fracture
+  find apply-fracture-impulse
+
+load ./solver/xpbd
+  find evaluate-wind-velocity
+
+load ./world
+  find step-coupled-world
+
+# ---- GPU-ready wind and botanical sway uniform payload ----
+
+# Compact 8-float (2 x vec4<f32>) GPU-ready uniform payload
+# derived directly from stepping `@tree/physics`'s deterministic
+# wind field, Cosserat pine branch rod, and XPBD backlit fern
+# frond.
+form voxel-wind-uniforms
+  link wind-x, like float
+  link wind-y, like float
+  link wind-z, like float
+  link gust-strength, like float
+  link phase, like float
+  link canopy-sway-amplitude, like float
+  link branch-bend-angle, like float
+  link fern-flutter-amplitude, like float
+
+# Coupled multiphysics and sparse-voxel bridge state holding the
+# immutable physics model, live rollout state, shared sparse
+# voxel ground grid, active debris transforms, botanical sway
+# telemetry, and packed 16-byte-aligned GPU uniform floats ready
+# for `voxel-uniform-buffer`.
+form voxel-physics-bridge-state
+  link model, like physics-model
+  link state, like physics-state
+  link voxel-grid, like sparse-voxel-grid
+  link wind-uniforms, like voxel-wind-uniforms
+  link debris-bodies, like list, like rigid-body-state
+  link active-debris-count, like number
+  link branch-tip-deflection, like float
+  link fern-sway, like float
+  link gpu-uniform-floats, like list, like float
+
+# ---- Telemetry and GPU uniform packing ----
+
+# Count currently active fracture debris rigid bodies.
+task count-active-debris
+  take debris-bodies, like list, like rigid-body-state
+  like number
+
+  flex total, 0
+  flex index, 0
+
+  walk case, is-below(index, debris-bodies.length)
+    case debris-bodies.get(index).active
+      save total, add(total, 1)
+
+    save index, add(index, 1)
+
+  back total
+
+# Compute live tip displacement (meters) of the primary Cosserat
+# conifer branch rod relative to its rest tip position.
+task compute-branch-tip-deflection
+  take model, like physics-model
+  take state, like physics-state
+  like float
+
+  case
+    or
+      is-equal(model.cosserat-rods.length, 0)
+      is-equal(state.cosserat-rods.length, 0)
+
+    back 0.0
+
+  firm rod-spec, model.cosserat-rods.get(0)
+  firm rod-state, state.cosserat-rods.get(0)
+
+  case is-below(rod-state.positions.length, 2)
+    back 0.0
+
+  firm rest-length
+    multiply(to-decimal(rod-spec.segment-count), rod-spec.segment-length)
+
+  firm rest-tip
+    rod-spec.anchor-position.add-vector
+      rod-spec.direction.normalize().scale(rest-length)
+
+  firm tip-index, subtract(rod-state.positions.length, 1)
+  firm live-tip, rod-state.positions.get(tip-index)
+
+  back live-tip.subtract-vector(rest-tip).length()
+
+# Compute exact live bend angle (radians) between the Cosserat
+# conifer branch's rest axis and its current root-to-tip chord
+# vector.
+task compute-branch-bend-angle
+  take model, like physics-model
+  take state, like physics-state
+  like float
+
+  case
+    or
+      is-equal(model.cosserat-rods.length, 0)
+      is-equal(state.cosserat-rods.length, 0)
+
+    back 0.0
+
+  firm rod-spec, model.cosserat-rods.get(0)
+  firm rod-state, state.cosserat-rods.get(0)
+
+  case is-below(rod-state.positions.length, 2)
+    back 0.0
+
+  firm root-position, rod-state.positions.get(0)
+
+  firm tip-position
+    rod-state.positions.get(subtract(rod-state.positions.length, 1))
+
+  firm chord, tip-position.subtract-vector(root-position)
+
+  case is-below(chord.length(), 0.000001)
+    back 0.0
+
+  firm rest-direction, rod-spec.direction.normalize()
+  firm live-direction, chord.normalize()
+
+  firm cosine-angle
+    clamp-float
+      bind value, rest-direction.dot(live-direction)
+      bind minimum-value, -1.0
+      bind maximum-value, 1.0
+
+  back arc-cosine(cosine-angle)
+
+# Compute maximum horizontal sway (meters) across all free XPBD
+# backlit fern frond particles relative to their initial rest
+# positions.
+task compute-fern-sway
+  take model, like physics-model
+  take state, like physics-state
+  like float
+
+  firm count, state.xpbd-particles.length
+
+  case
+    or
+      is-equal(count, 0)
+      is-unequal(count, model.xpbd-initial-particles.length)
+
+    back 0.0
+
+  flex maximum-sway, 0.0
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm current-particle, state.xpbd-particles.get(index)
+
+    case not(current-particle.pinned)
+      firm initial-particle, model.xpbd-initial-particles.get(index)
+
+      firm delta-x
+        subtract(current-particle.position.x, initial-particle.position.x)
+
+      firm delta-z
+        subtract(current-particle.position.z, initial-particle.position.z)
+
+      firm horizontal-sway
+        square-root(add(multiply(delta-x, delta-x), multiply(delta-z, delta-z)))
+
+      case is-above(horizontal-sway, maximum-sway)
+        save maximum-sway, horizontal-sway
+
+    save index, add(index, 1)
+
+  back maximum-sway
+
+# Compute combined backlit fern flutter amplitude from live
+# horizontal XPBD deflection and free-leaflet horizontal
+# velocity oscillation.
+task compute-fern-flutter-amplitude
+  take model, like physics-model
+  take state, like physics-state
+  like float
+
+  firm count, state.xpbd-particles.length
+
+  case
+    or
+      is-equal(count, 0)
+      is-unequal(count, model.xpbd-initial-particles.length)
+
+    back 0.0
+
+  firm sway, compute-fern-sway(model, state)
+
+  flex speed-sum, 0.0
+  flex free-count, 0
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm particle, state.xpbd-particles.get(index)
+
+    case not(particle.pinned)
+      firm speed-x, particle.velocity.x
+      firm speed-z, particle.velocity.z
+
+      firm horizontal-speed
+        square-root(add(multiply(speed-x, speed-x), multiply(speed-z, speed-z)))
+
+      save speed-sum, add(speed-sum, horizontal-speed)
+      save free-count, add(free-count, 1)
+
+    save index, add(index, 1)
+
+  case is-equal(free-count, 0)
+    back sway
+
+  firm mean-speed, divide(speed-sum, to-decimal(free-count))
+  back add(sway, multiply(mean-speed, 0.06))
+
+# Pack `wind-uniforms`, simulation counters, and active fracture
+# debris rigid-body transforms into a 16-byte-aligned float
+# array ready for `@tree/graphics/3d/voxel/host`'s
+# `create-uniform-buffer`:
+#
+# - vec4[0]: `[wind-x, wind-y, wind-z, gust-strength]`
+# - vec4[1]: `[phase, canopy-sway-amplitude, branch-bend-angle, fern-flutter-amplitude]`
+# - vec4[2]: `[simulation-time, active-debris-count, 0.0, 0.0]`
+# - vec4[3 + 2*k]: `[debris.position.x, y, z, 1.0]`
+# - vec4[4 + 2*k]: `[debris.orientation.x, y, z, w]`
+task pack-physics-uniforms-f32
+  take wind-uniforms, like voxel-wind-uniforms
+  take debris-bodies, like list, like rigid-body-state
+  take simulation-time, like float
+  like list, like float
+
+  flex values, like list, like float
+    make list
+
+  firm active-count, count-active-debris(debris-bodies)
+
+  # vec4[0]: wind velocity and instantaneous gust magnitude.
+  values.push(wind-uniforms.wind-x)
+  values.push(wind-uniforms.wind-y)
+  values.push(wind-uniforms.wind-z)
+  values.push(wind-uniforms.gust-strength)
+
+  # vec4[1]: continuous phase and botanical sway amplitudes.
+  values.push(wind-uniforms.phase)
+  values.push(wind-uniforms.canopy-sway-amplitude)
+  values.push(wind-uniforms.branch-bend-angle)
+  values.push(wind-uniforms.fern-flutter-amplitude)
+
+  # vec4[2]: simulation clock and active debris count (16-byte
+  # padded).
+  values.push(simulation-time)
+  values.push(to-decimal(active-count))
+  values.push(0.0)
+  values.push(0.0)
+
+  # vec4[3..]: active debris body transforms (position +
+  # quaternion).
+  flex index, 0
+
+  walk case, is-below(index, debris-bodies.length)
+    firm body, debris-bodies.get(index)
+
+    case body.active
+      values.push(body.position.x)
+      values.push(body.position.y)
+      values.push(body.position.z)
+      values.push(1.0)
+      values.push(body.orientation.x)
+      values.push(body.orientation.y)
+      values.push(body.orientation.z)
+      values.push(body.orientation.w)
+
+    save index, add(index, 1)
+
+  back values
+
+# Upload `bridge.gpu-uniform-floats` straight into a native GPU
+# `voxel-uniform-buffer` via `@tree/graphics/3d/voxel/host`.
+task upload-physics-uniform-buffer
+  take device, like voxel-gpu-device
+  take label, like text
+  take bridge, like voxel-physics-bridge-state
+  like voxel-uniform-buffer
+
+  back
+    create-uniform-buffer
+      bind device, device
+      bind label, label
+      bind float-values, bridge.gpu-uniform-floats
+
+# ---- Alpine forest sparse voxel ground builder ----
+
+# Build a solid alpine forest floor `sparse-voxel-grid` spanning
+# `x, z in [-2.0, 2.0]` with two occupied voxel layers
+# (`y in [0.0, 0.50]`) so falling snow, creek droplets, ferns,
+# and fractured wood debris collide directly against occupied
+# 4x4x4 bricks.
+task build-alpine-forest-voxel-grid, mark private
+  like sparse-voxel-grid
+
+  firm materials, make-default-voxel-materials()
+
+  firm grid-origin
+    make-vector-3
+      bind x, -2.0
+      bind y, 0.0
+      bind z, -2.0
+
+  flex grid
+    make-sparse-grid
+      bind grid-size-x, 4
+      bind grid-size-y, 2
+      bind grid-size-z, 4
+      bind voxel-scale, 0.25
+      bind origin, grid-origin
+      bind materials, materials
+
+  firm up-normal
+    make-vector-3
+      bind x, 0.0
+      bind y, 1.0
+      bind z, 0.0
+
+  flex floor-brick, make-empty-brick()
+  flex local-y, 0
+
+  walk case, is-below(local-y, 2)
+    flex local-z, 0
+
+    walk case, is-below(local-z, 4)
+      flex local-x, 0
+
+      walk case, is-below(local-x, 4)
+        save floor-brick
+          set-brick-voxel
+            bind brick, floor-brick
+            bind local-x, local-x
+            bind local-y, local-y
+            bind local-z, local-z
+            bind material-index, 0
+            bind normal, up-normal
+
+        save local-x, add(local-x, 1)
+
+      save local-z, add(local-z, 1)
+
+    save local-y, add(local-y, 1)
+
+  flex brick-z, 0
+
+  walk case, is-below(brick-z, 4)
+    flex brick-x, 0
+
+    walk case, is-below(brick-x, 4)
+      save grid
+        insert-grid-brick
+          bind grid, grid
+          bind brick-x, brick-x
+          bind brick-y, 0
+          bind brick-z, brick-z
+          bind brick, floor-brick
+
+      save brick-x, add(brick-x, 1)
+
+    save brick-z, add(brick-z, 1)
+
+  back grid
+
+# Evaluate canopy-anchor wind vector and assemble
+# `voxel-wind-uniforms`, applying light deterministic smoothing
+# on solver-derived sway terms when stepping to eliminate
+# frame-to-frame shader jitter.
+task evaluate-bridge-wind-uniforms, mark private
+  take model, like physics-model
+  take state, like physics-state
+  take previous-uniforms, like voxel-wind-uniforms
+  take raw-sway, like float
+  take raw-bend-angle, like float
+  take raw-fern-flutter, like float
+  take blend-alpha, like float
+  like voxel-wind-uniforms
+
+  flex canopy-anchor
+    make-vector-3
+      bind x, 0.0
+      bind y, 1.5
+      bind z, 0.0
+
+  case is-above(model.cosserat-rods.length, 0)
+    save canopy-anchor, model.cosserat-rods.get(0).anchor-position
+
+  firm live-wind
+    evaluate-wind-velocity
+      bind wind, model.wind
+      bind position, canopy-anchor
+      bind time, state.time
+
+  firm gust-strength, live-wind.length()
+  firm phase, multiply(state.time, model.wind.gust-frequency)
+
+  firm smooth-sway
+    interpolate-float
+      bind start, previous-uniforms.canopy-sway-amplitude
+      bind finish, raw-sway
+      bind progress, blend-alpha
+
+  firm smooth-bend
+    interpolate-float
+      bind start, previous-uniforms.branch-bend-angle
+      bind finish, raw-bend-angle
+      bind progress, blend-alpha
+
+  firm smooth-flutter
+    interpolate-float
+      bind start, previous-uniforms.fern-flutter-amplitude
+      bind finish, raw-fern-flutter
+      bind progress, blend-alpha
+
+  back
+    make voxel-wind-uniforms
+      bind wind-x, live-wind.x
+      bind wind-y, live-wind.y
+      bind wind-z, live-wind.z
+      bind gust-strength, gust-strength
+      bind phase, phase
+      bind canopy-sway-amplitude, smooth-sway
+      bind branch-bend-angle, smooth-bend
+      bind fern-flutter-amplitude, smooth-flutter
+
+# ---- Alpine forest multiphysics world initialization and stepping ----
+
+# Construct a complete, deterministic alpine forest multiphysics
+# world backed by a shared `sparse-voxel-grid` ground floor:
+#
+# - Anchored Cosserat Ponderosa pine branch rod driven by `wind-speed`
+# - XPBD backlit alpine fern frond with spine and lateral pinnae
+# - MLS-MPM falling alpine snow and creek splash water droplets
+# - Breakable 4-segment weathered conifer branch bond graph
+# - Resting rigid creek cobble colliding with the sparse voxel floor
+task make-alpine-forest-physics-world, mark roam
+  take wind-speed, like float
+  like voxel-physics-bridge-state
+
+  firm base-model, make-empty-physics-model()
+  firm absolute-speed, absolute(wind-speed)
+  flex gust-amplitude, 0.0
+
+  case is-minimum(absolute-speed, 0.0001)
+    save gust-amplitude
+      clamp-float
+        bind value, multiply(absolute-speed, 0.06)
+        bind minimum-value, 0.08
+        bind maximum-value, 0.45
+
+  firm wind-spec
+    make wind-field-spec
+      bind base-velocity
+        make-vector-3
+          bind x, wind-speed
+          bind y, 0.0
+          bind z, multiply(wind-speed, 0.25)
+      bind gust-amplitude, gust-amplitude
+      bind gust-frequency, 1.8
+      bind turbulence-scale, 0.45
+
+  # 1. Rigid creek cobble colliding against the sparse voxel floor.
+  flex rigid-bodies, like list, like rigid-body-spec
+    make list
+
+  rigid-bodies.push
+    make-rigid-body-spec
+      bind identifier, 'alpine-creek-cobble'
+      bind mass, 1.4
+      bind material-index, 0
+      bind shape, make collider-shape.sphere, bind radius, 0.12
+      bind is-static, false
+      bind initial-position
+        make-vector-3
+          bind x, -0.8
+          bind y, 0.9
+          bind z, -0.6
+      bind initial-linear-velocity
+        make-vector-3
+          bind x, 0.0
+          bind y, 0.0
+          bind z, 0.0
+
+  # 2. Anchored Cosserat Ponderosa pine branch rod.
+  flex cosserat-rods, like list, like cosserat-rod-spec
+    make list
+
+  cosserat-rods.push
+    make cosserat-rod-spec
+      bind identifier, 'ponderosa-pine-bough'
+      bind segment-count, 5
+      bind segment-length, 0.24
+      bind radius, 0.035
+      bind stretch-stiffness, 0.95
+      bind bend-stiffness, 0.55
+      bind twist-stiffness, 0.45
+      bind drag-coefficient, 1.85
+      bind anchor-position
+        make-vector-3
+          bind x, 0.0
+          bind y, 1.5
+          bind z, 0.0
+      bind anchor-orientation, identity-quaternion()
+      bind direction
+        make-vector-3
+          bind x, 0.0
+          bind y, 1.0
+          bind z, 0.0
+      bind root-pinned, true
+
+  # 3. XPBD backlit alpine fern frond (root crown + 3 rachis + 2 pinnae).
+  firm zero-velocity
+    make-vector-3
+      bind x, 0.0
+      bind y, 0.0
+      bind z, 0.0
+
+  flex xpbd-particles, like list, like xpbd-particle-state
+    make list
+
+  firm fern-root
+    make-vector-3
+      bind x, 0.55
+      bind y, 1.15
+      bind z, 0.35
+
+  firm fern-upper
+    make-vector-3
+      bind x, 0.55
+      bind y, 0.99
+      bind z, 0.35
+
+  firm fern-middle
+    make-vector-3
+      bind x, 0.55
+      bind y, 0.83
+      bind z, 0.35
+
+  firm fern-tip
+    make-vector-3
+      bind x, 0.55
+      bind y, 0.67
+      bind z, 0.35
+
+  firm fern-left-pinna
+    make-vector-3
+      bind x, 0.55
+      bind y, 0.83
+      bind z, 0.49
+
+  firm fern-right-pinna
+    make-vector-3
+      bind x, 0.55
+      bind y, 0.83
+      bind z, 0.21
+
+  xpbd-particles.push
+    make xpbd-particle-state
+      bind position, fern-root
+      bind previous-position, fern-root
+      bind velocity, zero-velocity
+      bind inverse-mass, 0.0
+      bind pinned, true
+
+  xpbd-particles.push
+    make xpbd-particle-state
+      bind position, fern-upper
+      bind previous-position, fern-upper
+      bind velocity, zero-velocity
+      bind inverse-mass, 1.2
+      bind pinned, false
+
+  xpbd-particles.push
+    make xpbd-particle-state
+      bind position, fern-middle
+      bind previous-position, fern-middle
+      bind velocity, zero-velocity
+      bind inverse-mass, 1.4
+      bind pinned, false
+
+  xpbd-particles.push
+    make xpbd-particle-state
+      bind position, fern-tip
+      bind previous-position, fern-tip
+      bind velocity, zero-velocity
+      bind inverse-mass, 1.6
+      bind pinned, false
+
+  xpbd-particles.push
+    make xpbd-particle-state
+      bind position, fern-left-pinna
+      bind previous-position, fern-left-pinna
+      bind velocity, zero-velocity
+      bind inverse-mass, 1.5
+      bind pinned, false
+
+  xpbd-particles.push
+    make xpbd-particle-state
+      bind position, fern-right-pinna
+      bind previous-position, fern-right-pinna
+      bind velocity, zero-velocity
+      bind inverse-mass, 1.5
+      bind pinned, false
+
+  flex distance-constraints, like list, like xpbd-distance-constraint
+    make list
+
+  distance-constraints.push
+    make xpbd-distance-constraint
+      bind particle-a, 0
+      bind particle-b, 1
+      bind rest-length, 0.16
+      bind compliance, 0.0002
+
+  distance-constraints.push
+    make xpbd-distance-constraint
+      bind particle-a, 1
+      bind particle-b, 2
+      bind rest-length, 0.16
+      bind compliance, 0.0002
+
+  distance-constraints.push
+    make xpbd-distance-constraint
+      bind particle-a, 2
+      bind particle-b, 3
+      bind rest-length, 0.16
+      bind compliance, 0.0002
+
+  distance-constraints.push
+    make xpbd-distance-constraint
+      bind particle-a, 2
+      bind particle-b, 4
+      bind rest-length, 0.14
+      bind compliance, 0.0002
+
+  distance-constraints.push
+    make xpbd-distance-constraint
+      bind particle-a, 2
+      bind particle-b, 5
+      bind rest-length, 0.14
+      bind compliance, 0.0002
+
+  distance-constraints.push
+    make xpbd-distance-constraint
+      bind particle-a, 1
+      bind particle-b, 4
+      bind rest-length, 0.212603
+      bind compliance, 0.0004
+
+  distance-constraints.push
+    make xpbd-distance-constraint
+      bind particle-a, 1
+      bind particle-b, 5
+      bind rest-length, 0.212603
+      bind compliance, 0.0004
+
+  distance-constraints.push
+    make xpbd-distance-constraint
+      bind particle-a, 3
+      bind particle-b, 4
+      bind rest-length, 0.212603
+      bind compliance, 0.0004
+
+  distance-constraints.push
+    make xpbd-distance-constraint
+      bind particle-a, 3
+      bind particle-b, 5
+      bind rest-length, 0.212603
+      bind compliance, 0.0004
+
+  flex bending-constraints, like list, like xpbd-bending-constraint
+    make list
+
+  bending-constraints.push
+    make xpbd-bending-constraint
+      bind particle-a, 0
+      bind particle-b, 1
+      bind particle-c, 2
+      bind rest-distance, 0.32
+      bind compliance, 0.002
+
+  bending-constraints.push
+    make xpbd-bending-constraint
+      bind particle-a, 1
+      bind particle-b, 2
+      bind particle-c, 3
+      bind rest-distance, 0.32
+      bind compliance, 0.002
+
+  bending-constraints.push
+    make xpbd-bending-constraint
+      bind particle-a, 4
+      bind particle-b, 2
+      bind particle-c, 5
+      bind rest-distance, 0.28
+      bind compliance, 0.002
+
+  # 4. MLS-MPM falling alpine snow + creek splash droplets.
+  firm snow-drift
+    clamp-float
+      bind value, multiply(wind-speed, 0.05)
+      bind minimum-value, -0.5
+      bind maximum-value, 0.5
+
+  flex mpm-particles, like list, like mpm-particle-state
+    make list
+
+  mpm-particles.push
+    make mpm-particle-state
+      bind position
+        make-vector-3
+          bind x, -0.35
+          bind y, 1.18
+          bind z, -0.15
+      bind velocity
+        make-vector-3
+          bind x, snow-drift
+          bind y, -0.35
+          bind z, 0.02
+      bind affine-velocity, zero-matrix-3()
+      bind deformation-gradient, identity-matrix-3()
+      bind plastic-determinant, 1.0
+      bind mass, 0.08
+      bind volume, 0.0002
+      bind material-index, 2
+
+  mpm-particles.push
+    make mpm-particle-state
+      bind position
+        make-vector-3
+          bind x, -0.15
+          bind y, 1.28
+          bind z, 0.1
+      bind velocity
+        make-vector-3
+          bind x, snow-drift
+          bind y, -0.3
+          bind z, -0.02
+      bind affine-velocity, zero-matrix-3()
+      bind deformation-gradient, identity-matrix-3()
+      bind plastic-determinant, 1.0
+      bind mass, 0.08
+      bind volume, 0.0002
+      bind material-index, 2
+
+  mpm-particles.push
+    make mpm-particle-state
+      bind position
+        make-vector-3
+          bind x, 0.12
+          bind y, 1.12
+          bind z, -0.2
+      bind velocity
+        make-vector-3
+          bind x, snow-drift
+          bind y, -0.4
+          bind z, 0.03
+      bind affine-velocity, zero-matrix-3()
+      bind deformation-gradient, identity-matrix-3()
+      bind plastic-determinant, 1.0
+      bind mass, 0.08
+      bind volume, 0.0002
+      bind material-index, 2
+
+  mpm-particles.push
+    make mpm-particle-state
+      bind position
+        make-vector-3
+          bind x, 0.25
+          bind y, 1.24
+          bind z, 0.18
+      bind velocity
+        make-vector-3
+          bind x, snow-drift
+          bind y, -0.32
+          bind z, -0.01
+      bind affine-velocity, zero-matrix-3()
+      bind deformation-gradient, identity-matrix-3()
+      bind plastic-determinant, 1.0
+      bind mass, 0.08
+      bind volume, 0.0002
+      bind material-index, 2
+
+  mpm-particles.push
+    make mpm-particle-state
+      bind position
+        make-vector-3
+          bind x, -0.65
+          bind y, 0.85
+          bind z, 0.35
+      bind velocity
+        make-vector-3
+          bind x, 0.3
+          bind y, 0.75
+          bind z, 0.15
+      bind affine-velocity, zero-matrix-3()
+      bind deformation-gradient, identity-matrix-3()
+      bind plastic-determinant, 1.0
+      bind mass, 0.1
+      bind volume, 0.0001
+      bind material-index, 4
+
+  mpm-particles.push
+    make mpm-particle-state
+      bind position
+        make-vector-3
+          bind x, -0.55
+          bind y, 0.92
+          bind z, 0.42
+      bind velocity
+        make-vector-3
+          bind x, 0.22
+          bind y, 0.85
+          bind z, 0.1
+      bind affine-velocity, zero-matrix-3()
+      bind deformation-gradient, identity-matrix-3()
+      bind plastic-determinant, 1.0
+      bind mass, 0.1
+      bind volume, 0.0001
+      bind material-index, 4
+
+  mpm-particles.push
+    make mpm-particle-state
+      bind position
+        make-vector-3
+          bind x, -0.72
+          bind y, 0.8
+          bind z, 0.28
+      bind velocity
+        make-vector-3
+          bind x, 0.35
+          bind y, 0.65
+          bind z, 0.2
+      bind affine-velocity, zero-matrix-3()
+      bind deformation-gradient, identity-matrix-3()
+      bind plastic-determinant, 1.0
+      bind mass, 0.1
+      bind volume, 0.0001
+      bind material-index, 4
+
+  # 5. Breakable weathered pine branch bond graph.
+  flex voxel-elements, like list, like voxel-element-spec
+    make list
+
+  voxel-elements.push
+    make voxel-element-spec
+      bind identifier, 'weathered-branch-collar'
+      bind position
+        make-vector-3
+          bind x, -0.35
+          bind y, 1.35
+          bind z, -0.4
+      bind half-extent, 0.1
+      bind mass, 2.5
+      bind material-index, 5
+      bind anchored, true
+
+  voxel-elements.push
+    make voxel-element-spec
+      bind identifier, 'weathered-branch-inner'
+      bind position
+        make-vector-3
+          bind x, -0.15
+          bind y, 1.35
+          bind z, -0.4
+      bind half-extent, 0.1
+      bind mass, 1.6
+      bind material-index, 5
+      bind anchored, false
+
+  voxel-elements.push
+    make voxel-element-spec
+      bind identifier, 'weathered-branch-middle'
+      bind position
+        make-vector-3
+          bind x, 0.05
+          bind y, 1.35
+          bind z, -0.4
+      bind half-extent, 0.1
+      bind mass, 1.3
+      bind material-index, 5
+      bind anchored, false
+
+  voxel-elements.push
+    make voxel-element-spec
+      bind identifier, 'weathered-branch-tip'
+      bind position
+        make-vector-3
+          bind x, 0.25
+          bind y, 1.35
+          bind z, -0.4
+      bind half-extent, 0.1
+      bind mass, 1.0
+      bind material-index, 5
+      bind anchored, false
+
+  flex voxel-bonds, like list, like voxel-bond-spec
+    make list
+
+  voxel-bonds.push
+    make voxel-bond-spec
+      bind element-a, 0
+      bind element-b, 1
+      bind tension-limit, 2000.0
+      bind compression-limit, 3400.0
+      bind shear-limit, 1400.0
+      bind cross-section-area, 0.04
+
+  voxel-bonds.push
+    make voxel-bond-spec
+      bind element-a, 1
+      bind element-b, 2
+      bind tension-limit, 1500.0
+      bind compression-limit, 2800.0
+      bind shear-limit, 1000.0
+      bind cross-section-area, 0.035
+
+  voxel-bonds.push
+    make voxel-bond-spec
+      bind element-a, 2
+      bind element-b, 3
+      bind tension-limit, 1200.0
+      bind compression-limit, 2200.0
+      bind shear-limit, 800.0
+      bind cross-section-area, 0.03
+
+  firm model
+    make physics-model
+      bind materials, base-model.materials
+      bind gravity, base-model.gravity
+      bind wind, wind-spec
+      bind rigid-bodies, rigid-bodies
+      bind xpbd-initial-particles, xpbd-particles
+      bind xpbd-distance-constraints, distance-constraints
+      bind xpbd-bending-constraints, bending-constraints
+      bind xpbd-volume-constraints, base-model.xpbd-volume-constraints
+      bind cosserat-rods, cosserat-rods
+      bind mpm-grid, base-model.mpm-grid
+      bind mpm-initial-particles, mpm-particles
+      bind voxel-elements, voxel-elements
+      bind voxel-bonds, voxel-bonds
+      bind solver-iterations, base-model.solver-iterations
+      bind sleep-velocity-threshold, base-model.sleep-velocity-threshold
+      bind sleep-time-threshold, base-model.sleep-time-threshold
+
+  firm initial-state, initialize-physics-state(model)
+  firm voxel-grid, build-alpine-forest-voxel-grid()
+
+  firm zero-uniforms
+    make voxel-wind-uniforms
+      bind wind-x, 0.0
+      bind wind-y, 0.0
+      bind wind-z, 0.0
+      bind gust-strength, 0.0
+      bind phase, 0.0
+      bind canopy-sway-amplitude, 0.0
+      bind branch-bend-angle, 0.0
+      bind fern-flutter-amplitude, 0.0
+
+  firm initial-uniforms
+    evaluate-bridge-wind-uniforms
+      bind model, model
+      bind state, initial-state
+      bind previous-uniforms, zero-uniforms
+      bind raw-sway, 0.0
+      bind raw-bend-angle, 0.0
+      bind raw-fern-flutter, 0.0
+      bind blend-alpha, 1.0
+
+  firm packed-floats
+    pack-physics-uniforms-f32
+      bind wind-uniforms, initial-uniforms
+      bind debris-bodies, initial-state.debris-bodies
+      bind simulation-time, initial-state.time
+
+  back
+    make voxel-physics-bridge-state
+      bind model, model
+      bind state, initial-state
+      bind voxel-grid, voxel-grid
+      bind wind-uniforms, initial-uniforms
+      bind debris-bodies, initial-state.debris-bodies
+      bind active-debris-count, 0
+      bind branch-tip-deflection, 0.0
+      bind fern-sway, 0.0
+      bind gpu-uniform-floats, packed-floats
+
+# Apply a localized fracture impact or thermal stress pulse to
+# the bridge's weathered conifer branch bond graph, updating
+# detached debris transforms and repacking GPU uniforms
+# immediately.
+task apply-alpine-forest-impact, mark roam
+  take bridge, like voxel-physics-bridge-state
+  take impact-point, like vector-3
+  take impact-radius, like float
+  take impact-force, like vector-3
+  take thermal-strain, like float
+  like voxel-physics-bridge-state
+
+  firm fracture-result
+    apply-fracture-impulse
+      bind model, bridge.model
+      bind state, bridge.state
+      bind impact-point, impact-point
+      bind impact-radius, impact-radius
+      bind impact-force, impact-force
+      bind thermal-strain, thermal-strain
+
+  firm next-state
+    make physics-state
+      bind time, bridge.state.time
+      bind step-index, bridge.state.step-index
+      bind rigid-bodies, bridge.state.rigid-bodies
+      bind xpbd-particles, bridge.state.xpbd-particles
+      bind cosserat-rods, bridge.state.cosserat-rods
+      bind mpm-particles, bridge.state.mpm-particles
+      bind voxel-bonds, fracture-result.bonds
+      bind voxel-element-detached, fracture-result.detached-elements
+      bind debris-bodies, fracture-result.debris-bodies
+      bind contacts, bridge.state.contacts
+
+  firm active-count, count-active-debris(next-state.debris-bodies)
+
+  firm packed-floats
+    pack-physics-uniforms-f32
+      bind wind-uniforms, bridge.wind-uniforms
+      bind debris-bodies, next-state.debris-bodies
+      bind simulation-time, next-state.time
+
+  back
+    make voxel-physics-bridge-state
+      bind model, bridge.model
+      bind state, next-state
+      bind voxel-grid, bridge.voxel-grid
+      bind wind-uniforms, bridge.wind-uniforms
+      bind debris-bodies, next-state.debris-bodies
+      bind active-debris-count, active-count
+      bind branch-tip-deflection, bridge.branch-tip-deflection
+      bind fern-sway, bridge.fern-sway
+      bind gpu-uniform-floats, packed-floats
+
+# Advance the coupled alpine forest multiphysics bridge
+# deterministically by `delta-time` seconds, recomputing live
+# branch tip deflection, fern sway, active fracture debris
+# count, smooth zero-jitter `voxel-wind-uniforms`, and packed
+# GPU uniform floats.
+task step-alpine-forest-physics, mark roam
+  take bridge, like voxel-physics-bridge-state
+  take delta-time, like float
+  like voxel-physics-bridge-state
+
+  case is-maximum(delta-time, 0.0)
+    back bridge
+
+  firm next-state
+    step-coupled-world
+      bind model, bridge.model
+      bind state, bridge.state
+      bind voxel-grid, bridge.voxel-grid
+      bind delta-time, delta-time
+
+  firm deflection, compute-branch-tip-deflection(bridge.model, next-state)
+  firm bend-angle, compute-branch-bend-angle(bridge.model, next-state)
+  firm fern-sway, compute-fern-sway(bridge.model, next-state)
+
+  firm fern-flutter
+    compute-fern-flutter-amplitude(bridge.model, next-state)
+
+  firm blend-alpha
+    clamp-float
+      bind value, multiply(delta-time, 10.0)
+      bind minimum-value, 0.08
+      bind maximum-value, 0.35
+
+  firm next-uniforms
+    evaluate-bridge-wind-uniforms
+      bind model, bridge.model
+      bind state, next-state
+      bind previous-uniforms, bridge.wind-uniforms
+      bind raw-sway, deflection
+      bind raw-bend-angle, bend-angle
+      bind raw-fern-flutter, fern-flutter
+      bind blend-alpha, blend-alpha
+
+  firm active-count, count-active-debris(next-state.debris-bodies)
+
+  firm packed-floats
+    pack-physics-uniforms-f32
+      bind wind-uniforms, next-uniforms
+      bind debris-bodies, next-state.debris-bodies
+      bind simulation-time, next-state.time
+
+  back
+    make voxel-physics-bridge-state
+      bind model, bridge.model
+      bind state, next-state
+      bind voxel-grid, bridge.voxel-grid
+      bind wind-uniforms, next-uniforms
+      bind debris-bodies, next-state.debris-bodies
+      bind active-debris-count, active-count
+      bind branch-tip-deflection, deflection
+      bind fern-sway, fern-sway
+      bind gpu-uniform-floats, packed-floats

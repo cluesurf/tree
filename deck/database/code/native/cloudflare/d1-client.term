@@ -1,0 +1,476 @@
+# Cloudflare Workers D1 SQLite database bindings (`D1Database`).
+# Shares the exact `sql-param`, `sql-row`, and `sql-change`
+# types from `@tree/database/value` so queries and row decoding
+# stay 100% uniform across Node SQLite, Rust SQLite, PostgreSQL,
+# and Cloudflare D1.
+mark stable
+
+dock load
+  load 'global:d1', name d1
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+  find get
+  find push
+  find join
+
+load @term/base/text
+  find substring
+  find rune-count
+  find rune-code-at
+
+load ../../value
+  find sql-param
+  find sql-row
+  find sql-change
+  find encode-sqlite-params
+  find decode-host-sql-rows
+  find decode-host-sql-row
+  find host-is-present
+
+# A Cloudflare Workers D1 database binding handle
+# (`env.<D1_BINDING>`), bound strictly per request.
+form d1-database
+  link dock, like dynamic
+
+# One parameterized statement for `d1-batch` or
+# `d1-transaction`.
+form d1-statement
+  link sql, like text
+  link params, like list, like sql-param
+
+# Result of one statement inside an atomic `d1-transaction`.
+form d1-batch-result
+  link rows, like list, like sql-row
+  link change, like sql-change
+
+# Tokenize SQL text respecting `'...'` string literals (with
+# `''` escapes), `"..."` quoted identifiers (with `""` escapes),
+# `-- ...` line comments, and `/* ... */` block comments,
+# rewriting PostgreSQL-style `$1`, `$2`, ... placeholders
+# outside literals/comments to D1/SQLite `?1`, `?2`, ...
+# placeholders.
+task rewrite-d1-placeholders
+  take sql, like text
+  like text
+
+  firm total, rune-count(sql)
+
+  flex parts, like list, like text
+    make list
+
+  flex chunk-start, 0
+  flex position, 0
+
+  walk test
+    hook test, is-below(position, total)
+    hook hold
+      firm code-point, rune-code-at(sql, position)
+
+      fork test
+        # Single-quoted string literal ('...''...')
+        hook test, is-equal(code-point, 39)
+        hold
+          save position, add(position, 1)
+
+          walk test
+            hook test, is-below(position, total)
+            hook hold
+              firm next-cp, rune-code-at(sql, position)
+
+              fork test
+                hook test, is-equal(next-cp, 39)
+                hold
+                  save position, add(position, 1)
+
+                  fork test
+                    hook test
+                      and
+                        is-below(position, total)
+                        is-equal(rune-code-at(sql, position), 39)
+                    hold
+                      save position, add(position, 1)
+                    miss halt
+                miss
+                  save position, add(position, 1)
+        # Double-quoted identifier ("...""...")
+        hook test, is-equal(code-point, 34)
+        hold
+          save position, add(position, 1)
+
+          walk test
+            hook test, is-below(position, total)
+            hook hold
+              firm next-cp, rune-code-at(sql, position)
+
+              fork test
+                hook test, is-equal(next-cp, 34)
+                hold
+                  save position, add(position, 1)
+
+                  fork test
+                    hook test
+                      and
+                        is-below(position, total)
+                        is-equal(rune-code-at(sql, position), 34)
+                    hold
+                      save position, add(position, 1)
+                    miss halt
+                miss
+                  save position, add(position, 1)
+        # Line comment (-- ...\n)
+        hook test
+          and
+            is-equal(code-point, 45)
+            is-below(add(position, 1), total)
+            is-equal(rune-code-at(sql, add(position, 1)), 45)
+        hold
+          save position, add(position, 2)
+
+          walk test
+            hook test, is-below(position, total)
+            hook hold
+              firm next-cp, rune-code-at(sql, position)
+              save position, add(position, 1)
+
+              fork test
+                hook test, is-equal(next-cp, 10)
+                hold halt
+        # Block comment (/* ... */)
+        hook test
+          and
+            is-equal(code-point, 47)
+            is-below(add(position, 1), total)
+            is-equal(rune-code-at(sql, add(position, 1)), 42)
+        hold
+          save position, add(position, 2)
+
+          walk test
+            hook test, is-below(position, total)
+            hook hold
+              fork test
+                hook test
+                  and
+                    is-equal(rune-code-at(sql, position), 42)
+                    is-below(add(position, 1), total)
+                    is-equal(rune-code-at(sql, add(position, 1)), 47)
+                hold
+                  save position, add(position, 2)
+
+                  halt
+                miss
+                  save position, add(position, 1)
+        # Dollar-number positional parameter ($1, $2, ...)
+        hook test
+          and
+            is-equal(code-point, 36)
+            is-below(add(position, 1), total)
+            is-minimum(rune-code-at(sql, add(position, 1)), 49)
+            is-maximum(rune-code-at(sql, add(position, 1)), 57)
+        hold
+          flex digit-end, add(position, 2)
+
+          walk test
+            hook test, is-below(digit-end, total)
+            hook hold
+              firm d, rune-code-at(sql, digit-end)
+
+              fork test
+                hook test, and(is-minimum(d, 48), is-maximum(d, 57))
+                hold
+                  save digit-end, add(digit-end, 1)
+                miss halt
+
+          fork test
+            hook test, is-above(position, chunk-start)
+            hold
+              parts.push(substring(sql, chunk-start, position))
+
+          parts.push('?')
+          parts.push(substring(sql, add(position, 1), digit-end))
+
+          save position, digit-end
+          save chunk-start, digit-end
+        miss
+          save position, add(position, 1)
+
+  fork test
+    hook test, is-above(position, chunk-start)
+    hold
+      parts.push(substring(sql, chunk-start, position))
+
+  back join(parts, '')
+
+# ---- typed runtime helpers backed by runtime/d1.ts ----
+task cf-d1-from-env, mark private
+  take bindings, like dynamic
+  take binding-name, like text
+  like dynamic
+
+  back d1.from-env(bindings, binding-name)
+
+task cf-d1-query-all, mark async
+  take dock, like dynamic
+  take sql, like text
+  take params, like list, like dynamic
+  like list, like dynamic
+
+  back d1.query-all(dock, sql, params, wait true)
+
+task cf-d1-query-one, mark async
+  take dock, like dynamic
+  take sql, like text
+  take params, like list, like dynamic
+  like dynamic
+
+  back d1.query-one(dock, sql, params, wait true)
+
+task cf-d1-execute, mark async
+  take dock, like dynamic
+  take sql, like text
+  take params, like list, like dynamic
+  like list, like number
+
+  back d1.execute(dock, sql, params, wait true)
+
+task cf-d1-prepare
+  take dock, like dynamic
+  take sql, like text
+  take params, like list, like dynamic
+  like dynamic
+
+  back d1.prepare(dock, sql, params)
+
+task cf-d1-batch, mark async
+  take dock, like dynamic
+  take prepared, like list, like dynamic
+  like list, like list, like dynamic
+
+  back d1.batch(dock, prepared, wait true)
+
+task cf-d1-batch-detailed
+  mark async
+  mark private
+  take dock, like dynamic
+  take prepared, like list, like dynamic
+  like list, like dynamic
+
+  back d1.batch-detailed(dock, prepared, wait true)
+
+task cf-d1-entry-rows, mark private
+  take entry, like dynamic
+  like list, like dynamic
+
+  back d1.entry-rows(entry)
+
+task cf-d1-entry-changes, mark private
+  take entry, like dynamic
+  like number
+
+  back d1.entry-changes(entry)
+
+task cf-d1-entry-last-row-id, mark private
+  take entry, like dynamic
+  like number
+
+  back d1.entry-last-row-id(entry)
+
+# ---- public D1 API ----
+# Wrap a Workers D1 binding (`env.<NAME>`) into a typed
+# `d1-database`.
+task d1-from-binding
+  take binding, like dynamic
+  like d1-database
+
+  back make d1-database, bind dock, binding
+
+# Extract a named per-request D1 binding directly from a
+# Cloudflare Worker `env` object without retaining any shared
+# module-global handle across requests.
+task d1-from-env
+  take bindings, like dynamic
+  take binding-name, like text
+    fall text 'DB'
+  like maybe, like d1-database
+
+  firm found, cf-d1-from-env(bindings, binding-name)
+
+  fork test
+    hook test, host-is-present(found)
+    hold
+      back make some, bind value, make d1-database, bind dock, found
+    miss back make none
+
+# Run a parameterized D1 query (supporting both `?` / `?1` and
+# tokenized `$1` placeholders) and return all matching `sql-row`
+# records.
+task d1-query-all, mark async
+  take database, like d1-database
+  take sql, like text
+  take params, like list, like sql-param
+  like list, like sql-row
+
+  firm normalized-sql, rewrite-d1-placeholders(sql)
+  firm bound, encode-sqlite-params(params)
+
+  firm raw-rows
+    cf-d1-query-all(database.dock, normalized-sql, bound, wait true)
+
+  back decode-host-sql-rows(raw-rows)
+
+# Run a parameterized D1 query and return the first `sql-row`,
+# or `none`.
+task d1-query-one, mark async
+  take database, like d1-database
+  take sql, like text
+  take params, like list, like sql-param
+  like maybe, like sql-row
+
+  firm normalized-sql, rewrite-d1-placeholders(sql)
+  firm bound, encode-sqlite-params(params)
+
+  firm raw
+    cf-d1-query-one(database.dock, normalized-sql, bound, wait true)
+
+  fork test
+    hook test, host-is-present(raw)
+    hold back make some, bind value, decode-host-sql-row(raw)
+    miss back make none
+
+# Execute a mutating parameterized D1 statement and return
+# affected row count and last insert id.
+task d1-execute, mark async
+  take database, like d1-database
+  take sql, like text
+  take params, like list, like sql-param
+  like sql-change
+
+  firm normalized-sql, rewrite-d1-placeholders(sql)
+  firm bound, encode-sqlite-params(params)
+
+  firm stats
+    cf-d1-execute(database.dock, normalized-sql, bound, wait true)
+
+  flex changes, 0
+  flex last-id, 0
+
+  fork test
+    hook test, is-above(stats.length, 0)
+    hold
+      save changes, get(stats, 0)
+
+  fork test
+    hook test, is-above(stats.length, 1)
+    hold
+      save last-id, get(stats, 1)
+
+  back
+    make sql-change
+      bind changes, changes
+      bind last-insert-id, last-id
+
+# Run a batch of parameterized D1 statements atomically in a
+# single round-trip (implicit SQLite transaction on Cloudflare
+# D1).
+task d1-batch, mark async
+  take database, like d1-database
+  take statements, like list, like d1-statement
+  like list, like list, like sql-row
+
+  flex prepared, like list, like dynamic
+    make list
+
+  walk statements
+    take site, name item
+
+    firm normalized-sql, rewrite-d1-placeholders(item.sql)
+    firm bound, encode-sqlite-params(item.params)
+
+    call push
+      bind list, prepared
+      bind item, cf-d1-prepare(database.dock, normalized-sql, bound)
+
+  firm raw-batches, cf-d1-batch(database.dock, prepared, wait true)
+
+  flex out, like list, like list, like sql-row
+    make list
+
+  walk raw-batches
+    take site, name raw-rows
+
+    call push
+      bind list, out
+      bind item, decode-host-sql-rows(raw-rows)
+
+  back out
+
+# Execute `statements` as one atomic Cloudflare D1 transaction
+# via `D1Database.batch`, returning both decoded rows and
+# `sql-change` counts per statement or `error(reason)` if D1
+# rolled the batch back.
+task d1-transaction, mark async
+  take database, like d1-database
+  take statements, like list, like d1-statement
+  like result
+    like list, like d1-batch-result
+    like text
+
+  flex prepared, like list, like dynamic
+    make list
+
+  walk statements
+    take site, name item
+
+    firm normalized-sql, rewrite-d1-placeholders(item.sql)
+    firm bound, encode-sqlite-params(item.params)
+
+    call push
+      bind list, prepared
+      bind item, cf-d1-prepare(database.dock, normalized-sql, bound)
+
+  flex entries, like list, like dynamic
+    make list
+
+  flex failed, false
+  flex error-message, ''
+
+  fork
+    mark unsafe
+    save entries, cf-d1-batch-detailed(database.dock, prepared, wait true)
+
+  halt take
+    take problem
+
+    save failed, true
+    save error-message, problem.note
+
+  fork test, failed
+    hold back make error, bind value, error-message
+
+  flex out, like list, like d1-batch-result
+    make list
+
+  walk entries
+    take site, name entry
+
+    firm rows, decode-host-sql-rows(cf-d1-entry-rows(entry))
+
+    firm change
+      make sql-change
+        bind changes, cf-d1-entry-changes(entry)
+        bind last-insert-id, cf-d1-entry-last-row-id(entry)
+
+    call push
+      bind list, out
+      bind item
+        make d1-batch-result
+          bind rows, rows
+          bind change, change
+
+  back make okay, bind value, out

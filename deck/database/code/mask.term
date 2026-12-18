@@ -1,0 +1,334 @@
+# Canonical `@tree/database` masks (`sql-executor`, `database`),
+# typed outcomes, transactional helper (`with-transaction`), and an
+# in-memory `memory-database` implementation for tests so SQLite,
+# Postgres, D1, and MySQL share one uniform contract.
+mark stable
+
+load ./value
+  find sql-param
+  find sql-row
+
+load @term/base/mask
+  find closeable
+  find io-error
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/result
+  find result
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find starts-with
+  find to-lower-case
+
+form database-error
+  case connection-failed
+    link message, like text
+  case query-failed
+    link statement, like text
+    link message, like text
+  case constraint-violation
+    link message, like text
+  case closed
+  case failed
+    link message, like text
+
+form write-outcome
+  link rows-affected, like number
+  link last-insert-identifier, like maybe, head number
+
+# Base query/write surface worn by BOTH databases and transactions
+# (a transaction cannot accidentally call `close()`).
+mask sql-executor
+  task query
+    take self
+    take statement, like text
+    take parameters, like list, like sql-param, fall make list
+    like result
+      like list, like sql-row
+      like database-error
+
+  task query-one
+    take self
+    take statement, like text
+    take parameters, like list, like sql-param, fall make list
+    like result
+      like maybe, like sql-row
+      like database-error
+
+  task run
+    take self
+    take statement, like text
+    take parameters, like list, like sql-param, fall make list
+    like result
+      like write-outcome
+      like database-error
+
+# Full database contract paired with `sql-executor` + `closeable`
+# for explicit transaction lifecycle hooks.
+mask database
+  task begin-transaction
+    take self
+    like result
+      like boolean
+      like database-error
+
+  task commit-transaction
+    take self
+    like result
+      like boolean
+      like database-error
+
+  task rollback-transaction
+    take self
+    like result
+      like boolean
+      like database-error
+
+# Run `action(db)` inside a transaction: commits on `okay`, rolls back
+# on `error` or `halt`.
+task with-transaction
+  suit store, need database
+  suit output
+  take store, like store
+  take action
+    like task
+      take executor, like store
+      like result, head output, head database-error
+  like result, head output, head database-error
+
+  firm started, store.begin-transaction()
+  sift started
+    case error
+      link value, name begin-problem
+      back make error, bind value, begin-problem
+    case okay
+      link value, name ignored-begin
+
+  fork
+    mark unsafe
+    firm outcome, action(store)
+    sift outcome
+      case okay
+        link value, name result-value
+        firm committed, store.commit-transaction()
+        sift committed
+          case error
+            link value, name commit-problem
+            store.rollback-transaction()
+            back make error, bind value, commit-problem
+          case okay
+            back make okay, bind value, result-value
+      case error
+        link value, name action-problem
+        store.rollback-transaction()
+        back make error, bind value, action-problem
+
+  halt take
+    take problem
+    store.rollback-transaction()
+    back make error, bind value, make database-error.failed, bind message, problem.note
+
+# In-memory test double wearing `sql-executor`, `closeable`, and
+# `database` with full rollback support for unit and contract tests.
+form memory-database
+  link rows-box, like list, like list, like sql-row
+  link snapshot-box, like list, like list, like sql-row
+  link closed-box, like list, like boolean
+  link in-tx-box, like list, like boolean
+
+  task seed-row
+    take self
+    take row, like sql-row
+    like void
+
+    firm current, self.rows-box.at(0)
+    current.push(row)
+
+  task is-closed
+    take self
+    like boolean
+
+    back self.closed-box.at(0)
+
+  wear sql-executor
+    task query
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like list, like sql-row
+        like database-error
+
+      fork test
+        hook test, self.closed-box.at(0)
+        hold back make error, bind value, make database-error.closed
+
+      firm current, self.rows-box.at(0)
+      flex copy, make list
+      walk current
+        take row, like sql-row
+        copy.push(row)
+
+      back make okay, bind value, copy
+
+    task query-one
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like maybe, like sql-row
+        like database-error
+
+      firm listed, self.query(statement, parameters)
+      sift listed
+        case error
+          link value, name problem
+          back make error, bind value, problem
+        case okay
+          link value, name rows
+          fork test
+            hook test, is-above(rows.length, 0)
+            hold
+              firm first-row, make maybe.some, bind value, rows.at(0)
+              back make okay, bind value, first-row
+            miss
+              firm no-row, make maybe.none
+              back make okay, bind value, no-row
+
+    task run
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like write-outcome
+        like database-error
+
+      fork test
+        hook test, self.closed-box.at(0)
+        hold back make error, bind value, make database-error.closed
+
+      firm current, self.rows-box.at(0)
+      fork test
+        hook test, statement.to-lower-case().starts-with('delete')
+        hold
+          firm removed, current.length
+          flex empty, make list
+          self.rows-box.set(0, empty)
+          back
+            make okay
+              bind value
+                make write-outcome
+                  bind rows-affected, removed
+                  bind last-insert-identifier, make none
+
+      flex fields, make hash
+      flex index, 0
+      walk parameters
+        take param, like sql-param
+        fields.set('p{index}', param)
+        save index, add(index, 1)
+
+      current.push(make sql-row, bind fields, fields)
+      back
+        make okay
+          bind value
+            make write-outcome
+              bind rows-affected, 1
+              bind last-insert-identifier, make some, bind value, current.length
+
+  wear closeable
+    task close
+      take self
+      like result
+        like boolean
+        like io-error
+
+      self.closed-box.set(0, true)
+      fork test
+        hook test, false
+        hold back make error, bind value, make io-error.closed
+      back make okay, bind value, true
+
+  wear database
+    task begin-transaction
+      take self
+      like result
+        like boolean
+        like database-error
+
+      fork test
+        hook test, self.closed-box.at(0)
+        hold back make error, bind value, make database-error.closed
+
+      firm current, self.rows-box.at(0)
+      flex snap, make list
+      walk current
+        take row, like sql-row
+        snap.push(row)
+      self.snapshot-box.set(0, snap)
+      self.in-tx-box.set(0, true)
+      back make okay, bind value, true
+
+    task commit-transaction
+      take self
+      like result
+        like boolean
+        like database-error
+
+      fork test
+        hook test, false
+        hold back make error, bind value, make database-error.closed
+
+      self.in-tx-box.set(0, false)
+      flex empty, make list
+      self.snapshot-box.set(0, empty)
+      back make okay, bind value, true
+
+    task rollback-transaction
+      take self
+      like result
+        like boolean
+        like database-error
+
+      fork test
+        hook test, false
+        hold back make error, bind value, make database-error.closed
+
+      fork test
+        hook test, self.in-tx-box.at(0)
+        hold
+          self.rows-box.set(0, self.snapshot-box.at(0))
+          self.in-tx-box.set(0, false)
+      back make okay, bind value, true
+
+task open-memory-database
+  like memory-database
+
+  flex rows-box, make list
+  flex initial-rows, make list
+  rows-box.push(initial-rows)
+  flex snapshot-box, make list
+  flex initial-snap, make list
+  snapshot-box.push(initial-snap)
+  flex closed-box, make list
+  closed-box.push(false)
+  flex in-tx-box, make list
+  in-tx-box.push(false)
+
+  back
+    make memory-database
+      bind rows-box, rows-box
+      bind snapshot-box, snapshot-box
+      bind closed-box, closed-box
+      bind in-tx-box, in-tx-box

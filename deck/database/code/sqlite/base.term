@@ -1,7 +1,463 @@
-# Embedded SQLite database driver facade. Redirects directly to
-# `@term/base/database/sqlite` (strictly parameterized
-# `node:sqlite` on Node and `rusqlite` on Rust, fail-closed on
-# unsupported runtimes).
+# Typed, strictly parameterized SQLite over battle-tested
+# platform libraries.
+#
+# Target availability:
+#
+# - Node: built-in `node:sqlite` (`DatabaseSync`, Node 22.5+, zero external npm
+#   dependency).
+# - Rust: `rusqlite::Connection` with typed Term failure propagation (no panics).
+# - Swift: system `SQLite3`.
+# - Kotlin: JVM JDBC (`jdbc:sqlite:`).
+# - Browser and Cloudflare Workers: fail loudly with an explicit
+#   unsupported-target refusal.
+#
+# Every statement takes bound `sql-param` values exclusively.
+# Never interpolate user data into SQL text.
 mark unstable
 
-bear @term/base/database/sqlite
+bear ../value
+
+load ../value
+  find sql-param
+  find sql-row
+  find sql-change
+  find transaction-decision
+  find transaction-outcome
+  find sql-error-text
+  find host-is-present
+  find encode-sqlite-params
+  find decode-host-sql-row
+  find decode-host-sql-rows
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/exception
+  find defect
+  find failure
+
+load @tree/database/native/{platform}/database/sqlite
+  find sqlite-take-error-host
+  find sqlite-open-host
+  find sqlite-exec-host
+  find sqlite-query-all-host
+  find sqlite-query-one-host
+  find sqlite-close-host
+
+# An open SQLite database connection handle.
+form sqlite-db
+  link dock, like dynamic
+  link path, like text
+
+  # Run a parameterized SQL statement and return the affected
+  # row count and last insert id.
+  task run
+    take self
+    take sql, like text
+    take parameters, like list, like sql-param
+    like sql-change
+
+    firm bound, encode-sqlite-params(parameters)
+
+    firm stats
+      call sqlite-exec-host
+        bind dock, self.dock
+        bind sql, sql
+        bind params, bound
+
+    check-sqlite-error(self.dock)
+
+    flex changes, 0
+    flex last-id, 0
+
+    fork test, is-above(stats.length, 0)
+      hold
+        save changes, get(stats, 0)
+
+    fork test, is-above(stats.length, 1)
+      hold
+        save last-id, get(stats, 1)
+
+    back
+      make sql-change
+        bind changes, changes
+        bind last-insert-id, last-id
+
+  # Run a parameterized SQL query and return every matching row.
+  task query-all
+    take self
+    take sql, like text
+    take parameters, like list, like sql-param
+    like list, like sql-row
+
+    firm bound, encode-sqlite-params(parameters)
+
+    firm raw-rows
+      call sqlite-query-all-host
+        bind dock, self.dock
+        bind sql, sql
+        bind params, bound
+
+    check-sqlite-error(self.dock)
+    back decode-host-sql-rows(raw-rows)
+
+  # Run a parameterized SQL query and return the first matching
+  # row, or `none`.
+  task query-first
+    take self
+    take sql, like text
+    take parameters, like list, like sql-param
+    like maybe, like sql-row
+
+    firm bound, encode-sqlite-params(parameters)
+
+    firm raw
+      call sqlite-query-one-host
+        bind dock, self.dock
+        bind sql, sql
+        bind params, bound
+
+    check-sqlite-error(self.dock)
+
+    fork test, host-is-present(raw)
+      hold back make some, bind value, decode-host-sql-row(raw)
+      miss back make none
+
+  # Run `work` inside an explicit SQLite transaction: `COMMIT`
+  # on success, `ROLLBACK` on any raised error. If `ROLLBACK`
+  # itself fails, both the primary error and the rollback error
+  # are surfaced rather than swallowing the rollback failure.
+  task with-transaction
+    suit t
+    take self
+    take work, like task, like t
+    like t
+
+    flex empty, like list, like sql-param
+      make list
+
+    self.run('BEGIN', empty)
+
+    fork
+      mark unsafe
+      firm answer, work()
+
+      self.run('COMMIT', empty)
+      back answer
+
+    halt take
+      take problem
+
+      flex rollback-failed, false
+      flex rollback-note, ''
+
+      fork
+        mark unsafe
+        self.run('ROLLBACK', empty)
+
+      halt take
+        take rollback-error
+
+        save rollback-failed, true
+        save rollback-note, sql-error-text(rollback-error)
+
+      fork test, rollback-failed
+        hold
+          firm primary-note, sql-error-text(problem)
+
+          halt failure
+            bind thing
+              'transaction failed ({primary-note}); rollback also failed ({rollback-note})'
+
+      halt kink, read problem
+
+  # Run `work` inside an explicit SQLite transaction driven by a
+  # domain `transaction-decision`.
+  #
+  # - `commit(value)`: executes `COMMIT` and returns `committed(value)` (or
+  #   `uncertain` if `COMMIT` itself fails).
+  # - `reject(reason)`: executes `ROLLBACK` and returns `rejected(reason)` with
+  #   zero committed rows (or `uncertain` carrying both the rollback error and
+  #   `some(reason)` if `ROLLBACK` fails).
+  # - Thrown exception: executes `ROLLBACK` and re-raises (surfacing both the
+  #   primary exception and rollback error if `ROLLBACK` also fails).
+  task with-transaction-decision
+    suit t
+    suit e
+    take self
+    take work
+      like task
+        like transaction-decision
+          like t
+          like e
+    like transaction-outcome
+      like t
+      like e
+
+    flex empty, like list, like sql-param
+      make list
+
+    self.run('BEGIN', empty)
+
+    fork
+      mark unsafe
+      firm decision, work()
+
+      sift decision
+        case commit
+          flex commit-failed, false
+          flex commit-note, ''
+
+          fork
+            mark unsafe
+            self.run('COMMIT', empty)
+
+          halt take
+            take commit-error
+
+            save commit-failed, true
+            save commit-note, sql-error-text(commit-error)
+
+          fork test, commit-failed
+            hold
+              flex rollback-failed, false
+              flex rollback-note, ''
+
+              fork
+                mark unsafe
+                self.run('ROLLBACK', empty)
+
+              halt take
+                take rollback-error
+
+                save rollback-failed, true
+                save rollback-note, sql-error-text(rollback-error)
+
+              fork test, rollback-failed
+                hold
+                  back
+                    make uncertain
+                      bind note
+                        'commit failed ({commit-note}); rollback also failed ({rollback-note})'
+                      bind rejection, make none
+
+              back
+                make uncertain
+                  bind note, 'commit failed ({commit-note})'
+                  bind rejection, make none
+
+          back make committed, bind value, decision.value
+
+        case reject
+          flex rollback-failed, false
+          flex rollback-note, ''
+
+          fork
+            mark unsafe
+            self.run('ROLLBACK', empty)
+
+          halt take
+            take rollback-error
+
+            save rollback-failed, true
+            save rollback-note, sql-error-text(rollback-error)
+
+          fork test, rollback-failed
+            hold
+              back
+                make uncertain
+                  bind note, 'transaction rejected; rollback failed ({rollback-note})'
+                  bind rejection, make some, bind value, decision.reason
+
+          back make rejected, bind reason, decision.reason
+
+    halt take
+      take problem
+
+      flex rollback-failed, false
+      flex rollback-note, ''
+
+      fork
+        mark unsafe
+        self.run('ROLLBACK', empty)
+
+      halt take
+        take rollback-error
+
+        save rollback-failed, true
+        save rollback-note, sql-error-text(rollback-error)
+
+      fork test, rollback-failed
+        hold
+          firm primary-note, sql-error-text(problem)
+
+          halt failure
+            bind thing
+              'transaction failed ({primary-note}); rollback also failed ({rollback-note})'
+
+      halt kink, read problem
+
+  # Run `work` inside an explicit SQLite `BEGIN IMMEDIATE`
+  # transaction driven by a domain `transaction-decision`.
+  # Acquires the SQLite write lock immediately on entry for
+  # serialized writer parity with PostgreSQL advisory-locked
+  # migrations and outbox journals.
+  task with-immediate-transaction-decision
+    suit t
+    suit e
+    take self
+    take work
+      like task
+        like transaction-decision
+          like t
+          like e
+    like transaction-outcome
+      like t
+      like e
+
+    flex empty, like list, like sql-param
+      make list
+
+    self.run('BEGIN IMMEDIATE', empty)
+
+    fork
+      mark unsafe
+      firm decision, work()
+
+      sift decision
+        case commit
+          flex commit-failed, false
+          flex commit-note, ''
+
+          fork
+            mark unsafe
+            self.run('COMMIT', empty)
+
+          halt take
+            take commit-error
+
+            save commit-failed, true
+            save commit-note, sql-error-text(commit-error)
+
+          fork test, commit-failed
+            hold
+              flex rollback-failed, false
+              flex rollback-note, ''
+
+              fork
+                mark unsafe
+                self.run('ROLLBACK', empty)
+
+              halt take
+                take rollback-error
+
+                save rollback-failed, true
+                save rollback-note, sql-error-text(rollback-error)
+
+              fork test, rollback-failed
+                hold
+                  back
+                    make uncertain
+                      bind note
+                        'commit failed ({commit-note}); rollback also failed ({rollback-note})'
+                      bind rejection, make none
+
+              back
+                make uncertain
+                  bind note, 'commit failed ({commit-note})'
+                  bind rejection, make none
+
+          back make committed, bind value, decision.value
+
+        case reject
+          flex rollback-failed, false
+          flex rollback-note, ''
+
+          fork
+            mark unsafe
+            self.run('ROLLBACK', empty)
+
+          halt take
+            take rollback-error
+
+            save rollback-failed, true
+            save rollback-note, sql-error-text(rollback-error)
+
+          fork test, rollback-failed
+            hold
+              back
+                make uncertain
+                  bind note, 'transaction rejected; rollback failed ({rollback-note})'
+                  bind rejection, make some, bind value, decision.reason
+
+          back make rejected, bind reason, decision.reason
+
+    halt take
+      take problem
+
+      flex rollback-failed, false
+      flex rollback-note, ''
+
+      fork
+        mark unsafe
+        self.run('ROLLBACK', empty)
+
+      halt take
+        take rollback-error
+
+        save rollback-failed, true
+        save rollback-note, sql-error-text(rollback-error)
+
+      fork test, rollback-failed
+        hold
+          firm primary-note, sql-error-text(problem)
+
+          halt failure
+            bind thing
+              'transaction failed ({primary-note}); rollback also failed ({rollback-note})'
+
+      halt kink, read problem
+
+  # Close this open SQLite database connection.
+  task close
+    take self
+    like void
+
+    sqlite-close-host(self.dock)
+
+# Raise any host driver error recorded on the SQLite handle as a
+# typed `failure`.
+task check-sqlite-error, mark private
+  take dock, like dynamic
+  like void
+
+  firm problem, sqlite-take-error-host(dock)
+
+  fork test, is-unequal(problem, '')
+    hold halt failure, bind thing, problem
+
+# ---- public SQLite API ----
+# Open a SQLite database at `path` (supports `":memory:"` and
+# filesystem paths).
+task open-sqlite
+  take path, like text
+  like sqlite-db
+
+  fork test, is-equal(path, '')
+    hold
+      halt defect
+        bind thing, 'path'
+        bind expected, 'non-empty file path or ":memory:"'
+
+  firm dock, sqlite-open-host(path)
+
+  check-sqlite-error(dock)
+
+  back
+    make sqlite-db
+      bind dock, read dock
+      bind path, path
