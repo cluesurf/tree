@@ -1,0 +1,982 @@
+# Hillaire (2020) orbital planetary atmosphere (0 m sea level through
+# 500 km low-Earth orbit with Rayleigh, Mie, Chappuis ozone absorption,
+# and multi-scattering) plus Frostbite 3D froxel volumetric fog and
+# sunbeam integration for `@tree/graphics/3d/voxel`.
+mark stable
+
+load @term/base/float
+  find absolute
+  find exponent
+  find natural-logarithm
+  find pi
+  find power
+  find square-root
+  find to-decimal
+
+load @term/base/list
+  find list
+
+load ../../math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+# Configuration for Hillaire (2020) physically based planetary
+# atmosphere with Rayleigh scattering, Mie aerosols, Chappuis ozone
+# absorption band, and adaptive orbital aerial perspective.
+form planetary-atmosphere-configuration
+  link planet-radius-kilometers, like float
+    fall 6360.0
+  link atmosphere-top-kilometers, like float
+    fall 6460.0
+  link rayleigh-scattering, like vector-3
+  link rayleigh-scale-height-kilometers, like float
+    fall 8.0
+  link mie-scattering, like float
+    fall 0.003996
+  link mie-absorption, like float
+    fall 0.0044
+  link mie-extinction, like float
+    fall 0.008396
+  link mie-scale-height-kilometers, like float
+    fall 1.2
+  link mie-anisotropy, like float
+    fall 0.8
+  link ozone-absorption, like vector-3
+  link ozone-center-kilometers, like float
+    fall 25.0
+  link ozone-half-width-kilometers, like float
+    fall 15.0
+  link ground-albedo, like vector-3
+  link sun-illuminance, like vector-3
+  link sun-intensity, like float
+    fall 3.2
+  link aerial-minimum-range-kilometers, like float
+    fall 32.0
+  link aerial-maximum-range-kilometers, like float
+    fall 1200.0
+  link aerial-altitude-slope, like float
+    fall 2.2
+  link multi-scattering-gain, like float
+    fall 1.0
+
+# Near and far intersection distances along a ray against a planet or
+# atmosphere boundary sphere (`hit = false` when the ray misses).
+form sphere-intersection
+  link hit, like boolean
+  link near-distance, like float
+  link far-distance, like float
+
+# Evaluated orbital sky-view radiance and optical transmittance sample.
+form hillaire-sky-sample
+  link radiance, like vector-3
+  link transmittance, like vector-3
+  link mean-transmittance, like float
+  link hits-ground, like boolean
+  link in-vacuum, like boolean
+  link horizon-cosine, like float
+
+# Evaluated aerial perspective in-scattering and transmittance sample
+# from camera altitude to a target distance along the view ray.
+form aerial-perspective-sample
+  link in-scattering, like vector-3
+  link transmittance, like vector-3
+  link mean-transmittance, like float
+  link adaptive-maximum-range-kilometers, like float
+
+# Frustum-aligned 3D froxel volumetric fog and sunbeam grid settings
+# (default 160x90x64 exponential depth distribution).
+form froxel-grid-configuration
+  link width, like number
+    fall 160
+  link height, like number
+    fall 90
+  link depth-slices, like number
+    fall 64
+  link near-distance-meters, like float
+    fall 0.1
+  link maximum-distance-meters, like float
+    fall 120.0
+  link base-density, like float
+    fall 0.015
+  link height-falloff, like float
+    fall 0.08
+  link anisotropy, like float
+    fall 0.62
+  link fog-albedo, like vector-3
+  link temporal-blend, like float
+    fall 0.88
+
+# Per-froxel participating medium scattering and extinction sample.
+form froxel-cell-media
+  link in-scattering, like vector-3
+  link extinction, like float
+
+# Analytically integrated froxel column entry storing cumulative
+# in-scattering and remaining transmittance up to `depth-meters`.
+form froxel-integrated-sample
+  link accumulated-scattering, like vector-3
+  link transmittance, like float
+  link depth-meters, like float
+
+# ---- Internal numeric and vector helpers ----
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task vector-multiply, mark private
+  take left, like vector-3
+  take right, like vector-3
+  like vector-3
+
+  back
+    make-vector-3
+      bind x, multiply(left.x, right.x)
+      bind y, multiply(left.y, right.y)
+      bind z, multiply(left.z, right.z)
+
+task vector-exponent-negative, mark private
+  take optical-depth, like vector-3
+  like vector-3
+
+  back
+    make-vector-3
+      bind x, exponent(subtract(0.0, optical-depth.x))
+      bind y, exponent(subtract(0.0, optical-depth.y))
+      bind z, exponent(subtract(0.0, optical-depth.z))
+
+task safe-normalize, mark private
+  take vector, like vector-3
+  take fallback, like vector-3
+  like vector-3
+
+  firm squared, vector.length-squared()
+
+  case is-maximum(squared, 0.000000000001)
+    back fallback
+
+  back vector.scale(divide(1.0, square-root(squared)))
+
+# ---- Constructors ----
+
+# Construct Earth-calibrated Hillaire (2020) planetary atmosphere
+# settings with Rayleigh, Mie, and Chappuis ozone bands.
+task make-earth-atmosphere-configuration
+  like planetary-atmosphere-configuration
+
+  back
+    make planetary-atmosphere-configuration
+      bind planet-radius-kilometers, 6360.0
+      bind atmosphere-top-kilometers, 6460.0
+      bind rayleigh-scattering, make-vector-3(0.005802, 0.013558, 0.0331)
+      bind rayleigh-scale-height-kilometers, 8.0
+      bind mie-scattering, 0.003996
+      bind mie-absorption, 0.0044
+      bind mie-extinction, 0.008396
+      bind mie-scale-height-kilometers, 1.2
+      bind mie-anisotropy, 0.8
+      bind ozone-absorption, make-vector-3(0.00065, 0.001881, 0.000085)
+      bind ozone-center-kilometers, 25.0
+      bind ozone-half-width-kilometers, 15.0
+      bind ground-albedo, make-vector-3(0.18, 0.18, 0.18)
+      bind sun-illuminance, make-vector-3(1.0, 0.96, 0.90)
+      bind sun-intensity, 3.2
+      bind aerial-minimum-range-kilometers, 32.0
+      bind aerial-maximum-range-kilometers, 1200.0
+      bind aerial-altitude-slope, 2.2
+      bind multi-scattering-gain, 1.0
+
+# Construct default 160x90x64 frustum-aligned volumetric fog settings.
+task make-default-froxel-configuration
+  like froxel-grid-configuration
+
+  back
+    make froxel-grid-configuration
+      bind width, 160
+      bind height, 90
+      bind depth-slices, 64
+      bind near-distance-meters, 0.1
+      bind maximum-distance-meters, 120.0
+      bind base-density, 0.015
+      bind height-falloff, 0.08
+      bind anisotropy, 0.62
+      bind fog-albedo, make-vector-3(0.85, 0.90, 0.96)
+      bind temporal-blend, 0.88
+
+# ---- Hillaire (2020) Planetary Atmosphere Physics ----
+
+# Factored ray-sphere intersection avoiding floating-point cancellation
+# in `(radius^2 - target^2)` near planetary radii (~6360 km).
+task intersect-atmosphere-sphere
+  take radius-kilometers, like float
+  take cosine-zenith, like float
+  take sphere-radius-kilometers, like float
+  like sphere-intersection
+
+  firm projection, multiply(radius-kilometers, cosine-zenith)
+  firm difference, subtract(radius-kilometers, sphere-radius-kilometers)
+  firm sum, add(radius-kilometers, sphere-radius-kilometers)
+  firm constant-term, multiply(difference, sum)
+  firm discriminant
+    subtract(multiply(projection, projection), constant-term)
+
+  case is-below(discriminant, 0.0)
+    back
+      make sphere-intersection
+        bind hit, false
+        bind near-distance, -1.0
+        bind far-distance, -1.0
+
+  firm root, square-root(maximum-float(discriminant, 0.0))
+
+  back
+    make sphere-intersection
+      bind hit, true
+      bind near-distance, subtract(subtract(0.0, projection), root)
+      bind far-distance, add(subtract(0.0, projection), root)
+
+# Geometric planet horizon cosine `cos(pi/2 + dip)` at `radius-kilometers`.
+task compute-horizon-cosine
+  take radius-kilometers, like float
+  take planet-radius-kilometers, like float
+  like float
+
+  firm safe-radius
+    maximum-float(radius-kilometers, planet-radius-kilometers)
+  firm ratio
+    clamp-float(divide(planet-radius-kilometers, safe-radius), 0.0, 1.0)
+  firm radicand, maximum-float(0.0, subtract(1.0, multiply(ratio, ratio)))
+
+  back subtract(0.0, square-root(radicand))
+
+# Evaluate atmospheric extinction (Rayleigh + Mie + Chappuis ozone tent
+# absorption band) at `altitude-kilometers`.
+task evaluate-medium-extinction
+  take altitude-kilometers, like float
+  take configuration, like planetary-atmosphere-configuration
+  like vector-3
+
+  firm height, maximum-float(altitude-kilometers, 0.0)
+  firm rayleigh-scale
+    maximum-float(configuration.rayleigh-scale-height-kilometers, 0.1)
+  firm mie-scale
+    maximum-float(configuration.mie-scale-height-kilometers, 0.05)
+  firm ozone-width
+    maximum-float(configuration.ozone-half-width-kilometers, 0.1)
+
+  firm rayleigh-density
+    exponent(divide(subtract(0.0, height), rayleigh-scale))
+  firm mie-density, exponent(divide(subtract(0.0, height), mie-scale))
+  firm ozone-distance
+    absolute(subtract(height, configuration.ozone-center-kilometers))
+  firm ozone-density
+    maximum-float(0.0, subtract(1.0, divide(ozone-distance, ozone-width)))
+
+  firm rayleigh-part
+    configuration.rayleigh-scattering.scale(rayleigh-density)
+  firm mie-scalar, multiply(configuration.mie-extinction, mie-density)
+  firm mie-part, make-vector-3(mie-scalar, mie-scalar, mie-scalar)
+  firm ozone-part, configuration.ozone-absorption.scale(ozone-density)
+
+  back rayleigh-part.add-vector(mie-part).add-vector(ozone-part)
+
+# Evaluate Rayleigh phase function `3 / (16 * pi) * (1 + cos^2(theta))`.
+task evaluate-rayleigh-phase
+  take cosine-theta, like float
+  like float
+
+  firm factor, divide(3.0, multiply(16.0, pi()))
+
+  back multiply(factor, add(1.0, multiply(cosine-theta, cosine-theta)))
+
+# Evaluate Henyey-Greenstein Mie aerosol phase function.
+task evaluate-mie-phase
+  take cosine-theta, like float
+  take anisotropy, like float
+  like float
+
+  firm clamped-g, clamp-float(anisotropy, -0.98, 0.98)
+  firm g-squared, multiply(clamped-g, clamped-g)
+  firm denominator-base
+    subtract add(1.0, g-squared)
+      multiply(multiply(2.0, clamped-g), cosine-theta)
+  firm safe-denominator, maximum-float(denominator-base, 0.0001)
+  firm denominator
+    multiply(safe-denominator, square-root(safe-denominator))
+  firm inverse-four-pi, divide(1.0, multiply(4.0, pi()))
+
+  back
+    divide(multiply(inverse-four-pi, subtract(1.0, g-squared)), denominator)
+
+# Integrate optical transmittance from `(radius-kilometers, cosine-zenith)`
+# outward to the top of the atmosphere using midpoint quadrature.
+task evaluate-optical-transmittance
+  take radius-kilometers, like float
+  take cosine-zenith, like float
+  take configuration, like planetary-atmosphere-configuration
+  take step-count, like number
+    fall 16
+  like vector-3
+
+  firm planet-radius, configuration.planet-radius-kilometers
+  firm top-radius, configuration.atmosphere-top-kilometers
+  firm clamped-radius
+    clamp-float(radius-kilometers, planet-radius, top-radius)
+
+  firm exit-hit
+    intersect-atmosphere-sphere
+      bind radius-kilometers, clamped-radius
+      bind cosine-zenith, cosine-zenith
+      bind sphere-radius-kilometers, top-radius
+
+  firm path-length, maximum-float(exit-hit.far-distance, 0.0)
+
+  case is-maximum(path-length, 0.00001)
+    back make-vector-3(1.0, 1.0, 1.0)
+
+  firm safe-steps, maximum-float(to-decimal(step-count), 1.0)
+  firm step-size, divide(path-length, safe-steps)
+
+  flex optical-depth, make-vector-3(0.0, 0.0, 0.0)
+  flex step-index, 0
+
+  walk case, is-below(step-index, step-count)
+    firm sample-t, multiply(add(to-decimal(step-index), 0.5), step-size)
+    firm radial-term-a
+      add multiply(clamped-radius, clamped-radius)
+        multiply(sample-t, sample-t)
+    firm radial-term-b
+      multiply multiply(2.0, clamped-radius)
+        multiply(cosine-zenith, sample-t)
+    firm sample-radius
+      square-root
+        maximum-float(add(radial-term-a, radial-term-b), multiply(planet-radius, planet-radius))
+    firm sample-altitude
+      maximum-float(subtract(sample-radius, planet-radius), 0.0)
+    firm extinction
+      evaluate-medium-extinction(sample-altitude, configuration)
+
+    save optical-depth
+      optical-depth.add-vector(extinction.scale(step-size))
+    save step-index, add(step-index, 1)
+
+  back vector-exponent-negative(optical-depth)
+
+# Analytical Hillaire (2020) multi-scattering LUT approximation
+# `Psi_ms = L_2nd / (1 - f_ms)` calibrated for twilight and zenith fill.
+task evaluate-multi-scattering-approximation
+  take altitude-kilometers, like float
+  take sun-cosine-zenith, like float
+  take configuration, like planetary-atmosphere-configuration
+  like vector-3
+
+  firm height, maximum-float(altitude-kilometers, 0.0)
+  firm rayleigh-scale
+    maximum-float(configuration.rayleigh-scale-height-kilometers, 0.1)
+  firm mie-scale
+    maximum-float(configuration.mie-scale-height-kilometers, 0.05)
+
+  firm rayleigh-column
+    configuration.rayleigh-scattering.scale
+      multiply(rayleigh-scale, exponent(divide(subtract(0.0, height), rayleigh-scale)))
+  firm mie-column-scalar
+    multiply configuration.mie-scattering
+      multiply(mie-scale, exponent(divide(subtract(0.0, height), mie-scale)))
+  firm column-scatter
+    rayleigh-column.add-vector
+      make-vector-3(mie-column-scalar, mie-column-scalar, mie-column-scalar)
+
+  firm sun-zenith-radius
+    add(configuration.planet-radius-kilometers, height)
+  firm sun-transmittance
+    evaluate-optical-transmittance
+      bind radius-kilometers, sun-zenith-radius
+      bind cosine-zenith, maximum-float(sun-cosine-zenith, -0.15)
+      bind configuration, configuration
+      bind step-count, 8
+
+  firm day-factor
+    clamp-float(divide(add(sun-cosine-zenith, 0.18), 1.18), 0.0, 1.0)
+  firm isotropic-phase, divide(1.0, multiply(4.0, pi()))
+  firm ground-term
+    configuration.ground-albedo.scale
+      divide(maximum-float(sun-cosine-zenith, 0.0), multiply(2.0, pi()))
+  firm second-order, vector-multiply(column-scatter.scale(isotropic-phase).add-vector(ground-term), sun-transmittance).scale(day-factor)
+
+  firm transfer-x
+    clamp-float(multiply(column-scatter.x, 0.72), 0.0, 0.92)
+  firm transfer-y
+    clamp-float(multiply(column-scatter.y, 0.72), 0.0, 0.92)
+  firm transfer-z
+    clamp-float(multiply(column-scatter.z, 0.72), 0.0, 0.92)
+
+  firm series-x
+    divide(second-order.x, maximum-float(subtract(1.0, transfer-x), 0.05))
+  firm series-y
+    divide(second-order.y, maximum-float(subtract(1.0, transfer-y), 0.05))
+  firm series-z
+    divide(second-order.z, maximum-float(subtract(1.0, transfer-z), 0.05))
+
+  back make-vector-3(series-x, series-y, series-z).scale(configuration.multi-scattering-gain)
+
+# Evaluate Hillaire (2020) orbital planetary sky radiance along
+# `view-direction` from any unclamped `altitude-meters` (0 m to 500 km+).
+# Handles outer-atmosphere vacuum ray entry, Chappuis ozone absorption,
+# multi-scattering fill, and curved planetary ground lighting.
+task evaluate-hillaire-sky
+  take view-direction, like vector-3
+  take sun-direction, like vector-3
+  take altitude-meters, like float
+  take configuration, like planetary-atmosphere-configuration
+  take step-count, like number
+    fall 24
+  like hillaire-sky-sample
+
+  firm ray-direction
+    safe-normalize(view-direction, make-vector-3(0.0, 1.0, 0.0))
+  firm sun-unit
+    safe-normalize(sun-direction, make-vector-3(0.4, 0.6, 0.68))
+  firm planet-up, make-vector-3(0.0, 1.0, 0.0)
+
+  firm planet-radius, configuration.planet-radius-kilometers
+  firm top-radius, configuration.atmosphere-top-kilometers
+  firm altitude-kilometers
+    maximum-float(multiply(altitude-meters, 0.001), 0.001)
+  firm observer-radius, add(planet-radius, altitude-kilometers)
+  firm in-vacuum, is-above(observer-radius, top-radius)
+  firm horizon-cosine
+    compute-horizon-cosine(observer-radius, planet-radius)
+  firm view-cosine, clamp-float(ray-direction.dot(planet-up), -1.0, 1.0)
+
+  firm atmosphere-hit
+    intersect-atmosphere-sphere
+      bind radius-kilometers, observer-radius
+      bind cosine-zenith, view-cosine
+      bind sphere-radius-kilometers, top-radius
+
+  case
+    or
+      not(atmosphere-hit.hit)
+      is-maximum(atmosphere-hit.far-distance, 0.0)
+
+    back
+      make hillaire-sky-sample
+        bind radiance, make-vector-3(0.0, 0.0, 0.0)
+        bind transmittance, make-vector-3(1.0, 1.0, 1.0)
+        bind mean-transmittance, 1.0
+        bind hits-ground, false
+        bind in-vacuum, in-vacuum
+        bind horizon-cosine, horizon-cosine
+
+  firm segment-start, maximum-float(atmosphere-hit.near-distance, 0.0)
+
+  firm ground-hit
+    intersect-atmosphere-sphere
+      bind radius-kilometers, observer-radius
+      bind cosine-zenith, view-cosine
+      bind sphere-radius-kilometers, planet-radius
+
+  firm hits-ground
+    and
+      ground-hit.hit
+      is-above(ground-hit.near-distance, 0.0)
+
+  flex segment-end, atmosphere-hit.far-distance
+
+  case hits-ground
+    save segment-end
+      minimum-float(atmosphere-hit.far-distance, ground-hit.near-distance)
+
+  firm segment-length
+    maximum-float(subtract(segment-end, segment-start), 0.0)
+
+  case is-maximum(segment-length, 0.00001)
+    back
+      make hillaire-sky-sample
+        bind radiance, make-vector-3(0.0, 0.0, 0.0)
+        bind transmittance, make-vector-3(1.0, 1.0, 1.0)
+        bind mean-transmittance, 1.0
+        bind hits-ground, hits-ground
+        bind in-vacuum, in-vacuum
+        bind horizon-cosine, horizon-cosine
+
+  firm scatter-cosine, clamp-float(ray-direction.dot(sun-unit), -1.0, 1.0)
+  firm rayleigh-phase, evaluate-rayleigh-phase(scatter-cosine)
+  firm mie-phase
+    evaluate-mie-phase(scatter-cosine, configuration.mie-anisotropy)
+  firm sun-radiance
+    configuration.sun-illuminance.scale(configuration.sun-intensity)
+
+  firm rayleigh-scale
+    maximum-float(configuration.rayleigh-scale-height-kilometers, 0.1)
+  firm mie-scale
+    maximum-float(configuration.mie-scale-height-kilometers, 0.05)
+  firm step-size
+    divide(segment-length, maximum-float(to-decimal(step-count), 1.0))
+  firm observer-point, planet-up.scale(observer-radius)
+
+  flex transmittance, make-vector-3(1.0, 1.0, 1.0)
+  flex radiance, make-vector-3(0.0, 0.0, 0.0)
+  flex step-index, 0
+
+  walk case, is-below(step-index, step-count)
+    firm sample-t
+      add segment-start, multiply(add(to-decimal(step-index), 0.5), step-size)
+    firm sample-point
+      observer-point.add-vector(ray-direction.scale(sample-t))
+    firm sample-radius
+      clamp-float sample-point.length(), add(planet-radius, 0.001), top-radius
+    firm sample-altitude, subtract(sample-radius, planet-radius)
+
+    firm rayleigh-scatter
+      configuration.rayleigh-scattering.scale
+        exponent(divide(subtract(0.0, sample-altitude), rayleigh-scale))
+    firm mie-scalar
+      multiply configuration.mie-scattering
+        exponent(divide(subtract(0.0, sample-altitude), mie-scale))
+    firm mie-scatter, make-vector-3(mie-scalar, mie-scalar, mie-scalar)
+
+    firm extinction
+      evaluate-medium-extinction(sample-altitude, configuration)
+    firm step-transmittance
+      vector-exponent-negative(extinction.scale(step-size))
+
+    firm integral-x
+      divide subtract(1.0, step-transmittance.x)
+        maximum-float(extinction.x, 0.00001)
+    firm integral-y
+      divide subtract(1.0, step-transmittance.y)
+        maximum-float(extinction.y, 0.00001)
+    firm integral-z
+      divide subtract(1.0, step-transmittance.z)
+        maximum-float(extinction.z, 0.00001)
+    firm step-integral, make-vector-3(integral-x, integral-y, integral-z)
+
+    firm local-up, sample-point.scale(divide(1.0, sample-radius))
+    firm sun-cosine, clamp-float(local-up.dot(sun-unit), -1.0, 1.0)
+
+    firm sun-ground-hit
+      intersect-atmosphere-sphere
+        bind radius-kilometers, sample-radius
+        bind cosine-zenith, sun-cosine
+        bind sphere-radius-kilometers, planet-radius
+
+    flex sun-visibility, 1.0
+
+    case
+      and
+        sun-ground-hit.hit
+        is-above(sun-ground-hit.near-distance, 0.0)
+
+      save sun-visibility, 0.0
+
+    firm sun-transmittance
+      evaluate-optical-transmittance
+        bind radius-kilometers, sample-radius
+        bind cosine-zenith, sun-cosine
+        bind configuration, configuration
+        bind step-count, 10
+
+    firm multi-scatter
+      evaluate-multi-scattering-approximation
+        bind altitude-kilometers, sample-altitude
+        bind sun-cosine-zenith, sun-cosine
+        bind configuration, configuration
+
+    firm single-scatter, vector-multiply(rayleigh-scatter.scale(rayleigh-phase).add-vector(mie-scatter.scale(mie-phase)), sun-transmittance).scale(sun-visibility)
+    firm multi-term
+      vector-multiply(rayleigh-scatter.add-vector(mie-scatter), multi-scatter)
+    firm phase-scatter, single-scatter.add-vector(multi-term)
+    firm contribution
+      vector-multiply vector-multiply(transmittance, phase-scatter)
+        vector-multiply(sun-radiance, step-integral)
+
+    save radiance, radiance.add-vector(contribution)
+    save transmittance, vector-multiply(transmittance, step-transmittance)
+    save step-index, add(step-index, 1)
+
+  case hits-ground
+    firm ground-point
+      observer-point.add-vector(ray-direction.scale(segment-end))
+    firm ground-normal, safe-normalize(ground-point, planet-up)
+    firm ground-sun-cosine, ground-normal.dot(sun-unit)
+
+    firm ground-sun-transmittance
+      evaluate-optical-transmittance
+        bind radius-kilometers, add(planet-radius, 0.01)
+        bind cosine-zenith, ground-sun-cosine
+        bind configuration, configuration
+        bind step-count, 10
+
+    firm ground-diffuse, divide(maximum-float(ground-sun-cosine, 0.0), pi())
+    firm ground-direct
+      vector-multiply configuration.ground-albedo.scale(ground-diffuse)
+        vector-multiply(ground-sun-transmittance, sun-radiance)
+    firm ground-ambient, configuration.ground-albedo.scale(0.03)
+
+    save radiance
+      radiance.add-vector
+        vector-multiply(transmittance, ground-direct.add-vector(ground-ambient))
+    save transmittance, make-vector-3(0.0, 0.0, 0.0)
+
+  firm mean-transmittance
+    clamp-float
+      divide(add(add(transmittance.x, transmittance.y), transmittance.z), 3.0)
+      0.0
+      1.0
+
+  back
+    make hillaire-sky-sample
+      bind radiance, radiance
+      bind transmittance, transmittance
+      bind mean-transmittance, mean-transmittance
+      bind hits-ground, hits-ground
+      bind in-vacuum, in-vacuum
+      bind horizon-cosine, horizon-cosine
+
+# Evaluate adaptive-range Hillaire (2020) aerial perspective from camera
+# altitude to a surface at `distance-meters` along `view-direction`.
+task evaluate-aerial-perspective
+  take view-direction, like vector-3
+  take sun-direction, like vector-3
+  take altitude-meters, like float
+  take distance-meters, like float
+  take configuration, like planetary-atmosphere-configuration
+  take step-count, like number
+    fall 16
+  like aerial-perspective-sample
+
+  firm ray-direction
+    safe-normalize(view-direction, make-vector-3(0.0, 0.0, -1.0))
+  firm sun-unit
+    safe-normalize(sun-direction, make-vector-3(0.4, 0.6, 0.68))
+  firm planet-up, make-vector-3(0.0, 1.0, 0.0)
+
+  firm planet-radius, configuration.planet-radius-kilometers
+  firm top-radius, configuration.atmosphere-top-kilometers
+  firm altitude-kilometers
+    maximum-float(multiply(altitude-meters, 0.001), 0.001)
+  firm observer-radius, add(planet-radius, altitude-kilometers)
+  firm adaptive-range
+    clamp-float
+      bind value
+        add configuration.aerial-minimum-range-kilometers
+          multiply(configuration.aerial-altitude-slope, altitude-kilometers)
+      bind minimum-value, configuration.aerial-minimum-range-kilometers
+      bind maximum-value, configuration.aerial-maximum-range-kilometers
+
+  firm target-distance-kilometers
+    minimum-float maximum-float(multiply(distance-meters, 0.001), 0.0)
+      adaptive-range
+  firm view-cosine, clamp-float(ray-direction.dot(planet-up), -1.0, 1.0)
+
+  firm atmosphere-hit
+    intersect-atmosphere-sphere
+      bind radius-kilometers, observer-radius
+      bind cosine-zenith, view-cosine
+      bind sphere-radius-kilometers, top-radius
+
+  case
+    or
+      not(atmosphere-hit.hit)
+      is-maximum(atmosphere-hit.far-distance, 0.0)
+
+    back
+      make aerial-perspective-sample
+        bind in-scattering, make-vector-3(0.0, 0.0, 0.0)
+        bind transmittance, make-vector-3(1.0, 1.0, 1.0)
+        bind mean-transmittance, 1.0
+        bind adaptive-maximum-range-kilometers, adaptive-range
+
+  firm segment-start, maximum-float(atmosphere-hit.near-distance, 0.0)
+
+  firm ground-hit
+    intersect-atmosphere-sphere
+      bind radius-kilometers, observer-radius
+      bind cosine-zenith, view-cosine
+      bind sphere-radius-kilometers, planet-radius
+
+  flex maximum-atmosphere-distance, atmosphere-hit.far-distance
+
+  case
+    and
+      ground-hit.hit
+      is-above(ground-hit.near-distance, 0.0)
+
+    save maximum-atmosphere-distance
+      minimum-float(atmosphere-hit.far-distance, ground-hit.near-distance)
+
+  firm segment-end
+    minimum-float(maximum-atmosphere-distance, target-distance-kilometers)
+  firm segment-length, subtract(segment-end, segment-start)
+
+  case is-maximum(segment-length, 0.00001)
+    back
+      make aerial-perspective-sample
+        bind in-scattering, make-vector-3(0.0, 0.0, 0.0)
+        bind transmittance, make-vector-3(1.0, 1.0, 1.0)
+        bind mean-transmittance, 1.0
+        bind adaptive-maximum-range-kilometers, adaptive-range
+
+  firm scatter-cosine, clamp-float(ray-direction.dot(sun-unit), -1.0, 1.0)
+  firm rayleigh-phase, evaluate-rayleigh-phase(scatter-cosine)
+  firm mie-phase
+    evaluate-mie-phase(scatter-cosine, configuration.mie-anisotropy)
+  firm sun-radiance
+    configuration.sun-illuminance.scale
+      multiply(configuration.sun-intensity, 0.875)
+
+  firm rayleigh-scale
+    maximum-float(configuration.rayleigh-scale-height-kilometers, 0.1)
+  firm mie-scale
+    maximum-float(configuration.mie-scale-height-kilometers, 0.05)
+  firm step-size
+    divide(segment-length, maximum-float(to-decimal(step-count), 1.0))
+  firm observer-point, planet-up.scale(observer-radius)
+
+  flex transmittance, make-vector-3(1.0, 1.0, 1.0)
+  flex in-scattering, make-vector-3(0.0, 0.0, 0.0)
+  flex step-index, 0
+
+  walk case, is-below(step-index, step-count)
+    firm sample-t
+      add segment-start, multiply(add(to-decimal(step-index), 0.5), step-size)
+    firm sample-point
+      observer-point.add-vector(ray-direction.scale(sample-t))
+    firm sample-radius
+      clamp-float sample-point.length(), add(planet-radius, 0.001), top-radius
+    firm sample-altitude, subtract(sample-radius, planet-radius)
+
+    firm rayleigh-scatter
+      configuration.rayleigh-scattering.scale
+        exponent(divide(subtract(0.0, sample-altitude), rayleigh-scale))
+    firm mie-scalar
+      multiply configuration.mie-scattering
+        exponent(divide(subtract(0.0, sample-altitude), mie-scale))
+    firm mie-scatter, make-vector-3(mie-scalar, mie-scalar, mie-scalar)
+
+    firm extinction
+      evaluate-medium-extinction(sample-altitude, configuration)
+    firm step-transmittance
+      vector-exponent-negative(extinction.scale(step-size))
+
+    firm integral-x
+      divide subtract(1.0, step-transmittance.x)
+        maximum-float(extinction.x, 0.00001)
+    firm integral-y
+      divide subtract(1.0, step-transmittance.y)
+        maximum-float(extinction.y, 0.00001)
+    firm integral-z
+      divide subtract(1.0, step-transmittance.z)
+        maximum-float(extinction.z, 0.00001)
+    firm step-integral, make-vector-3(integral-x, integral-y, integral-z)
+
+    firm local-up, sample-point.scale(divide(1.0, sample-radius))
+    firm sun-cosine, clamp-float(local-up.dot(sun-unit), -1.0, 1.0)
+
+    firm sun-transmittance
+      evaluate-optical-transmittance
+        bind radius-kilometers, sample-radius
+        bind cosine-zenith, sun-cosine
+        bind configuration, configuration
+        bind step-count, 8
+
+    firm multi-scatter
+      evaluate-multi-scattering-approximation
+        bind altitude-kilometers, sample-altitude
+        bind sun-cosine-zenith, sun-cosine
+        bind configuration, configuration
+
+    firm single-scatter
+      vector-multiply
+        rayleigh-scatter.scale(rayleigh-phase).add-vector(mie-scatter.scale(mie-phase))
+        sun-transmittance
+    firm multi-term
+      vector-multiply(rayleigh-scatter.add-vector(mie-scatter), multi-scatter)
+    firm contribution
+      vector-multiply
+        vector-multiply(transmittance, single-scatter.add-vector(multi-term))
+        vector-multiply(sun-radiance, step-integral)
+
+    save in-scattering, in-scattering.add-vector(contribution)
+    save transmittance, vector-multiply(transmittance, step-transmittance)
+    save step-index, add(step-index, 1)
+
+  firm mean-transmittance
+    clamp-float
+      divide(add(add(transmittance.x, transmittance.y), transmittance.z), 3.0)
+      0.0
+      1.0
+
+  back
+    make aerial-perspective-sample
+      bind in-scattering, in-scattering
+      bind transmittance, transmittance
+      bind mean-transmittance, mean-transmittance
+      bind adaptive-maximum-range-kilometers, adaptive-range
+
+# Composite an evaluated aerial perspective sample onto `surface-color`.
+task apply-aerial-perspective
+  take surface-color, like vector-3
+  take aerial, like aerial-perspective-sample
+  like vector-3
+
+  back vector-multiply(surface-color, aerial.transmittance).add-vector(aerial.in-scattering)
+
+# ---- 3D Froxel Volumetric Fog and Sunbeam Grid ----
+
+# Exponential Z-slice to linear depth mapping matching Hillaire (2015)
+# Frostbite volumetric fog: `near * (far / near)^(slice / depth-slices)`.
+task froxel-slice-to-depth
+  take slice-index, like float
+  take configuration, like froxel-grid-configuration
+  like float
+
+  firm near-distance
+    maximum-float(configuration.near-distance-meters, 0.01)
+  firm far-distance
+    maximum-float configuration.maximum-distance-meters
+      add(near-distance, 1.0)
+  firm slices-float
+    maximum-float(to-decimal(configuration.depth-slices), 1.0)
+  firm normalized
+    clamp-float(divide(slice-index, slices-float), 0.0, 1.0)
+
+  back
+    multiply near-distance
+      power(divide(far-distance, near-distance), normalized)
+
+# Inverse linear depth to exponential froxel slice index mapping.
+task depth-to-froxel-slice
+  take linear-depth-meters, like float
+  take configuration, like froxel-grid-configuration
+  like float
+
+  firm near-distance
+    maximum-float(configuration.near-distance-meters, 0.01)
+  firm far-distance
+    maximum-float configuration.maximum-distance-meters
+      add(near-distance, 1.0)
+  firm clamped-depth
+    clamp-float(linear-depth-meters, near-distance, far-distance)
+  firm slices-float
+    maximum-float(to-decimal(configuration.depth-slices), 1.0)
+  firm numerator, natural-logarithm(divide(clamped-depth, near-distance))
+  firm denominator
+    maximum-float natural-logarithm(divide(far-distance, near-distance))
+      0.0001
+
+  back multiply(divide(numerator, denominator), slices-float)
+
+# Evaluate single-froxel volumetric scattering and extinction with
+# Henyey-Greenstein phase, exponential height fog, and shadow visibility.
+task evaluate-froxel-cell-scatter
+  take world-position, like vector-3
+  take view-direction, like vector-3
+  take sun-direction, like vector-3
+  take sun-radiance, like vector-3
+  take ambient-radiance, like vector-3
+  take shadow-visibility, like float
+  take configuration, like froxel-grid-configuration
+  like froxel-cell-media
+
+  firm view-unit
+    safe-normalize(view-direction, make-vector-3(0.0, 0.0, -1.0))
+  firm sun-unit
+    safe-normalize(sun-direction, make-vector-3(0.4, 0.6, 0.68))
+
+  firm base-density, maximum-float(configuration.base-density, 0.0)
+  firm falloff, maximum-float(configuration.height-falloff, 0.001)
+  firm height-factor
+    exponent
+      subtract(0.0, multiply(maximum-float(world-position.y, 0.0), falloff))
+  firm extinction, multiply(base-density, height-factor)
+
+  firm phase
+    evaluate-mie-phase view-unit.dot(sun-unit)
+      clamp-float(configuration.anisotropy, -0.85, 0.85)
+  firm visibility, clamp-float(shadow-visibility, 0.0, 1.0)
+  firm inverse-four-pi, divide(1.0, multiply(4.0, pi()))
+
+  firm sun-scatter, sun-radiance.scale(multiply(phase, visibility))
+  firm ambient-scatter, ambient-radiance.scale(inverse-four-pi)
+  firm combined, sun-scatter.add-vector(ambient-scatter)
+  firm in-scattering, vector-multiply(combined, configuration.fog-albedo).scale(extinction)
+
+  back
+    make froxel-cell-media
+      bind in-scattering, in-scattering
+      bind extinction, extinction
+
+# Analytically integrate a front-to-back froxel depth column using exact
+# Beer-Lambert transmittance and scattering energy conservation.
+task integrate-froxel-column
+  take cells, like list, like froxel-cell-media
+  take configuration, like froxel-grid-configuration
+  take inverse-cosine-ray, like float
+    fall 1.0
+  like list, like froxel-integrated-sample
+
+  flex integrated, like list, like froxel-integrated-sample
+    make list
+
+  flex accumulated-scattering, make-vector-3(0.0, 0.0, 0.0)
+  flex accumulated-transmittance, 1.0
+  flex slice-index, 0
+
+  firm safe-inverse-cosine, maximum-float(inverse-cosine-ray, 1.0)
+  firm cell-count, cells.length
+
+  walk case, is-below(slice-index, cell-count)
+    firm cell, cells.get(slice-index)
+    firm depth-near
+      froxel-slice-to-depth(to-decimal(slice-index), configuration)
+    firm depth-far
+      froxel-slice-to-depth(to-decimal(add(slice-index, 1)), configuration)
+    firm step-length
+      maximum-float
+        multiply(subtract(depth-far, depth-near), safe-inverse-cosine)
+        0.0001
+    firm extinction, maximum-float(cell.extinction, 0.0)
+    firm slice-transmittance
+      exponent(subtract(0.0, multiply(extinction, step-length)))
+
+    flex slice-scattering, cell.in-scattering.scale(step-length)
+
+    case is-above(extinction, 0.00001)
+      firm transmittance-drop, subtract(1.0, slice-transmittance)
+      save slice-scattering
+        cell.in-scattering.scale(divide(transmittance-drop, extinction))
+
+    save accumulated-scattering
+      accumulated-scattering.add-vector
+        slice-scattering.scale(accumulated-transmittance)
+    save accumulated-transmittance
+      multiply(accumulated-transmittance, slice-transmittance)
+
+    integrated.push
+      make froxel-integrated-sample
+        bind accumulated-scattering, accumulated-scattering
+        bind transmittance, accumulated-transmittance
+        bind depth-meters, depth-far
+
+    save slice-index, add(slice-index, 1)
+
+  back integrated

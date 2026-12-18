@@ -1,0 +1,1534 @@
+# Generic Gelatin-style GPU PBR Material Array Baker emitting 4
+# WebGPU 1.0-legal compute WGSL shaders (`bake-material`,
+# `bake-normal`, `mip-albedo`, `mip-normal-orm`) via
+# `@term/base/lace/sink`.
+#
+# All storage writes use `rgba8unorm` strictly (never `rg8unorm`)
+# and every procedural noise, Voronoi, and fallen-needle capsule
+# grid uses exact integer periodic wrapping so all 8 PBR material
+# layers tile seamlessly across `[0, 1]^2`.
+mark stable
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-line
+  find write-text
+
+# Complete 4-shader WebGPU 1.0 compute bundle for procedural PBR
+# material baking, Sobel normal extraction, linear-space sRGB
+# albedo downsampling, and Neubelt-Pettineo vMF normal/ORM mipping.
+form pbr-atlas-wgsl-bundle
+  link bake-material, like text
+  link bake-normal, like text
+  link mip-albedo, like text
+  link mip-normal-orm, like text
+
+task emit-line, mark private
+  take sink, like text-sink
+  take content, like text
+  like text-sink
+
+  write-text(sink, content)
+  write-line(sink)
+
+  back sink
+
+task emit-srgb-helpers, mark private
+  take sink, like text-sink
+  like text-sink
+
+  emit-line(sink, 'fn linearToSrgbChannel(value: f32) -> f32 \{')
+  emit-line(sink, '  let clamped = clamp(value, 0.0, 1.0);')
+  emit-line(sink, '  if (clamped <= 0.0031308) \{')
+  emit-line(sink, '    return clamped * 12.92;')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055;')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn linearToSrgb(color: vec3f) -> vec3f \{')
+
+  emit-line sink
+    '  return vec3f(linearToSrgbChannel(color.r), linearToSrgbChannel(color.g), linearToSrgbChannel(color.b));'
+
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn srgbToLinearChannel(value: f32) -> f32 \{')
+  emit-line(sink, '  let clamped = clamp(value, 0.0, 1.0);')
+  emit-line(sink, '  if (clamped <= 0.04045) \{')
+  emit-line(sink, '    return clamped / 12.92;')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  return pow((clamped + 0.055) / 1.055, 2.4);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn srgbToLinear(color: vec3f) -> vec3f \{')
+
+  emit-line sink
+    '  return vec3f(srgbToLinearChannel(color.r), srgbToLinearChannel(color.g), srgbToLinearChannel(color.b));'
+
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  back sink
+
+task emit-periodic-noise-helpers, mark private
+  take sink, like text-sink
+  like text-sink
+
+  emit-line(sink, 'fn pm2(p: vec2f, period: vec2f) -> vec2f \{')
+  emit-line(sink, '  return p - period * floor(p / period);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn pcg3u(vIn: vec3u) -> vec3u \{')
+  emit-line(sink, '  var v = vIn * 1664525u + vec3u(1013904223u);')
+  emit-line(sink, '  v.x = v.x + v.y * v.z;')
+  emit-line(sink, '  v.y = v.y + v.z * v.x;')
+  emit-line(sink, '  v.z = v.z + v.x * v.y;')
+  emit-line(sink, '  v = v ^ (v >> vec3u(16u));')
+  emit-line(sink, '  v.x = v.x + v.y * v.z;')
+  emit-line(sink, '  v.y = v.y + v.z * v.x;')
+  emit-line(sink, '  v.z = v.z + v.x * v.y;')
+  emit-line(sink, '  return v;')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn h21(cell: vec2f, period: vec2f, salt: u32) -> f32 \{')
+  emit-line(sink, '  let wrapped = pm2(floor(cell), period);')
+  emit-line(sink, '  let hashed = pcg3u(vec3u(u32(wrapped.x), u32(wrapped.y), salt));')
+  emit-line(sink, '  return f32(hashed.x & 0x00ffffffu) * (1.0 / 16777216.0);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn h22(cell: vec2f, period: vec2f, salt: u32) -> vec2f \{')
+  emit-line(sink, '  let wrapped = pm2(floor(cell), period);')
+  emit-line(sink, '  let hashed = pcg3u(vec3u(u32(wrapped.x), u32(wrapped.y), salt));')
+
+  emit-line sink
+    '  return vec2f(f32(hashed.x & 0x00ffffffu), f32(hashed.y & 0x00ffffffu)) * (1.0 / 16777216.0);'
+
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn h23(cell: vec2f, period: vec2f, salt: u32) -> vec3f \{')
+  emit-line(sink, '  let wrapped = pm2(floor(cell), period);')
+  emit-line(sink, '  let hashed = pcg3u(vec3u(u32(wrapped.x), u32(wrapped.y), salt));')
+
+  emit-line sink
+    '  return vec3f(f32(hashed.x & 0x00ffffffu), f32(hashed.y & 0x00ffffffu), f32(hashed.z & 0x00ffffffu)) * (1.0 / 16777216.0);'
+
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn floorDivI(a: i32, b: i32) -> i32 \{')
+  emit-line(sink, '  let q = a / b;')
+  emit-line(sink, '  let r = a - q * b;')
+  emit-line(sink, '  return select(q, q - 1, r < 0);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn wrapLatCell(cell: vec2f, p: i32, q: i32) -> vec2<u32> \{')
+  emit-line(sink, '  let cx = i32(floor(cell.x + 0.5));')
+  emit-line(sink, '  let cy = i32(floor(cell.y + 0.5));')
+  emit-line(sink, '  let det = p * p + q * q;')
+  emit-line(sink, '  let cu = floorDivI(p * cx + q * cy, det);')
+  emit-line(sink, '  let cv = floorDivI(-q * cx + p * cy, det);')
+  emit-line(sink, '  let rx = cx - cu * p + cv * q;')
+  emit-line(sink, '  let ry = cy - cu * q - cv * p;')
+  emit-line(sink, '  return vec2<u32>(u32(rx + det), u32(ry + det));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn h23Lat(cell: vec2f, p: i32, q: i32, salt: u32) -> vec3f \{')
+  emit-line(sink, '  let w = wrapLatCell(cell, p, q);')
+  emit-line(sink, '  let hashed = pcg3u(vec3u(w.x, w.y, salt));')
+
+  emit-line sink
+    '  return vec3f(f32(hashed.x & 0x00ffffffu), f32(hashed.y & 0x00ffffffu), f32(hashed.z & 0x00ffffffu)) * (1.0 / 16777216.0);'
+
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn vnoiseP(p: vec2f, period: vec2f, salt: u32) -> f32 \{')
+  emit-line(sink, '  let ip = floor(p);')
+  emit-line(sink, '  let fp = p - ip;')
+  emit-line(sink, '  let w = fp * fp * fp * (fp * (fp * 6.0 - 15.0) + 10.0);')
+  emit-line(sink, '  let c00 = h21(ip, period, salt);')
+  emit-line(sink, '  let c10 = h21(ip + vec2f(1.0, 0.0), period, salt);')
+  emit-line(sink, '  let c01 = h21(ip + vec2f(0.0, 1.0), period, salt);')
+  emit-line(sink, '  let c11 = h21(ip + vec2f(1.0, 1.0), period, salt);')
+  emit-line(sink, '  let top = mix(c00, c10, w.x);')
+  emit-line(sink, '  let bottom = mix(c01, c11, w.x);')
+  emit-line(sink, '  return mix(top, bottom, w.y);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn fbmP(p: vec2f, period: vec2f, octaves: i32, salt: u32) -> f32 \{')
+  emit-line(sink, '  var sum = 0.0;')
+  emit-line(sink, '  var amp = 0.5;')
+  emit-line(sink, '  var norm = 0.0;')
+  emit-line(sink, '  var freq = 1.0;')
+  emit-line(sink, '  for (var octave = 0; octave < octaves; octave = octave + 1) \{')
+  emit-line(sink, '    let n = vnoiseP(p * freq, period * freq, salt + u32(octave) * 97u);')
+  emit-line(sink, '    sum = sum + n * amp;')
+  emit-line(sink, '    norm = norm + amp;')
+  emit-line(sink, '    freq = freq * 2.0;')
+  emit-line(sink, '    amp = amp * 0.5;')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  return sum / max(norm, 1e-6);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn ridgedP(p: vec2f, period: vec2f, octaves: i32, salt: u32) -> f32 \{')
+  emit-line(sink, '  var sum = 0.0;')
+  emit-line(sink, '  var amp = 0.5;')
+  emit-line(sink, '  var norm = 0.0;')
+  emit-line(sink, '  var freq = 1.0;')
+  emit-line(sink, '  var weight = 1.0;')
+  emit-line(sink, '  for (var octave = 0; octave < octaves; octave = octave + 1) \{')
+  emit-line(sink, '    let n = vnoiseP(p * freq, period * freq, salt + u32(octave) * 131u);')
+  emit-line(sink, '    var ridge = 1.0 - abs(n * 2.0 - 1.0);')
+  emit-line(sink, '    ridge = ridge * ridge * weight;')
+  emit-line(sink, '    weight = clamp(ridge * 1.8, 0.2, 1.0);')
+  emit-line(sink, '    sum = sum + ridge * amp;')
+  emit-line(sink, '    norm = norm + amp;')
+  emit-line(sink, '    freq = freq * 2.0;')
+  emit-line(sink, '    amp = amp * 0.5;')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  return sum / max(norm, 1e-6);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  emit-line sink
+    'fn voronoiP(p: vec2f, period: vec2f, jitter: f32, salt: u32) -> vec4f \{'
+
+  emit-line(sink, '  let ip = floor(p);')
+  emit-line(sink, '  let fp = p - ip;')
+  emit-line(sink, '  var minDistSq = 16.0;')
+  emit-line(sink, '  var secondDistSq = 16.0;')
+  emit-line(sink, '  var bestRel = vec2f(0.0);')
+  emit-line(sink, '  var bestCellId = 0.0;')
+  emit-line(sink, '  for (var dy = -1; dy <= 1; dy = dy + 1) \{')
+  emit-line(sink, '    for (var dx = -1; dx <= 1; dx = dx + 1) \{')
+  emit-line(sink, '      let neighbor = vec2f(f32(dx), f32(dy));')
+  emit-line(sink, '      let cellCoord = ip + neighbor;')
+  emit-line(sink, '      let rnd = h22(cellCoord, period, salt);')
+  emit-line(sink, '      let feature = vec2f(0.5) + (rnd - vec2f(0.5)) * jitter;')
+  emit-line(sink, '      let rel = neighbor + feature - fp;')
+  emit-line(sink, '      let distSq = dot(rel, rel);')
+  emit-line(sink, '      if (distSq < minDistSq) \{')
+  emit-line(sink, '        secondDistSq = minDistSq;')
+  emit-line(sink, '        minDistSq = distSq;')
+  emit-line(sink, '        bestRel = rel;')
+  emit-line(sink, '        bestCellId = h21(cellCoord, period, salt + 53u);')
+  emit-line(sink, '      \} else if (distSq < secondDistSq) \{')
+  emit-line(sink, '        secondDistSq = distSq;')
+  emit-line(sink, '      \}')
+  emit-line(sink, '    \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  var edgeDist = 8.0;')
+  emit-line(sink, '  for (var dy = -1; dy <= 1; dy = dy + 1) \{')
+  emit-line(sink, '    for (var dx = -1; dx <= 1; dx = dx + 1) \{')
+  emit-line(sink, '      let neighbor = vec2f(f32(dx), f32(dy));')
+  emit-line(sink, '      let cellCoord = ip + neighbor;')
+  emit-line(sink, '      let rnd = h22(cellCoord, period, salt);')
+  emit-line(sink, '      let feature = vec2f(0.5) + (rnd - vec2f(0.5)) * jitter;')
+  emit-line(sink, '      let rel = neighbor + feature - fp;')
+  emit-line(sink, '      let delta = rel - bestRel;')
+  emit-line(sink, '      let deltaLenSq = dot(delta, delta);')
+  emit-line(sink, '      if (deltaLenSq > 1e-6) \{')
+  emit-line(sink, '        let bisector = dot(0.5 * (bestRel + rel), delta / sqrt(deltaLenSq));')
+  emit-line(sink, '        edgeDist = min(edgeDist, bisector);')
+  emit-line(sink, '      \}')
+  emit-line(sink, '    \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  return vec4f(sqrt(max(minDistSq, 0.0)), max(edgeDist, 0.0), bestCellId, sqrt(max(secondDistSq, 0.0)));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn voronoiLatP(uv: vec2f, pI: i32, qI: i32, jitter: f32, salt: u32) -> vec4f \{')
+  emit-line(sink, '  let pF = f32(pI);')
+  emit-line(sink, '  let qF = f32(qI);')
+  emit-line(sink, '  let rgp = vec2f(pF * uv.x - qF * uv.y, qF * uv.x + pF * uv.y);')
+  emit-line(sink, '  let ip = floor(rgp);')
+  emit-line(sink, '  let fp = rgp - ip;')
+  emit-line(sink, '  var minDistSq = 16.0;')
+  emit-line(sink, '  var bestRel = vec2f(0.0);')
+  emit-line(sink, '  var bestCellId = 0.0;')
+  emit-line(sink, '  var bestTilt = 0.0;')
+  emit-line(sink, '  for (var dy = -1; dy <= 1; dy = dy + 1) \{')
+  emit-line(sink, '    for (var dx = -1; dx <= 1; dx = dx + 1) \{')
+  emit-line(sink, '      let neighbor = vec2f(f32(dx), f32(dy));')
+  emit-line(sink, '      let cellCoord = ip + neighbor;')
+  emit-line(sink, '      let rnd = h23Lat(cellCoord, pI, qI, salt);')
+  emit-line(sink, '      let feature = vec2f(0.5) + (rnd.xy - vec2f(0.5)) * jitter;')
+  emit-line(sink, '      let rel = neighbor + feature - fp;')
+  emit-line(sink, '      let distSq = dot(rel, rel);')
+  emit-line(sink, '      if (distSq < minDistSq) \{')
+  emit-line(sink, '        minDistSq = distSq;')
+  emit-line(sink, '        bestRel = rel;')
+  emit-line(sink, '        bestCellId = rnd.z;')
+  emit-line(sink, '        let ang = h23Lat(cellCoord, pI, qI, salt + 73u).x * 6.2831853;')
+  emit-line(sink, '        bestTilt = dot(rel, vec2f(cos(ang), sin(ang)));')
+  emit-line(sink, '      \}')
+  emit-line(sink, '    \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  var edgeDist = 8.0;')
+  emit-line(sink, '  for (var dy = -1; dy <= 1; dy = dy + 1) \{')
+  emit-line(sink, '    for (var dx = -1; dx <= 1; dx = dx + 1) \{')
+  emit-line(sink, '      let neighbor = vec2f(f32(dx), f32(dy));')
+  emit-line(sink, '      let cellCoord = ip + neighbor;')
+  emit-line(sink, '      let rnd = h23Lat(cellCoord, pI, qI, salt);')
+  emit-line(sink, '      let feature = vec2f(0.5) + (rnd.xy - vec2f(0.5)) * jitter;')
+  emit-line(sink, '      let rel = neighbor + feature - fp;')
+  emit-line(sink, '      let delta = rel - bestRel;')
+  emit-line(sink, '      let deltaLenSq = dot(delta, delta);')
+  emit-line(sink, '      if (deltaLenSq > 1e-6) \{')
+  emit-line(sink, '        let bisector = dot(0.5 * (bestRel + rel), delta / sqrt(deltaLenSq));')
+  emit-line(sink, '        edgeDist = min(edgeDist, bisector);')
+  emit-line(sink, '      \}')
+  emit-line(sink, '    \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  return vec4f(sqrt(max(minDistSq, 0.0)), max(edgeDist, 0.0), bestCellId, bestTilt);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn barkPlateVoronoi(p: vec2f, period: vec2f, jitter: f32, salt: u32) -> vec4f \{')
+  emit-line(sink, '  let ip = floor(p);')
+  emit-line(sink, '  let fp = p - ip;')
+  emit-line(sink, '  var minDistSq = 16.0;')
+  emit-line(sink, '  var bestRel = vec2f(0.0);')
+  emit-line(sink, '  var bestCellId = 0.0;')
+  emit-line(sink, '  for (var dy = -1; dy <= 1; dy = dy + 1) \{')
+  emit-line(sink, '    for (var dx = -1; dx <= 1; dx = dx + 1) \{')
+  emit-line(sink, '      let neighbor = vec2f(f32(dx), f32(dy));')
+  emit-line(sink, '      let cellCoord = ip + neighbor;')
+  emit-line(sink, '      let rnd = h22(cellCoord, period, salt);')
+  emit-line(sink, '      let feature = vec2f(0.5) + (rnd - vec2f(0.5)) * jitter;')
+  emit-line(sink, '      let rel = neighbor + feature - fp;')
+  emit-line(sink, '      let distSq = dot(rel, rel);')
+  emit-line(sink, '      if (distSq < minDistSq) \{')
+  emit-line(sink, '        minDistSq = distSq;')
+  emit-line(sink, '        bestRel = rel;')
+  emit-line(sink, '        bestCellId = h21(cellCoord, period, salt + 53u);')
+  emit-line(sink, '      \}')
+  emit-line(sink, '    \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  var deepEdgeDist = 8.0;')
+  emit-line(sink, '  var rawEdgeDist = 8.0;')
+  emit-line(sink, '  for (var dy = -1; dy <= 1; dy = dy + 1) \{')
+  emit-line(sink, '    for (var dx = -1; dx <= 1; dx = dx + 1) \{')
+  emit-line(sink, '      let neighbor = vec2f(f32(dx), f32(dy));')
+  emit-line(sink, '      let cellCoord = ip + neighbor;')
+  emit-line(sink, '      let rnd = h22(cellCoord, period, salt);')
+  emit-line(sink, '      let feature = vec2f(0.5) + (rnd - vec2f(0.5)) * jitter;')
+  emit-line(sink, '      let rel = neighbor + feature - fp;')
+  emit-line(sink, '      let delta = rel - bestRel;')
+  emit-line(sink, '      let deltaLenSq = dot(delta, delta);')
+  emit-line(sink, '      if (deltaLenSq > 1e-6) \{')
+  emit-line(sink, '        let bNorm = delta / sqrt(deltaLenSq);')
+  emit-line(sink, '        let bisector = dot(0.5 * (bestRel + rel), bNorm);')
+  emit-line(sink, '        rawEdgeDist = min(rawEdgeDist, bisector);')
+  emit-line(sink, '        let vAlign = smoothstep(0.42, 0.78, abs(bNorm.x));')
+  emit-line(sink, '        let weighted = bisector + (1.0 - vAlign) * 0.22;')
+  emit-line(sink, '        deepEdgeDist = min(deepEdgeDist, weighted);')
+  emit-line(sink, '      \}')
+  emit-line(sink, '    \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  return vec4f(max(deepEdgeDist, 0.0), max(rawEdgeDist, 0.0), bestCellId, sqrt(max(minDistSq, 0.0)));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  back sink
+
+task emit-material-layer-evaluators, mark private
+  take sink, like text-sink
+  like text-sink
+
+  # Layer 0: Ponderosa Pine Bark — organic domain-warped zigzagging
+  # interlocking jigsaw bark plates (ZERO ruler-straight black vertical
+  # fissures, ZERO uniform comic-book outlines!), physically asymmetric
+  # directional flaking bevels with thin bright sun-catching papery rim
+  # highlights, multi-layered terraced sub-flakes stepping down into
+  # warm golden-tan / rich cinnamon-sienna recessed inner bowls vs
+  # weathered ash-grey / pale silver-tan outer plates, and dry gritty
+  # micro-pitted roughness + horizontal papery scale striations across
+  # every plate face (`roughness 0.86-0.96`).
+  emit-line(sink, 'fn evalPonderosaBark(uv: vec2f, salt: u32) -> array<vec4f, 2> \{')
+
+  emit-line sink
+    '  let warpX = (fbmP(uv * vec2f(2.0, 2.0), vec2f(2.0, 2.0), 4, salt + 3u) - 0.5) * 0.215 + (fbmP(uv * vec2f(5.0, 4.0), vec2f(5.0, 4.0), 3, salt + 7u) - 0.5) * 0.068 + (fbmP(uv * vec2f(14.0, 10.0), vec2f(14.0, 10.0), 2, salt + 13u) - 0.5) * 0.018;'
+
+  emit-line sink
+    '  let warpY = (fbmP(uv * vec2f(2.0, 2.0), vec2f(2.0, 2.0), 4, salt + 11u) - 0.5) * 0.145 + (fbmP(uv * vec2f(5.0, 4.0), vec2f(5.0, 4.0), 3, salt + 17u) - 0.5) * 0.042;'
+
+  emit-line(sink, '  let warped = uv + vec2f(warpX, warpY);')
+  emit-line(sink, '  let plateA = barkPlateVoronoi(warped * vec2f(5.0, 2.0), vec2f(5.0, 2.0), 0.92, salt + 19u);')
+  emit-line(sink, '  let plateB = barkPlateVoronoi((warped + vec2f(0.37, 0.29)) * vec2f(8.0, 3.0), vec2f(8.0, 3.0), 0.90, salt + 41u);')
+
+  emit-line sink
+    '  let crackJag = (fbmP(uv * vec2f(28.0, 18.0), vec2f(28.0, 18.0), 3, salt + 31u) - 0.5) * 0.048 + (vnoiseP(uv * vec2f(84.0, 48.0), vec2f(84.0, 48.0), salt + 37u) - 0.5) * 0.020;'
+
+  emit-line(sink, '  let fissPinch = smoothstep(0.10, 0.88, fbmP(warped * vec2f(3.0, 3.0), vec2f(3.0, 3.0), 3, salt + 47u));')
+  emit-line(sink, '  let mainHalfW = mix(0.022, 0.092, fissPinch);')
+  emit-line(sink, '  let mainNormD = max(plateA.x + crackJag, 0.0) / mainHalfW;')
+  emit-line(sink, '  let mainPlate = smoothstep(0.20, 1.06, mainNormD);')
+  emit-line(sink, '  let subGate = smoothstep(0.42, 0.82, fbmP(warped * vec2f(3.0, 2.0), vec2f(3.0, 2.0), 3, salt + 51u));')
+  emit-line(sink, '  let subNormD = max(plateB.x + crackJag * 0.72, 0.0) / 0.052;')
+  emit-line(sink, '  let subSplit = mix(1.0, smoothstep(0.18, 0.96, subNormD), subGate * 0.72);')
+  emit-line(sink, '  let crossGate = smoothstep(0.55, 0.84, fbmP(uv * vec2f(4.0, 3.0), vec2f(4.0, 3.0), 2, salt + 55u));')
+  emit-line(sink, '  let plateMask = mainPlate * mix(0.36, 1.0, subSplit);')
+  emit-line(sink, '  let crossCheck = mix(1.0, smoothstep(0.010, 0.052, max(plateA.y + crackJag * 0.45, 0.0)), crossGate);')
+
+  emit-line sink
+    '  let jigWX = (fbmP(uv * vec2f(4.0, 3.0), vec2f(4.0, 3.0), 4, salt + 53u) - 0.5) * 0.195 + (fbmP(uv * vec2f(12.0, 10.0), vec2f(12.0, 10.0), 3, salt + 59u) - 0.5) * 0.034;'
+
+  emit-line sink
+    '  let jigWY = (fbmP(uv * vec2f(4.0, 3.0), vec2f(4.0, 3.0), 4, salt + 67u) - 0.5) * 0.155 + (fbmP(uv * vec2f(12.0, 10.0), vec2f(12.0, 10.0), 3, salt + 71u) - 0.5) * 0.028;'
+
+  emit-line(sink, '  let jigUv = uv + vec2f(jigWX, jigWY);')
+  emit-line(sink, '  let edgeTearA = (fbmP(uv * vec2f(36.0, 28.0), vec2f(36.0, 28.0), 3, salt + 73u) - 0.5) * 0.135;')
+  emit-line(sink, '  let edgeTearB = (vnoiseP(uv * vec2f(96.0, 72.0), vec2f(96.0, 72.0), salt + 77u) - 0.5) * 0.068;')
+  emit-line(sink, '  let plateAgeBias = (plateA.z - 0.5) * 0.38 + (plateB.z - 0.5) * 0.16;')
+  emit-line(sink, '  let peelRawA = clamp(fbmP(jigUv * vec2f(5.0, 7.0), vec2f(5.0, 7.0), 4, salt + 79u) + plateAgeBias + edgeTearA, 0.01, 0.99);')
+  emit-line(sink, '  let peelUpA = clamp(fbmP((jigUv + vec2f(0.0026, 0.0056)) * vec2f(5.0, 7.0), vec2f(5.0, 7.0), 4, salt + 79u) + plateAgeBias + edgeTearA, 0.01, 0.99);')
+  emit-line(sink, '  let peelRawB = clamp(fbmP((jigUv + vec2f(0.31, 0.19)) * vec2f(11.0, 14.0), vec2f(11.0, 14.0), 3, salt + 97u) + edgeTearB, 0.01, 0.99);')
+  emit-line(sink, '  let peelUpB = clamp(fbmP((jigUv + vec2f(0.3120, 0.1942)) * vec2f(11.0, 14.0), vec2f(11.0, 14.0), 3, salt + 97u) + edgeTearB, 0.01, 0.99);')
+  emit-line(sink, '  let peelRawC = clamp(fbmP((jigUv + vec2f(0.61, 0.47)) * vec2f(22.0, 28.0), vec2f(22.0, 28.0), 3, salt + 103u) + edgeTearB * 0.70, 0.01, 0.99);')
+  emit-line(sink, '  let levelsA = 4.0;')
+  emit-line(sink, '  let scaledA = peelRawA * levelsA;')
+  emit-line(sink, '  let tierIdxA = floor(scaledA);')
+  emit-line(sink, '  let tierFracA = fract(scaledA);')
+  emit-line(sink, '  let stepBevelA = smoothstep(0.015, 0.105, tierFracA);')
+  emit-line(sink, '  let tierNormA = clamp((tierIdxA + stepBevelA) / levelsA, 0.0, 1.0);')
+  emit-line(sink, '  let dStepA = peelUpA * levelsA - scaledA;')
+  emit-line(sink, '  let overEdgeA = select(0.0, 1.0, floor(peelUpA * levelsA) > tierIdxA);')
+  emit-line(sink, '  let asymShadowA = clamp(overEdgeA * 0.80 + smoothstep(0.02, 0.18, dStepA) * smoothstep(0.80, 0.99, tierFracA) * 0.62, 0.0, 0.84);')
+  emit-line(sink, '  let sunRimA = smoothstep(0.015, 0.16, -dStepA) * smoothstep(0.02, 0.12, tierFracA) * (1.0 - smoothstep(0.12, 0.30, tierFracA));')
+  emit-line(sink, '  let levelsB = 3.0;')
+  emit-line(sink, '  let scaledB = peelRawB * levelsB;')
+  emit-line(sink, '  let tierIdxB = floor(scaledB);')
+  emit-line(sink, '  let tierFracB = fract(scaledB);')
+  emit-line(sink, '  let stepBevelB = smoothstep(0.025, 0.15, tierFracB);')
+  emit-line(sink, '  let tierNormB = clamp((tierIdxB + stepBevelB) / levelsB, 0.0, 1.0);')
+  emit-line(sink, '  let dStepB = peelUpB * levelsB - scaledB;')
+  emit-line(sink, '  let overEdgeB = select(0.0, 0.68, floor(peelUpB * levelsB) > tierIdxB);')
+  emit-line(sink, '  let asymShadowB = clamp(overEdgeB * 0.65 + smoothstep(0.02, 0.20, dStepB) * smoothstep(0.80, 0.99, tierFracB) * 0.45, 0.0, 0.65);')
+  emit-line(sink, '  let sunRimB = smoothstep(0.015, 0.18, -dStepB) * smoothstep(0.03, 0.14, tierFracB) * (1.0 - smoothstep(0.14, 0.34, tierFracB));')
+  emit-line(sink, '  let subScaleC = smoothstep(0.20, 0.82, fract(peelRawC * 2.0));')
+  emit-line(sink, '  let plateCrown = (1.0 - smoothstep(0.0, 0.72, plateA.w)) * 0.055;')
+  emit-line(sink, '  let terraceElevation = clamp(0.42 + 0.34 * tierNormA + 0.13 * tierNormB + 0.045 * subScaleC + plateCrown, 0.38, 0.96);')
+
+  emit-line sink
+    '  let horizScale = ridgedP(vec2f(uv.x * 24.0 + warpX * 10.0, uv.y * 88.0 + warpY * 14.0), vec2f(24.0, 88.0), 3, salt + 113u);'
+
+  emit-line sink
+    '  let horizPaper = fbmP(vec2f(uv.x * 48.0 + warpX * 14.0, uv.y * 192.0 + warpY * 22.0), vec2f(48.0, 192.0), 3, salt + 127u);'
+
+  emit-line sink
+    '  let vertFiber = fbmP(vec2f(uv.x * 144.0 + warpX * 18.0, uv.y * 28.0), vec2f(144.0, 28.0), 3, salt + 139u);'
+
+  emit-line(sink, '  let rotB1 = vec2f(uv.x - uv.y, uv.x + uv.y);')
+  emit-line(sink, '  let rotB2 = vec2f(uv.x * 2.0 - uv.y, uv.x + uv.y * 2.0);')
+  emit-line(sink, '  let sandGrit = vnoiseP(rotB1 * vec2f(160.0, 160.0), vec2f(160.0, 160.0), salt + 151u);')
+  emit-line(sink, '  let finePore = vnoiseP(rotB2 * vec2f(288.0, 288.0), vec2f(288.0, 288.0), salt + 163u);')
+  emit-line(sink, '  let microDust = vnoiseP(rotB1 * vec2f(416.0, 416.0), vec2f(416.0, 416.0), salt + 173u);')
+  emit-line(sink, '  let corkPit = smoothstep(0.74, 0.93, 1.0 - sandGrit) * smoothstep(0.42, 0.86, 1.0 - finePore);')
+  emit-line(sink, '  let microCrack = smoothstep(0.80, 0.96, ridgedP(vec2f(uv.x * 56.0 + warpX * 12.0, uv.y * 18.0), vec2f(56.0, 18.0), 2, salt + 181u));')
+
+  emit-line sink
+    '  let gritRelief = (horizScale - 0.5) * 0.042 + (horizPaper - 0.5) * 0.028 + (vertFiber - 0.5) * 0.022 + (sandGrit - 0.5) * 0.026 + (finePore - 0.5) * 0.018 + (microDust - 0.5) * 0.012 - corkPit * 0.036 - microCrack * 0.024;'
+
+  emit-line(sink, '  let plateFaceH = clamp(terraceElevation + gritRelief - 0.034 * asymShadowA - 0.016 * asymShadowB + 0.014 * sunRimA, 0.36, 1.0);')
+  emit-line(sink, '  let height = clamp(mix(0.03, plateFaceH, plateMask), 0.03, 1.0);')
+  emit-line(sink, '  let deepFissure = vec3f(0.016, 0.009, 0.006);')
+  emit-line(sink, '  let fissureWall = vec3f(0.118, 0.050, 0.021);')
+  emit-line(sink, '  let cinnamonInner = vec3f(0.46, 0.21, 0.09);')
+  emit-line(sink, '  let goldenBowl = vec3f(0.54, 0.33, 0.16);')
+  emit-line(sink, '  let russetSub = vec3f(0.35, 0.22, 0.13);')
+  emit-line(sink, '  let ashOuter = vec3f(0.32, 0.28, 0.24);')
+  emit-line(sink, '  let paperRimCol = vec3f(0.45, 0.39, 0.33);')
+  emit-line(sink, '  let fissureTint = mix(deepFissure, fissureWall, smoothstep(0.16, 0.94, mainNormD));')
+  emit-line(sink, '  let bowlWarmth = fbmP(warped * vec2f(4.0, 3.0), vec2f(4.0, 3.0), 3, salt + 191u);')
+  emit-line(sink, '  let freshInner = mix(cinnamonInner, goldenBowl, smoothstep(0.28, 0.78, bowlWarmth * 0.65 + plateA.z * 0.35));')
+  emit-line(sink, '  let exposedFactor = clamp(tierNormA * 0.72 + tierNormB * 0.28, 0.0, 1.0);')
+  emit-line(sink, '  var plateColor = mix(freshInner, russetSub, smoothstep(0.24, 0.58, exposedFactor));')
+  emit-line(sink, '  plateColor = mix(plateColor, ashOuter, smoothstep(0.54, 0.88, exposedFactor));')
+  emit-line(sink, '  let seamExpose = clamp((1.0 - subSplit) * 0.55 + (1.0 - crossCheck) * 0.42, 0.0, 0.72);')
+  emit-line(sink, '  plateColor = mix(plateColor, cinnamonInner, seamExpose);')
+  emit-line(sink, '  let rimW = clamp(sunRimA * 0.52 + sunRimB * 0.30, 0.0, 0.65) * smoothstep(0.22, 0.80, exposedFactor);')
+  emit-line(sink, '  plateColor = mix(plateColor, paperRimCol, rimW);')
+  emit-line(sink, '  let shadowTint = mix(vec3f(1.0), vec3f(0.56, 0.46, 0.38), asymShadowA * 0.82) * mix(vec3f(1.0), vec3f(0.74, 0.66, 0.58), asymShadowB * 0.75);')
+  emit-line(sink, '  plateColor = plateColor * shadowTint;')
+
+  emit-line sink
+    '  let gritMod = 0.78 + 0.16 * horizScale + 0.14 * horizPaper + 0.12 * vertFiber + 0.20 * (sandGrit - 0.5) + 0.16 * (finePore - 0.5) + 0.12 * (microDust - 0.5) - 0.26 * corkPit - 0.20 * microCrack;'
+
+  emit-line(sink, '  plateColor = plateColor * clamp(gritMod, 0.46, 1.32);')
+  emit-line(sink, '  let albedo = clamp(mix(fissureTint, plateColor, smoothstep(0.12, 0.52, plateMask)), vec3f(0.012, 0.008, 0.005), vec3f(0.60, 0.46, 0.36));')
+
+  emit-line sink
+    '  let ao = clamp(mix(0.10, 0.96, plateMask * mix(1.0, 0.58, asymShadowA) * mix(1.0, 0.78, asymShadowB) * (1.0 - 0.28 * corkPit) * (0.90 + 0.10 * horizPaper)), 0.10, 0.98);'
+
+  emit-line sink
+    '  let rough = clamp(0.87 + 0.08 * (1.0 - plateMask) + 0.04 * (1.0 - sandGrit) + 0.04 * corkPit + 0.03 * microCrack + 0.03 * (1.0 - horizPaper), 0.86, 0.97);'
+
+  emit-line(sink, '  return array<vec4f, 2>(vec4f(albedo, 1.0), vec4f(ao, rough, 0.0, height));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  # Layer 1: California Black Oak Bark — deep dark charcoal-slate
+  # organic interlacing blocky diamond ridges (strongly domain-warped
+  # vertical & oblique fissures with sporadic cross-cracks, ZERO
+  # Voronoi fishing-net lines), rough pale ash-grey weathered crests,
+  # and sparse tiny pale-sage crustose lichen specks.
+  emit-line(sink, 'fn evalBlackOakBark(uv: vec2f, salt: u32) -> array<vec4f, 2> \{')
+
+  emit-line sink
+    '  let warpX = (fbmP(uv * vec2f(6.0, 3.0), vec2f(6.0, 3.0), 4, salt + 7u) - 0.5) * 0.095;'
+
+  emit-line sink
+    '  let warpY = (fbmP(uv * vec2f(5.0, 5.0), vec2f(5.0, 5.0), 3, salt + 17u) - 0.5) * 0.075;'
+
+  emit-line(sink, '  let warped = uv + vec2f(warpX, warpY);')
+  emit-line(sink, '  let furA = fbmP(warped * vec2f(12.0, 3.0), vec2f(12.0, 3.0), 4, salt + 29u);')
+
+  emit-line sink
+    '  let furB = fbmP(vec2f(warped.x * 10.0 + warped.y * 10.0, warped.y * 4.0), vec2f(10.0, 4.0), 4, salt + 43u);'
+
+  emit-line sink
+    '  let furC = fbmP(vec2f(warped.x * 10.0 - warped.y * 10.0, warped.y * 5.0), vec2f(10.0, 5.0), 3, salt + 59u);'
+
+  emit-line(sink, '  let crossBreak = fbmP(warped * vec2f(8.0, 14.0), vec2f(8.0, 14.0), 3, salt + 67u);')
+  emit-line(sink, '  let oakRagged = (fbmP(uv * vec2f(36.0, 28.0), vec2f(36.0, 28.0), 3, salt + 71u) - 0.5) * 0.038;')
+  emit-line(sink, '  let vertRidge = smoothstep(0.045, 0.145, max(abs(furA * 2.0 - 1.0) + oakRagged, 0.0));')
+  emit-line(sink, '  let diagA = smoothstep(0.028, 0.105, max(abs(furB * 2.0 - 1.0) + oakRagged * 0.6, 0.0));')
+  emit-line(sink, '  let diagB = smoothstep(0.028, 0.105, max(abs(furC * 2.0 - 1.0) + oakRagged * 0.6, 0.0));')
+  emit-line(sink, '  let crossGate = smoothstep(0.46, 0.78, fbmP(uv * vec2f(5.0, 5.0), vec2f(5.0, 5.0), 2, salt + 73u));')
+  emit-line(sink, '  let blockySplit = mix(1.0, smoothstep(0.022, 0.095, max(abs(crossBreak * 2.0 - 1.0) + oakRagged * 0.5, 0.0)), crossGate);')
+  emit-line(sink, '  let ridgeMask = vertRidge * mix(0.42, 1.0, diagA) * mix(0.52, 1.0, diagB) * mix(0.45, 1.0, blockySplit);')
+
+  emit-line sink
+    '  let microCrack = ridgedP(vec2f(uv.x * 68.0 + warpX * 14.0, uv.y * 22.0), vec2f(68.0, 22.0), 3, salt + 79u);'
+
+  emit-line(sink, '  let barkGrit1 = vnoiseP(uv * vec2f(160.0, 80.0), vec2f(160.0, 80.0), salt + 97u);')
+  emit-line(sink, '  let barkGrit2 = vnoiseP(uv * vec2f(320.0, 160.0), vec2f(320.0, 160.0), salt + 113u);')
+  emit-line(sink, '  let plateTier = 0.72 + 0.26 * fbmP(warped * vec2f(8.0, 6.0), vec2f(8.0, 6.0), 3, salt + 127u);')
+
+  emit-line sink
+    '  let height = clamp(mix(0.05, plateTier + (barkGrit1 - 0.5) * 0.085 + (barkGrit2 - 0.5) * 0.050 - 0.09 * smoothstep(0.74, 0.95, microCrack), ridgeMask), 0.03, 1.0);'
+
+  emit-line(sink, '  let furrowColor = vec3f(0.017, 0.016, 0.015);')
+  emit-line(sink, '  let slateBark = vec3f(0.064, 0.060, 0.056);')
+  emit-line(sink, '  let ashRidge = vec3f(0.210, 0.198, 0.184);')
+  emit-line(sink, '  let lichenMacro = fbmP(uv * vec2f(12.0, 12.0), vec2f(12.0, 12.0), 3, salt + 131u);')
+  emit-line(sink, '  let lichenMicro = vnoiseP(uv * vec2f(64.0, 64.0), vec2f(64.0, 64.0), salt + 149u);')
+  emit-line(sink, '  let lichenMask = smoothstep(0.73, 0.86, lichenMacro) * smoothstep(0.42, 0.78, lichenMicro) * smoothstep(0.45, 0.82, ridgeMask);')
+  emit-line(sink, '  var ridgeColor = mix(slateBark, ashRidge, smoothstep(0.20, 0.86, ridgeMask * plateTier));')
+  emit-line(sink, '  ridgeColor = ridgeColor * (0.76 + 0.34 * barkGrit1 + 0.18 * (barkGrit2 - 0.5) - 0.22 * smoothstep(0.74, 0.95, microCrack));')
+  emit-line(sink, '  var albedo = mix(furrowColor, ridgeColor, smoothstep(0.08, 0.44, ridgeMask));')
+  emit-line(sink, '  albedo = mix(albedo, vec3f(0.185, 0.208, 0.148), lichenMask * 0.65);')
+  emit-line(sink, '  albedo = clamp(albedo, vec3f(0.015), vec3f(0.26));')
+  emit-line(sink, '  let ao = clamp(mix(0.14, 0.96, ridgeMask * (0.84 + 0.16 * barkGrit1)), 0.14, 0.98);')
+  emit-line(sink, '  let rough = clamp(0.86 + 0.10 * (1.0 - ridgeMask) + 0.05 * (0.5 - barkGrit2), 0.82, 0.97);')
+  emit-line(sink, '  return array<vec4f, 2>(vec4f(albedo, 1.0), vec4f(ao, rough, 0.0, height));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  # Layer 2: Dense Sierra Pine-Needle Duff Floor — rich tangled 3D mat
+  # of 14 overlapping strata of golden-tan fresh fallen needles, warm
+  # cinnamon-copper mid-aged needles, and dark decomposed umber
+  # under-needles with UV-consistent physical width (zero sub-pixel
+  # dotted aliasing), directional cast self-shadowing between
+  # overlapping needle layers, snapped grey-brown woody twigs, crushed
+  # reddish Ponderosa bark flakes, and dark humic soil pockets peeking
+  # through underneath.
+  emit-line(sink, 'fn evalPineDuffFloor(uv: vec2f, salt: u32) -> array<vec4f, 2> \{')
+
+  emit-line sink
+    '  let dWarpX = (fbmP(uv * vec2f(3.0, 3.0), vec2f(3.0, 3.0), 3, salt + 2u) - 0.5) * 0.064;'
+
+  emit-line sink
+    '  let dWarpY = (fbmP(uv * vec2f(3.0, 3.0), vec2f(3.0, 3.0), 3, salt + 6u) - 0.5) * 0.064;'
+
+  emit-line(sink, '  let duffUv = uv + vec2f(dWarpX, dWarpY);')
+  emit-line(sink, '  let sunPatch = fbmP(duffUv * vec2f(3.0, 3.0), vec2f(3.0, 3.0), 3, salt + 3u);')
+  emit-line(sink, '  let driftClump = fbmP(duffUv * vec2f(6.0, 6.0), vec2f(6.0, 6.0), 4, salt + 9u);')
+  emit-line(sink, '  let driftVal = clamp(sunPatch * 0.52 + driftClump * 0.48, 0.0, 1.0);')
+  emit-line(sink, '  let flowAng = fbmP(uv * vec2f(2.0, 2.0), vec2f(2.0, 2.0), 3, salt + 11u) * 6.2831853;')
+  emit-line(sink, '  let humusMacro = fbmP(duffUv * vec2f(7.0, 7.0), vec2f(7.0, 7.0), 4, salt + 5u);')
+
+  emit-line sink
+    '  let humusGrain = fbmP(vec2f((duffUv.x - duffUv.y) * 44.0, (duffUv.x + duffUv.y) * 44.0), vec2f(44.0, 44.0), 3, salt + 13u);'
+
+  emit-line(sink, '  let humusFine = vnoiseP(uv * vec2f(192.0, 192.0), vec2f(192.0, 192.0), salt + 23u);')
+  emit-line(sink, '  let gritFine = vnoiseP(uv * vec2f(384.0, 384.0), vec2f(384.0, 384.0), salt + 43u);')
+  emit-line(sink, '  let chipVor = voronoiLatP(duffUv, 17, 11, 0.92, salt + 53u);')
+  emit-line(sink, '  let chipGate = smoothstep(0.60, 0.80, chipVor.z);')
+  emit-line(sink, '  let coneChip = chipGate * smoothstep(0.05, 0.22, chipVor.y) * smoothstep(0.28, 0.66, 1.0 - chipVor.x);')
+  emit-line(sink, '  let chipRimAo = 1.0 - chipGate * (1.0 - smoothstep(0.02, 0.16, chipVor.y)) * 0.52;')
+  emit-line(sink, '  let barkVor = voronoiLatP(duffUv + vec2f(0.31, 0.59), 29, -17, 0.93, salt + 61u);')
+  emit-line(sink, '  let barkGate = smoothstep(0.72, 0.88, barkVor.z);')
+  emit-line(sink, '  let barkFlake = barkGate * smoothstep(0.04, 0.20, barkVor.y) * smoothstep(0.30, 0.70, 1.0 - barkVor.x);')
+  emit-line(sink, '  let gravelMask = smoothstep(0.86, 0.97, gritFine) * (1.0 - 0.72 * driftVal);')
+
+  emit-line sink
+    '  var bestAlbedo = mix(vec3f(0.011, 0.007, 0.004), vec3f(0.034, 0.020, 0.010), humusMacro) * (0.68 + 0.44 * humusGrain);'
+
+  emit-line sink
+    '  let chipCol = mix(vec3f(0.072, 0.036, 0.016), vec3f(0.155, 0.078, 0.034), fract(chipVor.z * 7.3)) * (0.76 + 0.36 * humusFine);'
+
+  emit-line sink
+    '  let flakeCol = mix(vec3f(0.150, 0.064, 0.028), vec3f(0.245, 0.112, 0.046), fract(barkVor.z * 11.7)) * (0.78 + 0.34 * humusGrain);'
+
+  emit-line(sink, '  bestAlbedo = mix(bestAlbedo, chipCol, coneChip * 0.90);')
+  emit-line(sink, '  bestAlbedo = mix(bestAlbedo, flakeCol, barkFlake * 0.92);')
+  emit-line(sink, '  bestAlbedo = mix(bestAlbedo, vec3f(0.148, 0.138, 0.120), gravelMask * 0.56);')
+
+  emit-line sink
+    '  var bestHeight = 0.03 + 0.065 * humusMacro + 0.028 * humusGrain + 0.135 * coneChip + 0.115 * barkFlake + 0.022 * gravelMask + 0.016 * humusFine;'
+
+  emit-line(sink, '  var bestRough = mix(0.95, 0.78, gravelMask * 0.42);')
+  emit-line(sink, '  var bestAo = clamp((0.12 + 0.22 * humusMacro + 0.24 * max(coneChip, barkFlake)) * chipRimAo, 0.08, 0.58);')
+  emit-line(sink, '  let twigUv = uv + vec2f(dWarpX, dWarpY) * 0.28;')
+  emit-line(sink, '  var twigPeriods = array<f32, 2>(5.0, 11.0);')
+  emit-line(sink, '  for (var tl = 0; tl < 2; tl = tl + 1) \{')
+  emit-line(sink, '    let tGrid = twigPeriods[tl];')
+  emit-line(sink, '    let twigPeriod = vec2f(tGrid, tGrid);')
+  emit-line(sink, '    let tgp = (twigUv + vec2f(f32(tl) * 0.31, f32(tl) * 0.17)) * twigPeriod;')
+  emit-line(sink, '    let tip = floor(tgp);')
+  emit-line(sink, '    let tfp = tgp - tip;')
+  emit-line(sink, '    let tSalt = salt + 71u + u32(tl) * 37u;')
+  emit-line(sink, '    for (var tdy = -1; tdy <= 1; tdy = tdy + 1) \{')
+  emit-line(sink, '      for (var tdx = -1; tdx <= 1; tdx = tdx + 1) \{')
+  emit-line(sink, '        let tOff = vec2f(f32(tdx), f32(tdy));')
+  emit-line(sink, '        let tCell = tip + tOff;')
+  emit-line(sink, '        let tRnd = h23(tCell, twigPeriod, tSalt);')
+  emit-line(sink, '        let tGate = select(0.58, 0.66, tl == 1);')
+  emit-line(sink, '        if (tRnd.x > tGate) \{')
+  emit-line(sink, '          let tPos = h22(tCell, twigPeriod, tSalt + 17u);')
+  emit-line(sink, '          let tCenter = tOff + vec2f(0.18) + tPos * 0.64;')
+  emit-line(sink, '          let tAng = tRnd.y * 6.2831853;')
+  emit-line(sink, '          let tAxis = vec2f(cos(tAng), sin(tAng));')
+  emit-line(sink, '          let tPerp = vec2f(-tAxis.y, tAxis.x);')
+  emit-line(sink, '          let tHalf = select(0.24, 0.30, tl == 1) + 0.22 * tRnd.z;')
+  emit-line(sink, '          let tRel = tfp - tCenter;')
+  emit-line(sink, '          let tAlong = dot(tRel, tAxis);')
+  emit-line(sink, '          let tClamp = clamp(tAlong, -tHalf, tHalf);')
+  emit-line(sink, '          let tU = tClamp / tHalf;')
+  emit-line(sink, '          let tCross = dot(tRel, tPerp) - (tRnd.z - 0.5) * 0.105 * (1.0 - tU * tU);')
+  emit-line(sink, '          let tEnd = tAlong - tClamp;')
+  emit-line(sink, '          let tDist = sqrt(tCross * tCross + tEnd * tEnd);')
+  emit-line(sink, '          let baseTRad = select(0.024, 0.032, tl == 1);')
+  emit-line(sink, '          let tRad = (baseTRad + 0.012 * tPos.x) * mix(1.0, 0.42, abs(tU) * abs(tU));')
+  emit-line(sink, '          let tsRel = tRel - vec2f(0.035, 0.045);')
+  emit-line(sink, '          let tsAlong = dot(tsRel, tAxis);')
+  emit-line(sink, '          let tsClamp = clamp(tsAlong, -tHalf, tHalf);')
+  emit-line(sink, '          let tsU = tsClamp / tHalf;')
+  emit-line(sink, '          let tsCross = dot(tsRel, tPerp) - (tRnd.z - 0.5) * 0.105 * (1.0 - tsU * tsU);')
+  emit-line(sink, '          let tsEnd = tsAlong - tsClamp;')
+  emit-line(sink, '          let tsDist = sqrt(tsCross * tsCross + tsEnd * tsEnd);')
+  emit-line(sink, '          if (tsDist < tRad * 2.8) \{')
+  emit-line(sink, '            let tSh = 1.0 - smoothstep(tRad * 0.75, tRad * 2.8, tsDist);')
+  emit-line(sink, '            bestAlbedo = bestAlbedo * (1.0 - 0.50 * tSh);')
+  emit-line(sink, '            bestAo = bestAo * (1.0 - 0.52 * tSh);')
+  emit-line(sink, '          \}')
+  emit-line(sink, '          if (tDist < tRad * 1.15) \{')
+  emit-line(sink, '            let tCov = 1.0 - smoothstep(tRad * 0.58, tRad * 1.15, tDist);')
+  emit-line(sink, '            let tFrac = min(tDist / max(tRad, 1e-5), 1.0);')
+  emit-line(sink, '            let tCyl = sqrt(max(0.0, 1.0 - tFrac * tFrac));')
+  emit-line(sink, '            let twigH = select(0.42, 0.30, tl == 1) + 0.18 * tCyl;')
+  emit-line(sink, '            if (twigH > bestHeight - 0.02) \{')
+  emit-line(sink, '              bestHeight = mix(bestHeight, twigH, tCov);')
+  emit-line(sink, '              let twigCol = mix(vec3f(0.068, 0.046, 0.032), vec3f(0.155, 0.132, 0.105), tPos.y);')
+  emit-line(sink, '              let shadedTwig = twigCol * (0.62 + 0.46 * tCyl + 0.20 * (humusFine - 0.5));')
+  emit-line(sink, '              bestAlbedo = mix(bestAlbedo, shadedTwig, tCov);')
+  emit-line(sink, '              bestRough = mix(bestRough, 0.89, tCov);')
+  emit-line(sink, '              bestAo = mix(bestAo, clamp(0.36 + 0.44 * tCyl, 0.28, 0.88), tCov);')
+  emit-line(sink, '            \}')
+  emit-line(sink, '          \}')
+  emit-line(sink, '        \}')
+  emit-line(sink, '      \}')
+  emit-line(sink, '    \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  let needleUv = uv + vec2f(dWarpX, dWarpY) * 0.24;')
+  emit-line(sink, '  var layerPeriods = array<f32, 7>(9.0, 11.0, 13.0, 15.0, 17.0, 20.0, 23.0);')
+  emit-line(sink, '  for (var layer = 0; layer < 7; layer = layer + 1) \{')
+  emit-line(sink, '    let gridN = layerPeriods[layer];')
+  emit-line(sink, '    let period = vec2f(gridN, gridN);')
+  emit-line(sink, '    let gp = (needleUv + vec2f(f32(layer) * 0.17, f32(layer) * 0.31)) * period;')
+  emit-line(sink, '    let ip = floor(gp);')
+  emit-line(sink, '    let fp = gp - ip;')
+  emit-line(sink, '    let layerSalt = salt + 101u + u32(layer) * 211u;')
+  emit-line(sink, '    let layerFrac = f32(layer) / 6.0;')
+  emit-line(sink, '    let layerBaseH = 0.14 + layerFrac * 0.68;')
+  emit-line(sink, '    let shOff = vec2f(0.0028, 0.0036) * gridN;')
+  emit-line(sink, '    for (var sub = 0; sub < 2; sub = sub + 1) \{')
+  emit-line(sink, '      let subSalt = layerSalt + u32(sub) * 67u;')
+  emit-line(sink, '      let subBaseH = layerBaseH + f32(sub) * 0.048;')
+  emit-line(sink, '      for (var dy = -1; dy <= 1; dy = dy + 1) \{')
+  emit-line(sink, '        for (var dx = -1; dx <= 1; dx = dx + 1) \{')
+  emit-line(sink, '          let offset = vec2f(f32(dx), f32(dy));')
+  emit-line(sink, '          let cell = ip + offset;')
+  emit-line(sink, '          let rndPos = h22(cell, period, subSalt);')
+  emit-line(sink, '          let rndShape = h23(cell, period, subSalt + 19u);')
+  emit-line(sink, '          let rndTone = h22(cell, period, subSalt + 37u);')
+  emit-line(sink, '          let hollowSkip = select(0.04, clamp((0.46 - driftVal) * 0.62, 0.04, 0.28), layer >= 4);')
+  emit-line(sink, '          if (rndTone.y >= hollowSkip) \{')
+  emit-line(sink, '            let center = offset + vec2f(0.22) + rndPos * 0.56;')
+  emit-line(sink, '            let swirlMix = select(0.0, 0.30, rndTone.x > 0.56);')
+  emit-line(sink, '            let rawTheta = rndShape.x * 6.2831853;')
+  emit-line(sink, '            let theta = rawTheta + sin(flowAng - rawTheta) * swirlMix;')
+  emit-line(sink, '            let axis = vec2f(cos(theta), sin(theta));')
+  emit-line(sink, '            let perp = vec2f(-axis.y, axis.x);')
+  emit-line(sink, '            let halfLen = 0.52 + 0.30 * rndShape.y;')
+  emit-line(sink, '            let bowAmp = (rndShape.z - 0.5) * 0.28;')
+  emit-line(sink, '            let rel = fp - center;')
+  emit-line(sink, '            let along = dot(rel, axis);')
+  emit-line(sink, '            let clampedAlong = clamp(along, -halfLen, halfLen);')
+  emit-line(sink, '            let uNorm = clampedAlong / halfLen;')
+  emit-line(sink, '            let bow = bowAmp * (1.0 - uNorm * uNorm);')
+  emit-line(sink, '            let crossDist = dot(rel, perp) - bow;')
+  emit-line(sink, '            let endExcess = along - clampedAlong;')
+  emit-line(sink, '            let dist = sqrt(crossDist * crossDist + endExcess * endExcess);')
+  emit-line(sink, '            let taper = mix(1.0, 0.42, abs(uNorm) * abs(uNorm));')
+  emit-line(sink, '            let uvHalfW = 0.00175 + 0.00055 * rndTone.x;')
+  emit-line(sink, '            let radius = uvHalfW * gridN * taper;')
+  emit-line(sink, '            let sRel = rel - shOff;')
+  emit-line(sink, '            let sAlong = dot(sRel, axis);')
+  emit-line(sink, '            let sClamp = clamp(sAlong, -halfLen, halfLen);')
+  emit-line(sink, '            let sU = sClamp / halfLen;')
+  emit-line(sink, '            let sCross = dot(sRel, perp) - bowAmp * (1.0 - sU * sU);')
+  emit-line(sink, '            let sEnd = sAlong - sClamp;')
+  emit-line(sink, '            let sDist = sqrt(sCross * sCross + sEnd * sEnd);')
+  emit-line(sink, '            if (sDist < radius * 2.9) \{')
+  emit-line(sink, '              let castW = (1.0 - smoothstep(radius * 0.55, radius * 2.9, sDist)) * (0.34 + 0.40 * layerFrac);')
+  emit-line(sink, '              bestAlbedo = bestAlbedo * (1.0 - castW * 0.62);')
+  emit-line(sink, '              bestAo = bestAo * (1.0 - castW * 0.62);')
+  emit-line(sink, '            \}')
+  emit-line(sink, '            if (dist < radius * 2.1) \{')
+  emit-line(sink, '              let halo = 1.0 - smoothstep(radius * 0.72, radius * 2.1, dist);')
+  emit-line(sink, '              bestAlbedo = bestAlbedo * (1.0 - 0.36 * halo);')
+  emit-line(sink, '              bestAo = bestAo * (1.0 - 0.40 * halo);')
+  emit-line(sink, '            \}')
+  emit-line(sink, '            if (dist < radius * 1.15) \{')
+  emit-line(sink, '              let nCov = 1.0 - smoothstep(radius * 0.52, radius * 1.15, dist);')
+  emit-line(sink, '              let radialFrac = min(dist / max(radius, 1e-5), 1.0);')
+  emit-line(sink, '              let cylProfile = sqrt(max(0.0, 1.0 - radialFrac * radialFrac));')
+  emit-line(sink, '              let tilt = (rndTone.y - 0.5) * 0.050 * uNorm;')
+  emit-line(sink, '              let driftLift = (driftVal - 0.45) * 0.055;')
+  emit-line(sink, '              let needleH = clamp(subBaseH + tilt + driftLift + 0.13 * cylProfile, 0.04, 1.0);')
+  emit-line(sink, '              if (needleH > bestHeight - 0.022) \{')
+  emit-line(sink, '                bestHeight = mix(bestHeight, needleH, nCov);')
+  emit-line(sink, '                let freshness = clamp(rndTone.x * 0.44 + layerFrac * 0.50 + f32(sub) * 0.04 + (driftVal - 0.46) * 0.26, 0.0, 1.0);')
+  emit-line(sink, '                let decompUmber = vec3f(0.072, 0.040, 0.019);')
+  emit-line(sink, '                let deepRusset = vec3f(0.145, 0.068, 0.026);')
+  emit-line(sink, '                let cinnamonCopper = vec3f(0.215, 0.104, 0.038);')
+  emit-line(sink, '                let goldenTan = vec3f(0.315, 0.186, 0.068);')
+  emit-line(sink, '                let freshStraw = vec3f(0.405, 0.268, 0.112);')
+  emit-line(sink, '                var nColor = mix(decompUmber, deepRusset, smoothstep(0.05, 0.26, freshness));')
+  emit-line(sink, '                nColor = mix(nColor, cinnamonCopper, smoothstep(0.26, 0.54, freshness));')
+  emit-line(sink, '                nColor = mix(nColor, goldenTan, smoothstep(0.54, 0.82, freshness));')
+  emit-line(sink, '                nColor = mix(nColor, freshStraw, smoothstep(0.82, 0.98, freshness));')
+  emit-line(sink, '                let depthDim = 0.56 + 0.56 * layerFrac;')
+  emit-line(sink, '                let tipShade = mix(0.84, 1.16, 0.5 + 0.5 * uNorm);')
+  emit-line(sink, '                let finalNCol = nColor * depthDim * tipShade * (0.68 + 0.40 * cylProfile);')
+  emit-line(sink, '                bestAlbedo = mix(bestAlbedo, finalNCol, nCov);')
+  emit-line(sink, '                let nRough = clamp(0.88 - 0.24 * freshness + 0.08 * (1.0 - cylProfile), 0.60, 0.94);')
+  emit-line(sink, '                bestRough = mix(bestRough, nRough, nCov);')
+  emit-line(sink, '                let nAo = clamp(0.18 + 0.58 * layerFrac + 0.22 * cylProfile, 0.14, 0.98);')
+  emit-line(sink, '                bestAo = mix(bestAo, nAo, nCov);')
+  emit-line(sink, '              \}')
+  emit-line(sink, '            \}')
+  emit-line(sink, '          \}')
+  emit-line(sink, '        \}')
+  emit-line(sink, '      \}')
+  emit-line(sink, '    \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  let macroMottle = 0.72 + 0.46 * driftVal;')
+  emit-line(sink, '  bestAlbedo = clamp(bestAlbedo * macroMottle, vec3f(0.010, 0.006, 0.004), vec3f(0.46));')
+  emit-line(sink, '  bestAo = clamp(bestAo * (0.78 + 0.24 * driftVal), 0.08, 0.98);')
+  emit-line(sink, '  bestRough = clamp(bestRough, 0.60, 0.96);')
+  emit-line(sink, '  return array<vec4f, 2>(vec4f(bestAlbedo, 1.0), vec4f(bestAo, bestRough, 0.0, clamp(bestHeight, 0.0, 1.0)));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  # Layer 3: Aperiodic Velvety Fibrous Sierra Forest Moss — strongly
+  # domain-warped multi-octave billowing moss pillow cushions separated
+  # by irregular dark organic soil/humus valleys, 3 aperiodic
+  # multi-scale maximum-jitter Voronoi micro-tufts (ZERO periodic
+  # lattices or rubber-mat acoustic foam!), fine fibrous micro-bristle
+  # height/albedo grain (deep emerald-olive bases to warm golden-moss
+  # sunlit tips, velvety roughness 0.90-0.98), dried leaf fragments,
+  # and abundant scattered fallen golden-brown pine needles resting
+  # naturally on top of the moss cushions.
+  emit-line(sink, 'fn evalForestMoss(uv: vec2f, salt: u32) -> array<vec4f, 2> \{')
+
+  emit-line sink
+    '  let macroWX = (fbmP(uv * vec2f(2.0, 2.0), vec2f(2.0, 2.0), 4, salt + 7u) - 0.5) * 0.165 + (fbmP(uv * vec2f(5.0, 5.0), vec2f(5.0, 5.0), 3, salt + 13u) - 0.5) * 0.048;'
+
+  emit-line sink
+    '  let macroWY = (fbmP(uv * vec2f(2.0, 2.0), vec2f(2.0, 2.0), 4, salt + 19u) - 0.5) * 0.165 + (fbmP(uv * vec2f(5.0, 5.0), vec2f(5.0, 5.0), 3, salt + 29u) - 0.5) * 0.048;'
+
+  emit-line(sink, '  let macroUv = uv + vec2f(macroWX, macroWY);')
+
+  emit-line sink
+    '  let tuftWX = macroWX * 0.68 + (fbmP(uv * vec2f(9.0, 9.0), vec2f(9.0, 9.0), 3, salt + 37u) - 0.5) * 0.042 + (fbmP(uv * vec2f(19.0, 19.0), vec2f(19.0, 19.0), 2, salt + 41u) - 0.5) * 0.012;'
+
+  emit-line sink
+    '  let tuftWY = macroWY * 0.68 + (fbmP(uv * vec2f(9.0, 9.0), vec2f(9.0, 9.0), 3, salt + 43u) - 0.5) * 0.042 + (fbmP(uv * vec2f(19.0, 19.0), vec2f(19.0, 19.0), 2, salt + 53u) - 0.5) * 0.012;'
+
+  emit-line(sink, '  let tuftUv = uv + vec2f(tuftWX, tuftWY);')
+  emit-line(sink, '  let vorBig = voronoiP(macroUv * vec2f(3.0, 3.0), vec2f(3.0, 3.0), 0.94, salt + 61u);')
+  emit-line(sink, '  let moundMacro = fbmP(macroUv * vec2f(3.0, 3.0), vec2f(3.0, 3.0), 4, salt + 83u);')
+  emit-line(sink, '  let moundMid = fbmP(macroUv * vec2f(6.0, 6.0), vec2f(6.0, 6.0), 4, salt + 97u);')
+  emit-line(sink, '  let moundSub = fbmP(tuftUv * vec2f(11.0, 11.0), vec2f(11.0, 11.0), 3, salt + 101u);')
+  emit-line(sink, '  let pillowBillow = 1.0 - abs(fbmP((macroUv + vec2f(0.37, 0.19)) * vec2f(4.0, 4.0), vec2f(4.0, 4.0), 3, salt + 73u) * 2.0 - 1.0);')
+  emit-line(sink, '  let rawDome = clamp(moundMacro * 0.44 + moundMid * 0.28 + pillowBillow * 0.18 + moundSub * 0.16, 0.0, 1.0);')
+  emit-line(sink, '  let cushionDome = smoothstep(0.18, 0.84, rawDome);')
+  emit-line(sink, '  let tuftA = voronoiLatP(tuftUv + vec2f(0.11, 0.23), 11, 7, 0.96, salt + 109u);')
+  emit-line(sink, '  let tuftB = voronoiLatP(tuftUv + vec2f(0.41, 0.17) + vec2f(tuftWY, -tuftWX) * 0.45, 23, -13, 0.96, salt + 149u);')
+  emit-line(sink, '  let tuftC = voronoiLatP(tuftUv + vec2f(0.67, 0.53) + vec2f(-tuftWX, tuftWY) * 0.55, 41, 29, 0.96, salt + 193u);')
+  emit-line(sink, '  let fibUvA = vec2f(tuftUv.x - tuftUv.y, tuftUv.x + tuftUv.y);')
+  emit-line(sink, '  let fibUvB = vec2f(tuftUv.x * 2.0 - tuftUv.y, tuftUv.x + tuftUv.y * 2.0);')
+
+  emit-line sink
+    '  let bristleA = ridgedP(fibUvA * vec2f(56.0, 112.0), vec2f(56.0, 112.0), 3, salt + 223u);'
+
+  emit-line sink
+    '  let bristleB = fbmP(fibUvB * vec2f(96.0, 192.0), vec2f(96.0, 192.0), 3, salt + 251u);'
+
+  emit-line sink
+    '  let velvetFine = vnoiseP(fibUvA * vec2f(224.0, 224.0), vec2f(224.0, 224.0), salt + 277u);'
+
+  emit-line sink
+    '  let microFuzz = vnoiseP(fibUvB * vec2f(384.0, 384.0), vec2f(384.0, 384.0), salt + 293u);'
+
+  emit-line(sink, '  let tDomeA = pow(max(1.0 - tuftA.x * mix(0.95, 1.48, tuftA.z), 0.0), 1.10) * (0.55 + 0.45 * tuftA.z) * smoothstep(0.01, 0.14, tuftA.y);')
+  emit-line(sink, '  let tDomeB = pow(max(1.0 - tuftB.x * mix(0.92, 1.52, tuftB.z), 0.0), 1.00) * (0.50 + 0.50 * tuftB.z) * smoothstep(0.01, 0.13, tuftB.y);')
+  emit-line(sink, '  let tDomeC = pow(max(1.0 - tuftC.x * mix(0.90, 1.56, tuftC.z), 0.0), 0.92) * (0.48 + 0.52 * tuftC.z);')
+  emit-line(sink, '  let tuftBlend = clamp(tDomeA * 0.44 + tDomeB * 0.34 + tDomeC * 0.28 + (bristleA - 0.5) * 0.22, 0.0, 1.0);')
+  emit-line(sink, '  let tuftCrevice = mix(0.76, 1.0, smoothstep(0.01, 0.14, tuftA.y)) * mix(0.78, 1.0, smoothstep(0.01, 0.12, tuftB.y));')
+  emit-line(sink, '  let tuftTint = clamp(tuftA.z * 0.45 + tuftB.z * 0.35 + tuftC.z * 0.20, 0.0, 1.0);')
+  emit-line(sink, '  let fiberGrain = bristleA * 0.44 + bristleB * 0.32 + velvetFine * 0.15 + microFuzz * 0.09;')
+  emit-line(sink, '  let cushionHeight = 0.20 + 0.46 * cushionDome + 0.20 * tuftBlend + 0.088 * bristleA + 0.050 * bristleB + 0.030 * velvetFine + 0.016 * microFuzz;')
+  emit-line(sink, '  let valleyBasin = moundMacro * 0.48 + moundMid * 0.28 + moundSub * 0.24 + (tuftBlend - 0.45) * 0.18 + (bristleA - 0.5) * 0.14;')
+  emit-line(sink, '  let humusMask = smoothstep(0.28, 0.43, valleyBasin);')
+  emit-line(sink, '  var height = clamp(mix(0.03 + 0.045 * bristleB + 0.025 * velvetFine, cushionHeight, humusMask), 0.03, 1.0);')
+  emit-line(sink, '  let humusSoilCol = mix(vec3f(0.015, 0.011, 0.006), vec3f(0.038, 0.025, 0.013), bristleB) * (0.72 + 0.52 * velvetFine);')
+  emit-line(sink, '  let deepEmeraldBase = vec3f(0.045, 0.082, 0.022);')
+  emit-line(sink, '  let velvetMidMoss = vec3f(0.078, 0.128, 0.030);')
+  emit-line(sink, '  let oliveMoss = vec3f(0.104, 0.140, 0.030);')
+  emit-line(sink, '  let goldenMossTip = vec3f(0.145, 0.212, 0.042);')
+  emit-line(sink, '  let sunlitTip = vec3f(0.172, 0.220, 0.046);')
+  emit-line(sink, '  let agedDryMoss = vec3f(0.122, 0.098, 0.028);')
+  emit-line(sink, '  let sporophyteCol = vec3f(0.195, 0.126, 0.032);')
+  emit-line(sink, '  let hueShift = fbmP(macroUv * vec2f(4.0, 4.0), vec2f(4.0, 4.0), 3, salt + 307u);')
+  emit-line(sink, '  let dryPatch = fbmP(macroUv * vec2f(7.0, 7.0), vec2f(7.0, 7.0), 3, salt + 317u);')
+  emit-line(sink, '  let tipElev = clamp(cushionDome * 0.44 + tuftBlend * 0.36 + fiberGrain * 0.20, 0.0, 1.0);')
+  emit-line(sink, '  let midTone = mix(velvetMidMoss, oliveMoss, smoothstep(0.24, 0.78, hueShift * 0.52 + tuftTint * 0.48));')
+  emit-line(sink, '  var mossCol = mix(deepEmeraldBase, midTone, smoothstep(0.12, 0.46, tipElev));')
+  emit-line(sink, '  mossCol = mix(mossCol, goldenMossTip, smoothstep(0.42, 0.76, tipElev) * (0.44 + 0.56 * bristleA));')
+  emit-line(sink, '  mossCol = mix(mossCol, sunlitTip, smoothstep(0.68, 0.94, tipElev) * smoothstep(0.32, 0.86, tuftTint * 0.62 + vorBig.z * 0.38));')
+  emit-line(sink, '  mossCol = mix(mossCol, agedDryMoss, smoothstep(0.62, 0.88, dryPatch) * 0.42);')
+  emit-line(sink, '  let sporeMask = smoothstep(0.66, 0.88, dryPatch) * smoothstep(0.76, 0.96, microFuzz) * smoothstep(0.46, 0.82, cushionDome);')
+  emit-line(sink, '  mossCol = mix(mossCol, sporophyteCol, sporeMask * 0.54);')
+
+  emit-line sink
+    '  let fibrousShade = mix(0.42, 1.0, tuftCrevice) * (0.62 + 0.52 * bristleA + 0.26 * (bristleB - 0.5) + 0.20 * (velvetFine - 0.5) + 0.14 * (microFuzz - 0.5));'
+
+  emit-line(sink, '  mossCol = mossCol * clamp(fibrousShade, 0.32, 1.42);')
+  emit-line(sink, '  var albedo = mix(humusSoilCol, mossCol, smoothstep(0.08, 0.46, humusMask));')
+
+  emit-line sink
+    '  var ao = clamp(mix(0.14, 0.96, humusMask * (0.30 + 0.42 * cushionDome + 0.28 * tuftBlend) * mix(0.58, 1.0, tuftCrevice)), 0.10, 0.98);'
+
+  emit-line(sink, '  var rough = clamp(0.92 + 0.05 * (1.0 - cushionDome) + 0.03 * (1.0 - bristleA) - 0.02 * tipElev, 0.90, 0.98);')
+  emit-line(sink, '  let leafVor = voronoiLatP(tuftUv + vec2f(0.29, 0.61), 19, -11, 0.95, salt + 349u);')
+  emit-line(sink, '  let leafGate = smoothstep(0.80, 0.91, leafVor.z);')
+  emit-line(sink, '  let leafJag = (bristleA - 0.5) * 0.22 + (bristleB - 0.5) * 0.16 + abs(leafVor.w) * 0.28;')
+  emit-line(sink, '  let leafDist = leafVor.x + leafJag;')
+  emit-line(sink, '  let leafCov = leafGate * (1.0 - smoothstep(0.14, 0.26, leafDist)) * smoothstep(0.05, 0.16, leafVor.y);')
+  emit-line(sink, '  let leafSh = leafGate * (1.0 - smoothstep(0.22, 0.40, leafDist)) * (1.0 - leafCov);')
+  emit-line(sink, '  albedo = albedo * (1.0 - 0.34 * leafSh);')
+  emit-line(sink, '  ao = ao * (1.0 - 0.32 * leafSh);')
+  emit-line(sink, '  let leafTone = mix(vec3f(0.145, 0.072, 0.026), vec3f(0.255, 0.152, 0.062), fract(leafVor.z * 13.7));')
+  emit-line(sink, '  let leafFinal = leafTone * (0.76 + 0.38 * bristleB + 0.16 * (velvetFine - 0.5));')
+  emit-line(sink, '  albedo = mix(albedo, leafFinal, leafCov * 0.90);')
+  emit-line(sink, '  height = clamp(height + leafCov * 0.055, 0.03, 1.0);')
+  emit-line(sink, '  rough = mix(rough, 0.86, leafCov * 0.65);')
+  emit-line(sink, '  let needleUv = uv + vec2f(macroWX, macroWY) * 0.34;')
+  emit-line(sink, '  var needlePeriods = array<f32, 3>(8.0, 13.0, 19.0);')
+  emit-line(sink, '  for (var nl = 0; nl < 3; nl = nl + 1) \{')
+  emit-line(sink, '    let nGrid = needlePeriods[nl];')
+  emit-line(sink, '    let needlePeriod = vec2f(nGrid, nGrid);')
+  emit-line(sink, '    let ngp = (needleUv + vec2f(f32(nl) * 0.37, f32(nl) * 0.19)) * needlePeriod;')
+  emit-line(sink, '    let nip = floor(ngp);')
+  emit-line(sink, '    let nfp = ngp - nip;')
+  emit-line(sink, '    let nSalt = salt + 389u + u32(nl) * 113u;')
+  emit-line(sink, '    let nShOff = vec2f(0.0026, 0.0034) * nGrid;')
+  emit-line(sink, '    for (var dy = -1; dy <= 1; dy = dy + 1) \{')
+  emit-line(sink, '      for (var dx = -1; dx <= 1; dx = dx + 1) \{')
+  emit-line(sink, '        let offset = vec2f(f32(dx), f32(dy));')
+  emit-line(sink, '        let cell = nip + offset;')
+  emit-line(sink, '        let presence = h21(cell, needlePeriod, nSalt);')
+  emit-line(sink, '        let baseGate = select(select(0.42, 0.48, nl == 1), 0.54, nl == 2);')
+  emit-line(sink, '        let pGate = clamp(baseGate + (cushionDome - 0.50) * 0.22, 0.28, 0.72);')
+  emit-line(sink, '        if (presence > pGate) \{')
+  emit-line(sink, '          let rndPos = h22(cell, needlePeriod, nSalt + 19u);')
+  emit-line(sink, '          let rndShape = h23(cell, needlePeriod, nSalt + 41u);')
+  emit-line(sink, '          let center = offset + vec2f(0.20) + rndPos * 0.60;')
+  emit-line(sink, '          let theta = rndShape.x * 6.2831853;')
+  emit-line(sink, '          let axis = vec2f(cos(theta), sin(theta));')
+  emit-line(sink, '          let perp = vec2f(-axis.y, axis.x);')
+  emit-line(sink, '          let halfLen = 0.46 + 0.34 * rndShape.y;')
+  emit-line(sink, '          let bowAmp = (rndShape.z - 0.5) * 0.26;')
+  emit-line(sink, '          let rel = nfp - center;')
+  emit-line(sink, '          let along = dot(rel, axis);')
+  emit-line(sink, '          let clampedAlong = clamp(along, -halfLen, halfLen);')
+  emit-line(sink, '          let uNorm = clampedAlong / halfLen;')
+  emit-line(sink, '          let bow = bowAmp * (1.0 - uNorm * uNorm);')
+  emit-line(sink, '          let crossDist = dot(rel, perp) - bow;')
+  emit-line(sink, '          let endExcess = along - clampedAlong;')
+  emit-line(sink, '          let dist = sqrt(crossDist * crossDist + endExcess * endExcess);')
+  emit-line(sink, '          let taper = mix(1.0, 0.42, abs(uNorm) * abs(uNorm));')
+  emit-line(sink, '          let uvRad = 0.00175 + 0.00050 * rndPos.y;')
+  emit-line(sink, '          let radius = uvRad * nGrid * taper;')
+  emit-line(sink, '          let sRel = rel - nShOff;')
+  emit-line(sink, '          let sAlong = dot(sRel, axis);')
+  emit-line(sink, '          let sClamp = clamp(sAlong, -halfLen, halfLen);')
+  emit-line(sink, '          let sU = sClamp / halfLen;')
+  emit-line(sink, '          let sCross = dot(sRel, perp) - bowAmp * (1.0 - sU * sU);')
+  emit-line(sink, '          let sEnd = sAlong - sClamp;')
+  emit-line(sink, '          let sDist = sqrt(sCross * sCross + sEnd * sEnd);')
+  emit-line(sink, '          if (sDist < radius * 2.9) \{')
+  emit-line(sink, '            let nCast = 1.0 - smoothstep(radius * 0.60, radius * 2.9, sDist);')
+  emit-line(sink, '            albedo = albedo * (1.0 - 0.42 * nCast);')
+  emit-line(sink, '            ao = ao * (1.0 - 0.44 * nCast);')
+  emit-line(sink, '          \}')
+  emit-line(sink, '          if (dist < radius * 1.15) \{')
+  emit-line(sink, '            let nCov = 1.0 - smoothstep(radius * 0.54, radius * 1.15, dist);')
+  emit-line(sink, '            let radialFrac = min(dist / max(radius, 1e-5), 1.0);')
+  emit-line(sink, '            let cylProfile = sqrt(max(0.0, 1.0 - radialFrac * radialFrac));')
+  emit-line(sink, '            let needleAge = clamp(f32(nl) * 0.34 + rndPos.x * 0.46, 0.0, 1.0);')
+  emit-line(sink, '            let dampNeedle = vec3f(0.088, 0.044, 0.018);')
+  emit-line(sink, '            let copperNeedle = vec3f(0.195, 0.098, 0.035);')
+  emit-line(sink, '            let goldNeedle = vec3f(0.315, 0.188, 0.064);')
+  emit-line(sink, '            var nCol = mix(dampNeedle, copperNeedle, smoothstep(0.15, 0.55, needleAge));')
+  emit-line(sink, '            nCol = mix(nCol, goldNeedle, smoothstep(0.55, 0.92, needleAge));')
+  emit-line(sink, '            let nestleW = nCov * mix(0.94, 0.78, smoothstep(0.55, 0.92, cushionDome));')
+  emit-line(sink, '            albedo = mix(albedo, nCol * (0.68 + 0.42 * cylProfile) * mix(0.84, 1.14, 0.5 + 0.5 * uNorm), nestleW);')
+  emit-line(sink, '            height = clamp(mix(height, height + 0.105 * cylProfile, nestleW), 0.03, 1.0);')
+  emit-line(sink, '            ao = clamp(mix(ao, clamp(0.45 + 0.45 * cylProfile, 0.35, 0.96), nestleW * 0.75), 0.10, 0.98);')
+  emit-line(sink, '            rough = clamp(mix(rough, 0.72, nestleW * 0.72), 0.66, 0.98);')
+  emit-line(sink, '          \}')
+  emit-line(sink, '        \}')
+  emit-line(sink, '      \}')
+  emit-line(sink, '    \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  albedo = clamp(albedo, vec3f(0.010, 0.009, 0.005), vec3f(0.40));')
+  emit-line(sink, '  return array<vec4f, 2>(vec4f(albedo, 1.0), vec4f(ao, rough, 0.0, height));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  # Layer 4: Volcanic Mount Shasta Andesite Boulder — crisp angular
+  # fractured cleavage planes (tilted crystalline facets & terraced
+  # rock ledges with sparse jagged hairline tectonic cracks — ZERO
+  # Voronoi cobblestone wireframes!), authentic California porphyritic
+  # andesite/granite mineral speckle (fine organic pale plagioclase &
+  # quartz grains + black biotite flecks — ZERO terrazzo polygons and
+  # ZERO axis-aligned squares!), pitted volcanic vesicles, and crisp
+  # fractal-margined crusty alpine pale-sage & yellow-ochre crustose
+  # lichen colonies (ZERO blurry spray-paint and ZERO flower stamps!).
+  emit-line(sink, 'fn evalVolcanicAndesite(uv: vec2f, salt: u32) -> array<vec4f, 2> \{')
+
+  emit-line sink
+    '  let warpX = (fbmP(uv * vec2f(3.0, 3.0), vec2f(3.0, 3.0), 3, salt + 11u) - 0.5) * 0.105;'
+
+  emit-line sink
+    '  let warpY = (fbmP(uv * vec2f(3.0, 3.0), vec2f(3.0, 3.0), 3, salt + 27u) - 0.5) * 0.105;'
+
+  emit-line(sink, '  let warped = uv + vec2f(warpX, warpY);')
+  emit-line(sink, '  let bigFacet = voronoiLatP(warped, 4, 1, 0.88, salt + 41u);')
+  emit-line(sink, '  let subFacet = voronoiLatP(warped + vec2f(0.29, 0.17), 8, -3, 0.90, salt + 79u);')
+
+  emit-line sink
+    '  let crackJag = (fbmP(uv * vec2f(24.0, 24.0), vec2f(24.0, 24.0), 3, salt + 89u) - 0.5) * 0.044 + (vnoiseP(vec2f((uv.x - uv.y) * 72.0, (uv.x + uv.y) * 72.0), vec2f(72.0, 72.0), salt + 93u) - 0.5) * 0.018;'
+
+  emit-line(sink, '  let mainEdge = max(bigFacet.y + crackJag, 0.0);')
+  emit-line(sink, '  let subEdge = max(subFacet.y + crackJag * 0.65, 0.0);')
+  emit-line(sink, '  let crackGateA = smoothstep(0.60, 0.88, fbmP(uv * vec2f(3.0, 3.0), vec2f(3.0, 3.0), 3, salt + 97u));')
+  emit-line(sink, '  let crackGateB = smoothstep(0.66, 0.90, fbmP((uv + vec2f(0.41, 0.19)) * vec2f(4.0, 4.0), vec2f(4.0, 4.0), 3, salt + 101u));')
+  emit-line(sink, '  let tectonicCrack = mix(1.0, smoothstep(0.004, 0.022, mainEdge), crackGateA);')
+  emit-line(sink, '  let microCrack = mix(1.0, smoothstep(0.003, 0.016, subEdge), crackGateB * 0.82);')
+  emit-line(sink, '  let fractureMask = tectonicCrack * microCrack;')
+  emit-line(sink, '  let strataRidge = ridgedP(vec2f(warped.x * 5.0 + warped.y * 5.0, warped.y * 8.0), vec2f(5.0, 8.0), 4, salt + 109u);')
+  emit-line(sink, '  let planeA = clamp(0.44 + 0.28 * bigFacet.z + bigFacet.w * 0.30, 0.14, 0.96);')
+  emit-line(sink, '  let planeB = clamp(0.45 + 0.20 * subFacet.z + subFacet.w * 0.22, 0.14, 0.94);')
+  emit-line(sink, '  let facetPlane = clamp(planeA * 0.54 + planeB * 0.24 + strataRidge * 0.22, 0.12, 0.98);')
+  emit-line(sink, '  let edgeBevel = smoothstep(0.006, 0.055, mainEdge);')
+  emit-line(sink, '  let mWarp = vec2f(fbmP(uv * vec2f(16.0, 16.0), vec2f(16.0, 16.0), 2, salt + 113u) - 0.5, fbmP(uv * vec2f(16.0, 16.0), vec2f(16.0, 16.0), 2, salt + 117u) - 0.5) * 0.018;')
+  emit-line(sink, '  let rotUvA = vec2f((uv.x + mWarp.x) - (uv.y + mWarp.y), (uv.x + mWarp.x) + (uv.y + mWarp.y));')
+  emit-line(sink, '  let rotUvB = vec2f((uv.x + mWarp.x) * 2.0 - (uv.y + mWarp.y), (uv.x + mWarp.x) + (uv.y + mWarp.y) * 2.0);')
+  emit-line(sink, '  let phenoFbm = fbmP(rotUvA * vec2f(36.0, 36.0), vec2f(36.0, 36.0), 3, salt + 127u);')
+  emit-line(sink, '  let phenoFine = vnoiseP(rotUvB * vec2f(64.0, 64.0), vec2f(64.0, 64.0), salt + 131u);')
+  emit-line(sink, '  let phenoWhite = smoothstep(0.66, 0.77, phenoFbm * 0.58 + phenoFine * 0.42);')
+  emit-line(sink, '  let fineSpark = vnoiseP(rotUvA * vec2f(168.0, 168.0), vec2f(168.0, 168.0), salt + 149u);')
+  emit-line(sink, '  let microGrit = vnoiseP(rotUvB * vec2f(224.0, 224.0), vec2f(224.0, 224.0), salt + 157u);')
+  emit-line(sink, '  let qtzSpeck = smoothstep(0.72, 0.90, fineSpark) * 0.65 + smoothstep(0.76, 0.94, microGrit) * 0.35;')
+  emit-line(sink, '  let bioBlack = smoothstep(0.68, 0.88, 1.0 - phenoFine) * 0.55 + smoothstep(0.72, 0.92, 1.0 - fineSpark) * 0.45;')
+  emit-line(sink, '  let vesCluster = smoothstep(0.34, 0.78, fbmP(warped * vec2f(5.0, 5.0), vec2f(5.0, 5.0), 3, salt + 161u));')
+  emit-line(sink, '  let vesBig = voronoiLatP(warped, 17, -11, 0.94, salt + 167u);')
+  emit-line(sink, '  let vesMid = voronoiLatP(warped + vec2f(0.43, 0.27), 37, 23, 0.95, salt + 173u);')
+  emit-line(sink, '  let vesPin = voronoiLatP(warped + vec2f(0.19, 0.71), 67, -41, 0.96, salt + 179u);')
+  emit-line(sink, '  let pitBig = smoothstep(0.76, 0.89, vesBig.z) * (1.0 - smoothstep(0.05, 0.21, vesBig.x)) * (0.45 + 0.55 * vesCluster);')
+  emit-line(sink, '  let pitMid = smoothstep(0.68, 0.84, vesMid.z) * (1.0 - smoothstep(0.04, 0.22, vesMid.x)) * (0.35 + 0.65 * vesCluster);')
+  emit-line(sink, '  let pitPin = smoothstep(0.62, 0.82, vesPin.z) * (1.0 - smoothstep(0.04, 0.24, vesPin.x)) * (0.30 + 0.70 * vesCluster);')
+  emit-line(sink, '  let vesicle = clamp(max(pitBig, max(pitMid * 0.86, pitPin * 0.72)), 0.0, 1.0);')
+  emit-line(sink, '  let crystalRelief = (phenoFbm - 0.5) * 0.024 + (fineSpark - 0.5) * 0.020 + (microGrit - 0.5) * 0.016 + phenoWhite * 0.024;')
+  emit-line(sink, '  var height = clamp(mix(0.04, facetPlane * (0.92 + 0.08 * edgeBevel) + crystalRelief - pitBig * 0.19 - pitMid * 0.13 - pitPin * 0.08, fractureMask), 0.03, 1.0);')
+  emit-line(sink, '  let darkMatrix = vec3f(0.034, 0.037, 0.042);')
+  emit-line(sink, '  let slateFace = vec3f(0.090, 0.093, 0.096);')
+  emit-line(sink, '  let lightFacet = vec3f(0.172, 0.165, 0.155);')
+  emit-line(sink, '  let ironStain = vec3f(0.178, 0.094, 0.044);')
+  emit-line(sink, '  let quartzColor = vec3f(0.310, 0.312, 0.298);')
+  emit-line(sink, '  var rockColor = mix(darkMatrix, slateFace, smoothstep(0.18, 0.62, facetPlane));')
+  emit-line(sink, '  rockColor = mix(rockColor, lightFacet, smoothstep(0.56, 0.92, facetPlane) * 0.80);')
+  emit-line(sink, '  rockColor = mix(rockColor, quartzColor, clamp(phenoWhite * 0.54 + qtzSpeck * 0.38, 0.0, 0.80));')
+  emit-line(sink, '  rockColor = rockColor * (1.0 - 0.58 * bioBlack) * (0.86 + 0.26 * fineSpark + 0.16 * (microGrit - 0.5));')
+  emit-line(sink, '  let ironMask = clamp((1.0 - tectonicCrack) * 0.70 + (1.0 - microCrack) * 0.40 + smoothstep(0.76, 0.94, strataRidge) * 0.22, 0.0, 1.0);')
+  emit-line(sink, '  rockColor = mix(rockColor, ironStain, ironMask * 0.42);')
+  emit-line(sink, '  rockColor = rockColor * (1.0 - 0.74 * vesicle) * mix(0.22, 1.0, fractureMask);')
+  emit-line(sink, '  let lWarp = vec2f(fbmP(uv * vec2f(7.0, 7.0), vec2f(7.0, 7.0), 3, salt + 191u) - 0.5, fbmP(uv * vec2f(7.0, 7.0), vec2f(7.0, 7.0), 3, salt + 211u) - 0.5) * 0.092;')
+  emit-line(sink, '  let lUv = uv + lWarp;')
+  emit-line(sink, '  let lBase = fbmP(lUv * vec2f(6.0, 6.0), vec2f(6.0, 6.0), 4, salt + 223u);')
+  emit-line(sink, '  let lDetail = fbmP(rotUvA * vec2f(22.0, 22.0), vec2f(22.0, 22.0), 3, salt + 239u);')
+  emit-line(sink, '  let lLobe = ridgedP(rotUvB * vec2f(44.0, 44.0), vec2f(44.0, 44.0), 2, salt + 247u);')
+  emit-line(sink, '  let lCrust = vnoiseP(rotUvB * vec2f(72.0, 72.0), vec2f(72.0, 72.0), salt + 251u);')
+  emit-line(sink, '  let lField = lBase * 0.50 + lDetail * 0.28 + lLobe * 0.13 + lCrust * 0.09;')
+  emit-line(sink, '  let lSat = fbmP((lUv + vec2f(0.31, 0.53)) * vec2f(18.0, 18.0), vec2f(18.0, 18.0), 3, salt + 263u) * 0.62 + lLobe * 0.24 + lCrust * 0.14;')
+  emit-line(sink, '  let lFleckNoise = vnoiseP(rotUvA * vec2f(52.0, 52.0), vec2f(52.0, 52.0), salt + 269u);')
+  emit-line(sink, '  let lichenMain = smoothstep(0.625, 0.662, lField);')
+  emit-line(sink, '  let lichenDots = smoothstep(0.685, 0.722, lSat) * smoothstep(0.42, 0.62, lBase);')
+  emit-line(sink, '  let lichenFlecks = smoothstep(0.79, 0.85, lFleckNoise) * smoothstep(0.38, 0.66, lBase) * smoothstep(0.45, 0.75, lCrust);')
+  emit-line(sink, '  let lichenRaw = max(max(lichenMain, lichenDots), lichenFlecks * 0.90);')
+  emit-line(sink, '  let lichenHalo = smoothstep(0.59, 0.625, lField) * (1.0 - lichenMain);')
+  emit-line(sink, '  let activeLichen = lichenRaw * smoothstep(0.35, 0.78, fractureMask) * (1.0 - vesicle * 0.85);')
+  emit-line(sink, '  let lichenKind = fbmP(uv * vec2f(5.0, 5.0), vec2f(5.0, 5.0), 3, salt + 277u);')
+  emit-line(sink, '  let ivorySage = vec3f(0.360, 0.375, 0.315);')
+  emit-line(sink, '  let coolSage = vec3f(0.258, 0.292, 0.236);')
+  emit-line(sink, '  let ochreCrust = vec3f(0.278, 0.232, 0.082);')
+  emit-line(sink, '  var lichenCol = mix(coolSage, ivorySage, smoothstep(0.26, 0.74, lCrust * 0.60 + lDetail * 0.40));')
+  emit-line(sink, '  lichenCol = mix(lichenCol, ochreCrust, smoothstep(0.64, 0.84, lichenKind) * 0.85);')
+  emit-line(sink, '  lichenCol = lichenCol * (0.82 + 0.32 * lCrust + 0.14 * (fineSpark - 0.5));')
+  emit-line(sink, '  rockColor = rockColor * (1.0 - 0.34 * lichenHalo * smoothstep(0.30, 0.70, fractureMask));')
+  emit-line(sink, '  rockColor = mix(rockColor, lichenCol, activeLichen * 0.92);')
+  emit-line(sink, '  height = clamp(height + activeLichen * (0.032 + 0.022 * lCrust), 0.03, 1.0);')
+  emit-line(sink, '  let albedo = clamp(rockColor, vec3f(0.014, 0.016, 0.018), vec3f(0.44));')
+  emit-line(sink, '  let ao = clamp(mix(0.08, 0.96, fractureMask * (1.0 - 0.74 * vesicle)) * (1.0 - 0.24 * lichenHalo), 0.08, 0.98);')
+
+  emit-line sink
+    '  let rough = clamp(0.78 + 0.14 * (1.0 - fractureMask) + 0.16 * vesicle + 0.16 * activeLichen - 0.30 * phenoWhite - 0.18 * qtzSpeck - 0.08 * smoothstep(0.76, 0.95, microGrit), 0.36, 0.96);'
+
+  emit-line(sink, '  return array<vec4f, 2>(vec4f(albedo, 1.0), vec4f(ao, rough, 0.0, height));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  # Layer 5: Sierra River Cobbles & Sunlit Granitic Sand/Pebble Bed —
+  # 4-scale water-tumbled multi-colored alpine stream cobbles (wet
+  # charcoal-slate basalt, speckled Sierra granodiorite, warm
+  # golden-buff river granite/quartzite, cool blue-slate andesite,
+  # organically veined gneiss, warm rusty ironstone) clustered
+  # organically over open sunlit warm Sierra granitic coarse sand,
+  # multi-toned fine river pebbles, and sparkling pale quartz grains.
+  emit-line(sink, 'fn evalRiverCobbles(uv: vec2f, salt: u32) -> array<vec4f, 2> \{')
+  emit-line(sink, '  var bestStoneH = 0.0;')
+  emit-line(sink, '  var bestStoneProfile = 0.0;')
+  emit-line(sink, '  var bestStoneId = 0.5;')
+  emit-line(sink, '  var bestStoneEdge = 1.0;')
+  emit-line(sink, '  var bestStoneLocal = vec2f(0.0);')
+  emit-line(sink, '  var bestStoneSeed = 0.5;')
+  emit-line(sink, '  var sandShadow = 1.0;')
+  emit-line(sink, '  let sandPocket = fbmP(uv * vec2f(2.0, 2.0), vec2f(2.0, 2.0), 3, salt + 7u);')
+  emit-line(sink, '  let rockEdgeWarp = (fbmP(uv * vec2f(18.0, 18.0), vec2f(18.0, 18.0), 2, salt + 13u) - 0.5) * 0.11;')
+  emit-line(sink, '  var scalePeriods = array<f32, 4>(4.0, 7.0, 13.0, 24.0);')
+  emit-line(sink, '  var scaleBaseH = array<f32, 4>(0.30, 0.20, 0.12, 0.06);')
+  emit-line(sink, '  var scalePeakH = array<f32, 4>(0.66, 0.44, 0.26, 0.15);')
+  emit-line(sink, '  for (var sl = 0; sl < 4; sl = sl + 1) \{')
+  emit-line(sink, '    let gridN = scalePeriods[sl];')
+  emit-line(sink, '    let period = vec2f(gridN, gridN);')
+  emit-line(sink, '    let gp = (uv + vec2f(f32(sl) * 0.23, f32(sl) * 0.41)) * period;')
+  emit-line(sink, '    let ip = floor(gp);')
+  emit-line(sink, '    let fp = gp - ip;')
+  emit-line(sink, '    let slSalt = salt + 37u + u32(sl) * 193u;')
+  emit-line(sink, '    for (var dy = -1; dy <= 1; dy = dy + 1) \{')
+  emit-line(sink, '      for (var dx = -1; dx <= 1; dx = dx + 1) \{')
+  emit-line(sink, '        let off = vec2f(f32(dx), f32(dy));')
+  emit-line(sink, '        let cell = ip + off;')
+  emit-line(sink, '        let rPos = h22(cell, period, slSalt);')
+  emit-line(sink, '        let rShp = h23(cell, period, slSalt + 19u);')
+  emit-line(sink, '        let rMeta = h23(cell, period, slSalt + 43u);')
+  emit-line(sink, '        let cellUv = (cell + vec2f(0.5)) / period - vec2f(f32(sl) * 0.23, f32(sl) * 0.41);')
+  emit-line(sink, '        let cellSandBar = smoothstep(0.38, 0.74, fbmP(cellUv * vec2f(2.0, 2.0), vec2f(2.0, 2.0), 3, salt + 7u));')
+  emit-line(sink, '        let baseSkip = select(select(0.28, 0.25, sl == 1), select(0.24, 0.20, sl == 3), sl >= 2);')
+  emit-line(sink, '        let skipGate = clamp(baseSkip + cellSandBar * select(0.42, 0.22, sl >= 2), 0.18, 0.74);')
+  emit-line(sink, '        if (rMeta.x > skipGate) \{')
+  emit-line(sink, '          let center = off + vec2f(0.24) + rPos * 0.52;')
+  emit-line(sink, '          let theta = rShp.x * 6.2831853;')
+  emit-line(sink, '          let cT = cos(theta);')
+  emit-line(sink, '          let sT = sin(theta);')
+  emit-line(sink, '          let aspect = 1.08 + 0.36 * rShp.y;')
+  emit-line(sink, '          let invSqrtAsp = 1.0 / sqrt(aspect);')
+  emit-line(sink, '          let baseRad = select(select(0.29, 0.31, sl == 1), select(0.30, 0.28, sl == 3), sl >= 2) + 0.080 * rShp.z;')
+  emit-line(sink, '          let rel = fp - center;')
+  emit-line(sink, '          let lx = (rel.x * cT + rel.y * sT) / (baseRad * aspect);')
+  emit-line(sink, '          let ly = (-rel.x * sT + rel.y * cT) / (baseRad * invSqrtAsp);')
+  emit-line(sink, '          let ang = atan2(ly, lx);')
+
+  emit-line sink
+    '          let lobe = 1.0 + 0.09 * cos(2.0 * ang + rPos.x * 6.2831853) + 0.075 * cos(3.0 * ang + rPos.y * 6.2831853) + 0.05 * cos(4.0 * ang + rMeta.z * 6.2831853) + 0.035 * cos(5.0 * ang + rShp.y * 6.2831853) + rockEdgeWarp;'
+
+  emit-line(sink, '          let d = length(vec2f(lx, ly)) / max(lobe, 0.55);')
+  emit-line(sink, '          if (d < 1.24) \{')
+  emit-line(sink, '            let halo = smoothstep(0.92, 1.24, d);')
+  emit-line(sink, '            sandShadow = min(sandShadow, mix(0.42, 1.0, halo));')
+  emit-line(sink, '          \}')
+  emit-line(sink, '          if (d < 1.0) \{')
+  emit-line(sink, '            let edgeClear = 1.0 - d;')
+  emit-line(sink, '            let bevel = smoothstep(0.0, 0.16, edgeClear);')
+  emit-line(sink, '            let facetSlope = clamp(0.86 + 0.16 * (lx * (rMeta.z - 0.5) + ly * (rPos.x - 0.5)), 0.72, 1.04);')
+  emit-line(sink, '            let crown = pow(max(1.0 - d * d * 0.68, 1e-4), 0.34) * facetSlope;')
+  emit-line(sink, '            let profile = bevel * crown;')
+  emit-line(sink, '            let elev = scaleBaseH[sl] + scalePeakH[sl] * profile + (rMeta.z - 0.5) * 0.045;')
+  emit-line(sink, '            if (elev > bestStoneH) \{')
+  emit-line(sink, '              bestStoneH = elev;')
+  emit-line(sink, '              bestStoneProfile = profile;')
+  emit-line(sink, '              bestStoneId = rMeta.y;')
+  emit-line(sink, '              bestStoneEdge = edgeClear;')
+  emit-line(sink, '              bestStoneLocal = vec2f(lx, ly);')
+  emit-line(sink, '              bestStoneSeed = rMeta.z;')
+  emit-line(sink, '            \}')
+  emit-line(sink, '          \}')
+  emit-line(sink, '        \}')
+  emit-line(sink, '      \}')
+  emit-line(sink, '    \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  let cobMask = smoothstep(0.025, 0.095, bestStoneProfile);')
+  emit-line(sink, '  let pebVorA = voronoiLatP(uv, 31, 19, 0.94, salt + 109u);')
+  emit-line(sink, '  let pebVorB = voronoiLatP(uv + vec2f(0.37, 0.21), 59, -37, 0.94, salt + 121u);')
+  emit-line(sink, '  let sandRipple = fbmP(vec2f(uv.x * 6.0, uv.y * 14.0), vec2f(6.0, 14.0), 3, salt + 131u);')
+  emit-line(sink, '  let pRA = clamp(pebVorA.x / 0.44, 0.0, 1.0);')
+  emit-line(sink, '  let pRB = clamp(pebVorB.x / 0.46, 0.0, 1.0);')
+  emit-line(sink, '  let pebMaskA = smoothstep(0.46, 0.66, pebVorA.z) * smoothstep(0.02, 0.14, pebVorA.y) * pow(max(1.0 - pRA * pRA, 1e-4), 0.42);')
+  emit-line(sink, '  let pebMaskB = smoothstep(0.36, 0.58, pebVorB.z) * smoothstep(0.02, 0.14, pebVorB.y) * pow(max(1.0 - pRB * pRB, 1e-4), 0.46);')
+  emit-line(sink, '  let rotStoneA = vec2f(uv.x - uv.y, uv.x + uv.y);')
+  emit-line(sink, '  let rotStoneB = vec2f(uv.x * 2.0 - uv.y, uv.x + uv.y * 2.0);')
+  emit-line(sink, '  let cryst1 = vnoiseP(rotStoneA * vec2f(160.0, 160.0), vec2f(160.0, 160.0), salt + 139u);')
+  emit-line(sink, '  let cryst2 = vnoiseP(rotStoneB * vec2f(224.0, 224.0), vec2f(224.0, 224.0), salt + 163u);')
+  emit-line(sink, '  let cryst3 = vnoiseP(rotStoneA * vec2f(384.0, 384.0), vec2f(384.0, 384.0), salt + 191u);')
+  emit-line(sink, '  let veinFbm = fbmP(uv * vec2f(14.0, 14.0), vec2f(14.0, 14.0), 3, salt + 211u);')
+  emit-line(sink, '  let basaltColor = vec3f(0.030, 0.035, 0.042);')
+  emit-line(sink, '  let graniteColor = vec3f(0.135, 0.132, 0.122);')
+  emit-line(sink, '  let warmQuartzite = vec3f(0.215, 0.172, 0.118);')
+  emit-line(sink, '  let blueAndesiteColor = vec3f(0.062, 0.072, 0.074);')
+  emit-line(sink, '  let gneissColor = vec3f(0.122, 0.108, 0.084);')
+  emit-line(sink, '  let ironUmberColor = vec3f(0.148, 0.082, 0.044);')
+  emit-line(sink, '  let qtzCrystal = smoothstep(0.66, 0.88, cryst2) * 0.62 + smoothstep(0.72, 0.94, cryst3) * 0.38;')
+  emit-line(sink, '  let bioCrystal = smoothstep(0.66, 0.88, 1.0 - cryst1) * 0.55 + smoothstep(0.70, 0.92, 1.0 - cryst2) * 0.45;')
+  emit-line(sink, '  var stoneColor = basaltColor;')
+  emit-line(sink, '  var baseStoneRough = 0.22;')
+  emit-line(sink, '  if (bestStoneId < 0.22) \{')
+  emit-line(sink, '    let microFleck = smoothstep(0.76, 0.94, cryst2) * 0.36;')
+  emit-line(sink, '    stoneColor = basaltColor * (0.78 + 0.42 * cryst1 + 0.18 * veinFbm) + vec3f(0.052, 0.055, 0.058) * microFleck;')
+  emit-line(sink, '    baseStoneRough = 0.18;')
+  emit-line(sink, '  \} else if (bestStoneId < 0.44) \{')
+  emit-line(sink, '    let qtzBright = qtzCrystal * 0.64 + smoothstep(0.70, 0.92, cryst2) * 0.34;')
+  emit-line(sink, '    let bioDark = bioCrystal * 0.64 + smoothstep(0.68, 0.92, 1.0 - cryst3) * 0.30;')
+  emit-line(sink, '    stoneColor = graniteColor * clamp(0.86 + qtzBright - bioDark, 0.24, 1.52) + vec3f(0.105, 0.100, 0.088) * qtzCrystal;')
+  emit-line(sink, '    baseStoneRough = 0.28;')
+  emit-line(sink, '  \} else if (bestStoneId < 0.64) \{')
+  emit-line(sink, '    let warmMottle = 0.80 + 0.34 * veinFbm + 0.20 * (cryst1 - 0.5) - 0.22 * bioCrystal;')
+  emit-line(sink, '    stoneColor = warmQuartzite * warmMottle + vec3f(0.115, 0.105, 0.082) * qtzCrystal;')
+  emit-line(sink, '    baseStoneRough = 0.24;')
+  emit-line(sink, '  \} else if (bestStoneId < 0.80) \{')
+  emit-line(sink, '    let olivePatina = smoothstep(0.45, 0.82, veinFbm) * 0.36;')
+  emit-line(sink, '    let mineralBand = 0.78 + 0.32 * veinFbm + 0.22 * (cryst2 - 0.5) - 0.24 * bioCrystal;')
+  emit-line(sink, '    stoneColor = mix(blueAndesiteColor, vec3f(0.072, 0.078, 0.050), olivePatina) * mineralBand + vec3f(0.048, 0.050, 0.044) * qtzCrystal;')
+  emit-line(sink, '    baseStoneRough = 0.24;')
+  emit-line(sink, '  \} else if (bestStoneId < 0.90) \{')
+  emit-line(sink, '    let bandWave = sin(bestStoneLocal.y * 6.5 + veinFbm * 6.0 + bestStoneSeed * 12.0);')
+  emit-line(sink, '    let bandDark = smoothstep(-0.45, 0.60, bandWave);')
+  emit-line(sink, '    stoneColor = mix(vec3f(0.058, 0.054, 0.046), gneissColor, bandDark) * (0.84 + 0.28 * cryst1) + vec3f(0.068, 0.062, 0.048) * qtzCrystal;')
+  emit-line(sink, '    baseStoneRough = 0.22;')
+  emit-line(sink, '  \} else \{')
+  emit-line(sink, '    let rustVein = 0.76 + 0.38 * smoothstep(0.24, 0.78, veinFbm) + 0.20 * (cryst2 - 0.5) - 0.24 * bioCrystal;')
+  emit-line(sink, '    stoneColor = ironUmberColor * rustVein;')
+  emit-line(sink, '    baseStoneRough = 0.26;')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  let bevelShade = (0.42 + 0.62 * smoothstep(0.015, 0.20, bestStoneEdge)) * (0.78 + 0.26 * smoothstep(0.06, 0.48, bestStoneProfile));')
+  emit-line(sink, '  stoneColor = stoneColor * bevelShade;')
+  emit-line(sink, '  let crystalRelief = (cryst1 - 0.5) * 0.024 + (cryst2 - 0.5) * 0.022 + (cryst3 - 0.5) * 0.016 + (qtzCrystal - bioCrystal) * 0.014;')
+  emit-line(sink, '  let stoneH = clamp(bestStoneH + crystalRelief, 0.06, 1.0);')
+  emit-line(sink, '  let sandGoldDeep = vec3f(0.210, 0.158, 0.092);')
+  emit-line(sink, '  let sandGoldWarm = vec3f(0.315, 0.248, 0.152);')
+  emit-line(sink, '  let coarseSandBase = mix(sandGoldDeep, sandGoldWarm, clamp(sandRipple * 0.65 + sandPocket * 0.35, 0.0, 1.0));')
+  emit-line(sink, '  let qtzSparkle = smoothstep(0.72, 0.94, cryst3) * 0.26 + smoothstep(0.76, 0.95, cryst2) * 0.16;')
+  emit-line(sink, '  let bioSandSpeck = smoothstep(0.68, 0.91, 1.0 - cryst2) * 0.52 + smoothstep(0.74, 0.94, 1.0 - cryst3) * 0.30;')
+  emit-line(sink, '  let feldsparGrain = smoothstep(0.58, 0.88, cryst1) * 0.28;')
+  emit-line(sink, '  var bedColor = coarseSandBase * clamp(0.86 + feldsparGrain - bioSandSpeck, 0.28, 1.32) + vec3f(qtzSparkle, qtzSparkle * 0.96, qtzSparkle * 0.86);')
+  emit-line(sink, '  let pIdA = fract(pebVorA.z * 7.13);')
+  emit-line(sink, '  let pebColA = mix(mix(vec3f(0.052, 0.054, 0.058), vec3f(0.275, 0.228, 0.158), smoothstep(0.18, 0.72, pIdA)), vec3f(0.195, 0.108, 0.058), smoothstep(0.78, 0.96, pIdA));')
+  emit-line(sink, '  let pIdB = fract(pebVorB.z * 11.37);')
+  emit-line(sink, '  let pebColB = mix(vec3f(0.065, 0.064, 0.060), vec3f(0.335, 0.295, 0.225), smoothstep(0.22, 0.84, pIdB));')
+  emit-line(sink, '  bedColor = mix(bedColor, pebColB * (0.82 + 0.32 * cryst2), pebMaskB * 0.82);')
+  emit-line(sink, '  bedColor = mix(bedColor, pebColA * (0.80 + 0.34 * cryst1), pebMaskA * 0.90);')
+  emit-line(sink, '  let pebHeight = max(pebMaskA * 0.105, pebMaskB * 0.062);')
+  emit-line(sink, '  let sandH = clamp(0.03 + 0.032 * sandRipple + pebHeight + 0.026 * cryst1 + 0.022 * cryst2 + 0.018 * cryst3, 0.02, 0.24);')
+  emit-line(sink, '  let height = clamp(mix(sandH, stoneH, cobMask), 0.02, 1.0);')
+  emit-line(sink, '  let stoneCreviceAo = smoothstep(0.015, 0.15, bestStoneEdge) * smoothstep(0.04, 0.24, bestStoneProfile);')
+  emit-line(sink, '  let sandAo = clamp(0.22 + 0.66 * sandShadow * (0.76 + 0.24 * max(pebMaskA, pebMaskB)), 0.14, 0.92);')
+  emit-line(sink, '  let stoneAo = clamp(0.08 + 0.90 * stoneCreviceAo, 0.08, 0.98);')
+  emit-line(sink, '  let albedo = clamp(mix(bedColor * mix(0.42, 1.0, sandShadow), stoneColor, cobMask), vec3f(0.014), vec3f(0.46));')
+  emit-line(sink, '  let ao = clamp(mix(sandAo, stoneAo, cobMask), 0.08, 0.98);')
+  emit-line(sink, '  let stoneRough = clamp(baseStoneRough + 0.08 * (cryst1 - 0.5) + 0.05 * (1.0 - stoneCreviceAo), 0.14, 0.42);')
+  emit-line(sink, '  let sandRough = clamp(0.68 - 0.44 * smoothstep(0.72, 0.94, cryst3) - 0.24 * pebMaskA - 0.16 * pebMaskB, 0.20, 0.78);')
+  emit-line(sink, '  let rough = mix(sandRough, stoneRough, cobMask);')
+  emit-line(sink, '  return array<vec4f, 2>(vec4f(albedo, 1.0), vec4f(ao, rough, 0.0, height));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  # Layer 6: Weathered Cedar Cabin Logs — ZERO repeating polka-dot
+  # knots! Razor-sharp lengthwise fibrous cedar wood grain, deep
+  # dramatic natural longitudinal drying splits/checks, rich weathered
+  # warm honey-cedar to silver-taupe streaks, subtle rough-hewn adze
+  # relief, and crisp wood fiber roughness variation.
+  emit-line(sink, 'fn evalWeatheredCedarLogs(uv: vec2f, salt: u32) -> array<vec4f, 2> \{')
+  emit-line(sink, '  let logCourses = 4.0;')
+  emit-line(sink, '  let courseY = uv.y * logCourses;')
+  emit-line(sink, '  let courseId = floor(courseY);')
+  emit-line(sink, '  let courseFrac = courseY - courseId;')
+  emit-line(sink, '  let centered = (courseFrac - 0.5) * 2.0;')
+  emit-line(sink, '  let logCyl = sqrt(max(0.0, 1.0 - centered * centered * 0.86));')
+  emit-line(sink, '  let seamMask = smoothstep(0.022, 0.125, 1.0 - abs(centered));')
+  emit-line(sink, '  let courseShift = h21(vec2f(courseId, 0.0), vec2f(logCourses, 1.0), salt + 17u);')
+  emit-line(sink, '  let coursePatina = h21(vec2f(courseId, 0.0), vec2f(logCourses, 1.0), salt + 23u);')
+
+  emit-line sink
+    '  let grainWarp = (fbmP(vec2f(uv.x * 2.0 + courseShift * 2.0, uv.y * 5.0), vec2f(2.0, 5.0), 3, salt + 29u) - 0.5) * 0.028;'
+
+  emit-line sink
+    '  let ringBands = fbmP(vec2f(uv.x * 3.0 + courseShift * 3.0, (uv.y + grainWarp) * 36.0), vec2f(3.0, 36.0), 4, salt + 43u);'
+
+  emit-line sink
+    '  let grainFibers = fbmP(vec2f(uv.x * 6.0 + courseShift * 6.0, (uv.y + grainWarp) * 120.0), vec2f(6.0, 120.0), 4, salt + 61u);'
+
+  emit-line sink
+    '  let grainMicro = vnoiseP(vec2f(uv.x * 28.0, (uv.y + grainWarp) * 288.0), vec2f(28.0, 288.0), salt + 79u);'
+
+  emit-line sink
+    '  let grainPore = vnoiseP(vec2f(uv.x * 56.0, (uv.y + grainWarp) * 448.0), vec2f(56.0, 448.0), salt + 89u);'
+
+  emit-line sink
+    '  let checkField = ridgedP(vec2f(uv.x * 2.0 + courseShift * 2.0, (uv.y + grainWarp * 0.45) * 24.0), vec2f(2.0, 24.0), 3, salt + 97u);'
+
+  emit-line sink
+    '  let checkBreak = fbmP(vec2f(uv.x * 3.0 + courseShift * 3.0, uv.y * 12.0), vec2f(3.0, 12.0), 2, salt + 109u);'
+
+  emit-line(sink, '  let deepCheck = smoothstep(0.76, 0.94, checkField) * smoothstep(0.28, 0.66, checkBreak);')
+
+  emit-line sink
+    '  let fineCheck = smoothstep(0.74, 0.93, ridgedP(vec2f(uv.x * 5.0 + courseShift * 5.0, (uv.y + grainWarp) * 76.0), vec2f(5.0, 76.0), 3, salt + 121u));'
+
+  emit-line(sink, '  let adzeChatter = (vnoiseP(vec2f(uv.x * 48.0, uv.y * 16.0), vec2f(48.0, 16.0), salt + 137u) - 0.5) * 0.036;')
+
+  emit-line sink
+    '  let fiberRelief = (grainFibers - 0.5) * 0.145 + (grainMicro - 0.5) * 0.082 + (grainPore - 0.5) * 0.044 + adzeChatter;'
+
+  emit-line sink
+    '  let height = clamp(0.05 + (0.68 * logCyl + fiberRelief - 0.28 * deepCheck - 0.095 * fineCheck) * seamMask, 0.02, 1.0);'
+
+  emit-line(sink, '  let seamColor = vec3f(0.022, 0.015, 0.010);')
+  emit-line(sink, '  let splitDark = vec3f(0.016, 0.010, 0.006);')
+  emit-line(sink, '  let cedarDeep = vec3f(0.118, 0.058, 0.026);')
+  emit-line(sink, '  let cedarHoney = vec3f(0.278, 0.158, 0.072);')
+  emit-line(sink, '  let weatheredSilver = vec3f(0.232, 0.212, 0.184);')
+  emit-line(sink, '  let latewood = smoothstep(0.24, 0.78, ringBands * 0.52 + grainFibers * 0.48);')
+  emit-line(sink, '  var woodBase = mix(cedarDeep, cedarHoney, latewood);')
+  emit-line(sink, '  let sunBleach = clamp(0.14 + 0.42 * smoothstep(0.38, 0.92, logCyl) + 0.36 * (coursePatina - 0.5) + 0.18 * (ringBands - 0.5), 0.0, 0.80);')
+  emit-line(sink, '  var woodColor = mix(woodBase, weatheredSilver, sunBleach);')
+  emit-line(sink, '  woodColor = woodColor * (0.68 + 0.46 * grainFibers + 0.22 * (grainMicro - 0.5) + 0.14 * (grainPore - 0.5) - 0.34 * fineCheck);')
+  emit-line(sink, '  woodColor = mix(woodColor, splitDark, deepCheck * 0.92);')
+  emit-line(sink, '  let albedo = clamp(mix(seamColor, woodColor, seamMask), vec3f(0.015), vec3f(0.36));')
+  emit-line(sink, '  let ao = clamp(mix(0.14, 0.96, seamMask * (0.58 + 0.42 * logCyl) * (1.0 - 0.80 * deepCheck) * (1.0 - 0.36 * fineCheck)), 0.12, 0.98);')
+  emit-line(sink, '  let rough = clamp(0.64 + 0.18 * (1.0 - latewood) + 0.12 * (1.0 - seamMask) + 0.12 * deepCheck + 0.08 * (1.0 - grainMicro), 0.60, 0.96);')
+  emit-line(sink, '  return array<vec4f, 2>(vec4f(albedo, 1.0), vec4f(ao, rough, 0.0, height));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  # Layer 7: Sierra Snow / Firn — crisp sparkling wind-scoured snow
+  # sastrugi micro-ripples, icy blue-tinted wind-crust pockets, fine
+  # crystalline specular sparkle, and wind-scoured scree grit.
+  emit-line(sink, 'fn evalAlpineSnowScree(uv: vec2f, salt: u32) -> array<vec4f, 2> \{')
+
+  emit-line sink
+    '  let warpX = (fbmP(uv * vec2f(3.0, 3.0), vec2f(3.0, 3.0), 3, salt + 11u) - 0.5) * 0.072;'
+
+  emit-line sink
+    '  let warpY = (fbmP(uv * vec2f(3.0, 3.0), vec2f(3.0, 3.0), 3, salt + 23u) - 0.5) * 0.036;'
+
+  emit-line(sink, '  let warped = uv + vec2f(warpX, warpY);')
+
+  emit-line sink
+    '  let sastrugi = ridgedP(vec2f(warped.x * 2.0 + warped.y * 2.0, warped.y * 10.0), vec2f(2.0, 10.0), 4, salt + 37u);'
+
+  emit-line sink
+    '  let windRipples = ridgedP(vec2f(warped.x * 6.0 + warped.y * 6.0, warped.y * 28.0), vec2f(6.0, 28.0), 3, salt + 59u);'
+
+  emit-line(sink, '  let windCrustNoise = fbmP(warped * vec2f(7.0, 7.0), vec2f(7.0, 7.0), 3, salt + 67u);')
+  emit-line(sink, '  let snowGrain = fbmP(uv * vec2f(72.0, 72.0), vec2f(72.0, 72.0), 3, salt + 73u);')
+  emit-line(sink, '  let iceGlint = vnoiseP(uv * vec2f(256.0, 256.0), vec2f(256.0, 256.0), salt + 83u);')
+  emit-line(sink, '  let iceGlintFine = vnoiseP(uv * vec2f(512.0, 512.0), vec2f(512.0, 512.0), salt + 97u);')
+  emit-line(sink, '  let screeDust = fbmP(uv * vec2f(18.0, 18.0), vec2f(18.0, 18.0), 3, salt + 107u);')
+  emit-line(sink, '  let screeGrit = vnoiseP(uv * vec2f(128.0, 128.0), vec2f(128.0, 128.0), salt + 127u);')
+  emit-line(sink, '  let fluteEdge = smoothstep(0.55, 0.92, sastrugi);')
+  emit-line(sink, '  let snowH = clamp(0.18 + 0.46 * sastrugi + 0.28 * windRipples + 0.06 * fluteEdge + (snowGrain - 0.5) * 0.065, 0.0, 1.0);')
+  emit-line(sink, '  let windCrustMask = smoothstep(0.60, 0.84, windCrustNoise) * smoothstep(0.42, 0.82, snowH);')
+  emit-line(sink, '  let screeWindow = 1.0 - smoothstep(0.20, 0.34, snowH);')
+  emit-line(sink, '  let screeMask = screeWindow * smoothstep(0.56, 0.84, screeDust) * 0.68;')
+  emit-line(sink, '  let snowShadowColor = vec3f(0.58, 0.70, 0.85);')
+  emit-line(sink, '  let snowCrestColor = vec3f(0.90, 0.93, 0.96);')
+  emit-line(sink, '  let icyCrustColor = vec3f(0.64, 0.78, 0.92);')
+  emit-line(sink, '  let screeColor = vec3f(0.088, 0.086, 0.085) * (0.76 + 0.42 * screeGrit);')
+  emit-line(sink, '  var snowColor = mix(snowShadowColor, snowCrestColor, smoothstep(0.22, 0.82, snowH));')
+  emit-line(sink, '  snowColor = mix(snowColor, icyCrustColor, windCrustMask * 0.46);')
+  emit-line(sink, '  let crystalPeak = max(smoothstep(0.84, 0.98, iceGlint), smoothstep(0.82, 0.97, iceGlintFine));')
+  emit-line(sink, '  let albedo = clamp(mix(snowColor + vec3f(crystalPeak * 0.07), screeColor, screeMask), vec3f(0.05), vec3f(0.98));')
+  emit-line(sink, '  let height = clamp(mix(snowH, 0.14 + 0.08 * screeGrit, screeMask), 0.0, 1.0);')
+  emit-line(sink, '  let ao = clamp(mix(0.72 + 0.26 * sastrugi, 0.48, screeMask), 0.42, 0.99);')
+  emit-line(sink, '  let snowRough = clamp(0.56 + 0.14 * (1.0 - sastrugi) - 0.34 * windCrustMask - 0.42 * crystalPeak, 0.12, 0.74);')
+  emit-line(sink, '  let rough = mix(snowRough, 0.86, screeMask);')
+  emit-line(sink, '  return array<vec4f, 2>(vec4f(albedo, 1.0), vec4f(ao, rough, 0.0, height));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  back sink
+
+task emit-bake-material-wgsl, mark private
+  like text
+
+  firm sink, make-text-sink()
+
+  emit-line(sink, '// Generated by @tree/graphics/3d/voxel/pbr-atlas-wgsl.term')
+  emit-line(sink, 'struct BakeParams \{')
+  emit-line(sink, '  layerId: u32,')
+  emit-line(sink, '  size: u32,')
+  emit-line(sink, '  seed: f32,')
+  emit-line(sink, '  heightMeters: f32,')
+  emit-line(sink, '\};')
+  emit-line(sink, '')
+  emit-line(sink, '@group(0) @binding(0) var<uniform> u: BakeParams;')
+  emit-line(sink, '@group(0) @binding(1) var outAlbedo: texture_storage_2d<rgba8unorm, write>;')
+  emit-line(sink, '@group(0) @binding(2) var outOrm: texture_storage_2d<rgba8unorm, write>;')
+  emit-line(sink, '')
+
+  emit-srgb-helpers(sink)
+  emit-periodic-noise-helpers(sink)
+  emit-material-layer-evaluators(sink)
+
+  emit-line(sink, '@compute @workgroup_size(8, 8, 1)')
+  emit-line(sink, 'fn mainBakeMaterial(@builtin(global_invocation_id) gid: vec3<u32>) \{')
+  emit-line(sink, '  if (gid.x >= u.size || gid.y >= u.size) \{ return; \}')
+  emit-line(sink, '  let invSize = 1.0 / max(f32(u.size), 1.0);')
+  emit-line(sink, '  let uv = (vec2f(f32(gid.x), f32(gid.y)) + vec2f(0.5)) * invSize;')
+  emit-line(sink, '  let seedSalt = u32(max(u.seed, 0.0) * 4093.0) + u.layerId * 7919u + 17u;')
+  emit-line(sink, '  var result = array<vec4f, 2>(vec4f(0.12, 0.12, 0.12, 1.0), vec4f(1.0, 0.85, 0.0, 0.5));')
+  emit-line(sink, '  switch (u.layerId) \{')
+  emit-line(sink, '    case 0u: \{ result = evalPonderosaBark(uv, seedSalt); \}')
+  emit-line(sink, '    case 1u: \{ result = evalBlackOakBark(uv, seedSalt); \}')
+  emit-line(sink, '    case 2u: \{ result = evalPineDuffFloor(uv, seedSalt); \}')
+  emit-line(sink, '    case 3u: \{ result = evalForestMoss(uv, seedSalt); \}')
+  emit-line(sink, '    case 4u: \{ result = evalVolcanicAndesite(uv, seedSalt); \}')
+  emit-line(sink, '    case 5u: \{ result = evalRiverCobbles(uv, seedSalt); \}')
+  emit-line(sink, '    case 6u: \{ result = evalWeatheredCedarLogs(uv, seedSalt); \}')
+  emit-line(sink, '    default: \{ result = evalAlpineSnowScree(uv, seedSalt); \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  let albedoSrgb = linearToSrgb(result[0].rgb);')
+  emit-line(sink, '  let mask = clamp(result[0].a, 0.0, 1.0);')
+  emit-line(sink, '  let orm = clamp(result[1], vec4f(0.0, 0.04, 0.0, 0.0), vec4f(1.0));')
+  emit-line(sink, '  let coord = vec2<i32>(i32(gid.x), i32(gid.y));')
+  emit-line(sink, '  textureStore(outAlbedo, coord, vec4f(albedoSrgb, mask));')
+  emit-line(sink, '  textureStore(outOrm, coord, orm);')
+  emit-line(sink, '\}')
+
+  back finish-text(sink)
+
+task emit-bake-normal-wgsl, mark private
+  like text
+
+  firm sink, make-text-sink()
+
+  emit-line(sink, '// Generated by @tree/graphics/3d/voxel/pbr-atlas-wgsl.term')
+  emit-line(sink, 'struct BakeParams \{')
+  emit-line(sink, '  layerId: u32,')
+  emit-line(sink, '  size: u32,')
+  emit-line(sink, '  seed: f32,')
+  emit-line(sink, '  heightMeters: f32,')
+  emit-line(sink, '\};')
+  emit-line(sink, '')
+  emit-line(sink, '@group(0) @binding(0) var<uniform> u: BakeParams;')
+  emit-line(sink, '@group(0) @binding(1) var srcOrm: texture_2d<f32>;')
+  emit-line(sink, '@group(0) @binding(2) var outNormal: texture_storage_2d<rgba8unorm, write>;')
+  emit-line(sink, '')
+  emit-line(sink, 'fn wrapTexel(coord: i32, limit: i32) -> i32 \{')
+  emit-line(sink, '  return ((coord % limit) + limit) % limit;')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn loadHeight(x: i32, y: i32, limit: i32) -> f32 \{')
+  emit-line(sink, '  let tc = vec2<i32>(wrapTexel(x, limit), wrapTexel(y, limit));')
+  emit-line(sink, '  return textureLoad(srcOrm, tc, 0).a;')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, '@compute @workgroup_size(8, 8, 1)')
+  emit-line(sink, 'fn mainBakeNormal(@builtin(global_invocation_id) gid: vec3<u32>) \{')
+  emit-line(sink, '  if (gid.x >= u.size || gid.y >= u.size) \{ return; \}')
+  emit-line(sink, '  let limit = max(i32(u.size), 1);')
+  emit-line(sink, '  let cx = i32(gid.x);')
+  emit-line(sink, '  let cy = i32(gid.y);')
+  emit-line(sink, '  let centerOrm = textureLoad(srcOrm, vec2<i32>(cx, cy), 0);')
+  emit-line(sink, '  let ao = centerOrm.r;')
+  emit-line(sink, '  let height = centerOrm.a;')
+  emit-line(sink, '  let hTL = loadHeight(cx - 1, cy - 1, limit);')
+  emit-line(sink, '  let hTC = loadHeight(cx, cy - 1, limit);')
+  emit-line(sink, '  let hTR = loadHeight(cx + 1, cy - 1, limit);')
+  emit-line(sink, '  let hML = loadHeight(cx - 1, cy, limit);')
+  emit-line(sink, '  let hMR = loadHeight(cx + 1, cy, limit);')
+  emit-line(sink, '  let hBL = loadHeight(cx - 1, cy + 1, limit);')
+  emit-line(sink, '  let hBC = loadHeight(cx, cy + 1, limit);')
+  emit-line(sink, '  let hBR = loadHeight(cx + 1, cy + 1, limit);')
+  emit-line(sink, '  let gx = (hTR + 2.0 * hMR + hBR) - (hTL + 2.0 * hML + hBL);')
+  emit-line(sink, '  let gy = (hBL + 2.0 * hBC + hBR) - (hTL + 2.0 * hTC + hTR);')
+  emit-line(sink, '  let slopeScale = max(u.heightMeters, 0.001) * f32(limit) * 0.105;')
+  emit-line(sink, '  let rawSlope = vec2f(-gx, -gy) * slopeScale;')
+  emit-line(sink, '  let slopeMag = length(rawSlope);')
+  emit-line(sink, '  let maxSlope = 2.25;')
+  emit-line(sink, '  let dampedSlope = rawSlope / (1.0 + slopeMag / maxSlope);')
+  emit-line(sink, '  let n = normalize(vec3f(dampedSlope.x, dampedSlope.y, 1.0));')
+  emit-line(sink, '  textureStore(outNormal, vec2<i32>(cx, cy), vec4f(n.xy * 0.5 + vec2f(0.5), ao, height));')
+  emit-line(sink, '\}')
+
+  back finish-text(sink)
+
+task emit-mip-albedo-wgsl, mark private
+  like text
+
+  firm sink, make-text-sink()
+
+  emit-line(sink, '// Generated by @tree/graphics/3d/voxel/pbr-atlas-wgsl.term')
+  emit-line(sink, 'struct MipParams \{')
+  emit-line(sink, '  srcSize: u32,')
+  emit-line(sink, '  pad0: u32,')
+  emit-line(sink, '  pad1: u32,')
+  emit-line(sink, '  pad2: u32,')
+  emit-line(sink, '\};')
+  emit-line(sink, '')
+  emit-line(sink, '@group(0) @binding(0) var<uniform> u: MipParams;')
+  emit-line(sink, '@group(0) @binding(1) var srcTex: texture_2d<f32>;')
+  emit-line(sink, '@group(0) @binding(2) var dstTex: texture_storage_2d<rgba8unorm, write>;')
+  emit-line(sink, '')
+
+  emit-srgb-helpers(sink)
+
+  emit-line(sink, '@compute @workgroup_size(8, 8, 1)')
+  emit-line(sink, 'fn mainMipAlbedo(@builtin(global_invocation_id) gid: vec3<u32>) \{')
+  emit-line(sink, '  let dstSize = max(u.srcSize >> 1u, 1u);')
+  emit-line(sink, '  if (gid.x >= dstSize || gid.y >= dstSize) \{ return; \}')
+  emit-line(sink, '  let maxCoord = i32(max(u.srcSize, 1u) - 1u);')
+  emit-line(sink, '  let bx = i32(gid.x * 2u);')
+  emit-line(sink, '  let by = i32(gid.y * 2u);')
+  emit-line(sink, '  let t00 = textureLoad(srcTex, vec2<i32>(min(bx, maxCoord), min(by, maxCoord)), 0);')
+  emit-line(sink, '  let t10 = textureLoad(srcTex, vec2<i32>(min(bx + 1, maxCoord), min(by, maxCoord)), 0);')
+  emit-line(sink, '  let t01 = textureLoad(srcTex, vec2<i32>(min(bx, maxCoord), min(by + 1, maxCoord)), 0);')
+  emit-line(sink, '  let t11 = textureLoad(srcTex, vec2<i32>(min(bx + 1, maxCoord), min(by + 1, maxCoord)), 0);')
+
+  emit-line sink
+    '  let avgLinear = 0.25 * (srgbToLinear(t00.rgb) + srgbToLinear(t10.rgb) + srgbToLinear(t01.rgb) + srgbToLinear(t11.rgb));'
+
+  emit-line(sink, '  let avgAlpha = 0.25 * (t00.a + t10.a + t01.a + t11.a);')
+  emit-line(sink, '  textureStore(dstTex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4f(linearToSrgb(avgLinear), avgAlpha));')
+  emit-line(sink, '\}')
+
+  back finish-text(sink)
+
+task emit-mip-normal-orm-wgsl, mark private
+  like text
+
+  firm sink, make-text-sink()
+
+  emit-line(sink, '// Generated by @tree/graphics/3d/voxel/pbr-atlas-wgsl.term')
+  emit-line(sink, 'struct MipParams \{')
+  emit-line(sink, '  srcSize: u32,')
+  emit-line(sink, '  pad0: u32,')
+  emit-line(sink, '  pad1: u32,')
+  emit-line(sink, '  pad2: u32,')
+  emit-line(sink, '\};')
+  emit-line(sink, '')
+  emit-line(sink, '@group(0) @binding(0) var<uniform> u: MipParams;')
+  emit-line(sink, '@group(0) @binding(1) var srcNorm: texture_2d<f32>;')
+  emit-line(sink, '@group(0) @binding(2) var srcOrm: texture_2d<f32>;')
+  emit-line(sink, '@group(0) @binding(3) var dstNorm: texture_storage_2d<rgba8unorm, write>;')
+  emit-line(sink, '@group(0) @binding(4) var dstOrm: texture_storage_2d<rgba8unorm, write>;')
+  emit-line(sink, '')
+  emit-line(sink, 'fn unpackTangentNormal(packed: vec4f) -> vec3f \{')
+  emit-line(sink, '  let xy = packed.xy * 2.0 - vec2f(1.0);')
+  emit-line(sink, '  let z = sqrt(max(0.0, 1.0 - dot(xy, xy)));')
+  emit-line(sink, '  return vec3f(xy.x, xy.y, z);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, '@compute @workgroup_size(8, 8, 1)')
+  emit-line(sink, 'fn mainMipNormalOrm(@builtin(global_invocation_id) gid: vec3<u32>) \{')
+  emit-line(sink, '  let dstSize = max(u.srcSize >> 1u, 1u);')
+  emit-line(sink, '  if (gid.x >= dstSize || gid.y >= dstSize) \{ return; \}')
+  emit-line(sink, '  let maxCoord = i32(max(u.srcSize, 1u) - 1u);')
+  emit-line(sink, '  let bx = i32(gid.x * 2u);')
+  emit-line(sink, '  let by = i32(gid.y * 2u);')
+  emit-line(sink, '  let c00 = vec2<i32>(min(bx, maxCoord), min(by, maxCoord));')
+  emit-line(sink, '  let c10 = vec2<i32>(min(bx + 1, maxCoord), min(by, maxCoord));')
+  emit-line(sink, '  let c01 = vec2<i32>(min(bx, maxCoord), min(by + 1, maxCoord));')
+  emit-line(sink, '  let c11 = vec2<i32>(min(bx + 1, maxCoord), min(by + 1, maxCoord));')
+  emit-line(sink, '  let n00 = unpackTangentNormal(textureLoad(srcNorm, c00, 0));')
+  emit-line(sink, '  let n10 = unpackTangentNormal(textureLoad(srcNorm, c10, 0));')
+  emit-line(sink, '  let n01 = unpackTangentNormal(textureLoad(srcNorm, c01, 0));')
+  emit-line(sink, '  let n11 = unpackTangentNormal(textureLoad(srcNorm, c11, 0));')
+  emit-line(sink, '  let o00 = textureLoad(srcOrm, c00, 0);')
+  emit-line(sink, '  let o10 = textureLoad(srcOrm, c10, 0);')
+  emit-line(sink, '  let o01 = textureLoad(srcOrm, c01, 0);')
+  emit-line(sink, '  let o11 = textureLoad(srcOrm, c11, 0);')
+  emit-line(sink, '  let avgN = 0.25 * (n00 + n10 + n01 + n11);')
+  emit-line(sink, '  let r = clamp(length(avgN), 0.0, 0.9999);')
+  emit-line(sink, '  let outN = select(vec3f(0.0, 0.0, 1.0), avgN / max(r, 1e-4), r > 1e-4);')
+  emit-line(sink, '  let avgAo = 0.25 * (o00.r + o10.r + o01.r + o11.r);')
+  emit-line(sink, '  let avgMetal = 0.25 * (o00.b + o10.b + o01.b + o11.b);')
+  emit-line(sink, '  let avgHeight = 0.25 * (o00.a + o10.a + o01.a + o11.a);')
+  emit-line(sink, '  let a00 = o00.g * o00.g;')
+  emit-line(sink, '  let a10 = o10.g * o10.g;')
+  emit-line(sink, '  let a01 = o01.g * o01.g;')
+  emit-line(sink, '  let a11 = o11.g * o11.g;')
+  emit-line(sink, '  let avgAlphaSq = 0.25 * (a00 * a00 + a10 * a10 + a01 * a01 + a11 * a11);')
+  emit-line(sink, '  var vmfVariance = 0.0;')
+  emit-line(sink, '  if (r < 0.9995) \{')
+  emit-line(sink, '    let kappa = (3.0 * r - r * r * r) / max(1.0 - r * r, 1e-5);')
+  emit-line(sink, '    vmfVariance = 2.0 / max(kappa, 1e-4);')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  let widenedAlphaSq = clamp(avgAlphaSq + vmfVariance, 0.00001, 1.0);')
+  emit-line(sink, '  let filteredRough = clamp(sqrt(sqrt(widenedAlphaSq)), 0.04, 1.0);')
+  emit-line(sink, '  let dstCoord = vec2<i32>(i32(gid.x), i32(gid.y));')
+  emit-line(sink, '  textureStore(dstNorm, dstCoord, vec4f(outN.xy * 0.5 + vec2f(0.5), avgAo, avgHeight));')
+  emit-line(sink, '  textureStore(dstOrm, dstCoord, vec4f(avgAo, filteredRough, avgMetal, avgHeight));')
+  emit-line(sink, '\}')
+
+  back finish-text(sink)
+
+# Build the complete 4-shader GPU PBR Material Array Baker WGSL bundle.
+task build-pbr-atlas-wgsl-bundle
+  like pbr-atlas-wgsl-bundle
+
+  firm bake-material-source, emit-bake-material-wgsl()
+  firm bake-normal-source, emit-bake-normal-wgsl()
+  firm mip-albedo-source, emit-mip-albedo-wgsl()
+  firm mip-normal-orm-source, emit-mip-normal-orm-wgsl()
+
+  back
+    make pbr-atlas-wgsl-bundle
+      bind bake-material, bake-material-source
+      bind bake-normal, bake-normal-source
+      bind mip-albedo, mip-albedo-source
+      bind mip-normal-orm, mip-normal-orm-source

@@ -1,0 +1,1536 @@
+# Unified CPU+WGSL Material Field Graph (`field-expr`) and
+# energy-conserving d'Eon (2011) / Chiang (2016) / Marschner 3-lobe
+# curve strand optics (`R`, `TT`, `TRT`) for `@tree/graphics/3d/voxel`.
+mark stable
+
+load @term/base/float
+  find absolute
+  find arc-sine
+  find arc-tangent-of
+  find cosine
+  find exponent
+  find natural-logarithm
+  find pi
+  find power
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-line
+  find write-text
+
+load @term/base/text/number
+  find plain-decimal
+
+load ../../math
+  find clamp-float
+  find interpolate-float
+  find make-vector-3
+  find vector-3
+
+# ---- Unified Material Field Expression Graph ----
+
+# Composable pure-Term material field AST that evaluates identically on
+# CPU (`evaluate-field-cpu`) and lowers cleanly to WebGPU WGSL
+# (`emit-field-wgsl`) with zero shader duplication.
+form field-expr
+  case const-f32
+    link value, like float
+  case const-vec3
+    link value, like vector-3
+  case input-position
+  case input-normal
+  case input-distance
+  case add
+    link left, like field-expr
+    link right, like field-expr
+  case multiply
+    link left, like field-expr
+    link right, like field-expr
+  case mix
+    link start, like field-expr
+    link finish, like field-expr
+    link factor, like field-expr
+  case clamp
+    link value, like field-expr
+    link minimum-value, like field-expr
+    link maximum-value, like field-expr
+  case smoothstep
+    link edge-low, like field-expr
+    link edge-high, like field-expr
+    link value, like field-expr
+  case fbm-3d
+    link point, like field-expr
+    link octaves, like number
+    link lacunarity, like float
+    link gain, like float
+  case voronoi-3d
+    link point, like field-expr
+  case ridged-3d
+    link point, like field-expr
+    link octaves, like number
+    link lacunarity, like float
+    link gain, like float
+
+# Runtime value produced by `evaluate-field-cpu`.
+form field-value
+  case scalar
+    link value, like float
+  case vector
+    link value, like vector-3
+
+# Geometric evaluation context supplied to `evaluate-field-cpu`.
+form field-evaluation-context
+  link position, like vector-3
+  link normal, like vector-3
+  link distance, like float
+
+# ---- Marschner / Chiang / d'Eon 3-Lobe Curve Strand Optics ----
+
+# Physical strand material parameters for backlit pine needles, forest
+# fern fronds, grass blades, fur, and hair fibers.
+# Set `melanin` in `[0, 1]` to compute melanin absorption, or leave
+# `melanin < 0.0` to invert `base-color` via Chiang (2016) polynomial
+# absorption.
+form marschner-strand-material
+  link base-color, like vector-3
+  link melanin, like float
+    fall -1.0
+  link melanin-redness, like float
+    fall 0.35
+  link longitudinal-roughness, like float
+    fall 0.28
+  link azimuthal-roughness, like float
+    fall 0.35
+  link cuticle-tilt-degrees, like float
+    fall 2.5
+  link index-of-refraction, like float
+    fall 1.52
+  link translucency-boost, like float
+    fall 1.0
+
+# Evaluated 3-lobe strand BSDF response separating waxy cuticle
+# reflection (`R`), backlit translucent transmission (`TT`), and
+# colored internal scatter (`TRT`).
+form marschner-strand-response
+  link primary-reflection, like vector-3
+  link transmission, like vector-3
+  link internal-reflection, like vector-3
+  link total, like vector-3
+  link absorption-coefficients, like vector-3
+
+# ---- Internal scalar and vector helpers ----
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task fractional-part, mark private
+  take value, like float
+  like float
+
+  back subtract(value, round-down(value))
+
+task safe-normalize, mark private
+  take vector, like vector-3
+  take fallback, like vector-3
+  like vector-3
+
+  firm squared, vector.length-squared()
+
+  case is-maximum(squared, 0.000000000001)
+    back fallback
+
+  back vector.scale(divide(1.0, square-root(squared)))
+
+task smoothstep-scalar, mark private
+  take edge-low, like float
+  take edge-high, like float
+  take value, like float
+  like float
+
+  firm span, subtract(edge-high, edge-low)
+
+  case is-maximum(absolute(span), 0.000001)
+    fork
+      case is-below(value, edge-low)
+        back 0.0
+      miss back 1.0
+
+  firm normalized
+    clamp-float(divide(subtract(value, edge-low), span), 0.0, 1.0)
+
+  back
+    multiply multiply(normalized, normalized)
+      subtract(3.0, multiply(2.0, normalized))
+
+# ---- Field AST Constructors ----
+
+task field-const-f32
+  take value, like float
+  like field-expr
+
+  back make field-expr.const-f32, bind value, value
+
+task field-const-vec3
+  take x, like float
+  take y, like float
+  take z, like float
+  like field-expr
+
+  back make field-expr.const-vec3, bind value, make-vector-3(x, y, z)
+
+task field-input-position
+  like field-expr
+
+  back make field-expr.input-position
+
+task field-input-normal
+  like field-expr
+
+  back make field-expr.input-normal
+
+task field-input-distance
+  like field-expr
+
+  back make field-expr.input-distance
+
+task field-add
+  take left, like field-expr
+  take right, like field-expr
+  like field-expr
+
+  back
+    make field-expr.add
+      bind left, left
+      bind right, right
+
+task field-multiply
+  take left, like field-expr
+  take right, like field-expr
+  like field-expr
+
+  back
+    make field-expr.multiply
+      bind left, left
+      bind right, right
+
+task field-mix
+  take start, like field-expr
+  take finish, like field-expr
+  take factor, like field-expr
+  like field-expr
+
+  back
+    make field-expr.mix
+      bind start, start
+      bind finish, finish
+      bind factor, factor
+
+task field-clamp
+  take value, like field-expr
+  take minimum-value, like field-expr
+  take maximum-value, like field-expr
+  like field-expr
+
+  back
+    make field-expr.clamp
+      bind value, value
+      bind minimum-value, minimum-value
+      bind maximum-value, maximum-value
+
+task field-smoothstep
+  take edge-low, like field-expr
+  take edge-high, like field-expr
+  take value, like field-expr
+  like field-expr
+
+  back
+    make field-expr.smoothstep
+      bind edge-low, edge-low
+      bind edge-high, edge-high
+      bind value, value
+
+task field-fbm-3d
+  take point, like field-expr
+  take octaves, like number
+    fall 4
+  take lacunarity, like float
+    fall 2.03
+  take gain, like float
+    fall 0.5
+  like field-expr
+
+  back
+    make field-expr.fbm-3d
+      bind point, point
+      bind octaves, octaves
+      bind lacunarity, lacunarity
+      bind gain, gain
+
+task field-voronoi-3d
+  take point, like field-expr
+  like field-expr
+
+  back make field-expr.voronoi-3d, bind point, point
+
+task field-ridged-3d
+  take point, like field-expr
+  take octaves, like number
+    fall 4
+  take lacunarity, like float
+    fall 2.03
+  take gain, like float
+    fall 0.5
+  like field-expr
+
+  back
+    make field-expr.ridged-3d
+      bind point, point
+      bind octaves, octaves
+      bind lacunarity, lacunarity
+      bind gain, gain
+
+# ---- Field Value Helpers ----
+
+# Extract scalar float from `field-value` (takes `.x` for vectors).
+task field-value-as-float
+  take field-result, like field-value
+  like float
+
+  sift field-result
+    case scalar
+      back value
+    case vector
+      back value.x
+
+# Promote `field-value` to a `vector-3` (splats scalars cleanly).
+task field-value-as-vector
+  take field-result, like field-value
+  like vector-3
+
+  sift field-result
+    case scalar
+      back make-vector-3(value, value, value)
+    case vector
+      back value
+
+task is-vector-value, mark private
+  take field-result, like field-value
+  like boolean
+
+  sift field-result
+    case vector
+      back true
+    case scalar
+      back false
+
+# ---- Deterministic 3D Procedural Noise (CPU + WGSL Parity) ----
+
+# Overflow-free deterministic float hash (Dave Hoskins `hash31`) used
+# identically on CPU and WGSL (`f32`) with zero PRNG state.
+task hash-3-to-1, mark private
+  take point, like vector-3
+  like float
+
+  firm qx, fractional-part(multiply(point.x, 0.1031))
+  firm qy, fractional-part(multiply(point.y, 0.1031))
+  firm qz, fractional-part(multiply(point.z, 0.1031))
+  firm dot-term
+    add add(multiply(qx, add(qy, 33.33)), multiply(qy, add(qz, 33.33)))
+      multiply(qz, add(qx, 33.33))
+  firm rx, add(qx, dot-term)
+  firm ry, add(qy, dot-term)
+  firm rz, add(qz, dot-term)
+
+  back fractional-part(multiply(add(rx, ry), rz))
+
+# Overflow-free deterministic 3D float hash (`hash33`) for Voronoi cells.
+task hash-3-to-3, mark private
+  take point, like vector-3
+  like vector-3
+
+  firm px, fractional-part(multiply(point.x, 0.1031))
+  firm py, fractional-part(multiply(point.y, 0.1030))
+  firm pz, fractional-part(multiply(point.z, 0.0973))
+  firm dot-term
+    add add(multiply(px, add(py, 33.33)), multiply(py, add(pz, 33.33)))
+      multiply(pz, add(px, 33.33))
+  firm qx, add(px, dot-term)
+  firm qy, add(py, dot-term)
+  firm qz, add(pz, dot-term)
+
+  back
+    make-vector-3
+      bind x, fractional-part(multiply(add(qx, qy), qz))
+      bind y, fractional-part(multiply(add(qx, qz), qy))
+      bind z, fractional-part(multiply(add(qy, qz), qx))
+
+# Smooth quintic 3D value noise in `[0, 1]` matching emitted WGSL.
+task evaluate-noise-3d
+  take point, like vector-3
+  like float
+
+  firm base-x, round-down(point.x)
+  firm base-y, round-down(point.y)
+  firm base-z, round-down(point.z)
+
+  firm fraction-x, subtract(point.x, base-x)
+  firm fraction-y, subtract(point.y, base-y)
+  firm fraction-z, subtract(point.z, base-z)
+
+  firm smooth-x
+    multiply multiply(fraction-x, fraction-x)
+      subtract(3.0, multiply(2.0, fraction-x))
+  firm smooth-y
+    multiply multiply(fraction-y, fraction-y)
+      subtract(3.0, multiply(2.0, fraction-y))
+  firm smooth-z
+    multiply multiply(fraction-z, fraction-z)
+      subtract(3.0, multiply(2.0, fraction-z))
+
+  firm n000, hash-3-to-1(make-vector-3(base-x, base-y, base-z))
+  firm n100, hash-3-to-1(make-vector-3(add(base-x, 1.0), base-y, base-z))
+  firm n010, hash-3-to-1(make-vector-3(base-x, add(base-y, 1.0), base-z))
+  firm n110
+    hash-3-to-1(make-vector-3(add(base-x, 1.0), add(base-y, 1.0), base-z))
+  firm n001, hash-3-to-1(make-vector-3(base-x, base-y, add(base-z, 1.0)))
+  firm n101
+    hash-3-to-1(make-vector-3(add(base-x, 1.0), base-y, add(base-z, 1.0)))
+  firm n011
+    hash-3-to-1(make-vector-3(base-x, add(base-y, 1.0), add(base-z, 1.0)))
+  firm n111
+    hash-3-to-1
+      make-vector-3(add(base-x, 1.0), add(base-y, 1.0), add(base-z, 1.0))
+
+  firm nx00, interpolate-float(n000, n100, smooth-x)
+  firm nx10, interpolate-float(n010, n110, smooth-x)
+  firm nx01, interpolate-float(n001, n101, smooth-x)
+  firm nx11, interpolate-float(n011, n111, smooth-x)
+  firm nxy0, interpolate-float(nx00, nx10, smooth-y)
+  firm nxy1, interpolate-float(nx01, nx11, smooth-y)
+
+  back interpolate-float(nxy0, nxy1, smooth-z)
+
+# Multi-octave 3D fractional Brownian motion in `[0, 1]`.
+task evaluate-fbm-3d
+  take point, like vector-3
+  take octaves, like number
+  take lacunarity, like float
+  take gain, like float
+  like float
+
+  flex accumulation, 0.0
+  flex amplitude, 0.5
+  flex normalization, 0.0
+  flex sample-point, point
+  flex octave-index, 0
+
+  walk case, is-below(octave-index, octaves)
+    save accumulation
+      add(accumulation, multiply(amplitude, evaluate-noise-3d(sample-point)))
+    save normalization, add(normalization, amplitude)
+    save sample-point
+      sample-point.scale(lacunarity).add-vector
+        make-vector-3(17.13, 31.71, 47.29)
+    save amplitude, multiply(amplitude, gain)
+    save octave-index, add(octave-index, 1)
+
+  back divide(accumulation, maximum-float(normalization, 0.000001))
+
+# Multi-octave 3D ridged multifractal noise in `[0, 1]`.
+task evaluate-ridged-3d
+  take point, like vector-3
+  take octaves, like number
+  take lacunarity, like float
+  take gain, like float
+  like float
+
+  flex accumulation, 0.0
+  flex amplitude, 0.5
+  flex normalization, 0.0
+  flex sample-point, point
+  flex octave-index, 0
+
+  walk case, is-below(octave-index, octaves)
+    firm raw, evaluate-noise-3d(sample-point)
+    firm ridge, subtract(1.0, absolute(subtract(multiply(raw, 2.0), 1.0)))
+    save accumulation
+      add(accumulation, multiply(amplitude, multiply(ridge, ridge)))
+    save normalization, add(normalization, amplitude)
+    save sample-point
+      sample-point.scale(lacunarity).add-vector
+        make-vector-3(17.13, 31.71, 47.29)
+    save amplitude, multiply(amplitude, gain)
+    save octave-index, add(octave-index, 1)
+
+  back divide(accumulation, maximum-float(normalization, 0.000001))
+
+# Exact 3x3x3 cellular 3D Voronoi F1 distance clamped to `[0, 1]`.
+task evaluate-voronoi-3d
+  take point, like vector-3
+  like float
+
+  firm base-x, round-down(point.x)
+  firm base-y, round-down(point.y)
+  firm base-z, round-down(point.z)
+  firm local-point
+    make-vector-3 subtract(point.x, base-x)
+      subtract(point.y, base-y)
+      subtract(point.z, base-z)
+
+  flex minimum-squared, 8.0
+  flex offset-z, -1
+
+  walk case, is-maximum(offset-z, 1)
+    flex offset-y, -1
+
+    walk case, is-maximum(offset-y, 1)
+      flex offset-x, -1
+
+      walk case, is-maximum(offset-x, 1)
+        firm neighbor-cell
+          make-vector-3 add(base-x, to-decimal(offset-x))
+            add(base-y, to-decimal(offset-y))
+            add(base-z, to-decimal(offset-z))
+        firm jitter, hash-3-to-3(neighbor-cell)
+        firm feature-offset
+          make-vector-3
+            subtract(add(to-decimal(offset-x), jitter.x), local-point.x)
+            subtract(add(to-decimal(offset-y), jitter.y), local-point.y)
+            subtract(add(to-decimal(offset-z), jitter.z), local-point.z)
+        firm squared, feature-offset.length-squared()
+        save minimum-squared, minimum-float(minimum-squared, squared)
+        save offset-x, add(offset-x, 1)
+
+      save offset-y, add(offset-y, 1)
+
+    save offset-z, add(offset-z, 1)
+
+  back minimum-float(square-root(minimum-squared), 1.0)
+
+# ---- CPU Material Field Evaluator ----
+
+# Deterministically evaluate any composable `field-expr` graph on CPU
+# at the given geometric `context`.
+task evaluate-field-cpu
+  take expression, like field-expr
+  take context, like field-evaluation-context
+  like field-value
+
+  sift expression
+    case const-f32
+      back make field-value.scalar, bind value, value
+
+    case const-vec3
+      back make field-value.vector, bind value, value
+
+    case input-position
+      back make field-value.vector, bind value, context.position
+
+    case input-normal
+      back make field-value.vector, bind value, context.normal
+
+    case input-distance
+      back make field-value.scalar, bind value, context.distance
+
+    case add
+      firm left-result, evaluate-field-cpu(left, context)
+      firm right-result, evaluate-field-cpu(right, context)
+
+      case
+        or
+          is-vector-value(left-result)
+          is-vector-value(right-result)
+
+        firm left-vector, field-value-as-vector(left-result)
+        firm right-vector, field-value-as-vector(right-result)
+
+        back
+          make field-value.vector
+            bind value, left-vector.add-vector(right-vector)
+
+      back
+        make field-value.scalar
+          bind value
+            add field-value-as-float(left-result)
+              field-value-as-float(right-result)
+
+    case multiply
+      firm left-result, evaluate-field-cpu(left, context)
+      firm right-result, evaluate-field-cpu(right, context)
+
+      case
+        or
+          is-vector-value(left-result)
+          is-vector-value(right-result)
+
+        firm left-vector, field-value-as-vector(left-result)
+        firm right-vector, field-value-as-vector(right-result)
+
+        back
+          make field-value.vector
+            bind value
+              make-vector-3
+                bind x, multiply(left-vector.x, right-vector.x)
+                bind y, multiply(left-vector.y, right-vector.y)
+                bind z, multiply(left-vector.z, right-vector.z)
+
+      back
+        make field-value.scalar
+          bind value
+            multiply field-value-as-float(left-result)
+              field-value-as-float(right-result)
+
+    case mix
+      firm start-result, evaluate-field-cpu(start, context)
+      firm finish-result, evaluate-field-cpu(finish, context)
+      firm factor-result, evaluate-field-cpu(factor, context)
+
+      case
+        or
+          or
+            is-vector-value(start-result)
+            is-vector-value(finish-result)
+          is-vector-value(factor-result)
+
+        firm start-vector, field-value-as-vector(start-result)
+        firm finish-vector, field-value-as-vector(finish-result)
+        firm factor-vector, field-value-as-vector(factor-result)
+
+        back
+          make field-value.vector
+            bind value
+              make-vector-3
+                bind x
+                  interpolate-float(start-vector.x, finish-vector.x, factor-vector.x)
+                bind y
+                  interpolate-float(start-vector.y, finish-vector.y, factor-vector.y)
+                bind z
+                  interpolate-float(start-vector.z, finish-vector.z, factor-vector.z)
+
+      back
+        make field-value.scalar
+          bind value
+            interpolate-float
+              bind start, field-value-as-float(start-result)
+              bind finish, field-value-as-float(finish-result)
+              bind progress, field-value-as-float(factor-result)
+
+    case clamp
+      firm value-result, evaluate-field-cpu(value, context)
+      firm minimum-result, evaluate-field-cpu(minimum-value, context)
+      firm maximum-result, evaluate-field-cpu(maximum-value, context)
+
+      case
+        or
+          or
+            is-vector-value(value-result)
+            is-vector-value(minimum-result)
+          is-vector-value(maximum-result)
+
+        firm input-vector, field-value-as-vector(value-result)
+        firm minimum-vector, field-value-as-vector(minimum-result)
+        firm maximum-vector, field-value-as-vector(maximum-result)
+
+        back
+          make field-value.vector
+            bind value
+              make-vector-3
+                bind x, clamp-float(input-vector.x, minimum-vector.x, maximum-vector.x)
+                bind y, clamp-float(input-vector.y, minimum-vector.y, maximum-vector.y)
+                bind z, clamp-float(input-vector.z, minimum-vector.z, maximum-vector.z)
+
+      back
+        make field-value.scalar
+          bind value
+            clamp-float
+              bind value, field-value-as-float(value-result)
+              bind minimum-value, field-value-as-float(minimum-result)
+              bind maximum-value, field-value-as-float(maximum-result)
+
+    case smoothstep
+      firm low-result, evaluate-field-cpu(edge-low, context)
+      firm high-result, evaluate-field-cpu(edge-high, context)
+      firm value-result, evaluate-field-cpu(value, context)
+
+      case
+        or
+          or
+            is-vector-value(low-result)
+            is-vector-value(high-result)
+          is-vector-value(value-result)
+
+        firm lower-vector, field-value-as-vector(low-result)
+        firm upper-vector, field-value-as-vector(high-result)
+        firm input-vector, field-value-as-vector(value-result)
+
+        back
+          make field-value.vector
+            bind value
+              make-vector-3
+                bind x
+                  smoothstep-scalar(lower-vector.x, upper-vector.x, input-vector.x)
+                bind y
+                  smoothstep-scalar(lower-vector.y, upper-vector.y, input-vector.y)
+                bind z
+                  smoothstep-scalar(lower-vector.z, upper-vector.z, input-vector.z)
+
+      back
+        make field-value.scalar
+          bind value
+            smoothstep-scalar
+              bind edge-low, field-value-as-float(low-result)
+              bind edge-high, field-value-as-float(high-result)
+              bind value, field-value-as-float(value-result)
+
+    case fbm-3d
+      firm point-vector
+        field-value-as-vector(evaluate-field-cpu(point, context))
+      back
+        make field-value.scalar
+          bind value
+            evaluate-fbm-3d
+              bind point, point-vector
+              bind octaves, octaves
+              bind lacunarity, lacunarity
+              bind gain, gain
+
+    case voronoi-3d
+      firm point-vector
+        field-value-as-vector(evaluate-field-cpu(point, context))
+      back
+        make field-value.scalar, bind value, evaluate-voronoi-3d(point-vector)
+
+    case ridged-3d
+      firm point-vector
+        field-value-as-vector(evaluate-field-cpu(point, context))
+      back
+        make field-value.scalar
+          bind value
+            evaluate-ridged-3d
+              bind point, point-vector
+              bind octaves, octaves
+              bind lacunarity, lacunarity
+              bind gain, gain
+
+# ---- WGSL Material Field Compiler via @term/base/lace/sink ----
+
+# Infer whether `expression` yields a `vec3<f32>` or scalar `f32` in WGSL.
+task field-expr-is-vector
+  take expression, like field-expr
+  like boolean
+
+  sift expression
+    case const-f32
+      back false
+    case const-vec3
+      back true
+    case input-position
+      back true
+    case input-normal
+      back true
+    case input-distance
+      back false
+    case add
+      back
+        or
+          field-expr-is-vector(left)
+          field-expr-is-vector(right)
+    case multiply
+      back
+        or
+          field-expr-is-vector(left)
+          field-expr-is-vector(right)
+    case mix
+      back
+        or
+          or
+            field-expr-is-vector(start)
+            field-expr-is-vector(finish)
+          field-expr-is-vector(factor)
+    case clamp
+      back
+        or
+          or
+            field-expr-is-vector(value)
+            field-expr-is-vector(minimum-value)
+          field-expr-is-vector(maximum-value)
+    case smoothstep
+      back
+        or
+          or
+            field-expr-is-vector(edge-low)
+            field-expr-is-vector(edge-high)
+          field-expr-is-vector(value)
+    case fbm-3d
+      back false
+    case voronoi-3d
+      back false
+    case ridged-3d
+      back false
+
+# Return the WGSL return type spelling (`'f32'` or `'vec3<f32>'`).
+task field-expr-wgsl-type
+  take expression, like field-expr
+  like text
+
+  case field-expr-is-vector(expression)
+    back 'vec3<f32>'
+
+  back 'f32'
+
+task write-field-operand, mark private
+  take sink, like text-sink
+  take expression, like field-expr
+  take promote-to-vector, like boolean
+  like text-sink
+
+  case
+    and
+      promote-to-vector
+      not(field-expr-is-vector(expression))
+
+    write-text(sink, 'vec3<f32>(')
+    write-field-wgsl(sink, expression)
+    write-text(sink, ')')
+
+    back sink
+
+  back write-field-wgsl(sink, expression)
+
+task write-field-wgsl, mark private
+  take sink, like text-sink
+  take expression, like field-expr
+  like text-sink
+
+  sift expression
+    case const-f32
+      write-text(sink, plain-decimal('{value}'))
+      back sink
+
+    case const-vec3
+      write-text(sink, 'vec3<f32>(')
+      write-text(sink, plain-decimal('{value.x}'))
+      write-text(sink, ', ')
+      write-text(sink, plain-decimal('{value.y}'))
+      write-text(sink, ', ')
+      write-text(sink, plain-decimal('{value.z}'))
+      write-text(sink, ')')
+      back sink
+
+    case input-position
+      write-text(sink, 'input.position')
+      back sink
+
+    case input-normal
+      write-text(sink, 'input.normal')
+      back sink
+
+    case input-distance
+      write-text(sink, 'input.distance')
+      back sink
+
+    case add
+      firm as-vector
+        or
+          field-expr-is-vector(left)
+          field-expr-is-vector(right)
+      write-text(sink, '(')
+      write-field-operand
+        bind sink, sink
+        bind expression, left
+        bind promote-to-vector, as-vector
+      write-text(sink, ' + ')
+      write-field-operand
+        bind sink, sink
+        bind expression, right
+        bind promote-to-vector, as-vector
+      write-text(sink, ')')
+      back sink
+
+    case multiply
+      firm as-vector
+        or
+          field-expr-is-vector(left)
+          field-expr-is-vector(right)
+      write-text(sink, '(')
+      write-field-operand
+        bind sink, sink
+        bind expression, left
+        bind promote-to-vector, as-vector
+      write-text(sink, ' * ')
+      write-field-operand
+        bind sink, sink
+        bind expression, right
+        bind promote-to-vector, as-vector
+      write-text(sink, ')')
+      back sink
+
+    case mix
+      firm as-vector
+        or
+          or
+            field-expr-is-vector(start)
+            field-expr-is-vector(finish)
+          field-expr-is-vector(factor)
+      write-text(sink, 'mix(')
+      write-field-operand
+        bind sink, sink
+        bind expression, start
+        bind promote-to-vector, as-vector
+      write-text(sink, ', ')
+      write-field-operand
+        bind sink, sink
+        bind expression, finish
+        bind promote-to-vector, as-vector
+      write-text(sink, ', ')
+      write-field-operand
+        bind sink, sink
+        bind expression, factor
+        bind promote-to-vector, as-vector
+      write-text(sink, ')')
+      back sink
+
+    case clamp
+      firm as-vector
+        or
+          or
+            field-expr-is-vector(value)
+            field-expr-is-vector(minimum-value)
+          field-expr-is-vector(maximum-value)
+      write-text(sink, 'clamp(')
+      write-field-operand
+        bind sink, sink
+        bind expression, value
+        bind promote-to-vector, as-vector
+      write-text(sink, ', ')
+      write-field-operand
+        bind sink, sink
+        bind expression, minimum-value
+        bind promote-to-vector, as-vector
+      write-text(sink, ', ')
+      write-field-operand
+        bind sink, sink
+        bind expression, maximum-value
+        bind promote-to-vector, as-vector
+      write-text(sink, ')')
+      back sink
+
+    case smoothstep
+      firm as-vector
+        or
+          or
+            field-expr-is-vector(edge-low)
+            field-expr-is-vector(edge-high)
+          field-expr-is-vector(value)
+      write-text(sink, 'smoothstep(')
+      write-field-operand
+        bind sink, sink
+        bind expression, edge-low
+        bind promote-to-vector, as-vector
+      write-text(sink, ', ')
+      write-field-operand
+        bind sink, sink
+        bind expression, edge-high
+        bind promote-to-vector, as-vector
+      write-text(sink, ', ')
+      write-field-operand
+        bind sink, sink
+        bind expression, value
+        bind promote-to-vector, as-vector
+      write-text(sink, ')')
+      back sink
+
+    case fbm-3d
+      write-text(sink, 'field_fbm_3d(')
+      write-field-operand
+        bind sink, sink
+        bind expression, point
+        bind promote-to-vector, true
+      write-text(sink, ', {octaves}u, ')
+      write-text(sink, plain-decimal('{lacunarity}'))
+      write-text(sink, ', ')
+      write-text(sink, plain-decimal('{gain}'))
+      write-text(sink, ')')
+      back sink
+
+    case voronoi-3d
+      write-text(sink, 'field_voronoi_3d(')
+      write-field-operand
+        bind sink, sink
+        bind expression, point
+        bind promote-to-vector, true
+      write-text(sink, ')')
+      back sink
+
+    case ridged-3d
+      write-text(sink, 'field_ridged_3d(')
+      write-field-operand
+        bind sink, sink
+        bind expression, point
+        bind promote-to-vector, true
+      write-text(sink, ', {octaves}u, ')
+      write-text(sink, plain-decimal('{lacunarity}'))
+      write-text(sink, ', ')
+      write-text(sink, plain-decimal('{gain}'))
+      write-text(sink, ')')
+      back sink
+
+# Compile a composable `field-expr` graph into a valid WGSL expression
+# string using `@term/base/lace/sink`.
+task emit-field-wgsl
+  take expression, like field-expr
+  like text
+
+  firm sink, make-text-sink()
+  write-field-wgsl(sink, expression)
+
+  back finish-text(sink)
+
+task emit-wgsl-line, mark private
+  take sink, like text-sink
+  take line, like text
+  like text-sink
+
+  write-text(sink, line)
+  write-line(sink)
+  back sink
+
+# Compile a `field-expr` into a standalone WGSL module containing
+# `FieldInput`, the exact matching procedural noise helpers, and a
+# strongly typed evaluator function `function-name`.
+task emit-field-wgsl-module
+  take function-name, like text
+  take expression, like field-expr
+  like text
+
+  firm sink, make-text-sink()
+  firm return-type, field-expr-wgsl-type(expression)
+
+  emit-wgsl-line(sink, 'struct FieldInput \{')
+  emit-wgsl-line(sink, '  position: vec3<f32>,')
+  emit-wgsl-line(sink, '  normal: vec3<f32>,')
+  emit-wgsl-line(sink, '  distance: f32,')
+  emit-wgsl-line(sink, '\};')
+  emit-wgsl-line(sink, '')
+  emit-wgsl-line(sink, 'fn field_hash_3_to_1(p: vec3<f32>) -> f32 \{')
+  emit-wgsl-line(sink, '  var q: vec3<f32> = fract(p * 0.1031);')
+  emit-wgsl-line sink
+    '  q = q + vec3<f32>(dot(q, q.yzx + vec3<f32>(33.33)));'
+  emit-wgsl-line(sink, '  return fract((q.x + q.y) * q.z);')
+  emit-wgsl-line(sink, '\}')
+  emit-wgsl-line(sink, '')
+  emit-wgsl-line sink
+    'fn field_hash_3_to_3(p: vec3<f32>) -> vec3<f32> \{'
+  emit-wgsl-line sink
+    '  var q: vec3<f32> = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));'
+  emit-wgsl-line sink
+    '  q = q + vec3<f32>(dot(q, q.yzx + vec3<f32>(33.33)));'
+  emit-wgsl-line(sink, '  return fract((q.xxy + q.yzz) * q.zyx);')
+  emit-wgsl-line(sink, '\}')
+  emit-wgsl-line(sink, '')
+  emit-wgsl-line(sink, 'fn field_noise_3d(p: vec3<f32>) -> f32 \{')
+  emit-wgsl-line(sink, '  let b: vec3<f32> = floor(p);')
+  emit-wgsl-line(sink, '  let f: vec3<f32> = p - b;')
+  emit-wgsl-line sink
+    '  let u: vec3<f32> = f * f * (vec3<f32>(3.0) - 2.0 * f);'
+  emit-wgsl-line sink
+    '  let nx00: f32 = mix(field_hash_3_to_1(b + vec3<f32>(0.0, 0.0, 0.0)), field_hash_3_to_1(b + vec3<f32>(1.0, 0.0, 0.0)), u.x);'
+  emit-wgsl-line sink
+    '  let nx10: f32 = mix(field_hash_3_to_1(b + vec3<f32>(0.0, 1.0, 0.0)), field_hash_3_to_1(b + vec3<f32>(1.0, 1.0, 0.0)), u.x);'
+  emit-wgsl-line sink
+    '  let nx01: f32 = mix(field_hash_3_to_1(b + vec3<f32>(0.0, 0.0, 1.0)), field_hash_3_to_1(b + vec3<f32>(1.0, 0.0, 1.0)), u.x);'
+  emit-wgsl-line sink
+    '  let nx11: f32 = mix(field_hash_3_to_1(b + vec3<f32>(0.0, 1.0, 1.0)), field_hash_3_to_1(b + vec3<f32>(1.0, 1.0, 1.0)), u.x);'
+  emit-wgsl-line sink
+    '  return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);'
+  emit-wgsl-line(sink, '\}')
+  emit-wgsl-line(sink, '')
+  emit-wgsl-line sink
+    'fn field_fbm_3d(p: vec3<f32>, octaves: u32, lacunarity: f32, gain: f32) -> f32 \{'
+  emit-wgsl-line(sink, '  var acc: f32 = 0.0;')
+  emit-wgsl-line(sink, '  var amp: f32 = 0.5;')
+  emit-wgsl-line(sink, '  var nrm: f32 = 0.0;')
+  emit-wgsl-line(sink, '  var q: vec3<f32> = p;')
+  emit-wgsl-line sink
+    '  for (var i: u32 = 0u; i < octaves; i = i + 1u) \{'
+  emit-wgsl-line(sink, '    acc = acc + amp * field_noise_3d(q);')
+  emit-wgsl-line(sink, '    nrm = nrm + amp;')
+  emit-wgsl-line sink
+    '    q = q * lacunarity + vec3<f32>(17.13, 31.71, 47.29);'
+  emit-wgsl-line(sink, '    amp = amp * gain;')
+  emit-wgsl-line(sink, '  \}')
+  emit-wgsl-line(sink, '  return acc / max(nrm, 1e-6);')
+  emit-wgsl-line(sink, '\}')
+  emit-wgsl-line(sink, '')
+  emit-wgsl-line sink
+    'fn field_ridged_3d(p: vec3<f32>, octaves: u32, lacunarity: f32, gain: f32) -> f32 \{'
+  emit-wgsl-line(sink, '  var acc: f32 = 0.0;')
+  emit-wgsl-line(sink, '  var amp: f32 = 0.5;')
+  emit-wgsl-line(sink, '  var nrm: f32 = 0.0;')
+  emit-wgsl-line(sink, '  var q: vec3<f32> = p;')
+  emit-wgsl-line sink
+    '  for (var i: u32 = 0u; i < octaves; i = i + 1u) \{'
+  emit-wgsl-line sink
+    '    let r: f32 = 1.0 - abs(field_noise_3d(q) * 2.0 - 1.0);'
+  emit-wgsl-line(sink, '    acc = acc + amp * r * r;')
+  emit-wgsl-line(sink, '    nrm = nrm + amp;')
+  emit-wgsl-line sink
+    '    q = q * lacunarity + vec3<f32>(17.13, 31.71, 47.29);'
+  emit-wgsl-line(sink, '    amp = amp * gain;')
+  emit-wgsl-line(sink, '  \}')
+  emit-wgsl-line(sink, '  return acc / max(nrm, 1e-6);')
+  emit-wgsl-line(sink, '\}')
+  emit-wgsl-line(sink, '')
+  emit-wgsl-line(sink, 'fn field_voronoi_3d(p: vec3<f32>) -> f32 \{')
+  emit-wgsl-line(sink, '  let b: vec3<f32> = floor(p);')
+  emit-wgsl-line(sink, '  let f: vec3<f32> = p - b;')
+  emit-wgsl-line(sink, '  var md: f32 = 8.0;')
+  emit-wgsl-line(sink, '  for (var z: i32 = -1; z <= 1; z = z + 1) \{')
+  emit-wgsl-line(sink, '    for (var y: i32 = -1; y <= 1; y = y + 1) \{')
+  emit-wgsl-line sink, '      for (var x: i32 = -1; x <= 1; x = x + 1) \{'
+  emit-wgsl-line sink
+    '        let g: vec3<f32> = vec3<f32>(f32(x), f32(y), f32(z));'
+  emit-wgsl-line sink
+    '        let r: vec3<f32> = g + field_hash_3_to_3(b + g) - f;'
+  emit-wgsl-line(sink, '        md = min(md, dot(r, r));')
+  emit-wgsl-line(sink, '      \}')
+  emit-wgsl-line(sink, '    \}')
+  emit-wgsl-line(sink, '  \}')
+  emit-wgsl-line(sink, '  return min(sqrt(md), 1.0);')
+  emit-wgsl-line(sink, '\}')
+  emit-wgsl-line(sink, '')
+  write-text sink
+    'fn {function-name}(input: FieldInput) -> {return-type} \{'
+  write-line(sink)
+  write-text(sink, '  return ')
+  write-field-wgsl(sink, expression)
+  write-text(sink, ';')
+  write-line(sink)
+  emit-wgsl-line(sink, '\}')
+
+  back finish-text(sink)
+
+# ---- Marschner / Chiang / d'Eon 3-Lobe Curve Strand BSDF ----
+
+# Construct a calibrated Ponderosa pine needle strand material with waxy
+# cuticle specular reflection (`R`) and vivid emerald backlit
+# transmission (`TT`).
+task make-pine-needle-strand-material
+  like marschner-strand-material
+
+  back
+    make marschner-strand-material
+      bind base-color, make-vector-3(0.16, 0.44, 0.08)
+      bind melanin, -1.0
+      bind melanin-redness, 0.35
+      bind longitudinal-roughness, 0.26
+      bind azimuthal-roughness, 0.34
+      bind cuticle-tilt-degrees, 2.0
+      bind index-of-refraction, 1.50
+      bind translucency-boost, 1.0
+
+# Chiang (2016) / d'Eon (2011) fiber volumetric absorption `sigma_a`
+# from either melanin concentration or linear RGB base reflectance.
+task compute-strand-absorption
+  take material, like marschner-strand-material
+  like vector-3
+
+  case is-minimum(material.melanin, 0.0)
+    firm clamped-melanin, clamp-float(material.melanin, 0.0, 1.0)
+    firm clamped-redness, clamp-float(material.melanin-redness, 0.0, 1.0)
+    firm scale, multiply(multiply(clamped-melanin, clamped-melanin), 8.0)
+    firm inverse-red, subtract(1.0, clamped-redness)
+
+    firm sigma-red
+      multiply scale
+        add(multiply(0.419, inverse-red), multiply(0.187, clamped-redness))
+    firm sigma-green
+      multiply scale
+        add(multiply(0.697, inverse-red), multiply(0.4, clamped-redness))
+    firm sigma-blue
+      multiply scale
+        add(multiply(1.37, inverse-red), multiply(1.05, clamped-redness))
+
+    back make-vector-3(sigma-red, sigma-green, sigma-blue)
+
+  firm beta-n, clamp-float(material.azimuthal-roughness, 0.05, 1.0)
+  firm beta-2, multiply(beta-n, beta-n)
+  firm beta-3, multiply(beta-2, beta-n)
+  firm beta-4, multiply(beta-2, beta-2)
+  firm beta-5, multiply(beta-4, beta-n)
+  firm polynomial
+    add
+      subtract(add(subtract(5.969, multiply(0.215, beta-n)), multiply(2.532, beta-2)), multiply(10.73, beta-3))
+      add(multiply(5.574, beta-4), multiply(0.245, beta-5))
+
+  firm safe-denominator, maximum-float(polynomial, 0.5)
+  firm coefficient-red
+    divide
+      natural-logarithm(clamp-float(material.base-color.x, 0.0001, 1.0))
+      safe-denominator
+  firm coefficient-green
+    divide
+      natural-logarithm(clamp-float(material.base-color.y, 0.0001, 1.0))
+      safe-denominator
+  firm coefficient-blue
+    divide
+      natural-logarithm(clamp-float(material.base-color.z, 0.0001, 1.0))
+      safe-denominator
+
+  back
+    make-vector-3 multiply(coefficient-red, coefficient-red)
+      multiply(coefficient-green, coefficient-green)
+      multiply(coefficient-blue, coefficient-blue)
+
+task log-bessel-i0, mark private
+  take input-value, like float
+  like float
+
+  firm x, absolute(input-value)
+
+  case is-maximum(x, 3.75)
+    firm ratio, divide(x, 3.75)
+    firm squared-ratio, multiply(ratio, ratio)
+    firm polynomial
+      add 1.0
+        multiply(squared-ratio, add(3.5156229, multiply(squared-ratio, add(3.0899424, multiply(squared-ratio, add(1.2067492, multiply(squared-ratio, add(0.2659732, multiply(squared-ratio, add(0.0360768, multiply(squared-ratio, 0.0045813)))))))))))
+    back natural-logarithm(maximum-float(polynomial, 1.0))
+
+  firm inverse-ratio, divide(3.75, x)
+  firm polynomial
+    add 0.39894228
+      multiply(inverse-ratio, add(0.01328592, multiply(inverse-ratio, add(0.00225319, multiply(inverse-ratio, add(-0.00157565, multiply(inverse-ratio, add(0.00916281, multiply(inverse-ratio, add(-0.02057706, multiply(inverse-ratio, add(0.02635537, multiply(inverse-ratio, add(-0.01647633, multiply(inverse-ratio, 0.00392377)))))))))))))))
+  firm scaled, divide(polynomial, square-root(x))
+
+  back add(x, natural-logarithm(maximum-float(scaled, 0.000000000000001)))
+
+task longitudinal-scattering-m, mark private
+  take variance-input, like float
+  take sine-theta-i, like float
+  take cosine-theta-i, like float
+  take sine-theta-o, like float
+  take cosine-theta-o, like float
+  like float
+
+  firm variance, maximum-float(variance-input, 0.0001)
+  firm inverse-variance, divide(1.0, variance)
+  firm term-a
+    multiply(multiply(cosine-theta-i, cosine-theta-o), inverse-variance)
+  firm term-b
+    multiply(multiply(sine-theta-i, sine-theta-o), inverse-variance)
+  firm exponential-floor
+    maximum-float subtract(1.0, exponent(multiply(-2.0, inverse-variance)))
+      0.000000000001
+  firm log-normalization
+    subtract
+      subtract(subtract(0.0, inverse-variance), natural-logarithm(variance))
+      natural-logarithm(exponential-floor)
+  firm log-result
+    add(subtract(log-bessel-i0(term-a), term-b), log-normalization)
+
+  case is-below(log-result, -60.0)
+    back 0.0
+
+  back exponent(minimum-float(log-result, 40.0))
+
+task trimmed-logistic-pdf, mark private
+  take angle-input, like float
+  take scale-input, like float
+  like float
+
+  firm scale, maximum-float(scale-input, 0.001)
+  firm two-pi, multiply(2.0, pi())
+  firm cycles, round-down(divide(add(angle-input, pi()), two-pi))
+  firm angle, subtract(angle-input, multiply(cycles, two-pi))
+
+  firm exponential-term
+    exponent(divide(subtract(0.0, absolute(angle)), scale))
+  firm denominator-base, add(1.0, exponential-term)
+  firm probability-density
+    divide exponential-term
+      multiply(scale, multiply(denominator-base, denominator-base))
+  firm cumulative-pi
+    divide(1.0, add(1.0, exponent(divide(subtract(0.0, pi()), scale))))
+  firm normalization
+    maximum-float(subtract(multiply(2.0, cumulative-pi), 1.0), 0.000001)
+
+  back divide(probability-density, normalization)
+
+task dielectric-fresnel, mark private
+  take cosine-incident, like float
+  take index-of-refraction, like float
+  like float
+
+  firm cos-i, clamp-float(absolute(cosine-incident), 0.0, 1.0)
+  firm sin-i-squared
+    maximum-float(0.0, subtract(1.0, multiply(cos-i, cos-i)))
+  firm sin-t-squared
+    divide sin-i-squared, multiply(index-of-refraction, index-of-refraction)
+
+  case is-minimum(sin-t-squared, 1.0)
+    back 1.0
+
+  firm cos-t
+    square-root(maximum-float(0.0, subtract(1.0, sin-t-squared)))
+  firm rs
+    divide subtract(cos-i, multiply(index-of-refraction, cos-t))
+      maximum-float(add(cos-i, multiply(index-of-refraction, cos-t)), 0.000001)
+  firm rp
+    divide subtract(multiply(index-of-refraction, cos-i), cos-t)
+      maximum-float(add(multiply(index-of-refraction, cos-i), cos-t), 0.000001)
+
+  back
+    clamp-float multiply(0.5, add(multiply(rs, rs), multiply(rp, rp)))
+      0.0
+      1.0
+
+# Evaluate the energy-conserving d'Eon (2011) / Chiang (2016) /
+# Marschner 3-lobe strand BSDF (`R`, `TT`, `TRT`) via 4-point
+# Gauss-Legendre fiber-offset quadrature.
+task evaluate-marschner-strand
+  take incoming-light, like vector-3
+  take outgoing-view, like vector-3
+  take strand-tangent, like vector-3
+  take material, like marschner-strand-material
+  like marschner-strand-response
+
+  firm tangent
+    safe-normalize(strand-tangent, make-vector-3(0.0, 1.0, 0.0))
+  firm light-unit
+    safe-normalize(incoming-light, make-vector-3(0.0, 0.0, 1.0))
+  firm view-unit
+    safe-normalize(outgoing-view, make-vector-3(0.0, 0.0, 1.0))
+
+  firm sine-theta-i
+    clamp-float(tangent.dot(light-unit), -0.999999, 0.999999)
+  firm cosine-theta-i
+    square-root
+      maximum-float(subtract(1.0, multiply(sine-theta-i, sine-theta-i)), 0.000000000001)
+  firm sine-theta-o
+    clamp-float(tangent.dot(view-unit), -0.999999, 0.999999)
+  firm cosine-theta-o
+    square-root
+      maximum-float(subtract(1.0, multiply(sine-theta-o, sine-theta-o)), 0.000000000001)
+  firm theta-o, arc-sine(sine-theta-o)
+
+  # Azimuthal angle `phi` in `[-pi, pi]` inside the plane normal to `tangent`.
+  firm light-projected
+    light-unit.subtract-vector(tangent.scale(sine-theta-i))
+  firm view-projected
+    view-unit.subtract-vector(tangent.scale(sine-theta-o))
+  firm light-projected-length, light-projected.length()
+  firm view-projected-length, view-projected.length()
+
+  flex cosine-phi, 1.0
+  flex sine-phi, 0.0
+
+  case
+    and
+      is-above(light-projected-length, 0.000001)
+      is-above(view-projected-length, 0.000001)
+
+    firm inverse-denominator
+      divide(1.0, multiply(light-projected-length, view-projected-length))
+
+    save cosine-phi
+      clamp-float
+        multiply(light-projected.dot(view-projected), inverse-denominator)
+        -1.0
+        1.0
+
+    firm cross-vector, view-projected.cross(light-projected)
+
+    save sine-phi
+      clamp-float multiply(cross-vector.dot(tangent), inverse-denominator)
+        -1.0
+        1.0
+
+  firm azimuth-phi, arc-tangent-of(sine-phi, cosine-phi)
+
+  firm beta-m, clamp-float(material.longitudinal-roughness, 0.05, 1.0)
+  firm beta-n, clamp-float(material.azimuthal-roughness, 0.05, 1.0)
+  firm alpha-radians
+    divide(multiply(material.cuticle-tilt-degrees, pi()), 180.0)
+  firm refraction-index, maximum-float(material.index-of-refraction, 1.01)
+  firm sigma-absorption, compute-strand-absorption(material)
+
+  firm variance-root
+    add
+      add(multiply(0.726, beta-m), multiply(0.812, multiply(beta-m, beta-m)))
+      multiply(3.7, power(beta-m, 20.0))
+  firm variance-base, multiply(variance-root, variance-root)
+  firm azimuthal-scale
+    multiply square-root(divide(pi(), 8.0))
+      add(add(multiply(0.265, beta-n), multiply(1.194, multiply(beta-n, beta-n))), multiply(5.372, power(beta-n, 22.0)))
+
+  firm theta-r
+    clamp-float(add(theta-o, multiply(2.0, alpha-radians)), -1.569, 1.569)
+  firm theta-tt
+    clamp-float(subtract(theta-o, alpha-radians), -1.569, 1.569)
+  firm theta-trt
+    clamp-float subtract(theta-o, multiply(4.0, alpha-radians))
+      -1.569
+      1.569
+
+  firm longitudinal-r
+    longitudinal-scattering-m variance-base
+      sine-theta-i
+      cosine-theta-i
+      sine(theta-r)
+      cosine(theta-r)
+  firm longitudinal-tt
+    longitudinal-scattering-m multiply(0.25, variance-base)
+      sine-theta-i
+      cosine-theta-i
+      sine(theta-tt)
+      cosine(theta-tt)
+  firm longitudinal-trt
+    longitudinal-scattering-m multiply(4.0, variance-base)
+      sine-theta-i
+      cosine-theta-i
+      sine(theta-trt)
+      cosine(theta-trt)
+
+  firm eta-prime
+    divide
+      square-root(maximum-float(subtract(multiply(refraction-index, refraction-index), multiply(sine-theta-o, sine-theta-o)), 0.0001))
+      maximum-float(cosine-theta-o, 0.0001)
+  firm cosine-theta-t
+    square-root
+      maximum-float(subtract(1.0, divide(multiply(sine-theta-o, sine-theta-o), multiply(refraction-index, refraction-index))), 0.01)
+
+  firm quadrature-offsets
+    make list
+      -0.86113631
+      -0.33998104
+      0.33998104
+      0.86113631
+
+  firm quadrature-weights
+    make list
+      0.17392742
+      0.32607258
+      0.32607258
+      0.17392742
+
+  flex reflection-red, 0.0
+  flex reflection-green, 0.0
+  flex reflection-blue, 0.0
+  flex transmission-red, 0.0
+  flex transmission-green, 0.0
+  flex transmission-blue, 0.0
+  flex internal-red, 0.0
+  flex internal-green, 0.0
+  flex internal-blue, 0.0
+  flex quadrature-index, 0
+
+  walk case, is-below(quadrature-index, 4)
+    firm offset-h, quadrature-offsets.get(quadrature-index)
+    firm weight-q, quadrature-weights.get(quadrature-index)
+    firm gamma-i, arc-sine(offset-h)
+    firm cosine-gamma-i
+      square-root
+        maximum-float(subtract(1.0, multiply(offset-h, offset-h)), 0.000001)
+    firm sine-gamma-t
+      clamp-float divide(offset-h, maximum-float(eta-prime, 1.001))
+        -0.999999
+        0.999999
+    firm gamma-t, arc-sine(sine-gamma-t)
+    firm cosine-gamma-t
+      square-root
+        maximum-float(subtract(1.0, multiply(sine-gamma-t, sine-gamma-t)), 0.000001)
+
+    firm fresnel
+      dielectric-fresnel multiply(cosine-theta-o, cosine-gamma-i)
+        refraction-index
+    firm path-length, divide(multiply(2.0, cosine-gamma-t), cosine-theta-t)
+    firm transmittance-red
+      exponent(subtract(0.0, multiply(sigma-absorption.x, path-length)))
+    firm transmittance-green
+      exponent(subtract(0.0, multiply(sigma-absorption.y, path-length)))
+    firm transmittance-blue
+      exponent(subtract(0.0, multiply(sigma-absorption.z, path-length)))
+    firm one-minus-fresnel, subtract(1.0, fresnel)
+    firm transmission-fresnel
+      multiply(one-minus-fresnel, one-minus-fresnel)
+
+    firm phase-r
+      multiply
+        multiply(trimmed-logistic-pdf(add(azimuth-phi, multiply(2.0, gamma-i)), azimuthal-scale), longitudinal-r)
+        weight-q
+    firm phase-tt
+      multiply
+        multiply(trimmed-logistic-pdf(subtract(azimuth-phi, add(subtract(multiply(2.0, gamma-t), multiply(2.0, gamma-i)), pi())), azimuthal-scale), longitudinal-tt)
+        weight-q
+    firm phase-trt
+      multiply
+        multiply(trimmed-logistic-pdf(subtract(azimuth-phi, add(subtract(multiply(4.0, gamma-t), multiply(2.0, gamma-i)), multiply(2.0, pi()))), azimuthal-scale), longitudinal-trt)
+        weight-q
+
+    firm reflection-contribution, multiply(fresnel, phase-r)
+    save reflection-red, add(reflection-red, reflection-contribution)
+    save reflection-green, add(reflection-green, reflection-contribution)
+    save reflection-blue, add(reflection-blue, reflection-contribution)
+
+    firm transmission-scale, multiply(transmission-fresnel, phase-tt)
+    save transmission-red
+      add(transmission-red, multiply(transmission-scale, transmittance-red))
+    save transmission-green
+      add transmission-green
+        multiply(transmission-scale, transmittance-green)
+    save transmission-blue
+      add(transmission-blue, multiply(transmission-scale, transmittance-blue))
+
+    firm internal-scale
+      multiply(multiply(transmission-fresnel, fresnel), phase-trt)
+    save internal-red
+      add internal-red
+        multiply(internal-scale, multiply(transmittance-red, transmittance-red))
+    save internal-green
+      add internal-green
+        multiply(internal-scale, multiply(transmittance-green, transmittance-green))
+    save internal-blue
+      add internal-blue
+        multiply(internal-scale, multiply(transmittance-blue, transmittance-blue))
+
+    save quadrature-index, add(quadrature-index, 1)
+
+  firm primary-reflection
+    make-vector-3(reflection-red, reflection-green, reflection-blue)
+  firm transmission
+    make-vector-3(transmission-red, transmission-green, transmission-blue).scale
+      maximum-float(material.translucency-boost, 0.0)
+  firm internal-reflection
+    make-vector-3(internal-red, internal-green, internal-blue)
+  firm total, primary-reflection.add-vector(transmission).add-vector(internal-reflection)
+
+  back
+    make marschner-strand-response
+      bind primary-reflection, primary-reflection
+      bind transmission, transmission
+      bind internal-reflection, internal-reflection
+      bind total, total
+      bind absorption-coefficients, sigma-absorption
