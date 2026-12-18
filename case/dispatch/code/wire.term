@@ -1,0 +1,1361 @@
+# Standalone HTTP/1.1 request parser, bounded JSON object
+# validator, and RFC-style CRLF response encoder.
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name byte-length
+  find slice, name slice-bytes
+  find to-text
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find to-lower-case
+  find to-upper-case
+
+form http-header
+  link name, like text
+  link value, like text
+
+form http-request
+  link method, like text
+  link target, like text
+  link path, like text
+  link query-string, like text
+  link version, like text
+  link headers, like list, like http-header
+  link body, like text
+  link valid, like boolean
+  link error-reason, like text
+
+form http-response
+  link status-code, like number
+  link reason-phrase, like text
+  link body, like text
+  link allow-header, like text
+  link include-cors, like boolean
+
+form json-scan-result
+  link valid, like boolean
+  link has-identifier, like boolean
+  link identifier-value, like number
+  link has-label, like boolean
+  link label-value, like text
+
+form separator-match
+  link found, like boolean
+  link offset, like number
+  link width, like number
+
+form text-pair
+  link first, like text
+  link second, like text
+
+task is-ascii-space, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      is-equal(octet, 32)
+      is-equal(octet, 9)
+      is-equal(octet, 13)
+      is-equal(octet, 10)
+
+task is-ascii-digit, mark private
+  take octet, like number
+  like boolean
+
+  back and(is-minimum(octet, 48), is-maximum(octet, 57))
+
+task is-ascii-letter, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(octet, 65), is-maximum(octet, 90))
+      and
+        is-minimum(octet, 97)
+        is-maximum(octet, 122)
+
+task is-hex-digit, mark private
+  take octet, like number
+  like boolean
+
+  back
+    or
+      is-ascii-digit(octet)
+      and(is-minimum(octet, 65), is-maximum(octet, 70))
+      and
+        is-minimum(octet, 97)
+        is-maximum(octet, 102)
+
+task skip-ascii-spaces, mark private
+  take buffer, like bytes
+  take start-offset, like number
+  take limit, like number
+  like number
+
+  flex cursor, start-offset
+
+  walk case, is-below(cursor, limit)
+    firm octet, byte-at-or(buffer, cursor, 0)
+
+    case not(is-ascii-space(octet))
+      back cursor
+
+    save cursor, add(cursor, 1)
+
+  back cursor
+
+task slice-utf8-text, mark private
+  take buffer, like bytes
+  take start-offset, like number
+  take end-offset, like number
+  like text
+
+  firm segment
+    slice-bytes
+      bind value, buffer
+      bind start, start-offset
+      bind end, end-offset
+
+  back to-text(segment)
+
+task find-header-separator, mark private
+  take buffer, like bytes
+  take total, like number
+  like separator-match
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm first, byte-at-or(buffer, index, 0)
+
+    case
+      and
+        is-equal(first, 13)
+        is-below(add(index, 3), total)
+        is-equal(byte-at-or(buffer, add(index, 1), 0), 10)
+        is-equal(byte-at-or(buffer, add(index, 2), 0), 13)
+        is-equal(byte-at-or(buffer, add(index, 3), 0), 10)
+
+      back
+        make separator-match
+          bind found, true
+          bind offset, index
+          bind width, 4
+
+    case
+      and
+        is-equal(first, 10)
+        is-below(add(index, 1), total)
+        is-equal(byte-at-or(buffer, add(index, 1), 0), 10)
+
+      back
+        make separator-match
+          bind found, true
+          bind offset, index
+          bind width, 2
+
+    save index, add(index, 1)
+
+  back
+    make separator-match
+      bind found, false
+      bind offset, total
+      bind width, 0
+
+task split-lines-from-bytes, mark private
+  take buffer, like bytes
+  take end-limit, like number
+  like list, like text
+
+  flex lines, like list, like text
+    make list
+
+  flex line-start, 0
+  flex index, 0
+
+  walk case, is-below(index, end-limit)
+    firm octet, byte-at-or(buffer, index, 0)
+
+    case is-equal(octet, 10)
+      flex line-end, index
+
+      case
+        and
+          is-above(line-end, line-start)
+          is-equal(byte-at-or(buffer, subtract(line-end, 1), 0), 13)
+
+        save line-end, subtract(line-end, 1)
+
+      lines.push
+        slice-utf8-text
+          bind buffer, buffer
+          bind start-offset, line-start
+          bind end-offset, line-end
+
+      save line-start, add(index, 1)
+
+    save index, add(index, 1)
+
+  case is-maximum(line-start, end-limit)
+    flex final-end, end-limit
+
+    case
+      and
+        is-above(final-end, line-start)
+        is-equal(byte-at-or(buffer, subtract(final-end, 1), 0), 13)
+
+      save final-end, subtract(final-end, 1)
+
+    lines.push
+      slice-utf8-text
+        bind buffer, buffer
+        bind start-offset, line-start
+        bind end-offset, final-end
+
+  back lines
+
+task split-on-first-byte, mark private
+  take raw-text, like text
+  take delimiter-byte, like number
+  like text-pair
+
+  firm raw-bytes, from-text(raw-text)
+  firm total, byte-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case is-equal(byte-at-or(raw-bytes, index, 0), delimiter-byte)
+      firm left
+        slice-utf8-text
+          bind buffer, raw-bytes
+          bind start-offset, 0
+          bind end-offset, index
+
+      firm right
+        slice-utf8-text
+          bind buffer, raw-bytes
+          bind start-offset, add(index, 1)
+          bind end-offset, total
+
+      back
+        make text-pair
+          bind first, left
+          bind second, right
+
+    save index, add(index, 1)
+
+  back
+    make text-pair
+      bind first, raw-text
+      bind second, ''
+
+task is-valid-method-token, mark private
+  take method-text, like text
+  like boolean
+
+  firm method-bytes, from-text(method-text)
+  firm total, byte-length(method-bytes)
+
+  case or(is-equal(total, 0), is-above(total, 16))
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case not(is-ascii-letter(byte-at-or(method-bytes, index, 0)))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task make-invalid-request, mark private
+  take reason, like text
+  like http-request
+
+  flex empty-headers, like list, like http-header
+    make list
+
+  back
+    make http-request
+      bind method, ''
+      bind target, ''
+      bind path, ''
+      bind query-string, ''
+      bind version, ''
+      bind headers, empty-headers
+      bind body, ''
+      bind valid, false
+      bind error-reason, reason
+
+# Parse a raw HTTP/1.1 request envelope into method, path, query
+# string, normalized headers, and body.
+task parse-http-request
+  take raw-envelope, like text
+  like http-request
+
+  case is-absent(raw-envelope)
+    back make-invalid-request('empty request envelope')
+
+  firm raw-bytes, from-text(raw-envelope)
+  firm total, byte-length(raw-bytes)
+  firm separator, find-header-separator(raw-bytes, total)
+  firm header-limit, separator.offset
+  firm header-lines, split-lines-from-bytes(raw-bytes, header-limit)
+
+  case is-equal(header-lines.length, 0)
+    back make-invalid-request('missing request line')
+
+  firm request-line, header-lines.get(0)
+  firm first-split, split-on-first-byte(request-line, 32)
+  firm second-split, split-on-first-byte(first-split.second, 32)
+  firm method, to-upper-case(first-split.first.trim())
+  firm target, second-split.first.trim()
+  firm version, second-split.second.trim()
+
+  case not(is-valid-method-token(method))
+    back make-invalid-request('invalid request method')
+
+  case
+    or
+      is-absent(target)
+      is-unequal(byte-at-or(from-text(target), 0, 0), 47)
+
+    back make-invalid-request('request target must start with slash')
+
+  case
+    and
+      is-unequal(version, 'HTTP/1.1')
+      is-unequal(version, 'HTTP/1.0')
+
+    back make-invalid-request('unsupported protocol version')
+
+  firm target-parts, split-on-first-byte(target, 63)
+  firm path, target-parts.first
+  firm query-string, target-parts.second
+
+  flex headers, like list, like http-header
+    make list
+
+  firm header-count, header-lines.length
+  flex line-index, 1
+
+  walk case, is-below(line-index, header-count)
+    firm raw-line, header-lines.get(line-index)
+
+    case is-present(raw-line.trim())
+      firm parts, split-on-first-byte(raw-line, 58)
+      firm header-name, to-lower-case(parts.first.trim())
+      firm header-value, parts.second.trim()
+
+      case is-absent(header-name)
+        back make-invalid-request('malformed header field')
+
+      headers.push
+        make http-header
+          bind name, header-name
+          bind value, header-value
+
+    save line-index, add(line-index, 1)
+
+  flex body-text, ''
+
+  case separator.found
+    firm body-start, add(separator.offset, separator.width)
+
+    save body-text
+      slice-utf8-text
+        bind buffer, raw-bytes
+        bind start-offset, body-start
+        bind end-offset, total
+
+  back
+    make http-request
+      bind method, method
+      bind target, target
+      bind path, path
+      bind query-string, query-string
+      bind version, version
+      bind headers, headers
+      bind body, body-text
+      bind valid, true
+      bind error-reason, ''
+
+# Case-insensitive lookup for an HTTP request header.
+task find-header
+  take headers, like list, like http-header
+  take target-name, like text
+  like maybe, like text
+
+  firm normalized, to-lower-case(target-name)
+
+  walk headers
+    take header
+
+    case is-equal(header.name, normalized)
+      back make some, bind value, header.value
+
+  back make none
+
+# Extract a named parameter from a query string like
+# `region=west&limit=5`.
+task find-query-parameter
+  take query-string, like text
+  take parameter-name, like text
+  like maybe, like text
+
+  case is-absent(query-string)
+    back make none
+
+  firm raw-bytes, from-text(query-string)
+  firm total, byte-length(raw-bytes)
+
+  flex start-offset, 0
+  flex index, 0
+
+  walk case, is-maximum(index, total)
+    firm at-end, is-equal(index, total)
+
+    firm is-ampersand
+      and
+        not(at-end)
+        is-equal(byte-at-or(raw-bytes, index, 0), 38)
+
+    case or(at-end, is-ampersand)
+      firm pair-text
+        slice-utf8-text
+          bind buffer, raw-bytes
+          bind start-offset, start-offset
+          bind end-offset, index
+
+      firm parts, split-on-first-byte(pair-text, 61)
+
+      case is-equal(parts.first, parameter-name)
+        back make some, bind value, parts.second
+
+      save start-offset, add(index, 1)
+
+    save index, add(index, 1)
+
+  back make none
+
+# Split a URL path into non-empty slash-separated segments.
+task split-path-segments
+  take path, like text
+  like list, like text
+
+  flex segments, like list, like text
+    make list
+
+  firm raw-bytes, from-text(path)
+  firm total, byte-length(raw-bytes)
+
+  flex start-offset, 0
+  flex index, 0
+
+  walk case, is-maximum(index, total)
+    firm at-end, is-equal(index, total)
+
+    firm is-slash
+      and
+        not(at-end)
+        is-equal(byte-at-or(raw-bytes, index, 0), 47)
+
+    case or(at-end, is-slash)
+      case is-above(index, start-offset)
+        segments.push
+          slice-utf8-text
+            bind buffer, raw-bytes
+            bind start-offset, start-offset
+            bind end-offset, index
+
+      save start-offset, add(index, 1)
+
+    save index, add(index, 1)
+
+  back segments
+
+# Parse a strict positive ASCII integer (1..999999999999).
+task parse-positive-integer
+  take raw-text, like text
+  like maybe, like number
+
+  firm raw-bytes, from-text(raw-text)
+  firm total, byte-length(raw-bytes)
+
+  case or(is-equal(total, 0), is-above(total, 12))
+    back make none
+
+  case
+    and
+      is-above(total, 1)
+      is-equal(byte-at-or(raw-bytes, 0, 0), 48)
+
+    back make none
+
+  flex accumulator, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw-bytes, index, 0)
+
+    case not(is-ascii-digit(octet))
+      back make none
+
+    save accumulator, add(multiply(accumulator, 10), subtract(octet, 48))
+    save index, add(index, 1)
+
+  case is-below(accumulator, 1)
+    back make none
+
+  back make some, bind value, accumulator
+
+task skip-ascii-digits, mark private
+  take buffer, like bytes
+  take start-offset, like number
+  take limit, like number
+  like number
+
+  flex cursor, start-offset
+
+  walk case, is-below(cursor, limit)
+    case not(is-ascii-digit(byte-at-or(buffer, cursor, 0)))
+      back cursor
+
+    save cursor, add(cursor, 1)
+
+  back cursor
+
+task scan-json-string-end, mark private
+  take buffer, like bytes
+  take start-offset, like number
+  take total, like number
+  like maybe, like number
+
+  case
+    or
+      is-minimum(start-offset, total)
+      is-unequal(byte-at-or(buffer, start-offset, 0), 34)
+
+    back make none
+
+  flex index, add(start-offset, 1)
+  flex step, 0
+
+  walk case, is-below(step, total)
+    case is-minimum(index, total)
+      back make none
+
+    firm octet, byte-at-or(buffer, index, 0)
+
+    fork
+      case is-equal(octet, 34)
+        back make some, bind value, add(index, 1)
+      case is-equal(octet, 92)
+        firm next-index, add(index, 1)
+
+        case is-minimum(next-index, total)
+          back make none
+
+        firm escaped, byte-at-or(buffer, next-index, 0)
+
+        fork
+          case
+            or
+              is-equal(escaped, 34)
+              is-equal(escaped, 92)
+              is-equal(escaped, 47)
+              is-equal(escaped, 98)
+              is-equal(escaped, 102)
+              is-equal(escaped, 110)
+              is-equal(escaped, 114)
+              is-equal(escaped, 116)
+
+            save index, add(index, 2)
+          case is-equal(escaped, 117)
+            case is-above(add(index, 5), subtract(total, 1))
+              back make none
+
+            firm valid-hex
+              and
+                is-hex-digit(byte-at-or(buffer, add(index, 2), 0))
+                is-hex-digit(byte-at-or(buffer, add(index, 3), 0))
+                is-hex-digit(byte-at-or(buffer, add(index, 4), 0))
+                is-hex-digit(byte-at-or(buffer, add(index, 5), 0))
+
+            case not(valid-hex)
+              back make none
+
+            save index, add(index, 6)
+          miss back make none
+      case is-below(octet, 32)
+        back make none
+      miss
+        save index, add(index, 1)
+
+    save step, add(step, 1)
+
+  back make none
+
+task scan-json-number-end, mark private
+  take buffer, like bytes
+  take start-offset, like number
+  take total, like number
+  like maybe, like number
+
+  flex index, start-offset
+
+  case
+    and
+      is-below(index, total)
+      is-equal(byte-at-or(buffer, index, 0), 45)
+
+    save index, add(index, 1)
+
+  case is-minimum(index, total)
+    back make none
+
+  firm first-digit, byte-at-or(buffer, index, 0)
+
+  fork
+    case is-equal(first-digit, 48)
+      save index, add(index, 1)
+    case
+      and
+        is-minimum(first-digit, 49)
+        is-maximum(first-digit, 57)
+
+      save index
+        skip-ascii-digits
+          bind buffer, buffer
+          bind start-offset, index
+          bind limit, total
+    miss back make none
+
+  case
+    and
+      is-below(index, total)
+      is-equal(byte-at-or(buffer, index, 0), 46)
+
+    save index, add(index, 1)
+
+    case
+      or
+        is-minimum(index, total)
+        not(is-ascii-digit(byte-at-or(buffer, index, 0)))
+
+      back make none
+
+    save index
+      skip-ascii-digits
+        bind buffer, buffer
+        bind start-offset, index
+        bind limit, total
+
+  case
+    and
+      is-below(index, total)
+      or
+        is-equal(byte-at-or(buffer, index, 0), 101)
+        is-equal(byte-at-or(buffer, index, 0), 69)
+
+    save index, add(index, 1)
+
+    case
+      and
+        is-below(index, total)
+        or
+          is-equal(byte-at-or(buffer, index, 0), 43)
+          is-equal(byte-at-or(buffer, index, 0), 45)
+
+      save index, add(index, 1)
+
+    case
+      or
+        is-minimum(index, total)
+        not(is-ascii-digit(byte-at-or(buffer, index, 0)))
+
+      back make none
+
+    save index
+      skip-ascii-digits
+        bind buffer, buffer
+        bind start-offset, index
+        bind limit, total
+
+  back make some, bind value, index
+
+task match-literal-bytes, mark private
+  take buffer, like bytes
+  take start-offset, like number
+  take total, like number
+  take literal, like text
+  like maybe, like number
+
+  firm target, from-text(literal)
+  firm target-length, byte-length(target)
+
+  case is-above(add(start-offset, target-length), total)
+    back make none
+
+  flex index, 0
+
+  walk case, is-below(index, target-length)
+    case
+      is-unequal byte-at-or(buffer, add(start-offset, index), 0)
+        byte-at-or(target, index, 0)
+
+      back make none
+
+    save index, add(index, 1)
+
+  back make some, bind value, add(start-offset, target-length)
+
+# Iterative bitstack RFC 8259 JSON value scanner bounded to
+# nesting depth 16 with guaranteed linear termination.
+task scan-json-value-end, mark private
+  take buffer, like bytes
+  take start-offset, like number
+  take total, like number
+  like maybe, like number
+
+  flex stack-mask, 0
+  flex stack-depth, 0
+  flex cursor, start-offset
+  flex mode, 0
+  firm maximum-steps, multiply(add(total, 1), 3)
+  flex step, 0
+
+  walk case, is-below(step, maximum-steps)
+    sift mode
+      case 0
+        save cursor
+          skip-ascii-spaces
+            bind buffer, buffer
+            bind start-offset, cursor
+            bind limit, total
+
+        case is-minimum(cursor, total)
+          back make none
+
+        firm lead, byte-at-or(buffer, cursor, 0)
+
+        sift lead
+          case 123
+            case is-minimum(stack-depth, 16)
+              back make none
+
+            save cursor
+              skip-ascii-spaces
+                bind buffer, buffer
+                bind start-offset, add(cursor, 1)
+                bind limit, total
+
+            fork
+              case
+                and
+                  is-below(cursor, total)
+                  is-equal(byte-at-or(buffer, cursor, 0), 125)
+
+                save cursor, add(cursor, 1)
+                save mode, 1
+              miss
+                save stack-mask, add(multiply(stack-mask, 2), 1)
+                save stack-depth, add(stack-depth, 1)
+                save mode, 2
+
+          case 91
+            case is-minimum(stack-depth, 16)
+              back make none
+
+            save cursor
+              skip-ascii-spaces
+                bind buffer, buffer
+                bind start-offset, add(cursor, 1)
+                bind limit, total
+
+            fork
+              case
+                and
+                  is-below(cursor, total)
+                  is-equal(byte-at-or(buffer, cursor, 0), 93)
+
+                save cursor, add(cursor, 1)
+                save mode, 1
+              miss
+                save stack-mask, multiply(stack-mask, 2)
+                save stack-depth, add(stack-depth, 1)
+                save mode, 0
+
+          case 34
+            firm string-end
+              scan-json-string-end
+                bind buffer, buffer
+                bind start-offset, cursor
+                bind total, total
+
+            sift string-end
+              case none
+                back make none
+
+              case some
+                take value, name after-string
+
+                save cursor, after-string
+                save mode, 1
+
+          case 116
+            firm true-end
+              match-literal-bytes
+                bind buffer, buffer
+                bind start-offset, cursor
+                bind total, total
+                bind literal, 'true'
+
+            sift true-end
+              case none
+                back make none
+
+              case some
+                take value, name after-true
+
+                save cursor, after-true
+                save mode, 1
+
+          case 102
+            firm false-end
+              match-literal-bytes
+                bind buffer, buffer
+                bind start-offset, cursor
+                bind total, total
+                bind literal, 'false'
+
+            sift false-end
+              case none
+                back make none
+
+              case some
+                take value, name after-false
+
+                save cursor, after-false
+                save mode, 1
+
+          case 110
+            firm null-end
+              match-literal-bytes
+                bind buffer, buffer
+                bind start-offset, cursor
+                bind total, total
+                bind literal, 'null'
+
+            sift null-end
+              case none
+                back make none
+
+              case some
+                take value, name after-null
+
+                save cursor, after-null
+                save mode, 1
+
+          miss
+            firm number-end
+              scan-json-number-end
+                bind buffer, buffer
+                bind start-offset, cursor
+                bind total, total
+
+            sift number-end
+              case none
+                back make none
+
+              case some
+                take value, name after-number
+
+                save cursor, after-number
+                save mode, 1
+
+      case 1
+        case is-equal(stack-depth, 0)
+          back make some, bind value, cursor
+
+        save cursor
+          skip-ascii-spaces
+            bind buffer, buffer
+            bind start-offset, cursor
+            bind limit, total
+
+        case is-minimum(cursor, total)
+          back make none
+
+        firm delimiter, byte-at-or(buffer, cursor, 0)
+        firm top-kind, modulo(stack-mask, 2)
+
+        sift top-kind
+          case 0
+            fork
+              case is-equal(delimiter, 93)
+                save stack-mask, divide(stack-mask, 2)
+                save stack-depth, subtract(stack-depth, 1)
+                save cursor, add(cursor, 1)
+                save mode, 1
+              case is-equal(delimiter, 44)
+                save cursor, add(cursor, 1)
+                save mode, 0
+              miss back make none
+
+          miss
+            fork
+              case is-equal(delimiter, 125)
+                save stack-mask, divide(stack-mask, 2)
+                save stack-depth, subtract(stack-depth, 1)
+                save cursor, add(cursor, 1)
+                save mode, 1
+              case is-equal(delimiter, 44)
+                save cursor, add(cursor, 1)
+                save mode, 2
+              miss back make none
+
+      miss
+        save cursor
+          skip-ascii-spaces
+            bind buffer, buffer
+            bind start-offset, cursor
+            bind limit, total
+
+        firm key-end
+          scan-json-string-end
+            bind buffer, buffer
+            bind start-offset, cursor
+            bind total, total
+
+        sift key-end
+          case none
+            back make none
+
+          case some
+            take value, name after-key
+
+            save cursor
+              skip-ascii-spaces
+                bind buffer, buffer
+                bind start-offset, after-key
+                bind limit, total
+
+        case
+          or
+            is-minimum(cursor, total)
+            is-unequal(byte-at-or(buffer, cursor, 0), 58)
+
+          back make none
+
+        save cursor, add(cursor, 1)
+        save mode, 0
+
+    save step, add(step, 1)
+
+  back make none
+
+task make-invalid-json-scan, mark private
+  like json-scan-result
+
+  back
+    make json-scan-result
+      bind valid, false
+      bind has-identifier, false
+      bind identifier-value, 0
+      bind has-label, false
+      bind label-value, ''
+
+# Strictly validate a bounded JSON object payload and extract a
+# required positive integer identifier field plus an optional
+# string label field.
+task validate-json-payload
+  take body, like text
+  take identifier-key, like text
+  take label-key, like text
+  take maximum-bytes, like number
+  like json-scan-result
+
+  firm buffer, from-text(body)
+  firm total, byte-length(buffer)
+
+  case
+    or
+      is-below(total, 2)
+      is-above(total, maximum-bytes)
+
+    back make-invalid-json-scan()
+
+  flex cursor
+    skip-ascii-spaces
+      bind buffer, buffer
+      bind start-offset, 0
+      bind limit, total
+
+  case
+    or
+      is-minimum(cursor, total)
+      is-unequal(byte-at-or(buffer, cursor, 0), 123)
+
+    back make-invalid-json-scan()
+
+  save cursor
+    skip-ascii-spaces
+      bind buffer, buffer
+      bind start-offset, add(cursor, 1)
+      bind limit, total
+
+  flex has-identifier, false
+  flex identifier-value, 0
+  flex has-label, false
+  flex label-value, ''
+
+  case
+    and
+      is-below(cursor, total)
+      is-equal(byte-at-or(buffer, cursor, 0), 125)
+
+    firm trailing
+      skip-ascii-spaces
+        bind buffer, buffer
+        bind start-offset, add(cursor, 1)
+        bind limit, total
+
+    case is-unequal(trailing, total)
+      back make-invalid-json-scan()
+
+    back
+      make json-scan-result
+        bind valid, true
+        bind has-identifier, false
+        bind identifier-value, 0
+        bind has-label, false
+        bind label-value, ''
+
+  flex step, 0
+
+  walk case, is-below(step, total)
+    save cursor
+      skip-ascii-spaces
+        bind buffer, buffer
+        bind start-offset, cursor
+        bind limit, total
+
+    firm key-start, cursor
+
+    firm key-end
+      scan-json-string-end
+        bind buffer, buffer
+        bind start-offset, key-start
+        bind total, total
+
+    flex after-key, 0
+
+    sift key-end
+      case none
+        back make-invalid-json-scan()
+
+      case some
+        take value, name resolved-key-end
+
+        save after-key, resolved-key-end
+
+    firm key-name
+      slice-utf8-text
+        bind buffer, buffer
+        bind start-offset, add(key-start, 1)
+        bind end-offset, subtract(after-key, 1)
+
+    save cursor
+      skip-ascii-spaces
+        bind buffer, buffer
+        bind start-offset, after-key
+        bind limit, total
+
+    case
+      or
+        is-minimum(cursor, total)
+        is-unequal(byte-at-or(buffer, cursor, 0), 58)
+
+      back make-invalid-json-scan()
+
+    firm value-start
+      skip-ascii-spaces
+        bind buffer, buffer
+        bind start-offset, add(cursor, 1)
+        bind limit, total
+
+    firm value-end
+      scan-json-value-end
+        bind buffer, buffer
+        bind start-offset, value-start
+        bind total, total
+
+    flex after-value, 0
+
+    sift value-end
+      case none
+        back make-invalid-json-scan()
+
+      case some
+        take value, name resolved-value-end
+
+        save after-value, resolved-value-end
+
+    case is-equal(key-name, identifier-key)
+      firm raw-number
+        slice-utf8-text
+          bind buffer, buffer
+          bind start-offset, value-start
+          bind end-offset, after-value
+
+      firm parsed, parse-positive-integer(raw-number)
+
+      sift parsed
+        case none
+          back make-invalid-json-scan()
+
+        case some
+          take value, name positive-identifier
+
+          save has-identifier, true
+          save identifier-value, positive-identifier
+
+    case
+      and
+        is-present(label-key)
+        is-equal(key-name, label-key)
+        is-equal(byte-at-or(buffer, value-start, 0), 34)
+        is-above(after-value, add(value-start, 1))
+
+      save has-label, true
+
+      save label-value
+        slice-utf8-text
+          bind buffer, buffer
+          bind start-offset, add(value-start, 1)
+          bind end-offset, subtract(after-value, 1)
+
+    save cursor
+      skip-ascii-spaces
+        bind buffer, buffer
+        bind start-offset, after-value
+        bind limit, total
+
+    case is-minimum(cursor, total)
+      back make-invalid-json-scan()
+
+    firm delimiter, byte-at-or(buffer, cursor, 0)
+
+    fork
+      case is-equal(delimiter, 125)
+        firm trailing-end
+          skip-ascii-spaces
+            bind buffer, buffer
+            bind start-offset, add(cursor, 1)
+            bind limit, total
+
+        case is-unequal(trailing-end, total)
+          back make-invalid-json-scan()
+
+        back
+          make json-scan-result
+            bind valid, true
+            bind has-identifier, has-identifier
+            bind identifier-value, identifier-value
+            bind has-label, has-label
+            bind label-value, label-value
+      case is-equal(delimiter, 44)
+        save cursor, add(cursor, 1)
+      miss back make-invalid-json-scan()
+
+    save step, add(step, 1)
+
+  back make-invalid-json-scan()
+
+# Escape text for embedding inside a JSON string literal.
+task json-escape
+  take value, like text
+  like text
+
+  firm raw-bytes, from-text(value)
+  firm total, byte-length(raw-bytes)
+  firm builder, make-byte-builder()
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw-bytes, index, 0)
+
+    sift octet
+      case 34
+        builder.append-byte(92)
+        builder.append-byte(34)
+      case 92
+        builder.append-byte(92)
+        builder.append-byte(92)
+      case 10
+        builder.append-byte(92)
+        builder.append-byte(110)
+      case 13
+        builder.append-byte(92)
+        builder.append-byte(114)
+      case 9
+        builder.append-byte(92)
+        builder.append-byte(116)
+      miss builder.append-byte(octet)
+
+    save index, add(index, 1)
+
+  back to-text(builder.finish())
+
+task reason-for-status
+  take status-code, like number
+  like text
+
+  sift status-code
+    case 200
+      back 'OK'
+    case 201
+      back 'Created'
+    case 204
+      back 'No Content'
+    case 400
+      back 'Bad Request'
+    case 404
+      back 'Not Found'
+    case 405
+      back 'Method Not Allowed'
+    miss back 'Internal Server Error'
+
+task make-json-response
+  take status-code, like number
+  take body, like text
+  like http-response
+
+  back
+    make http-response
+      bind status-code, status-code
+      bind reason-phrase, reason-for-status(status-code)
+      bind body, body
+      bind allow-header, ''
+      bind include-cors, false
+
+task make-cors-preflight-response
+  like http-response
+
+  back
+    make http-response
+      bind status-code, 204
+      bind reason-phrase, 'No Content'
+      bind body, ''
+      bind allow-header, ''
+      bind include-cors, true
+
+task make-method-not-allowed-response
+  take allow-header, like text
+  like http-response
+
+  firm safe-allow, json-escape(allow-header)
+  firm body, '\{"error":"method_not_allowed","allow":"{safe-allow}"\}'
+
+  back
+    make http-response
+      bind status-code, 405
+      bind reason-phrase, 'Method Not Allowed'
+      bind body, body
+      bind allow-header, allow-header
+      bind include-cors, false
+
+task make-error-response
+  take status-code, like number
+  take error-code, like text
+  take detail, like text
+  like http-response
+
+  firm safe-code, json-escape(error-code)
+  firm safe-detail, json-escape(detail)
+  firm body, '\{"error":"{safe-code}","detail":"{safe-detail}"\}'
+
+  back
+    make http-response
+      bind status-code, status-code
+      bind reason-phrase, reason-for-status(status-code)
+      bind body, body
+      bind allow-header, ''
+      bind include-cors, false
+
+task append-header-line, mark private
+  take builder, like byte-builder
+  take line, like text
+  like void
+
+  builder.append-text(line)
+  builder.append-byte(13)
+  builder.append-byte(10)
+
+# Encode an HTTP/1.1 response with CRLF framing, exact UTF-8
+# content-length, content-type: application/json, and
+# connection: close headers.
+task format-http-response
+  take response, like http-response
+  like text
+
+  firm body-bytes, from-text(response.body)
+  firm content-length, byte-length(body-bytes)
+  firm builder, make-byte-builder()
+
+  append-header-line
+    bind builder, builder
+    bind line, 'HTTP/1.1 {response.status-code} {response.reason-phrase}'
+
+  append-header-line
+    bind builder, builder
+    bind line, 'content-type: application/json'
+
+  append-header-line
+    bind builder, builder
+    bind line, 'content-length: {content-length}'
+
+  case response.include-cors
+    append-header-line
+      bind builder, builder
+      bind line, 'access-control-allow-origin: *'
+
+    append-header-line
+      bind builder, builder
+      bind line, 'access-control-allow-methods: GET, POST, OPTIONS'
+
+    append-header-line
+      bind builder, builder
+      bind line, 'access-control-allow-headers: content-type, authorization'
+
+  case is-present(response.allow-header)
+    append-header-line
+      bind builder, builder
+      bind line, 'allow: {response.allow-header}'
+
+  append-header-line
+    bind builder, builder
+    bind line, 'connection: close'
+
+  builder.append-byte(13)
+  builder.append-byte(10)
+  builder.append(body-bytes)
+
+  back to-text(builder.finish())

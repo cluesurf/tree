@@ -1,0 +1,364 @@
+# Deterministic fixed-capacity bump allocator carving bounded
+# byte slices out of a preallocated slab with explicit maybe
+# exhaustion returns and no unbounded heap growth.
+
+load @term/base/byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find bytes
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+form arena-slice
+  link offset, like number
+  link length, like number
+
+form byte-arena, mark shared
+  link capacity, like number
+  link cursor, like number
+  link allocation-count, like number
+  link slab, like list, like number
+
+task normalize-byte, mark private
+  take value, like number
+  like number
+
+  firm remainder, modulo(value, 256)
+
+  case is-below(remainder, 0)
+    back add(remainder, 256)
+
+  back remainder
+
+task is-power-of-two, mark private
+  take alignment, like number
+  like boolean
+
+  case is-below(alignment, 1)
+    back false
+
+  flex current, alignment
+  flex step, 0
+
+  walk case, is-below(step, 64)
+    case is-equal(current, 1)
+      back true
+    case is-unequal(modulo(current, 2), 0)
+      back false
+
+    save current, divide(current, 2)
+    save step, add(step, 1)
+
+  back false
+
+# Allocate a fixed-capacity byte arena prefilled to exact
+# `capacity` octets so subsequent allocations never resize.
+task make-byte-arena
+  take capacity, like number
+  like byte-arena
+
+  flex clamped, capacity
+
+  case is-below(clamped, 0)
+    save clamped, 0
+
+  flex slab, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, clamped)
+    slab.push(0)
+
+    save index, add(index, 1)
+
+  back
+    make byte-arena
+      bind capacity, clamped
+      bind cursor, 0
+      bind allocation-count, 0
+      bind slab, slab
+
+task arena-capacity
+  take arena, like byte-arena
+  like number
+
+  back arena.capacity
+
+task arena-used
+  take arena, like byte-arena
+  like number
+
+  back arena.cursor
+
+task arena-remaining
+  take arena, like byte-arena
+  like number
+
+  back subtract(arena.capacity, arena.cursor)
+
+task arena-allocation-count
+  take arena, like byte-arena
+  like number
+
+  back arena.allocation-count
+
+# Carve a contiguous byte slice aligned to a power-of-two byte
+# boundary, returning `none` if alignment is invalid or the
+# arena lacks enough remaining bytes.
+task arena-allocate-aligned
+  take arena, like byte-arena
+  take byte-count, like number
+  take alignment, like number
+  like maybe, like arena-slice
+
+  case
+    or
+      is-below(byte-count, 0)
+      not(is-power-of-two(alignment))
+
+    back make none
+
+  firm remainder, modulo(arena.cursor, alignment)
+  flex aligned-offset, arena.cursor
+
+  case is-above(remainder, 0)
+    save aligned-offset, add(arena.cursor, subtract(alignment, remainder))
+
+  firm end-offset, add(aligned-offset, byte-count)
+
+  case is-above(end-offset, arena.capacity)
+    back make none
+
+  save arena.cursor, end-offset
+  save arena.allocation-count, add(arena.allocation-count, 1)
+
+  firm carved
+    make arena-slice
+      bind offset, aligned-offset
+      bind length, byte-count
+
+  back make some, bind value, carved
+
+# Carve a contiguous byte slice starting at the current cursor.
+task arena-allocate
+  take arena, like byte-arena
+  take byte-count, like number
+  like maybe, like arena-slice
+
+  back
+    arena-allocate-aligned
+      bind arena, arena
+      bind byte-count, byte-count
+      bind alignment, 1
+
+# Clear all active slab bytes and rewind the bump cursor back to
+# the beginning without resizing the backing slab.
+task arena-reset
+  take arena, like byte-arena
+  like byte-arena
+
+  firm active-limit, arena.cursor
+  flex index, 0
+
+  walk case, is-below(index, active-limit)
+    arena.slab.set(index, 0)
+
+    save index, add(index, 1)
+
+  save arena.cursor, 0
+  save arena.allocation-count, 0
+
+  back arena
+
+# Write a single octet into a carved slice with bounds checking.
+task arena-write-byte
+  take arena, like byte-arena
+  take slice, like arena-slice
+  take index, like number
+  take byte-value, like number
+  like boolean
+
+  case
+    or
+      is-below(index, 0)
+      is-minimum(index, slice.length)
+
+    back false
+
+  firm absolute-offset, add(slice.offset, index)
+
+  case is-minimum(absolute-offset, arena.capacity)
+    back false
+
+  arena.slab.set(absolute-offset, normalize-byte(byte-value))
+  back true
+
+# Read a single octet (0..255) from a carved slice.
+task arena-read-byte
+  take arena, like byte-arena
+  take slice, like arena-slice
+  take index, like number
+  like maybe, like number
+
+  case
+    or
+      is-below(index, 0)
+      is-minimum(index, slice.length)
+
+    back make none
+
+  firm absolute-offset, add(slice.offset, index)
+
+  case is-minimum(absolute-offset, arena.capacity)
+    back make none
+
+  back make some, bind value, arena.slab.get(absolute-offset)
+
+# Store an unsigned 32-bit word (0..4294967295) in little-endian
+# byte order inside a carved slice.
+task arena-write-u32
+  take arena, like byte-arena
+  take slice, like arena-slice
+  take word-index, like number
+  take value, like number
+  like boolean
+
+  case
+    or
+      is-below(word-index, 0)
+      is-below(value, 0)
+      is-above(value, 4294967295)
+
+    back false
+
+  firm byte-offset, multiply(word-index, 4)
+
+  case is-above(add(byte-offset, 4), slice.length)
+    back false
+
+  firm absolute-offset, add(slice.offset, byte-offset)
+
+  case is-above(add(absolute-offset, 4), arena.capacity)
+    back false
+
+  firm byte-0, modulo(value, 256)
+  firm shift-8, divide(value, 256)
+  firm byte-1, modulo(shift-8, 256)
+  firm shift-16, divide(shift-8, 256)
+  firm byte-2, modulo(shift-16, 256)
+  firm byte-3, divide(shift-16, 256)
+
+  arena.slab.set(absolute-offset, byte-0)
+  arena.slab.set(add(absolute-offset, 1), byte-1)
+  arena.slab.set(add(absolute-offset, 2), byte-2)
+  arena.slab.set(add(absolute-offset, 3), byte-3)
+
+  back true
+
+# Load a little-endian unsigned 32-bit word from a carved slice.
+task arena-read-u32
+  take arena, like byte-arena
+  take slice, like arena-slice
+  take word-index, like number
+  like maybe, like number
+
+  case is-below(word-index, 0)
+    back make none
+
+  firm byte-offset, multiply(word-index, 4)
+
+  case is-above(add(byte-offset, 4), slice.length)
+    back make none
+
+  firm absolute-offset, add(slice.offset, byte-offset)
+
+  case is-above(add(absolute-offset, 4), arena.capacity)
+    back make none
+
+  firm byte-0, arena.slab.get(absolute-offset)
+  firm byte-1, arena.slab.get(add(absolute-offset, 1))
+  firm byte-2, arena.slab.get(add(absolute-offset, 2))
+  firm byte-3, arena.slab.get(add(absolute-offset, 3))
+  firm low-half, add(byte-0, multiply(byte-1, 256))
+  firm high-half, add(multiply(byte-2, 65536), multiply(byte-3, 16777216))
+
+  back make some, bind value, add(low-half, high-half)
+
+# Store a signed 32-bit integer (-2147483648..2147483647) in
+# little-endian two's-complement order inside a carved slice.
+task arena-write-i32
+  take arena, like byte-arena
+  take slice, like arena-slice
+  take word-index, like number
+  take value, like number
+  like boolean
+
+  case
+    or
+      is-below(value, -2147483648)
+      is-above(value, 2147483647)
+
+    back false
+
+  flex encoded, value
+
+  case is-below(encoded, 0)
+    save encoded, add(encoded, 4294967296)
+
+  back
+    arena-write-u32
+      bind arena, arena
+      bind slice, slice
+      bind word-index, word-index
+      bind value, encoded
+
+# Load a signed 32-bit two's-complement integer from a slice.
+task arena-read-i32
+  take arena, like byte-arena
+  take slice, like arena-slice
+  take word-index, like number
+  like maybe, like number
+
+  firm raw
+    arena-read-u32
+      bind arena, arena
+      bind slice, slice
+      bind word-index, word-index
+
+  sift raw
+    case none
+      back make none
+
+    case some
+      take value, name unsigned-word
+
+      case is-minimum(unsigned-word, 2147483648)
+        back make some, bind value, subtract(unsigned-word, 4294967296)
+
+      back make some, bind value, unsigned-word
+
+# Copy a carved slice into an independent byte buffer.
+task arena-copy-bytes
+  take arena, like byte-arena
+  take slice, like arena-slice
+  like bytes
+
+  firm builder, make-byte-builder()
+  flex index, 0
+  firm limit, slice.length
+
+  walk case, is-below(index, limit)
+    firm absolute-offset, add(slice.offset, index)
+
+    case is-below(absolute-offset, arena.capacity)
+      builder.append-byte(arena.slab.get(absolute-offset))
+
+    save index, add(index, 1)
+
+  back builder.finish()

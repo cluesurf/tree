@@ -24,11 +24,11 @@ Physically based multi-bounce Monte Carlo path tracer written in pure Term 4.0 w
 ## Check and Build
 
 ```sh
-term check --strict case/zerolang/render3d/base.term
-term format --check case/zerolang/render3d/base.term
-term lint --strict case/zerolang/render3d/base.term
+term check --strict case/render3d/code/base.term
+term format --check case/render3d/code/base.term
+term lint --strict case/render3d/code/base.term
 
-RUSTFLAGS="-C target-cpu=native" term build -e rust --compile --release -o host/render3d case/zerolang/render3d/base.term
+RUSTFLAGS="-C target-cpu=native" term build -e rust --compile --release -o host/render3d case/render3d/code/base.term
 ```
 
 ## Run
@@ -39,19 +39,19 @@ Render the default `1024 x 1024` 16-SPP scene:
 ./host/render3d/base
 ```
 
-Run the apples-to-apples `32 x 32` 4-SPP benchmark mode:
+Run the compact `32 x 32` 4-SPP benchmark mode:
 
 ```sh
 TERM_RENDER3D_WIDTH=32 TERM_RENDER3D_HEIGHT=32 TERM_RENDER3D_SAMPLES=4 TERM_RENDER3D_OUTPUT=term-render3d-32.png ./host/render3d/base
 ```
 
-## Comparison vs Zerolang `examples/render3d`
+## Measured Verification
 
-| Metric | Zerolang `examples/render3d` | `term-render3d` (Term 4.0) |
-| --- | --- | --- |
-| Source format | Raw x86-64 machine hex | Pure readable Term 4.0 (0 inline foreign code, 0 hex) |
-| Default resolution and SPP | `32 x 32`, 4 SPP (4,096 rays) | `1024 x 1024`, 16 SPP (16,777,216 primary rays) |
-| Scene complexity | 1 diffuse orange sphere | 4 PBR spheres (glass + caustic, chrome, brushed GGX gold, terracotta), filtered checkerboard, floor reflections, Rayleigh/Mie sky |
-| `32 x 32` 4-SPP warm median | ~7 ms | 6.43 ms (5.72 ms on idle CPU) |
-| `1024 x 1024` 16-SPP warm median | Not supported | 2,485.88 ms (2.49 s single-threaded) |
-| Stripped native release binary | 12,288 B raw hex | 460,880 B native binary |
+| Metric | `term-render3d` (Term 4.0) |
+| --- | --- |
+| Source format | Pure readable Term 4.0 (0 inline foreign code, 0 hex) |
+| Default resolution and SPP | `1024 x 1024`, 16 SPP (16,777,216 primary rays) |
+| Scene complexity | 4 PBR spheres (glass + caustic, chrome, brushed GGX gold, terracotta), filtered checkerboard, floor reflections, Rayleigh/Mie sky |
+| `32 x 32` 4-SPP warm median | 6.43 ms (5.72 ms on idle CPU) |
+| `1024 x 1024` 16-SPP warm median | 2,485.88 ms (2.49 s single-threaded) |
+| Stripped native release binary | 460,880 B native binary |

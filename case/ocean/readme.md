@@ -15,10 +15,10 @@ A photorealistic open-ocean physical simulator written in pure, readable Term 4.
 Check, format, lint, and compile from the Term repository root:
 
 ```sh
-node host/line.js check case/zerolang/ocean/base.term
-node host/line.js format --check case/zerolang/ocean/base.term
-node host/line.js lint --all case/zerolang/ocean/base.term
-node host/line.js build --emit rust --compile --release --output tmp/ocean-bin case/zerolang/ocean/base.term
+node host/line.js check case/ocean/code/base.term
+node host/line.js format --check case/ocean/code/base.term
+node host/line.js lint --all case/ocean/code/base.term
+node host/line.js build --emit rust --compile --release --output tmp/ocean-bin case/ocean/code/base.term
 ```
 
 Run the compiled native binary:
@@ -44,12 +44,12 @@ TERM_OCEAN_TIME=0.0 \
 
 Measured on Apple Silicon (18-core ARM64, under shared host load average ~7-9):
 
-| Metric | Zerolang `examples/ocean/ocean.hex` | Term `case/zerolang/ocean/base.term` |
-| --- | --- | --- |
-| Source form | 2,519 lines / 140 KB raw x86-64 machine-code hex | 2,536 formatted lines (1,863 code lines) / 71.3 KB readable Term 4.0 |
-| Compiler and lint gates | Hand-assembled hex bytes | `check` 2 ms (0 errors, 0 warnings), `format --check` 0 unformatted, `lint --all` 0 findings |
-| Native binary size | 16,384 B raw x86-64 ELF | 525,264 B (`term build --release`) / 453,328 B (`target-cpu=native`, fat LTO) |
-| Render time (`1200 x 1200`) | 1,074 ms (Rosetta) / 2,220 ms (Xeon) | **385.6 ms median** (269.7 ms min) standard / **372.6 ms median** (264.7 ms min) native-tuned |
-| Seamless loop (`64 x 64`) | Exact 10.0 s loop | Verified bit-exact (`t = 0.0` vs `t = 10.0` SHA-256 identical, 0/12,444 bytes differ, `t = 5.0` differs) |
-| PNG integrity (`1200 x 1200`) | 24-bit RGB PNG | 4,321,857 bytes, 20 chunks, all CRC-32 and full zlib/Adler-32 decompression verified |
-| Visual features | 2-cascade choppy sea, turquoise crest, flat grey-white sky | 2-cascade choppy sea, volumetric 5-octave backlit cumulus + cirrus sky reflected in water, foreground capillary ripples, emerald backlit SSS, lacy whitecap foam + spindrift |
+| Metric | Term (`case/ocean/code/base.term`) |
+| --- | --- |
+| Source form | 2,536 formatted lines (1,863 code lines) / 71.3 KB readable Term 4.0 |
+| Compiler and lint gates | `check` 2 ms (0 errors, 0 warnings), `format --check` 0 unformatted, `lint --all` 0 findings |
+| Native binary size | 525,264 B (`term build --release`) / 453,328 B (`target-cpu=native`, fat LTO) |
+| Render time (`1200 x 1200`) | **385.6 ms median** (269.7 ms min) standard / **372.6 ms median** (264.7 ms min) native-tuned |
+| Seamless loop (`64 x 64`) | Verified bit-exact (`t = 0.0` vs `t = 10.0` SHA-256 identical, 0/12,444 bytes differ, `t = 5.0` differs) |
+| PNG integrity (`1200 x 1200`) | 4,321,857 bytes, 20 chunks, all CRC-32 and full zlib/Adler-32 decompression verified |
+| Visual features | 2-cascade choppy sea, volumetric 5-octave backlit cumulus + cirrus sky reflected in water, foreground capillary ripples, emerald backlit SSS, lacy whitecap foam + spindrift |
