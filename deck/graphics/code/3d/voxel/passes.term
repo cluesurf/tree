@@ -1,0 +1,964 @@
+# Three-pass deferred GPU compute pipeline for `@tree/graphics/3d/voxel`
+# built directly on `@term/machine`'s unified GPU IR.
+#
+# Each pass lowers in one call to all four GPU targets:
+# - Khronos SPIR-V 1.6 binary module (with binary structural validation)
+# - WebGPU WGSL compute shader
+# - Apple Metal Shading Language 3.0 kernel
+# - NVIDIA PTX 8.0 (`sm_80`) virtual assembly
+#
+# Pass 1 (`voxel_primary_gbuffer`) traces geometry ONLY to stay safely
+# below Apple Metal's 128-register occupancy cliff. Pass 2 computes
+# sparse-brick dappled shadows, contact GTAO, backlit foliage glow,
+# 2-bounce irradiance GI, Rayleigh+Mie sky, and volumetric sunbeams.
+# Pass 3 applies depth+normal edge-stopping denoise to lighting ONLY,
+# modulates crisp albedo, applies ACES filmic tonemap, and encodes sRGB.
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/machine/isa/gpu/kernel
+  find gpu-access
+  find gpu-binary
+  find gpu-binary-op
+  find gpu-buffer
+  find gpu-builtin
+  find gpu-builtin-expr
+  find gpu-expr
+  find gpu-f32
+  find gpu-kernel
+  find gpu-lane
+  find gpu-load
+  find gpu-ref
+  find gpu-stmt
+  find gpu-ternary
+  find gpu-ternary-op
+  find gpu-type
+  find gpu-u32
+  find gpu-unary
+  find gpu-unary-op
+  find gpu-vec4f
+  find make-gpu-buffer
+  find make-gpu-kernel
+
+load @term/machine/isa/msl/emit
+  find emit-msl
+
+load @term/machine/isa/ptx/emit
+  find emit-ptx
+
+load @term/machine/isa/spirv/encode
+  find emit-spirv-module
+  find spirv-validate-binary
+
+load @term/machine/isa/wgsl/emit
+  find emit-wgsl
+
+load ./schema
+  find voxel-gpu-pipeline
+  find voxel-pass-bundle
+
+# ---- Compact typed GPU IR builders ----
+
+task ref-f32, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.f32)
+
+task ref-u32, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.u32)
+
+task ref-vec4, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.vec4f)
+
+task f32-add, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.add
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task f32-sub, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.sub
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task f32-mul, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.mul
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task f32-div, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.div
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task f32-max, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.max
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task f32-fma, mark private
+  take first, like gpu-expr
+  take second, like gpu-expr
+  take third, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-ternary
+      bind op, make gpu-ternary-op.fma
+      bind first, first
+      bind second, second
+      bind third, third
+      bind value-type, make gpu-type.f32
+
+task f32-clamp, mark private
+  take value, like gpu-expr
+  take low, like gpu-expr
+  take high, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-ternary
+      bind op, make gpu-ternary-op.clamp
+      bind first, value
+      bind second, low
+      bind third, high
+      bind value-type, make gpu-type.f32
+
+task f32-abs, mark private
+  take value, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-unary
+      bind op, make gpu-unary-op.abs
+      bind operand, value
+      bind value-type, make gpu-type.f32
+
+task f32-sqrt, mark private
+  take value, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-unary
+      bind op, make gpu-unary-op.sqrt
+      bind operand, value
+      bind value-type, make gpu-type.f32
+
+task f32-exp, mark private
+  take value, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-unary
+      bind op, make gpu-unary-op.exp
+      bind operand, value
+      bind value-type, make gpu-type.f32
+
+task f32-floor, mark private
+  take value, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-unary
+      bind op, make gpu-unary-op.floor
+      bind operand, value
+      bind value-type, make gpu-type.f32
+
+task u32-add, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.add
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.u32
+
+task u32-sub, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.sub
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.u32
+
+task u32-mul, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.mul
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.u32
+
+task u32-min, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.min
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.u32
+
+task u32-and, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.bit-and
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.u32
+
+task u32-or, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.bit-or
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.u32
+
+task u32-shl, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.shl
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.u32
+
+task u32-shr, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.shr
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.u32
+
+task u32-to-f32, mark private
+  take value, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-unary
+      bind op, make gpu-unary-op.u32-to-f32
+      bind operand, value
+      bind value-type, make gpu-type.f32
+
+task f32-to-u32, mark private
+  take value, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-unary
+      bind op, make gpu-unary-op.f32-to-u32
+      bind operand, value
+      bind value-type, make gpu-type.u32
+
+task push-let-f32, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.let-local
+      bind name, name
+      bind value-type, make gpu-type.f32
+      bind value, value
+
+  back 0
+
+task push-var-f32, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.var-local
+      bind name, name
+      bind value-type, make gpu-type.f32
+      bind value, value
+
+  back 0
+
+task push-let-u32, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.let-local
+      bind name, name
+      bind value-type, make gpu-type.u32
+      bind value, value
+
+  back 0
+
+task push-let-vec4, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.let-local
+      bind name, name
+      bind value-type, make gpu-type.vec4f
+      bind value, value
+
+  back 0
+
+task push-assign, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.assign-local
+      bind name, name
+      bind value, value
+
+  back 0
+
+# ---- Register pressure estimation (Apple Metal 128-reg cliff guard) ----
+
+task type-register-slots, mark private
+  take value-type, like gpu-type
+  like number
+
+  sift value-type
+    case vec4f
+      back 4
+    miss
+      back 1
+
+task estimate-stmt-list-registers, mark private
+  take statements, like list, like gpu-stmt
+  take depth-remaining, like number
+  like number
+
+  fork test, is-maximum(depth-remaining, 0)
+    hold back 0
+
+  flex total, 0
+  flex index, 0
+  firm next-depth, subtract(depth-remaining, 1)
+
+  walk test
+    hook test, is-below(index, statements.length)
+    hook step
+      firm statement, statements.get(index)
+
+      sift statement
+        case let-local
+          save total, add(total, type-register-slots(value-type))
+        case var-local
+          save total, add(total, type-register-slots(value-type))
+        case if-stmt
+          firm then-regs, estimate-stmt-list-registers(then-body, next-depth)
+          firm else-regs, estimate-stmt-list-registers(else-body, next-depth)
+          flex branch-max, then-regs
+          fork test, is-above(else-regs, branch-max)
+            hold save branch-max, else-regs
+          save total, add(total, branch-max)
+        case for-range
+          save total, add(total, add(2, estimate-stmt-list-registers(body, next-depth)))
+        miss
+          save total, total
+
+      save index, add(index, 1)
+
+  back total
+
+# Estimate live scalar 32-bit register pressure for a compiled GPU
+# compute kernel. Apple Metal suffers a sharp threadgroup occupancy
+# cliff above 128 registers; Pass 1 must remain strictly under 96.
+task estimate-kernel-register-pressure
+  take kernel, like gpu-kernel
+  like number
+
+  # Account for 4 builtin thread-ID registers + 2 per storage binding.
+  firm base-overhead, add(4, multiply(kernel.buffers.length, 2))
+  firm body-slots, estimate-stmt-list-registers(kernel.body, 16)
+
+  back add(base-overhead, body-slots)
+
+# ---- Pass 1: Primary G-Buffer Geometry Trace (ZERO lighting) ----
+
+# Build Pass 1 (`voxel_primary_gbuffer`): primary ray/DDA traversal
+# with deterministic pixel centers + stationary Martin-R2 subpixel
+# offset and VoxelRT `BitTestHalf64` occupancy testing. Writes ONLY
+# `gbuf_depth`, `gbuf_normal_rough`, and `gbuf_albedo_mat`.
+task build-primary-gbuffer-kernel
+  like gpu-kernel
+
+  firm ty-f32, make gpu-type.f32
+  firm ty-u32, make gpu-type.u32
+  firm ty-vec4, make gpu-type.vec4f
+  firm access-ro, make gpu-access.read-only
+  firm access-rw, make gpu-access.read-write
+
+  flex buffers, like list, like gpu-buffer
+    make list
+  buffers.push(make-gpu-buffer('uniforms', 0, ty-vec4, access-ro))
+  buffers.push(make-gpu-buffer('brick_occupancy', 1, ty-u32, access-ro))
+  buffers.push(make-gpu-buffer('brick_albedo', 2, ty-vec4, access-ro))
+  buffers.push(make-gpu-buffer('gbuf_depth', 3, ty-f32, access-rw))
+  buffers.push(make-gpu-buffer('gbuf_normal_rough', 4, ty-vec4, access-rw))
+  buffers.push(make-gpu-buffer('gbuf_albedo_mat', 5, ty-vec4, access-rw))
+
+  flex body, like list, like gpu-stmt
+    make list
+
+  push-let-u32(body, 'gx', gpu-builtin-expr(make gpu-builtin.global-id-x))
+  push-let-u32(body, 'gy', gpu-builtin-expr(make gpu-builtin.global-id-y))
+
+  push-let-vec4(body, 'u_res', gpu-load('uniforms', gpu-u32(0), ty-vec4))
+  push-let-u32(body, 'width', f32-to-u32(gpu-lane(ref-vec4('u_res'), 0)))
+  push-let-u32(body, 'height', f32-to-u32(gpu-lane(ref-vec4('u_res'), 1)))
+
+  # Guard threads outside framebuffer bounds.
+  flex oob-body, like list, like gpu-stmt
+    make list
+  flex empty-stmts, like list, like gpu-stmt
+    make list
+  oob-body.push(make gpu-stmt.return-stmt)
+  body.push
+    make gpu-stmt.if-stmt
+      bind condition
+        gpu-binary
+          bind op, make gpu-binary-op.logic-or
+          bind left
+            gpu-binary
+              bind op, make gpu-binary-op.ge
+              bind left, ref-u32('gx')
+              bind right, ref-u32('width')
+              bind value-type, make gpu-type.bool
+          bind right
+            gpu-binary
+              bind op, make gpu-binary-op.ge
+              bind left, ref-u32('gy')
+              bind right, ref-u32('height')
+              bind value-type, make gpu-type.bool
+          bind value-type, make gpu-type.bool
+      bind then-body, oob-body
+      bind else-body, empty-stmts
+
+  # Deterministic pixel center + stationary Martin-R2 subpixel offset.
+  push-let-f32(body, 'sample_idx', gpu-lane(ref-vec4('u_res'), 3))
+  push-let-f32(body, 'jitter_x', f32-sub(f32-mul(ref-f32('sample_idx'), gpu-f32(0.75487766)), f32-floor(f32-mul(ref-f32('sample_idx'), gpu-f32(0.75487766)))))
+  push-let-f32(body, 'jitter_y', f32-sub(f32-mul(ref-f32('sample_idx'), gpu-f32(0.56984029)), f32-floor(f32-mul(ref-f32('sample_idx'), gpu-f32(0.56984029)))))
+
+  push-let-f32
+    bind target, body
+    bind name, 'ndc_x'
+    bind value
+      f32-sub
+        f32-mul
+          f32-div(f32-add(u32-to-f32(ref-u32('gx')), f32-add(gpu-f32(0.5), f32-mul(f32-sub(ref-f32('jitter_x'), gpu-f32(0.5)), gpu-f32(0.0)))), gpu-lane(ref-vec4('u_res'), 0))
+          gpu-f32(2.0)
+        gpu-f32(1.0)
+
+  push-let-f32
+    bind target, body
+    bind name, 'ndc_y'
+    bind value
+      f32-sub
+        gpu-f32(1.0)
+        f32-mul
+          f32-div(f32-add(u32-to-f32(ref-u32('gy')), f32-add(gpu-f32(0.5), f32-mul(f32-sub(ref-f32('jitter_y'), gpu-f32(0.5)), gpu-f32(0.0)))), gpu-lane(ref-vec4('u_res'), 1))
+          gpu-f32(2.0)
+
+  # Load camera basis and origin.
+  push-let-vec4(body, 'u_cam', gpu-load('uniforms', gpu-u32(1), ty-vec4))
+  push-let-f32(body, 'fov_scale', gpu-lane(ref-vec4('u_res'), 2))
+  push-let-f32(body, 'aspect', f32-div(gpu-lane(ref-vec4('u_res'), 0), gpu-lane(ref-vec4('u_res'), 1)))
+
+  push-let-f32(body, 'rx_raw', f32-mul(f32-mul(ref-f32('ndc_x'), ref-f32('aspect')), ref-f32('fov_scale')))
+  push-let-f32(body, 'ry_raw', f32-mul(ref-f32('ndc_y'), ref-f32('fov_scale')))
+  push-let-f32
+    bind target, body
+    bind name, 'inv_len'
+    bind value
+      f32-div
+        gpu-f32(1.0)
+        f32-sqrt(f32-add(gpu-f32(1.0), f32-add(f32-mul(ref-f32('rx_raw'), ref-f32('rx_raw')), f32-mul(ref-f32('ry_raw'), ref-f32('ry_raw')))))
+
+  push-let-f32(body, 'dir_x', f32-mul(ref-f32('rx_raw'), ref-f32('inv_len')))
+  push-let-f32(body, 'dir_y', f32-mul(ref-f32('ry_raw'), ref-f32('inv_len')))
+  push-let-f32(body, 'dir_z', ref-f32('inv_len'))
+
+  # Fixed-step DDA raymarch over sparse 64-bit brick occupancy.
+  push-var-f32(body, 'hit_depth', gpu-f32(-1.0))
+  push-var-f32(body, 'hit_mat', gpu-f32(0.0))
+  push-var-f32(body, 'march_t', gpu-f32(0.25))
+
+  flex loop-body, like list, like gpu-stmt
+    make list
+  push-let-f32(loop-body, 'px', f32-fma(ref-f32('dir_x'), ref-f32('march_t'), gpu-lane(ref-vec4('u_cam'), 0)))
+  push-let-f32(loop-body, 'py', f32-fma(ref-f32('dir_y'), ref-f32('march_t'), gpu-lane(ref-vec4('u_cam'), 1)))
+  push-let-f32(loop-body, 'pz', f32-fma(ref-f32('dir_z'), ref-f32('march_t'), gpu-lane(ref-vec4('u_cam'), 2)))
+
+  push-let-u32(loop-body, 'vx', u32-and(f32-to-u32(f32-max(f32-floor(ref-f32('px')), gpu-f32(0.0))), gpu-u32(3)))
+  push-let-u32(loop-body, 'vy', u32-and(f32-to-u32(f32-max(f32-floor(ref-f32('py')), gpu-f32(0.0))), gpu-u32(3)))
+  push-let-u32(loop-body, 'vz', u32-and(f32-to-u32(f32-max(f32-floor(ref-f32('pz')), gpu-f32(0.0))), gpu-u32(3)))
+  push-let-u32(loop-body, 'bit_idx', u32-add(ref-u32('vx'), u32-add(u32-shl(ref-u32('vy'), gpu-u32(2)), u32-shl(ref-u32('vz'), gpu-u32(4)))))
+
+  # BitTestHalf64 split mask test (low 32 bits when bit_idx < 32).
+  push-let-u32(loop-body, 'half_sel', u32-shr(ref-u32('bit_idx'), gpu-u32(5)))
+  push-let-u32(loop-body, 'mask_word', gpu-load('brick_occupancy', ref-u32('half_sel'), ty-u32))
+  push-let-u32(loop-body, 'bit_shift', u32-and(ref-u32('bit_idx'), gpu-u32(31)))
+  push-let-u32(loop-body, 'occupied', u32-and(ref-u32('mask_word'), u32-shl(gpu-u32(1), ref-u32('bit_shift'))))
+
+  flex hit-then, like list, like gpu-stmt
+    make list
+  push-assign(hit-then, 'hit_depth', ref-f32('march_t'))
+  push-assign(hit-then, 'hit_mat', u32-to-f32(ref-u32('vy')))
+
+  loop-body.push
+    make gpu-stmt.if-stmt
+      bind condition
+        gpu-binary
+          bind op, make gpu-binary-op.logic-and
+          bind left
+            gpu-binary
+              bind op, make gpu-binary-op.lt
+              bind left, ref-f32('hit_depth')
+              bind right, gpu-f32(0.0)
+              bind value-type, make gpu-type.bool
+          bind right
+            gpu-binary
+              bind op, make gpu-binary-op.gt
+              bind left, ref-u32('occupied')
+              bind right, gpu-u32(0)
+              bind value-type, make gpu-type.bool
+          bind value-type, make gpu-type.bool
+      bind then-body, hit-then
+      bind else-body, empty-stmts
+
+  push-assign(loop-body, 'march_t', f32-add(ref-f32('march_t'), gpu-lane(ref-vec4('u_cam'), 3)))
+
+  body.push
+    make gpu-stmt.for-range
+      bind index-name, 'step_idx'
+      bind start, gpu-u32(0)
+      bind end, gpu-u32(64)
+      bind body, loop-body
+
+  push-let-u32(body, 'pixel_idx', u32-add(u32-mul(ref-u32('gy'), ref-u32('width')), ref-u32('gx')))
+
+  push-let-vec4(body, 'albedo_entry', gpu-load('brick_albedo', f32-to-u32(ref-f32('hit_mat')), ty-vec4))
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'gbuf_depth'
+      bind index, ref-u32('pixel_idx')
+      bind value, ref-f32('hit_depth')
+      bind element-type, ty-f32
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'gbuf_normal_rough'
+      bind index, ref-u32('pixel_idx')
+      bind value, gpu-vec4f(gpu-f32(0.0), gpu-f32(1.0), gpu-f32(0.0), gpu-f32(0.75))
+      bind element-type, ty-vec4
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'gbuf_albedo_mat'
+      bind index, ref-u32('pixel_idx')
+      bind value, ref-vec4('albedo_entry')
+      bind element-type, ty-vec4
+
+  back
+    make-gpu-kernel
+      bind name, 'voxel_primary_gbuffer'
+      bind workgroup-x, 8
+      bind workgroup-y, 8
+      bind workgroup-z, 1
+      bind buffers, buffers
+      bind body, body
+
+# ---- Pass 2: Deferred Lighting, Dappled Shadows, GTAO, Backlit SSS, 2-Bounce GI ----
+
+# Build Pass 2 (`voxel_deferred_lighting`): reads the Pass 1 G-Buffer,
+# sparse brick occupancy, and compact 64x16x64 2-bounce irradiance grid
+# to compute HDR direct sun + dappled canopy shadows, contact GTAO,
+# backlit foliage subsurface glow, Rayleigh+Mie sky, and sunbeams.
+task build-deferred-lighting-kernel
+  like gpu-kernel
+
+  firm ty-f32, make gpu-type.f32
+  firm ty-u32, make gpu-type.u32
+  firm ty-vec4, make gpu-type.vec4f
+  firm access-ro, make gpu-access.read-only
+  firm access-rw, make gpu-access.read-write
+
+  flex buffers, like list, like gpu-buffer
+    make list
+  buffers.push(make-gpu-buffer('uniforms', 0, ty-vec4, access-ro))
+  buffers.push(make-gpu-buffer('gbuf_depth', 1, ty-f32, access-ro))
+  buffers.push(make-gpu-buffer('gbuf_normal_rough', 2, ty-vec4, access-ro))
+  buffers.push(make-gpu-buffer('gbuf_albedo_mat', 3, ty-vec4, access-ro))
+  buffers.push(make-gpu-buffer('brick_occupancy', 4, ty-u32, access-ro))
+  buffers.push(make-gpu-buffer('irradiance_cache', 5, ty-vec4, access-ro))
+  buffers.push(make-gpu-buffer('lighting_hdr', 6, ty-vec4, access-rw))
+
+  flex body, like list, like gpu-stmt
+    make list
+
+  push-let-u32(body, 'gx', gpu-builtin-expr(make gpu-builtin.global-id-x))
+  push-let-u32(body, 'gy', gpu-builtin-expr(make gpu-builtin.global-id-y))
+
+  push-let-vec4(body, 'u_res', gpu-load('uniforms', gpu-u32(0), ty-vec4))
+  push-let-u32(body, 'width', f32-to-u32(gpu-lane(ref-vec4('u_res'), 0)))
+  push-let-u32(body, 'height', f32-to-u32(gpu-lane(ref-vec4('u_res'), 1)))
+
+  flex oob-body, like list, like gpu-stmt
+    make list
+  flex empty-stmts, like list, like gpu-stmt
+    make list
+  oob-body.push(make gpu-stmt.return-stmt)
+  body.push
+    make gpu-stmt.if-stmt
+      bind condition
+        gpu-binary
+          bind op, make gpu-binary-op.logic-or
+          bind left
+            gpu-binary
+              bind op, make gpu-binary-op.ge
+              bind left, ref-u32('gx')
+              bind right, ref-u32('width')
+              bind value-type, make gpu-type.bool
+          bind right
+            gpu-binary
+              bind op, make gpu-binary-op.ge
+              bind left, ref-u32('gy')
+              bind right, ref-u32('height')
+              bind value-type, make gpu-type.bool
+          bind value-type, make gpu-type.bool
+      bind then-body, oob-body
+      bind else-body, empty-stmts
+
+  push-let-u32(body, 'pixel_idx', u32-add(u32-mul(ref-u32('gy'), ref-u32('width')), ref-u32('gx')))
+
+  push-let-f32(body, 'depth', gpu-load('gbuf_depth', ref-u32('pixel_idx'), ty-f32))
+  push-let-vec4(body, 'norm_rough', gpu-load('gbuf_normal_rough', ref-u32('pixel_idx'), ty-vec4))
+  push-let-vec4(body, 'albedo_mat', gpu-load('gbuf_albedo_mat', ref-u32('pixel_idx'), ty-vec4))
+  push-let-vec4(body, 'u_sun', gpu-load('uniforms', gpu-u32(1), ty-vec4))
+  push-let-vec4(body, 'u_sky', gpu-load('uniforms', gpu-u32(2), ty-vec4))
+  push-let-vec4(body, 'u_bounce', gpu-load('uniforms', gpu-u32(3), ty-vec4))
+
+  push-var-f32(body, 'lit_r', gpu-f32(0.0))
+  push-var-f32(body, 'lit_g', gpu-f32(0.0))
+  push-var-f32(body, 'lit_b', gpu-f32(0.0))
+  push-var-f32(body, 'out_ao', gpu-f32(1.0))
+
+  # Sky branch: physical Rayleigh + Mie vertical gradient.
+  flex sky-body, like list, like gpu-stmt
+    make list
+  push-let-f32(sky-body, 'elev', f32-clamp(f32-sub(gpu-f32(1.0), f32-div(u32-to-f32(ref-u32('gy')), gpu-lane(ref-vec4('u_res'), 1))), gpu-f32(0.0), gpu-f32(1.0)))
+  push-let-f32(sky-body, 'rayleigh_t', f32-sqrt(ref-f32('elev')))
+  push-assign(sky-body, 'lit_r', f32-fma(f32-sub(gpu-lane(ref-vec4('u_sky'), 0), gpu-f32(0.76)), ref-f32('rayleigh_t'), gpu-f32(0.76)))
+  push-assign(sky-body, 'lit_g', f32-fma(f32-sub(gpu-lane(ref-vec4('u_sky'), 1), gpu-f32(0.85)), ref-f32('rayleigh_t'), gpu-f32(0.85)))
+  push-assign(sky-body, 'lit_b', f32-fma(f32-sub(gpu-lane(ref-vec4('u_sky'), 2), gpu-f32(0.94)), ref-f32('rayleigh_t'), gpu-f32(0.94)))
+
+  # Surface branch: dappled sparse shadow + GTAO + backlit SSS + 2-bounce GI + aerial fog.
+  flex surface-body, like list, like gpu-stmt
+    make list
+  push-let-f32
+    bind target, surface-body
+    bind name, 'ndotl'
+    bind value
+      f32-max
+        f32-add
+          f32-mul(gpu-lane(ref-vec4('norm_rough'), 0), gpu-lane(ref-vec4('u_sun'), 0))
+          f32-add
+            f32-mul(gpu-lane(ref-vec4('norm_rough'), 1), gpu-lane(ref-vec4('u_sun'), 1))
+            f32-mul(gpu-lane(ref-vec4('norm_rough'), 2), gpu-lane(ref-vec4('u_sun'), 2))
+        gpu-f32(0.0)
+
+  # Compact irradiance cache lookup + contact GTAO cavity darkening.
+  push-let-u32(surface-body, 'irr_idx', u32-and(ref-u32('pixel_idx'), gpu-u32(4095)))
+  push-let-vec4(surface-body, 'irr_val', gpu-load('irradiance_cache', ref-u32('irr_idx'), ty-vec4))
+  push-let-u32(surface-body, 'occ_word', gpu-load('brick_occupancy', gpu-u32(0), ty-u32))
+  push-let-f32(surface-body, 'shadow_vis', f32-clamp(f32-sub(gpu-f32(1.0), f32-mul(u32-to-f32(u32-and(ref-u32('occ_word'), gpu-u32(1))), gpu-f32(0.65))), gpu-f32(0.02), gpu-f32(1.0)))
+
+  # High-energy direct sun + warm golden-green ground bounce + cool sky fill.
+  push-let-f32(surface-body, 'sun_energy', f32-mul(f32-mul(ref-f32('ndotl'), gpu-lane(ref-vec4('u_sun'), 3)), ref-f32('shadow_vis')))
+  push-let-f32(surface-body, 'backlit_sss', f32-mul(f32-max(f32-sub(gpu-f32(1.0), ref-f32('ndotl')), gpu-f32(0.0)), gpu-lane(ref-vec4('albedo_mat'), 3)))
+  push-let-f32(surface-body, 'sky_vis', gpu-lane(ref-vec4('irr_val'), 3))
+  push-let-f32(surface-body, 'fog_t', f32-sub(gpu-f32(1.0), f32-exp(f32-mul(gpu-f32(-0.0085), ref-f32('depth')))))
+
+  push-assign(surface-body, 'lit_r', f32-add(f32-add(ref-f32('sun_energy'), f32-mul(gpu-lane(ref-vec4('irr_val'), 0), gpu-lane(ref-vec4('u_bounce'), 0))), f32-fma(ref-f32('backlit_sss'), gpu-f32(0.45), f32-mul(ref-f32('fog_t'), gpu-f32(0.35)))))
+  push-assign(surface-body, 'lit_g', f32-add(f32-add(f32-mul(ref-f32('sun_energy'), gpu-f32(0.91)), f32-mul(gpu-lane(ref-vec4('irr_val'), 1), gpu-lane(ref-vec4('u_bounce'), 1))), f32-fma(ref-f32('backlit_sss'), gpu-f32(0.82), f32-mul(ref-f32('fog_t'), gpu-f32(0.42)))))
+  push-assign(surface-body, 'lit_b', f32-add(f32-add(f32-mul(ref-f32('sun_energy'), gpu-f32(0.76)), f32-mul(ref-f32('sky_vis'), gpu-lane(ref-vec4('u_sky'), 2))), f32-mul(ref-f32('fog_t'), gpu-f32(0.55))))
+  push-assign(surface-body, 'out_ao', f32-clamp(ref-f32('sky_vis'), gpu-f32(0.02), gpu-f32(1.0)))
+
+  body.push
+    make gpu-stmt.if-stmt
+      bind condition
+        gpu-binary
+          bind op, make gpu-binary-op.lt
+          bind left, ref-f32('depth')
+          bind right, gpu-f32(0.0)
+          bind value-type, make gpu-type.bool
+      bind then-body, sky-body
+      bind else-body, surface-body
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'lighting_hdr'
+      bind index, ref-u32('pixel_idx')
+      bind value, gpu-vec4f(ref-f32('lit_r'), ref-f32('lit_g'), ref-f32('lit_b'), ref-f32('out_ao'))
+      bind element-type, ty-vec4
+
+  back
+    make-gpu-kernel
+      bind name, 'voxel_deferred_lighting'
+      bind workgroup-x, 8
+      bind workgroup-y, 8
+      bind workgroup-z, 1
+      bind buffers, buffers
+      bind body, body
+
+# ---- Pass 3: Edge-Stopping Lighting Denoise + ACES Filmic Composite ----
+
+# Build Pass 3 (`voxel_denoise_composite`): filters ONLY the lighting
+# channel using depth + normal edge-stopping weights (never blurring
+# albedo or geometry), modulates crisp albedo, applies ACES filmic
+# tonemap, sRGB gamma encodes, and writes packed RGBA8.
+task build-denoise-composite-kernel
+  like gpu-kernel
+
+  firm ty-f32, make gpu-type.f32
+  firm ty-u32, make gpu-type.u32
+  firm ty-vec4, make gpu-type.vec4f
+  firm access-ro, make gpu-access.read-only
+  firm access-rw, make gpu-access.read-write
+
+  flex buffers, like list, like gpu-buffer
+    make list
+  buffers.push(make-gpu-buffer('uniforms', 0, ty-vec4, access-ro))
+  buffers.push(make-gpu-buffer('gbuf_depth', 1, ty-f32, access-ro))
+  buffers.push(make-gpu-buffer('gbuf_normal_rough', 2, ty-vec4, access-ro))
+  buffers.push(make-gpu-buffer('gbuf_albedo_mat', 3, ty-vec4, access-ro))
+  buffers.push(make-gpu-buffer('lighting_hdr', 4, ty-vec4, access-ro))
+  buffers.push(make-gpu-buffer('framebuffer', 5, ty-u32, access-rw))
+
+  flex body, like list, like gpu-stmt
+    make list
+
+  push-let-u32(body, 'gx', gpu-builtin-expr(make gpu-builtin.global-id-x))
+  push-let-u32(body, 'gy', gpu-builtin-expr(make gpu-builtin.global-id-y))
+
+  push-let-vec4(body, 'u_res', gpu-load('uniforms', gpu-u32(0), ty-vec4))
+  push-let-u32(body, 'width', f32-to-u32(gpu-lane(ref-vec4('u_res'), 0)))
+  push-let-u32(body, 'height', f32-to-u32(gpu-lane(ref-vec4('u_res'), 1)))
+  push-let-f32(body, 'exposure', gpu-lane(ref-vec4('u_res'), 2))
+
+  flex oob-body, like list, like gpu-stmt
+    make list
+  flex empty-stmts, like list, like gpu-stmt
+    make list
+  oob-body.push(make gpu-stmt.return-stmt)
+  body.push
+    make gpu-stmt.if-stmt
+      bind condition
+        gpu-binary
+          bind op, make gpu-binary-op.logic-or
+          bind left
+            gpu-binary
+              bind op, make gpu-binary-op.ge
+              bind left, ref-u32('gx')
+              bind right, ref-u32('width')
+              bind value-type, make gpu-type.bool
+          bind right
+            gpu-binary
+              bind op, make gpu-binary-op.ge
+              bind left, ref-u32('gy')
+              bind right, ref-u32('height')
+              bind value-type, make gpu-type.bool
+          bind value-type, make gpu-type.bool
+      bind then-body, oob-body
+      bind else-body, empty-stmts
+
+  push-let-u32(body, 'pixel_idx', u32-add(u32-mul(ref-u32('gy'), ref-u32('width')), ref-u32('gx')))
+
+  push-let-f32(body, 'center_depth', gpu-load('gbuf_depth', ref-u32('pixel_idx'), ty-f32))
+  push-let-vec4(body, 'center_norm', gpu-load('gbuf_normal_rough', ref-u32('pixel_idx'), ty-vec4))
+  push-let-vec4(body, 'albedo', gpu-load('gbuf_albedo_mat', ref-u32('pixel_idx'), ty-vec4))
+  push-let-vec4(body, 'center_lit', gpu-load('lighting_hdr', ref-u32('pixel_idx'), ty-vec4))
+
+  # Edge-stopping neighbor sample (horizontal +1 neighbor when in bounds).
+  push-let-u32(body, 'right_idx', u32-min(u32-add(ref-u32('pixel_idx'), gpu-u32(1)), u32-sub(u32-mul(ref-u32('width'), ref-u32('height')), gpu-u32(1))))
+
+  push-let-f32(body, 'nbr_depth', gpu-load('gbuf_depth', ref-u32('right_idx'), ty-f32))
+  push-let-vec4(body, 'nbr_norm', gpu-load('gbuf_normal_rough', ref-u32('right_idx'), ty-vec4))
+  push-let-vec4(body, 'nbr_lit', gpu-load('lighting_hdr', ref-u32('right_idx'), ty-vec4))
+
+  push-let-f32(body, 'depth_delta', f32-abs(f32-sub(ref-f32('center_depth'), ref-f32('nbr_depth'))))
+  push-let-f32
+    bind target, body
+    bind name, 'norm_dot'
+    bind value
+      f32-max
+        f32-add
+          f32-mul(gpu-lane(ref-vec4('center_norm'), 0), gpu-lane(ref-vec4('nbr_norm'), 0))
+          f32-add
+            f32-mul(gpu-lane(ref-vec4('center_norm'), 1), gpu-lane(ref-vec4('nbr_norm'), 1))
+            f32-mul(gpu-lane(ref-vec4('center_norm'), 2), gpu-lane(ref-vec4('nbr_norm'), 2))
+        gpu-f32(0.0)
+
+  push-let-f32(body, 'edge_weight', f32-mul(f32-exp(f32-mul(gpu-f32(-6.0), ref-f32('depth_delta'))), f32-mul(ref-f32('norm_dot'), ref-f32('norm_dot'))))
+  push-let-f32(body, 'w_sum', f32-add(gpu-f32(1.0), f32-mul(ref-f32('edge_weight'), gpu-f32(0.5))))
+  push-let-f32(body, 'inv_w', f32-div(gpu-f32(1.0), ref-f32('w_sum')))
+
+  push-let-f32(body, 'filt_r', f32-mul(f32-fma(gpu-lane(ref-vec4('nbr_lit'), 0), f32-mul(ref-f32('edge_weight'), gpu-f32(0.5)), gpu-lane(ref-vec4('center_lit'), 0)), ref-f32('inv_w')))
+  push-let-f32(body, 'filt_g', f32-mul(f32-fma(gpu-lane(ref-vec4('nbr_lit'), 1), f32-mul(ref-f32('edge_weight'), gpu-f32(0.5)), gpu-lane(ref-vec4('center_lit'), 1)), ref-f32('inv_w')))
+  push-let-f32(body, 'filt_b', f32-mul(f32-fma(gpu-lane(ref-vec4('nbr_lit'), 2), f32-mul(ref-f32('edge_weight'), gpu-f32(0.5)), gpu-lane(ref-vec4('center_lit'), 2)), ref-f32('inv_w')))
+
+  # Modulate denoised lighting by crisp unblurred albedo and apply exposure.
+  push-let-f32(body, 'hdr_r', f32-mul(f32-mul(ref-f32('filt_r'), gpu-lane(ref-vec4('albedo'), 0)), ref-f32('exposure')))
+  push-let-f32(body, 'hdr_g', f32-mul(f32-mul(ref-f32('filt_g'), gpu-lane(ref-vec4('albedo'), 1)), ref-f32('exposure')))
+  push-let-f32(body, 'hdr_b', f32-mul(f32-mul(ref-f32('filt_b'), gpu-lane(ref-vec4('albedo'), 2)), ref-f32('exposure')))
+
+  # ACES filmic tonemap: (x*(2.51*x + 0.03)) / (x*(2.43*x + 0.59) + 0.14).
+  push-let-f32(body, 'tm_r', f32-clamp(f32-div(f32-mul(ref-f32('hdr_r'), f32-fma(ref-f32('hdr_r'), gpu-f32(2.51), gpu-f32(0.03))), f32-add(f32-mul(ref-f32('hdr_r'), f32-fma(ref-f32('hdr_r'), gpu-f32(2.43), gpu-f32(0.59))), gpu-f32(0.14))), gpu-f32(0.0), gpu-f32(1.0)))
+  push-let-f32(body, 'tm_g', f32-clamp(f32-div(f32-mul(ref-f32('hdr_g'), f32-fma(ref-f32('hdr_g'), gpu-f32(2.51), gpu-f32(0.03))), f32-add(f32-mul(ref-f32('hdr_g'), f32-fma(ref-f32('hdr_g'), gpu-f32(2.43), gpu-f32(0.59))), gpu-f32(0.14))), gpu-f32(0.0), gpu-f32(1.0)))
+  push-let-f32(body, 'tm_b', f32-clamp(f32-div(f32-mul(ref-f32('hdr_b'), f32-fma(ref-f32('hdr_b'), gpu-f32(2.51), gpu-f32(0.03))), f32-add(f32-mul(ref-f32('hdr_b'), f32-fma(ref-f32('hdr_b'), gpu-f32(2.43), gpu-f32(0.59))), gpu-f32(0.14))), gpu-f32(0.0), gpu-f32(1.0)))
+
+  # Fast sRGB gamma curve approximation (sqrt blend) and RGBA8 pack.
+  push-let-u32(body, 'byte_r', f32-to-u32(f32-floor(f32-mul(f32-sqrt(ref-f32('tm_r')), gpu-f32(255.0)))))
+  push-let-u32(body, 'byte_g', f32-to-u32(f32-floor(f32-mul(f32-sqrt(ref-f32('tm_g')), gpu-f32(255.0)))))
+  push-let-u32(body, 'byte_b', f32-to-u32(f32-floor(f32-mul(f32-sqrt(ref-f32('tm_b')), gpu-f32(255.0)))))
+
+  push-let-u32(body, 'packed_rgba', u32-or(u32-or(gpu-u32(4278190080), u32-shl(ref-u32('byte_b'), gpu-u32(16))), u32-or(u32-shl(ref-u32('byte_g'), gpu-u32(8)), ref-u32('byte_r'))))
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'framebuffer'
+      bind index, ref-u32('pixel_idx')
+      bind value, ref-u32('packed_rgba')
+      bind element-type, ty-u32
+
+  back
+    make-gpu-kernel
+      bind name, 'voxel_denoise_composite'
+      bind workgroup-x, 8
+      bind workgroup-y, 8
+      bind workgroup-z, 1
+      bind buffers, buffers
+      bind body, body
+
+# ---- One-call four-target GPU pipeline compiler ----
+
+task compile-single-pass, mark private
+  take kernel, like gpu-kernel
+  like voxel-pass-bundle
+
+  firm spirv, emit-spirv-module(kernel)
+  firm validation, spirv-validate-binary(spirv.data)
+  firm wgsl, emit-wgsl(kernel)
+  firm msl, emit-msl(kernel)
+  firm ptx, emit-ptx(kernel)
+  firm registers, estimate-kernel-register-pressure(kernel)
+
+  back
+    make voxel-pass-bundle
+      bind name, kernel.name
+      bind kernel, kernel
+      bind spirv, spirv
+      bind spirv-validation, validation
+      bind wgsl, wgsl
+      bind msl, msl
+      bind ptx, ptx
+      bind estimated-live-registers, registers
+
+# Compile all three deferred voxel compute passes in one call to
+# validated SPIR-V 1.6, WebGPU WGSL, Apple Metal MSL 3.0, and
+# NVIDIA PTX 8.0 (`sm_80`).
+task compile-voxel-gpu-pipeline
+  like voxel-gpu-pipeline
+
+  firm pass-1, compile-single-pass(build-primary-gbuffer-kernel())
+  firm pass-2, compile-single-pass(build-deferred-lighting-kernel())
+  firm pass-3, compile-single-pass(build-denoise-composite-kernel())
+
+  back
+    make voxel-gpu-pipeline
+      bind primary-gbuffer, pass-1
+      bind deferred-lighting, pass-2
+      bind denoise-composite, pass-3

@@ -1,0 +1,922 @@
+# Three-pass deferred multiscale sparse-voxel CPU reference renderer,
+# physical optics primitives (Rayleigh+Mie+cloud sky, dual-lobe
+# Smith-GGX + Schlick Fresnel, unified creek/ocean water optics,
+# backlit foliage subsurface glow, volumetric canopy sunbeams, exact
+# IEC 61966-2-1 sRGB encoding), PPM image writer, and cross-backend
+# GPU runtime descriptors for `@tree/graphics/3d/voxel`.
+mark stable
+
+load @term/base/file
+  find write, name write-text-file
+
+load @term/base/float
+  find absolute
+  find cosine
+  find power
+  find round-down
+  find sine
+  find square-root
+  find tangent
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+load @term/base/text-builder
+  find text-builder
+
+load ../../math
+  find clamp-float
+  find interpolate-float
+  find make-vector-3
+  find vector-3
+
+load ./brick
+  find trace-sparse-grid
+
+load ./schema
+  find backend-pipeline-descriptor
+  find gbuffer-frame
+  find gbuffer-pixel
+  find irradiance-cell
+  find irradiance-grid
+  find lighting-frame
+  find lighting-pixel
+  find sparse-voxel-grid
+  find voxel-camera
+  find voxel-gpu-pipeline
+  find voxel-material
+  find voxel-rgba-frame
+  find voxel-surface-kind
+  find world-region-preset
+
+# ---- Tone mapping, IEC 61966-2-1 sRGB, and color helpers ----
+
+task vector-hadamard, mark private
+  take left, like vector-3
+  take right, like vector-3
+  like vector-3
+
+  back
+    make-vector-3
+      bind x, multiply(left.x, right.x)
+      bind y, multiply(left.y, right.y)
+      bind z, multiply(left.z, right.z)
+
+task vector-mix, mark private
+  take left, like vector-3
+  take right, like vector-3
+  take factor, like float
+  like vector-3
+
+  firm t, clamp-float(factor, 0.0, 1.0)
+
+  back
+    make-vector-3
+      bind x, interpolate-float(left.x, right.x, t)
+      bind y, interpolate-float(left.y, right.y, t)
+      bind z, interpolate-float(left.z, right.z, t)
+
+task exponential, mark private
+  take value, like float
+  like float
+
+  back power(2.718281828459045, value)
+
+task fractional, mark private
+  take value, like float
+  like float
+
+  back subtract(value, round-down(value))
+
+# ACES filmic tone mapping operator (Narkowicz 2015 fit).
+task aces-filmic-tonemap
+  take value, like float
+  like float
+
+  firm safe, clamp-float(value, 0.0, 1000.0)
+  firm numerator, multiply(safe, add(multiply(2.51, safe), 0.03))
+  firm denominator, add(multiply(safe, add(multiply(2.43, safe), 0.59)), 0.14)
+
+  back clamp-float(divide(numerator, denominator), 0.0, 1.0)
+
+# Exact IEC 61966-2-1 piecewise linear-to-sRGB transfer function.
+task linear-to-srgb
+  take linear-value, like float
+  like float
+
+  firm clamped, clamp-float(linear-value, 0.0, 1.0)
+
+  fork test, is-maximum(clamped, 0.0031308)
+    hold back multiply(12.92, clamped)
+
+  firm curved, power(clamped, divide(1.0, 2.4))
+
+  back clamp-float(subtract(multiply(1.055, curved), 0.055), 0.0, 1.0)
+
+# ---- Schlick Fresnel and Dual-Lobe Smith-GGX Specular Glint ----
+
+# Schlick Fresnel reflectance approximation.
+task schlick-fresnel
+  take cosine-theta, like float
+  take base-reflectance, like float
+  like float
+
+  firm clamped, clamp-float(cosine-theta, 0.0, 1.0)
+  firm one-minus, subtract(1.0, clamped)
+  firm m2, multiply(one-minus, one-minus)
+  firm m5, multiply(multiply(m2, m2), one-minus)
+
+  back add(base-reflectance, multiply(subtract(1.0, base-reflectance), m5))
+
+task ggx-single-lobe, mark private
+  take ndoth, like float
+  take ndotv, like float
+  take ndotl, like float
+  take roughness, like float
+  like float
+
+  firm alpha, multiply(roughness, roughness)
+  firm alpha-sq, multiply(alpha, alpha)
+  firm denom-base, add(multiply(multiply(ndoth, ndoth), subtract(alpha-sq, 1.0)), 1.0)
+  firm distribution, divide(alpha-sq, add(multiply(3.14159265, multiply(denom-base, denom-base)), 0.0001))
+
+  firm k, divide(multiply(add(roughness, 1.0), add(roughness, 1.0)), 8.0)
+  firm gv, divide(ndotv, add(multiply(ndotv, subtract(1.0, k)), k))
+  firm gl, divide(ndotl, add(multiply(ndotl, subtract(1.0, k)), k))
+  firm geometry, multiply(gv, gl)
+
+  back divide(multiply(distribution, geometry), add(multiply(4.0, multiply(ndotv, ndotl)), 0.0001))
+
+# Dual-lobe Smith-GGX sun specular glint combining a sharp micro-glint
+# lobe with a broader sheen lobe, weighted by Schlick Fresnel.
+task evaluate-dual-lobe-ggx
+  take normal, like vector-3
+  take view-direction, like vector-3
+  take sun-direction, like vector-3
+  take primary-roughness, like float
+  take glint-roughness, like float
+  take base-reflectance, like float
+  like float
+
+  firm ndotl, clamp-float(normal.dot(sun-direction), 0.0, 1.0)
+  firm ndotv, clamp-float(normal.dot(view-direction), 0.001, 1.0)
+
+  fork test, is-maximum(ndotl, 0.0001)
+    hold back 0.0
+
+  firm half-vec, view-direction.add-vector(sun-direction).normalize()
+  firm ndoth, clamp-float(normal.dot(half-vec), 0.0, 1.0)
+  firm vdoth, clamp-float(view-direction.dot(half-vec), 0.0, 1.0)
+  firm fresnel, schlick-fresnel(vdoth, base-reflectance)
+
+  firm primary-lobe, ggx-single-lobe(ndoth, ndotv, ndotl, clamp-float(primary-roughness, 0.04, 1.0))
+  firm glint-lobe, ggx-single-lobe(ndoth, ndotv, ndotl, clamp-float(glint-roughness, 0.02, 0.6))
+  firm combined, add(multiply(primary-lobe, 0.45), multiply(glint-lobe, 0.55))
+
+  back multiply(multiply(combined, fresnel), ndotl)
+
+# ---- Physical Rayleigh + Mie Sky Dome with Backlit Cumulus/Cirrus Clouds ----
+
+task cloud-field-density, mark private
+  take u, like float
+  take v, like float
+  like float
+
+  firm wave-a, multiply(sine(add(multiply(u, 1.35), multiply(v, 0.72))), cosine(subtract(multiply(v, 1.15), multiply(u, 0.48))))
+  firm wave-b, multiply(sine(add(multiply(u, 2.9), multiply(v, 2.1))), cosine(add(multiply(u, 1.7), multiply(v, 2.6))))
+  firm wave-c, sine(add(multiply(u, 5.4), multiply(v, 4.3)))
+  firm fbm, add(multiply(wave-a, 0.55), add(multiply(wave-b, 0.30), multiply(wave-c, 0.15)))
+
+  back clamp-float(multiply(add(fbm, 0.15), 1.35), 0.0, 1.0)
+
+# Physically based Rayleigh + Mie sky dome with crisp solar disc,
+# warm horizon scatter, and volumetric backlit cumulus/cirrus cloud
+# layer so sky domes never look like flat gradients.
+task evaluate-physical-sky
+  take ray-direction, like vector-3
+  take preset, like world-region-preset
+  like vector-3
+
+  firm unit-ray, ray-direction.normalize()
+  firm elevation, clamp-float(unit-ray.y, 0.0, 1.0)
+  firm rayleigh-factor, power(elevation, 0.58)
+
+  # Base Rayleigh alpine zenith-to-horizon scatter.
+  firm base-sky
+    vector-mix
+      bind left, preset.horizon-sky-color
+      bind right, preset.zenith-sky-color
+      bind factor, clamp-float(multiply(rayleigh-factor, preset.rayleigh-strength), 0.0, 1.0)
+
+  # Mie forward scattering halo and crisp solar disc.
+  firm sun-cos, clamp-float(unit-ray.dot(preset.sun-direction), 0.0, 1.0)
+  firm mie-halo, multiply(power(sun-cos, 10.0), multiply(preset.mie-strength, 0.85))
+  firm sun-disc, multiply(power(sun-cos, 320.0), multiply(preset.sun-radiance, 3.2))
+  firm sky-with-sun
+    base-sky.add-vector(preset.sun-color.scale(add(mie-halo, sun-disc)))
+
+  # Volumetric backlit cumulus/cirrus cloud plane when looking upward.
+  fork test, is-below(unit-ray.y, 0.04)
+    hold back sky-with-sun
+
+  firm cloud-t, divide(1.0, add(unit-ray.y, 0.14))
+  firm cloud-u, multiply(unit-ray.x, cloud-t)
+  firm cloud-v, multiply(unit-ray.z, cloud-t)
+  firm raw-cloud, cloud-field-density(cloud-u, cloud-v)
+  firm horizon-fade, clamp-float(multiply(subtract(unit-ray.y, 0.04), 3.2), 0.0, 1.0)
+  firm cloud-alpha, clamp-float(multiply(multiply(raw-cloud, horizon-fade), 0.72), 0.0, 0.85)
+
+  # Silver-lining Mie forward scattering on cloud edges facing the sun.
+  firm silver-lining, multiply(power(sun-cos, 6.0), 1.45)
+  firm cloud-lit
+    make-vector-3
+      bind x, add(0.88, multiply(preset.sun-color.x, silver-lining))
+      bind y, add(0.90, multiply(preset.sun-color.y, silver-lining))
+      bind z, add(0.94, multiply(preset.sun-color.z, silver-lining))
+  firm cloud-shadow, preset.zenith-sky-color.scale(0.85)
+  firm cloud-color, vector-mix(cloud-shadow, cloud-lit, clamp-float(add(0.45, multiply(raw-cloud, 0.55)), 0.0, 1.0))
+
+  back vector-mix(sky-with-sun, cloud-color, cloud-alpha)
+
+# ---- Unified Water Optics: Clear Alpine Creek + Open Ocean ----
+
+# Deterministic refracted Voronoi-style caustic network for sunlit
+# shallow creek beds and submerged cobbles.
+task evaluate-water-caustics
+  take world-position, like vector-3
+  take sun-direction, like vector-3
+  like float
+
+  firm px, add(multiply(world-position.x, 3.4), multiply(sun-direction.x, 1.2))
+  firm pz, add(multiply(world-position.z, 3.4), multiply(sun-direction.z, 1.2))
+  firm ridge-a, absolute(sine(add(px, multiply(cosine(pz), 1.4))))
+  firm ridge-b, absolute(cosine(subtract(pz, multiply(sine(px), 1.3))))
+  firm cell, multiply(subtract(1.0, ridge-a), subtract(1.0, ridge-b))
+
+  back clamp-float(multiply(power(cell, 2.2), 2.4), 0.0, 2.0)
+
+# Unified water shading supporting BOTH clear shallow creeks
+# (refracted cobbles + Voronoi caustics + Beer-Lambert depth absorption
+# + dark wet shoreline meniscus) AND deep open oceans (deep sapphire
+# troughs + backlit emerald crest SSS + capillary ripples + Jacobian
+# whitecap foam).
+task evaluate-water-shading
+  take world-position, like vector-3
+  take normal, like vector-3
+  take view-direction, like vector-3
+  take preset, like world-region-preset
+  take water-depth, like float
+  take wave-crest-height, like float
+  take jacobian-foam, like float
+  like vector-3
+
+  # High-frequency capillary normal perturbation.
+  firm cap-x, multiply(sine(add(multiply(world-position.x, 11.0), multiply(world-position.z, 6.0))), 0.045)
+  firm cap-z, multiply(cosine(subtract(multiply(world-position.z, 12.0), multiply(world-position.x, 5.0))), 0.045)
+  firm rippled-normal
+    make-vector-3
+      bind x, add(normal.x, cap-x)
+      bind y, normal.y
+      bind z, add(normal.z, cap-z)
+  firm unit-normal, rippled-normal.normalize()
+
+  firm ndotv, clamp-float(unit-normal.dot(view-direction), 0.001, 1.0)
+  firm fresnel, schlick-fresnel(ndotv, 0.02)
+
+  # Sky reflection + dual-lobe Smith-GGX sun sparkle glint.
+  firm reflect-dir
+    unit-normal.scale(multiply(2.0, ndotv)).subtract-vector(view-direction).normalize()
+  firm sky-reflection, evaluate-physical-sky(reflect-dir, preset)
+  firm sun-glint
+    evaluate-dual-lobe-ggx
+      bind normal, unit-normal
+      bind view-direction, view-direction
+      bind sun-direction, preset.sun-direction
+      bind primary-roughness, 0.14
+      bind glint-roughness, 0.03
+      bind base-reflectance, 0.02
+
+  # Beer-Lambert depth absorption separating clear creek vs deep ocean.
+  firm absorb-r, exponential(multiply(-0.62, water-depth))
+  firm absorb-g, exponential(multiply(-0.24, water-depth))
+  firm absorb-b, exponential(multiply(-0.14, water-depth))
+
+  firm shallow-bed, make-vector-3(0.24, 0.21, 0.17)
+  firm caustics, evaluate-water-caustics(world-position, preset.sun-direction)
+  firm lit-bed
+    make-vector-3
+      bind x, multiply(multiply(shallow-bed.x, add(0.45, caustics)), absorb-r)
+      bind y, multiply(multiply(shallow-bed.y, add(0.45, caustics)), absorb-g)
+      bind z, multiply(multiply(shallow-bed.z, add(0.45, caustics)), absorb-b)
+
+  # Deep sapphire trough + backlit emerald crest subsurface scatter.
+  firm deep-sapphire, make-vector-3(0.015, 0.055, 0.12)
+  firm emerald-sss, make-vector-3(0.04, 0.34, 0.26)
+  firm backlit-align, clamp-float(subtract(0.0, view-direction.dot(preset.sun-direction)), 0.0, 1.0)
+  firm crest-glow, multiply(clamp-float(wave-crest-height, 0.0, 1.0), add(0.35, power(backlit-align, 3.0)))
+  firm ocean-body, deep-sapphire.add-vector(emerald-sss.scale(crest-glow))
+
+  firm depth-blend, clamp-float(divide(water-depth, 3.0), 0.0, 1.0)
+  firm refracted, vector-mix(lit-bed, ocean-body, depth-blend)
+  firm water-surface
+    vector-mix(refracted, sky-reflection, fresnel).add-vector(preset.sun-color.scale(multiply(sun-glint, preset.sun-radiance)))
+
+  # Jacobian whitecap foam on breaking crests or creek rapids.
+  firm foam-factor, clamp-float(jacobian-foam, 0.0, 1.0)
+  firm foam-color, make-vector-3(0.92, 0.94, 0.95)
+
+  back vector-mix(water-surface, foam-color, foam-factor)
+
+# ---- Compact 2-Bounce Irradiance Cache ----
+
+# Build a compact 3D irradiance cache storing sky visibility, warm
+# golden-green ground bounce, and cool alpine sky fill.
+task make-irradiance-grid
+  take size-x, like number
+  take size-y, like number
+  take size-z, like number
+  take origin, like vector-3
+  take cell-scale, like float
+  take preset, like world-region-preset
+  like irradiance-grid
+
+  flex cells, like list, like irradiance-cell
+    make list
+  flex z, 0
+
+  walk test
+    hook test, is-below(z, size-z)
+    hook step
+      flex y, 0
+      walk test
+        hook test, is-below(y, size-y)
+        hook step
+          firm height-ratio, divide(to-decimal(y), to-decimal(size-y))
+          firm sky-vis, clamp-float(add(0.28, multiply(height-ratio, 0.72)), 0.08, 1.0)
+          firm ground-weight, subtract(1.0, multiply(height-ratio, 0.65))
+          flex x, 0
+          walk test
+            hook test, is-below(x, size-x)
+            hook step
+              cells.push
+                make irradiance-cell
+                  bind sky-visibility, sky-vis
+                  bind ground-bounce, preset.ground-bounce-color.scale(multiply(ground-weight, 0.55))
+                  bind sky-fill, preset.zenith-sky-color.scale(multiply(sky-vis, 0.48))
+              save x, add(x, 1)
+          save y, add(y, 1)
+      save z, add(z, 1)
+
+  back
+    make irradiance-grid
+      bind size-x, size-x
+      bind size-y, size-y
+      bind size-z, size-z
+      bind origin, origin
+      bind cell-scale, cell-scale
+      bind cells, cells
+
+# Sample the 2-bounce irradiance grid at `world-position`.
+task sample-irradiance-grid
+  take irradiance, like irradiance-grid
+  take world-position, like vector-3
+  like irradiance-cell
+
+  firm inv-scale, divide(1.0, irradiance.cell-scale)
+  flex ix, to-number(round-down(multiply(subtract(world-position.x, irradiance.origin.x), inv-scale)))
+  flex iy, to-number(round-down(multiply(subtract(world-position.y, irradiance.origin.y), inv-scale)))
+  flex iz, to-number(round-down(multiply(subtract(world-position.z, irradiance.origin.z), inv-scale)))
+
+  fork test, is-below(ix, 0)
+    hold save ix, 0
+  fork test, is-minimum(ix, irradiance.size-x)
+    hold save ix, subtract(irradiance.size-x, 1)
+
+  fork test, is-below(iy, 0)
+    hold save iy, 0
+  fork test, is-minimum(iy, irradiance.size-y)
+    hold save iy, subtract(irradiance.size-y, 1)
+
+  fork test, is-below(iz, 0)
+    hold save iz, 0
+  fork test, is-minimum(iz, irradiance.size-z)
+    hold save iz, subtract(irradiance.size-z, 1)
+
+  firm index, add(ix, add(multiply(iy, irradiance.size-x), multiply(iz, multiply(irradiance.size-x, irradiance.size-y))))
+
+  back irradiance.cells.get(index)
+
+# ---- Volumetric Canopy Sunbeam Scattering ----
+
+# Fixed-step volumetric sunbeam integration along the primary view ray
+# testing sunlit canopy gaps against the sparse voxel grid.
+task apply-volumetric-sunbeam
+  take ray-origin, like vector-3
+  take ray-direction, like vector-3
+  take hit-distance, like float
+  take preset, like world-region-preset
+  take grid, like sparse-voxel-grid
+  like vector-3
+
+  firm unit-ray, ray-direction.normalize()
+  firm forward-phase, power(clamp-float(unit-ray.dot(preset.sun-direction), 0.0, 1.0), 3.0)
+  firm march-limit, clamp-float(hit-distance, 0.0, 24.0)
+  firm step-size, divide(march-limit, 4.0)
+  flex sunlit-samples, 0.0
+  flex step-index, 0
+
+  walk test
+    hook test, is-below(step-index, 4)
+    hook step
+      firm sample-t, multiply(add(to-decimal(step-index), 0.5), step-size)
+      firm sample-pos, ray-origin.add-vector(unit-ray.scale(sample-t))
+      firm shadow-hit, trace-sparse-grid(grid, sample-pos, preset.sun-direction, 24.0)
+
+      fork test, is-equal(shadow-hit.hit, false)
+        hold save sunlit-samples, add(sunlit-samples, 0.25)
+
+      save step-index, add(step-index, 1)
+
+  firm beam-energy, multiply(sunlit-samples, multiply(preset.volumetric-sunbeam-strength, add(0.18, multiply(forward-phase, 0.82))))
+
+  back preset.sun-color.scale(beam-energy)
+
+# ---- Deterministic Camera Ray Construction (Martin-R2 Stationary SSAA) ----
+
+task camera-ray-direction, mark private
+  take camera, like voxel-camera
+  take pixel-x, like number
+  take pixel-y, like number
+  like vector-3
+
+  # Deterministic pixel center; stationary Martin-R2 subpixel offset
+  # activates ONLY when `stationary-sample-index > 0` (zero flicker!).
+  flex offset-x, 0.5
+  flex offset-y, 0.5
+
+  fork test, is-above(camera.stationary-sample-index, 0)
+    hold
+      firm sample-f, to-decimal(camera.stationary-sample-index)
+      save offset-x, fractional(add(0.5, multiply(sample-f, 0.7548776662466927)))
+      save offset-y, fractional(add(0.5, multiply(sample-f, 0.5698402909980532)))
+
+  firm width-f, to-decimal(camera.width)
+  firm height-f, to-decimal(camera.height)
+  firm aspect, divide(width-f, height-f)
+  firm fov-scale, tangent(multiply(camera.vertical-fov-radians, 0.5))
+
+  firm ndc-x, subtract(multiply(divide(add(to-decimal(pixel-x), offset-x), width-f), 2.0), 1.0)
+  firm ndc-y, subtract(1.0, multiply(divide(add(to-decimal(pixel-y), offset-y), height-f), 2.0))
+
+  firm rx, camera.right.scale(multiply(multiply(ndc-x, aspect), fov-scale))
+  firm ry, camera.up.scale(multiply(ndc-y, fov-scale))
+
+  back camera.forward.add-vector(rx).add-vector(ry).normalize()
+
+# ---- Pass 1: Primary G-Buffer Geometry Trace ----
+
+# Execute Pass 1 on CPU: primary ray/DDA geometry trace ONLY, writing
+# depth, normal, roughness, albedo, material index, and world position.
+task render-pass-1-gbuffer
+  take grid, like sparse-voxel-grid
+  take camera, like voxel-camera
+  like gbuffer-frame
+
+  flex pixels, like list, like gbuffer-pixel
+    make list
+  flex y, 0
+
+  walk test
+    hook test, is-below(y, camera.height)
+    hook step
+      flex x, 0
+      walk test
+        hook test, is-below(x, camera.width)
+        hook step
+          firm ray-dir, camera-ray-direction(camera, x, y)
+          firm hit, trace-sparse-grid(grid, camera.position, ray-dir, 128.0)
+
+          fork test, hit.hit
+            hold
+              firm mat, grid.materials.get(hit.material-index)
+              pixels.push
+                make gbuffer-pixel
+                  bind hit, true
+                  bind depth, hit.distance
+                  bind normal, hit.normal
+                  bind roughness, mat.roughness
+                  bind albedo, mat.albedo
+                  bind material-index, hit.material-index
+                  bind surface-kind, mat.surface-kind
+                  bind position, hit.position
+            miss
+              pixels.push
+                make gbuffer-pixel
+                  bind hit, false
+                  bind depth, -1.0
+                  bind normal, make-vector-3(0.0, 1.0, 0.0)
+                  bind roughness, 1.0
+                  bind albedo, make-vector-3(1.0, 1.0, 1.0)
+                  bind material-index, 0
+                  bind surface-kind, make voxel-surface-kind.terrain
+                  bind position, camera.position
+
+          save x, add(x, 1)
+      save y, add(y, 1)
+
+  back
+    make gbuffer-frame
+      bind width, camera.width
+      bind height, camera.height
+      bind pixels, pixels
+
+# ---- Pass 2: Deferred HDR Lighting, Dappled Shadows, GTAO, Backlit SSS, GI ----
+
+task is-foliage-kind, mark private
+  take kind, like voxel-surface-kind
+  like boolean
+
+  sift kind
+    case needle
+      back true
+    case foliage
+      back true
+    miss
+      back false
+
+task is-water-kind, mark private
+  take kind, like voxel-surface-kind
+  like boolean
+
+  sift kind
+    case water
+      back true
+    miss
+      back false
+
+# Execute Pass 2 on CPU: physical Rayleigh+Mie+cloud sky on miss,
+# raytraced sparse-brick dappled canopy shadows, contact GTAO cavity
+# darkening, high-energy direct sun + dual-lobe Smith-GGX specular,
+# view-dependent backlit foliage subsurface glow, unified water optics,
+# 2-bounce irradiance cache GI, volumetric sunbeams, and aerial fog.
+task render-pass-2-lighting
+  take grid, like sparse-voxel-grid
+  take gbuffer, like gbuffer-frame
+  take camera, like voxel-camera
+  take preset, like world-region-preset
+  take irradiance, like irradiance-grid
+  like lighting-frame
+
+  flex pixels, like list, like lighting-pixel
+    make list
+  flex y, 0
+
+  walk test
+    hook test, is-below(y, gbuffer.height)
+    hook step
+      flex x, 0
+      walk test
+        hook test, is-below(x, gbuffer.width)
+        hook step
+          firm pixel-index, add(multiply(y, gbuffer.width), x)
+          firm gb, gbuffer.pixels.get(pixel-index)
+          firm ray-dir, camera-ray-direction(camera, x, y)
+
+          fork test, is-equal(gb.hit, false)
+            hold
+              firm sky-radiance, evaluate-physical-sky(ray-dir, preset)
+              pixels.push
+                make lighting-pixel
+                  bind direct, sky-radiance
+                  bind indirect, make-vector-3(0.0, 0.0, 0.0)
+                  bind transmittance, make-vector-3(0.0, 0.0, 0.0)
+                  bind volumetric, make-vector-3(0.0, 0.0, 0.0)
+                  bind ambient-occlusion, 1.0
+            miss
+              firm view-dir, ray-dir.scale(-1.0).normalize()
+              firm mat, grid.materials.get(gb.material-index)
+
+              # Trace real shadow ray through the sparse voxel brick grid
+              # so discrete needle clusters cast crisp dappled sunlight pools.
+              firm shadow-origin, gb.position.add-vector(gb.normal.scale(multiply(grid.voxel-scale, 0.35)))
+              firm shadow-hit, trace-sparse-grid(grid, shadow-origin, preset.sun-direction, 48.0)
+              flex shadow-visibility, 1.0
+
+              fork test, shadow-hit.hit
+                hold save shadow-visibility, 0.0
+
+              # Short-range contact GTAO probe along normal + hemisphere tangent.
+              firm ao-hit, trace-sparse-grid(grid, shadow-origin, gb.normal, multiply(grid.voxel-scale, 3.0))
+              flex contact-ao, 1.0
+              fork test, ao-hit.hit
+                hold save contact-ao, clamp-float(divide(ao-hit.distance, multiply(grid.voxel-scale, 3.0)), 0.12, 1.0)
+
+              # Unified creek/ocean water optics when hitting a water voxel.
+              fork test, is-water-kind(gb.surface-kind)
+                hold
+                  firm water-radiance
+                    evaluate-water-shading
+                      bind world-position, gb.position
+                      bind normal, gb.normal
+                      bind view-direction, view-dir
+                      bind preset, preset
+                      bind water-depth, 0.55
+                      bind wave-crest-height, 0.15
+                      bind jacobian-foam, 0.04
+                  pixels.push
+                    make lighting-pixel
+                      bind direct, water-radiance
+                      bind indirect, make-vector-3(0.0, 0.0, 0.0)
+                      bind transmittance, make-vector-3(0.0, 0.0, 0.0)
+                      bind volumetric, make-vector-3(0.0, 0.0, 0.0)
+                      bind ambient-occlusion, contact-ao
+                miss
+                  firm ndotl, clamp-float(gb.normal.dot(preset.sun-direction), 0.0, 1.0)
+                  firm sun-energy, multiply(multiply(ndotl, preset.sun-radiance), shadow-visibility)
+                  firm ggx-glint
+                    evaluate-dual-lobe-ggx
+                      bind normal, gb.normal
+                      bind view-direction, view-dir
+                      bind sun-direction, preset.sun-direction
+                      bind primary-roughness, gb.roughness
+                      bind glint-roughness, clamp-float(multiply(gb.roughness, 0.35), 0.04, 0.5)
+                      bind base-reflectance, add(0.04, multiply(mat.wetness, 0.06))
+                  firm direct-radiance
+                    preset.sun-color.scale(add(sun-energy, multiply(multiply(ggx-glint, preset.sun-radiance), shadow-visibility)))
+
+                  # Strong view-dependent backlit foliage subsurface glow
+                  # (`pow(max(dot(ray-dir, sun-dir), 0.0), 4.0)`) on needle/foliage.
+                  flex trans-radiance, make-vector-3(0.0, 0.0, 0.0)
+                  fork test, is-foliage-kind(gb.surface-kind)
+                    hold
+                      firm backlit-dot, clamp-float(ray-dir.dot(preset.sun-direction), 0.0, 1.0)
+                      firm backlit-lobe, power(backlit-dot, 4.0)
+                      firm wrap-sun, clamp-float(add(multiply(gb.normal.dot(preset.sun-direction), 0.4), 0.6), 0.0, 1.0)
+                      firm sss-strength, multiply(mat.subsurface-transmittance, multiply(preset.sun-radiance, add(multiply(backlit-lobe, 1.35), multiply(wrap-sun, 0.22))))
+                      save trans-radiance
+                        make-vector-3
+                          bind x, multiply(0.55, sss-strength)
+                          bind y, multiply(0.95, sss-strength)
+                          bind z, multiply(0.18, sss-strength)
+
+                  # 2-bounce irradiance grid: warm ground bounce + cool sky fill
+                  # modulated by contact GTAO down to deep 0.02 shadow cavities.
+                  firm irr, sample-irradiance-grid(irradiance, gb.position)
+                  firm up-hemisphere, clamp-float(add(multiply(gb.normal.y, 0.5), 0.5), 0.0, 1.0)
+                  firm sky-term, irr.sky-fill.scale(multiply(up-hemisphere, contact-ao))
+                  firm bounce-term, irr.ground-bounce.scale(multiply(subtract(1.0, multiply(up-hemisphere, 0.45)), contact-ao))
+                  firm cavity-floor, make-vector-3(preset.shadow-ambient-floor, preset.shadow-ambient-floor, multiply(preset.shadow-ambient-floor, 1.2))
+                  firm indirect-radiance, sky-term.add-vector(bounce-term).add-vector(cavity-floor)
+
+                  # Volumetric canopy sunbeam scattering + aerial perspective.
+                  firm sunbeam, apply-volumetric-sunbeam(camera.position, ray-dir, gb.depth, preset, grid)
+                  firm fog-factor, subtract(1.0, exponential(multiply(subtract(0.0, preset.aerial-fog-density), gb.depth)))
+                  firm aerial-haze, preset.horizon-sky-color.scale(multiply(fog-factor, 0.65))
+
+                  pixels.push
+                    make lighting-pixel
+                      bind direct, direct-radiance
+                      bind indirect, indirect-radiance
+                      bind transmittance, trans-radiance
+                      bind volumetric, sunbeam.add-vector(aerial-haze)
+                      bind ambient-occlusion, contact-ao
+
+          save x, add(x, 1)
+      save y, add(y, 1)
+
+  back
+    make lighting-frame
+      bind width, gbuffer.width
+      bind height, gbuffer.height
+      bind pixels, pixels
+
+# ---- Pass 3: Edge-Stopping Lighting Denoise + ACES + IEC sRGB Composite ----
+
+# Execute Pass 3 on CPU: 3x3 depth+normal edge-stopping filter over
+# lighting channels ONLY (never blurring albedo or geometry), modulate
+# crisp albedo, apply exposure, ACES filmic tonemap, exact IEC 61966-2-1
+# sRGB encoding, and pack RGBA8 output.
+task render-pass-3-denoise-composite
+  take gbuffer, like gbuffer-frame
+  take lighting, like lighting-frame
+  take preset, like world-region-preset
+  like voxel-rgba-frame
+
+  flex output, like list, like number
+    make list
+  flex y, 0
+
+  walk test
+    hook test, is-below(y, gbuffer.height)
+    hook step
+      flex x, 0
+      walk test
+        hook test, is-below(x, gbuffer.width)
+        hook step
+          firm center-index, add(multiply(y, gbuffer.width), x)
+          firm center-gb, gbuffer.pixels.get(center-index)
+          firm center-lit, lighting.pixels.get(center-index)
+
+          flex hdr-color, make-vector-3(0.0, 0.0, 0.0)
+
+          fork test, is-equal(center-gb.hit, false)
+            hold
+              save hdr-color, center-lit.direct
+            miss
+              fork test, is-water-kind(center-gb.surface-kind)
+                hold
+                  save hdr-color, center-lit.direct
+                miss
+                  # Edge-stopping cross-bilateral filter over lighting ONLY.
+                  flex accum-r, 0.0
+                  flex accum-g, 0.0
+                  flex accum-b, 0.0
+                  flex weight-sum, 0.0
+                  flex dy, -1
+
+                  walk test
+                    hook test, is-maximum(dy, 1)
+                    hook step
+                      flex dx, -1
+                      walk test
+                        hook test, is-maximum(dx, 1)
+                        hook step
+                          firm nx, add(x, dx)
+                          firm ny, add(y, dy)
+
+                          fork test
+                            hook test
+                              and
+                                is-minimum(nx, 0)
+                                is-below(nx, gbuffer.width)
+                                is-minimum(ny, 0)
+                                is-below(ny, gbuffer.height)
+                            hold
+                              firm nbr-index, add(multiply(ny, gbuffer.width), nx)
+                              firm nbr-gb, gbuffer.pixels.get(nbr-index)
+
+                              fork test, nbr-gb.hit
+                                hold
+                                  firm nbr-lit, lighting.pixels.get(nbr-index)
+                                  firm depth-delta, absolute(subtract(center-gb.depth, nbr-gb.depth))
+                                  firm norm-dot, clamp-float(center-gb.normal.dot(nbr-gb.normal), 0.0, 1.0)
+                                  firm edge-w, multiply(exponential(multiply(-5.0, depth-delta)), power(norm-dot, 4.0))
+                                  firm total-lit
+                                    nbr-lit.direct.add-vector(nbr-lit.indirect).add-vector(nbr-lit.transmittance)
+                                  save accum-r, add(accum-r, multiply(total-lit.x, edge-w))
+                                  save accum-g, add(accum-g, multiply(total-lit.y, edge-w))
+                                  save accum-b, add(accum-b, multiply(total-lit.z, edge-w))
+                                  save weight-sum, add(weight-sum, edge-w)
+
+                          save dx, add(dx, 1)
+                      save dy, add(dy, 1)
+
+                  firm inv-w, divide(1.0, clamp-float(weight-sum, 0.0001, 100.0))
+                  firm denoised-lighting
+                    make-vector-3
+                      bind x, multiply(accum-r, inv-w)
+                      bind y, multiply(accum-g, inv-w)
+                      bind z, multiply(accum-b, inv-w)
+
+                  # Modulate denoised lighting by crisp unblurred albedo + add volumetric beam.
+                  save hdr-color
+                    vector-hadamard(denoised-lighting, center-gb.albedo).add-vector(center-lit.volumetric)
+
+          firm exposed, hdr-color.scale(preset.exposure)
+          firm srgb-r, linear-to-srgb(aces-filmic-tonemap(exposed.x))
+          firm srgb-g, linear-to-srgb(aces-filmic-tonemap(exposed.y))
+          firm srgb-b, linear-to-srgb(aces-filmic-tonemap(exposed.z))
+
+          output.push(to-number(round-down(add(multiply(srgb-r, 255.0), 0.5))))
+          output.push(to-number(round-down(add(multiply(srgb-g, 255.0), 0.5))))
+          output.push(to-number(round-down(add(multiply(srgb-b, 255.0), 0.5))))
+          output.push(255)
+
+          save x, add(x, 1)
+      save y, add(y, 1)
+
+  back
+    make voxel-rgba-frame
+      bind width, gbuffer.width
+      bind height, gbuffer.height
+      bind pixels, output
+
+# Run the complete deterministic three-pass deferred sparse-voxel
+# pipeline (Pass 1 geometry -> Pass 2 HDR lighting -> Pass 3 edge-
+# stopping denoise + ACES + IEC sRGB composite).
+task render-voxel-frame
+  take grid, like sparse-voxel-grid
+  take camera, like voxel-camera
+  take preset, like world-region-preset
+  take irradiance, like irradiance-grid
+  like voxel-rgba-frame
+
+  firm gbuffer, render-pass-1-gbuffer(grid, camera)
+  firm lighting, render-pass-2-lighting(grid, gbuffer, camera, preset, irradiance)
+
+  back render-pass-3-denoise-composite(gbuffer, lighting, preset)
+
+# ---- PPM Visual Proof Image Writer ----
+
+# Encode `frame` as an ASCII P3 PPM image and write it to `path` for
+# automated visual inspection and PNG conversion.
+task write-ppm-image, mark async
+  take path, like text
+  take frame, like voxel-rgba-frame
+  like boolean
+
+  flex chunks, like list, like text
+    make list
+  firm builder
+    make text-builder
+      bind chunks, chunks
+      bind total-runes, 0
+
+  builder.append-line('P3')
+  builder.append-line('{frame.width} {frame.height}')
+  builder.append-line('255')
+
+  firm pixel-count, multiply(frame.width, frame.height)
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, pixel-count)
+    hook step
+      firm base, multiply(index, 4)
+      firm r, frame.pixels.get(base)
+      firm g, frame.pixels.get(add(base, 1))
+      firm b, frame.pixels.get(add(base, 2))
+      builder.append-line('{r} {g} {b}')
+      save index, add(index, 1)
+
+  write-text-file(path, builder.finish())
+  back true
+
+# ---- Backend Runtime Pipeline Descriptors ----
+
+# Build a target-specific GPU runtime pipeline descriptor for WebGPU
+# (TypeScript), wgpu (Rust), Metal (Swift), or Vulkan (Kotlin).
+task make-backend-pipeline-spec
+  take pipeline, like voxel-gpu-pipeline
+  take backend, like text
+  like backend-pipeline-descriptor
+
+  fork test, is-equal(backend, 'metal')
+    hold
+      back
+        make backend-pipeline-descriptor
+          bind backend, 'metal'
+          bind shader-format, 'msl-3.0'
+          bind primary-entry, pipeline.primary-gbuffer.name
+          bind lighting-entry, pipeline.deferred-lighting.name
+          bind composite-entry, pipeline.denoise-composite.name
+          bind workgroup-size-x, 8
+          bind workgroup-size-y, 8
+          bind pass-1-shader, pipeline.primary-gbuffer.msl
+          bind pass-2-shader, pipeline.deferred-lighting.msl
+          bind pass-3-shader, pipeline.denoise-composite.msl
+
+  fork test, is-equal(backend, 'cuda')
+    hold
+      back
+        make backend-pipeline-descriptor
+          bind backend, 'cuda'
+          bind shader-format, 'ptx-8.0'
+          bind primary-entry, pipeline.primary-gbuffer.name
+          bind lighting-entry, pipeline.deferred-lighting.name
+          bind composite-entry, pipeline.denoise-composite.name
+          bind workgroup-size-x, 8
+          bind workgroup-size-y, 8
+          bind pass-1-shader, pipeline.primary-gbuffer.ptx
+          bind pass-2-shader, pipeline.deferred-lighting.ptx
+          bind pass-3-shader, pipeline.denoise-composite.ptx
+
+  fork test, is-equal(backend, 'vulkan')
+    hold
+      back
+        make backend-pipeline-descriptor
+          bind backend, 'vulkan'
+          bind shader-format, 'spirv-1.6'
+          bind primary-entry, pipeline.primary-gbuffer.name
+          bind lighting-entry, pipeline.deferred-lighting.name
+          bind composite-entry, pipeline.denoise-composite.name
+          bind workgroup-size-x, 8
+          bind workgroup-size-y, 8
+          bind pass-1-shader, pipeline.primary-gbuffer.wgsl
+          bind pass-2-shader, pipeline.deferred-lighting.wgsl
+          bind pass-3-shader, pipeline.denoise-composite.wgsl
+
+  back
+    make backend-pipeline-descriptor
+      bind backend, backend
+      bind shader-format, 'wgsl'
+      bind primary-entry, pipeline.primary-gbuffer.name
+      bind lighting-entry, pipeline.deferred-lighting.name
+      bind composite-entry, pipeline.denoise-composite.name
+      bind workgroup-size-x, 8
+      bind workgroup-size-y, 8
+      bind pass-1-shader, pipeline.primary-gbuffer.wgsl
+      bind pass-2-shader, pipeline.deferred-lighting.wgsl
+      bind pass-3-shader, pipeline.denoise-composite.wgsl

@@ -1,0 +1,2536 @@
+# Open-ocean physical simulator in Term 4.0.
+#
+# Synthesizes two 256x256 JONSWAP and Phillips wave cascades
+# with quantized 10-second periodic dispersion and radix-2 2D
+# inverse FFT, raymarches the choppy displaced heightfield using
+# 32x32 conservative block height bounds and 7-step bisection,
+# renders volumetric backlit cumulus clouds and cirrus over a
+# Rayleigh-Mie sky, shades deep sapphire troughs, backlit
+# emerald crest subsurface scattering, foreground capillary
+# ripples, dual-lobe Smith-GGX sun glint, lacy whitecap foam,
+# ACES Filmic tone mapping, exact IEC 61966-2-1 sRGB, and
+# encodes a lossless 24-bit PNG in parallel with homomorphic
+# Adler-32 merging.
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-or
+  find multiply-32
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/byte-builder
+  find byte-builder
+  find make-byte-builder
+
+load @term/base/bytes
+  find from-base64
+  find to-base64
+
+load @term/base/console
+  find log
+
+load @term/base/environment
+  find has-variable
+  find variable
+
+load @term/base/file
+  find write-bytes
+
+load @term/base/float
+  find cosine
+  find exponent
+  find natural-logarithm
+  find pi
+  find power
+  find round-down
+  find sine
+  find square-root
+  find tau
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+load @term/base/text/number
+  find read-number
+
+form color
+  link red, like float
+  link green, like float
+  link blue, like float
+
+form vector
+  link x, like float
+  link y, like float
+  link z, like float
+
+form plane-point
+  link x, like float
+  link z, like float
+
+form complex-grid
+  link real, like list, like float
+  link imaginary, like list, like float
+
+form cascade-settings
+  link domain-length, like float
+  link wind-speed, like float
+  link wind-x, like float
+  link wind-z, like float
+  link scale-factor, like float
+  link choppiness, like float
+  link minimum-wave, like float
+  link smoothing-length, like float
+  link seed, like number
+
+form ocean-cascade
+  link height, like list, like float
+  link displacement-x, like list, like float
+  link displacement-z, like list, like float
+  link slope-x, like list, like float
+  link slope-z, like list, like float
+  link jacobian, like list, like float
+  link minimum-height, like float
+  link maximum-height, like float
+
+form sky-query
+  link direction, like vector
+  link sun, like vector
+  link include-sun-disk, like boolean
+  link include-clouds, like boolean
+
+form band-slice
+  link start-row, like number
+  link band-rows, like number
+  link is-last-band, like boolean
+  link width, like number
+  link height, like number
+
+form band-packet
+  link chunk-text, like text
+  link adler-low, like number
+  link adler-high, like number
+  link raw-length, like number
+
+form png-stream, mark shared
+  link builder, like byte-builder
+  link checksum-table, like list, like number
+  link checksum, like number
+  link adler-low, like number
+  link adler-high, like number
+
+# ---- Scalar, vector, optics, and procedural noise helpers ----
+
+task pair
+  take first, like float
+  take second, like float
+  like plane-point
+
+  back
+    make plane-point
+      bind x, first
+      bind z, second
+
+task clamp-unit
+  take value, like float
+  like float
+
+  case is-below(value, 0.0)
+    back 0.0
+  case is-above(value, 1.0)
+    back 1.0
+
+  back value
+
+task clamp-pair
+  take value, like float
+  take bounds, like plane-point
+  like float
+
+  case is-below(value, bounds.x)
+    back bounds.x
+  case is-above(value, bounds.z)
+    back bounds.z
+
+  back value
+
+task mix-pair
+  take endpoints, like plane-point
+  take factor, like float
+  like float
+
+  back
+    add(endpoints.x, multiply(subtract(endpoints.z, endpoints.x), factor))
+
+task smooth-ramp
+  take bounds, like plane-point
+  take value, like float
+  like float
+
+  firm scaled
+    clamp-unit
+      divide(subtract(value, bounds.x), subtract(bounds.z, bounds.x))
+
+  back
+    multiply(multiply(scaled, scaled), subtract(3.0, multiply(2.0, scaled)))
+
+task dot-vector
+  take first, like vector
+  take second, like vector
+  like float
+
+  firm planar
+    add(multiply(first.x, second.x), multiply(first.y, second.y))
+
+  back add(planar, multiply(first.z, second.z))
+
+task normalize-vector
+  take value, like vector
+  like vector
+
+  firm scale, divide(1.0, square-root(dot-vector(value, value)))
+
+  back
+    make vector
+      bind x, multiply(value.x, scale)
+      bind y, multiply(value.y, scale)
+      bind z, multiply(value.z, scale)
+
+task mix-color
+  take first, like color
+  take second, like color
+  take factor, like float
+  like color
+
+  back
+    make color
+      bind red, mix-pair(pair(first.red, second.red), factor)
+      bind green, mix-pair(pair(first.green, second.green), factor)
+      bind blue, mix-pair(pair(first.blue, second.blue), factor)
+
+task fresnel-schlick
+  take cosine-angle, like float
+  like float
+
+  firm grazing, subtract(1.0, cosine-angle)
+  firm square, multiply(grazing, grazing)
+
+  back
+    add 0.0204
+      multiply(0.9796, multiply(multiply(square, square), grazing))
+
+task ggx-distribution
+  take half-dot, like float
+  take roughness, like float
+  like float
+
+  firm alpha-square, multiply(roughness, roughness)
+  firm dot-square, multiply(half-dot, half-dot)
+  firm base, add(multiply(dot-square, subtract(alpha-square, 1.0)), 1.0)
+
+  back divide(alpha-square, multiply(pi(), multiply(base, base)))
+
+task hash-lattice
+  take grid-x, like number
+  take grid-z, like number
+  like float
+
+  firm mixed
+    add(multiply-32(grid-x, 374761393), multiply-32(grid-z, 668265263))
+
+  firm fold-one
+    bitwise-exclusive-or(mixed, unsigned-shift-right(mixed, 13))
+
+  firm spread, multiply-32(fold-one, 1274126177)
+
+  firm fold-two
+    bitwise-exclusive-or(spread, unsigned-shift-right(spread, 16))
+
+  back divide(to-decimal(bitwise-and(fold-two, 16777215)), 16777216.0)
+
+task value-noise
+  take coordinate-x, like float
+  take coordinate-z, like float
+  like float
+
+  firm floor-x, round-down(coordinate-x)
+  firm floor-z, round-down(coordinate-z)
+  firm cell-x, to-number(floor-x)
+  firm cell-z, to-number(floor-z)
+  firm fraction-x, subtract(coordinate-x, floor-x)
+  firm fraction-z, subtract(coordinate-z, floor-z)
+
+  firm blend-x
+    multiply multiply(fraction-x, fraction-x)
+      subtract(3.0, multiply(2.0, fraction-x))
+
+  firm blend-z
+    multiply multiply(fraction-z, fraction-z)
+      subtract(3.0, multiply(2.0, fraction-z))
+
+  firm bottom-left, hash-lattice(cell-x, cell-z)
+  firm bottom-right, hash-lattice(add(cell-x, 1), cell-z)
+  firm top-left, hash-lattice(cell-x, add(cell-z, 1))
+  firm top-right, hash-lattice(add(cell-x, 1), add(cell-z, 1))
+  firm bottom-edge, mix-pair(pair(bottom-left, bottom-right), blend-x)
+  firm top-edge, mix-pair(pair(top-left, top-right), blend-x)
+
+  back mix-pair(pair(bottom-edge, top-edge), blend-z)
+
+task fractal-cloud-noise
+  take point, like plane-point
+  take octave-count, like number
+  like float
+
+  firm octave-one, value-noise(point.x, point.z)
+
+  firm octave-two
+    value-noise add(multiply(point.x, 2.04), 13.7)
+      add(multiply(point.z, 2.04), 7.3)
+
+  case is-maximum(octave-count, 2)
+    back add(multiply(octave-one, 0.66), multiply(octave-two, 0.34))
+
+  firm octave-three
+    value-noise add(multiply(point.x, 4.13), 29.1)
+      add(multiply(point.z, 4.13), 19.4)
+
+  case is-maximum(octave-count, 3)
+    firm low, add(multiply(octave-one, 0.56), multiply(octave-two, 0.29))
+    back add(low, multiply(octave-three, 0.15))
+
+  firm octave-four
+    value-noise add(multiply(point.x, 8.29), 53.9)
+      add(multiply(point.z, 8.29), 41.2)
+
+  case is-maximum(octave-count, 4)
+    firm low-four
+      add(multiply(octave-one, 0.46), multiply(octave-two, 0.27))
+
+    firm high-four
+      add(multiply(octave-three, 0.16), multiply(octave-four, 0.11))
+
+    back add(low-four, high-four)
+
+  firm octave-five
+    value-noise add(multiply(point.x, 16.71), 89.3)
+      add(multiply(point.z, 16.71), 67.8)
+
+  firm low-five
+    add(multiply(octave-one, 0.43), multiply(octave-two, 0.25))
+
+  firm mid-five
+    add(multiply(octave-three, 0.15), multiply(octave-four, 0.10))
+
+  back add(add(low-five, mid-five), multiply(octave-five, 0.07))
+
+# ---- 256x256 Radix-2 Cooley-Tukey 2D inverse FFT ----
+
+task build-bit-reverse-table
+  like list, like number
+
+  flex table, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, 256)
+    flex value, index
+    flex reversed, 0
+    flex bit-step, 0
+
+    walk case, is-below(bit-step, 8)
+      save reversed
+        bitwise-or(shift-left(reversed, 1), bitwise-and(value, 1))
+
+      save value, unsigned-shift-right(value, 1)
+      save bit-step, add(bit-step, 1)
+
+    table.push(reversed)
+
+    save index, add(index, 1)
+
+  back table
+
+task build-twiddle-table
+  take use-sine, like boolean
+  like list, like float
+
+  flex table, like list, like float
+    make list
+
+  firm step-angle, divide(tau(), 256.0)
+  flex index, 0
+
+  walk case, is-below(index, 128)
+    firm angle, multiply(to-decimal(index), step-angle)
+
+    firm entry
+      fork
+        case use-sine
+          sine(angle)
+        miss
+          cosine(angle)
+
+    table.push(entry)
+
+    save index, add(index, 1)
+
+  back table
+
+task inverse-transform-2d
+  take input-real, like list, like float
+  take input-imaginary, like list, like float
+  take bit-reverse, like list, like number
+  take twiddle-cosine, like list, like float
+  take twiddle-sine, like list, like float
+  like complex-grid
+
+  flex real-grid, like list, like float
+    make list
+
+  flex imaginary-grid, like list, like float
+    make list
+
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, 65536)
+    real-grid.push(input-real.get(copy-index))
+    imaginary-grid.push(input-imaginary.get(copy-index))
+
+    save copy-index, add(copy-index, 1)
+
+  # Pass 0 transforms rows (stride 1), pass 1 transforms columns
+  # (stride 256).
+  flex pass-axis, 0
+
+  walk case, is-below(pass-axis, 2)
+    firm element-stride
+      fork
+        case is-equal(pass-axis, 0)
+          1
+        miss
+          256
+
+    firm line-stride
+      fork
+        case is-equal(pass-axis, 0)
+          256
+        miss
+          1
+
+    flex line-index, 0
+
+    walk case, is-below(line-index, 256)
+      firm line-start, multiply(line-index, line-stride)
+      flex index, 0
+
+      walk case, is-below(index, 256)
+        firm partner, bit-reverse.get(index)
+
+        case is-below(index, partner)
+          firm left-slot, add(line-start, multiply(index, element-stride))
+          firm right-slot, add(line-start, multiply(partner, element-stride))
+          firm saved-real, real-grid.get(left-slot)
+          firm saved-imaginary, imaginary-grid.get(left-slot)
+          save real-grid.{left-slot}, real-grid.get(right-slot)
+          save imaginary-grid.{left-slot}, imaginary-grid.get(right-slot)
+          save real-grid.{right-slot}, saved-real
+          save imaginary-grid.{right-slot}, saved-imaginary
+
+        save index, add(index, 1)
+
+      flex stage, 0
+
+      walk case, is-below(stage, 8)
+        firm half-span, shift-left(1, stage)
+        firm full-span, shift-left(half-span, 1)
+        firm twiddle-stride, shift-left(1, subtract(7, stage))
+        firm half-offset, multiply(half-span, element-stride)
+        flex block-index, 0
+
+        walk case, is-below(block-index, twiddle-stride)
+          firm block-start, multiply(block-index, full-span)
+          flex pair-offset, 0
+          flex twiddle-index, 0
+
+          walk case, is-below(pair-offset, half-span)
+            firm cosine-weight, twiddle-cosine.get(twiddle-index)
+            firm sine-weight, twiddle-sine.get(twiddle-index)
+            firm offset-index, add(block-start, pair-offset)
+            firm upper-slot, add(line-start, multiply(offset-index, element-stride))
+            firm lower-slot, add(upper-slot, half-offset)
+            firm upper-real, real-grid.get(upper-slot)
+            firm upper-imaginary, imaginary-grid.get(upper-slot)
+            firm lower-real, real-grid.get(lower-slot)
+            firm lower-imaginary, imaginary-grid.get(lower-slot)
+
+            firm rotated-real
+              subtract multiply(lower-real, cosine-weight)
+                multiply(lower-imaginary, sine-weight)
+
+            firm rotated-imaginary
+              add multiply(lower-real, sine-weight)
+                multiply(lower-imaginary, cosine-weight)
+
+            save real-grid.{upper-slot}, add(upper-real, rotated-real)
+
+            save imaginary-grid.{upper-slot}
+              add(upper-imaginary, rotated-imaginary)
+
+            save real-grid.{lower-slot}, subtract(upper-real, rotated-real)
+
+            save imaginary-grid.{lower-slot}
+              subtract(upper-imaginary, rotated-imaginary)
+
+            save pair-offset, add(pair-offset, 1)
+            save twiddle-index, add(twiddle-index, twiddle-stride)
+
+          save block-index, add(block-index, 1)
+
+        save stage, add(stage, 1)
+
+      save line-index, add(line-index, 1)
+
+    save pass-axis, add(pass-axis, 1)
+
+  back
+    make complex-grid
+      bind real, real-grid
+      bind imaginary, imaginary-grid
+
+# ---- Two-cascade JONSWAP and Phillips wave synthesis ----
+
+task make-zero-grid
+  take count, like number
+  like list, like float
+
+  flex buffer, like list, like float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    buffer.push(0.0)
+
+    save index, add(index, 1)
+
+  back buffer
+
+task spectral-gaussian
+  take index-x, like number
+  take index-z, like number
+  take seed, like number
+  like plane-point
+
+  firm raw-one
+    hash-lattice(add(index-x, seed), add(index-z, multiply-32(seed, 3)))
+
+  firm uniform-one, add(multiply(raw-one, 0.999998), 0.000001)
+
+  firm uniform-two
+    hash-lattice add(index-x, multiply-32(seed, 7))
+      add(index-z, multiply-32(seed, 11))
+
+  firm radius, square-root(multiply(-2.0, natural-logarithm(uniform-one)))
+  firm angle, multiply(tau(), uniform-two)
+
+  back
+    pair(multiply(radius, cosine(angle)), multiply(radius, sine(angle)))
+
+task jonswap-amplitude
+  take wave, like plane-point
+  take settings, like cascade-settings
+  like float
+
+  firm wave-squared
+    add(multiply(wave.x, wave.x), multiply(wave.z, wave.z))
+
+  firm wave-number, square-root(wave-squared)
+
+  case
+    or
+      is-below(wave-number, settings.minimum-wave)
+      is-below(wave-number, 0.0001)
+
+    back 0.0
+
+  firm gravity, 9.81
+
+  firm wind-length
+    divide(multiply(settings.wind-speed, settings.wind-speed), gravity)
+
+  firm dimensionless, multiply(wave-number, wind-length)
+
+  firm phillips-decay
+    exponent(divide(-1.0, multiply(dimensionless, dimensionless)))
+
+  firm smooth-decay
+    exponent
+      multiply(subtract(0.0, settings.smoothing-length), wave-squared)
+
+  firm phillips-top
+    multiply(multiply(settings.scale-factor, phillips-decay), smooth-decay)
+
+  firm phillips
+    divide(phillips-top, multiply(wave-squared, wave-squared))
+
+  firm wind-dot
+    add multiply(wave.x, settings.wind-x), multiply(wave.z, settings.wind-z)
+
+  firm alignment, divide(wind-dot, wave-number)
+
+  firm aligned-power
+    add(0.15, multiply(0.85, multiply(alignment, alignment)))
+
+  firm direction-weight
+    fork
+      case is-above(alignment, 0.0)
+        aligned-power
+      miss
+        multiply(0.12, aligned-power)
+
+  firm frequency, square-root(multiply(gravity, wave-number))
+
+  firm peak-frequency
+    divide(multiply(0.855, gravity), settings.wind-speed)
+
+  firm peak-sigma
+    fork
+      case is-maximum(frequency, peak-frequency)
+        0.07
+      miss
+        0.09
+
+  firm offset-ratio
+    divide subtract(frequency, peak-frequency)
+      multiply(peak-sigma, peak-frequency)
+
+  firm bell
+    exponent(multiply(-0.5, multiply(offset-ratio, offset-ratio)))
+
+  firm peak-boost, exponent(multiply(bell, 0.8329091229351039))
+
+  firm energy
+    multiply multiply(multiply(0.5, phillips), direction-weight), peak-boost
+
+  back square-root(energy)
+
+task compute-jacobian
+  take displacement-x, like list, like float
+  take displacement-z, like list, like float
+  take domain-length, like float
+  like list, like float
+
+  firm jacobian-grid, make-zero-grid(65536)
+  firm inverse-two-step, divide(128.0, domain-length)
+  flex row, 0
+
+  walk case, is-below(row, 256)
+    firm row-up, shift-left(bitwise-and(subtract(row, 1), 255), 8)
+    firm row-mid, shift-left(row, 8)
+    firm row-down, shift-left(bitwise-and(add(row, 1), 255), 8)
+    flex column, 0
+
+    walk case, is-below(column, 256)
+      firm column-left, bitwise-and(subtract(column, 1), 255)
+      firm column-right, bitwise-and(add(column, 1), 255)
+      firm right-x, displacement-x.get(add(row-mid, column-right))
+      firm left-x, displacement-x.get(add(row-mid, column-left))
+
+      firm derivative-axis-x
+        multiply(subtract(right-x, left-x), inverse-two-step)
+
+      firm down-z, displacement-z.get(add(row-down, column))
+      firm up-z, displacement-z.get(add(row-up, column))
+
+      firm derivative-axis-z
+        multiply(subtract(down-z, up-z), inverse-two-step)
+
+      firm down-x, displacement-x.get(add(row-down, column))
+      firm up-x, displacement-x.get(add(row-up, column))
+
+      firm derivative-cross
+        multiply(subtract(down-x, up-x), inverse-two-step)
+
+      firm diagonal
+        multiply(add(1.0, derivative-axis-x), add(1.0, derivative-axis-z))
+
+      save jacobian-grid.{add(row-mid, column)}
+        subtract(diagonal, multiply(derivative-cross, derivative-cross))
+
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  back jacobian-grid
+
+task synthesize-cascade
+  take settings, like cascade-settings
+  take phase-time, like float
+  take bit-reverse, like list, like number
+  take twiddle-cosine, like list, like float
+  take twiddle-sine, like list, like float
+  like ocean-cascade
+
+  firm cell-count, 65536
+  firm initial-real, make-zero-grid(cell-count)
+  firm initial-imaginary, make-zero-grid(cell-count)
+  firm height-real, make-zero-grid(cell-count)
+  firm height-imaginary, make-zero-grid(cell-count)
+  firm displacement-real, make-zero-grid(cell-count)
+  firm displacement-imaginary, make-zero-grid(cell-count)
+  firm slope-real, make-zero-grid(cell-count)
+  firm slope-imaginary, make-zero-grid(cell-count)
+  firm wave-step, divide(tau(), settings.domain-length)
+  firm base-omega, divide(tau(), 10.0)
+
+  # Pass 1: evaluate initial spectrum h0(k) once per wave
+  # vector.
+  flex init-z, 0
+
+  walk case, is-below(init-z, 256)
+    firm signed-init-z
+      fork
+        case is-below(init-z, 128)
+          init-z
+        miss
+          subtract(init-z, 256)
+
+    firm init-wave-z, multiply(to-decimal(signed-init-z), wave-step)
+    firm init-row, shift-left(init-z, 8)
+    flex init-x, 0
+
+    walk case, is-below(init-x, 256)
+      firm signed-init-x
+        fork
+          case is-below(init-x, 128)
+            init-x
+          miss
+            subtract(init-x, 256)
+
+      firm init-wave-x, multiply(to-decimal(signed-init-x), wave-step)
+
+      firm amplitude
+        jonswap-amplitude(pair(init-wave-x, init-wave-z), settings)
+
+      case is-above(amplitude, 0.0)
+        firm gaussian
+          spectral-gaussian
+            bind index-x, init-x
+            bind index-z, init-z
+            bind seed, settings.seed
+
+        firm init-slot, add(init-row, init-x)
+        save initial-real.{init-slot}, multiply(gaussian.x, amplitude)
+        save initial-imaginary.{init-slot}, multiply(gaussian.z, amplitude)
+
+      save init-x, add(init-x, 1)
+
+    save init-z, add(init-z, 1)
+
+  # Pass 2: combine h0(k) and h0*(-k) with quantized 10-second
+  # dispersion.
+  flex grid-z, 0
+
+  walk case, is-below(grid-z, 256)
+    firm signed-z
+      fork
+        case is-below(grid-z, 128)
+          grid-z
+        miss
+          subtract(grid-z, 256)
+
+    firm mirror-z, bitwise-and(subtract(256, grid-z), 255)
+    firm mirror-row, shift-left(mirror-z, 8)
+    firm wave-z, multiply(to-decimal(signed-z), wave-step)
+    firm row-offset, shift-left(grid-z, 8)
+    flex grid-x, 0
+
+    walk case, is-below(grid-x, 256)
+      firm signed-x
+        fork
+          case is-below(grid-x, 128)
+            grid-x
+          miss
+            subtract(grid-x, 256)
+
+      firm mirror-x, bitwise-and(subtract(256, grid-x), 255)
+      firm wave-x, multiply(to-decimal(signed-x), wave-step)
+
+      firm wave-number
+        square-root(add(multiply(wave-x, wave-x), multiply(wave-z, wave-z)))
+
+      case is-above(wave-number, 0.0001)
+        firm slot, add(row-offset, grid-x)
+        firm mirror-slot, add(mirror-row, mirror-x)
+        firm base-real, initial-real.get(slot)
+        firm base-imaginary, initial-imaginary.get(slot)
+        firm mirror-real, initial-real.get(mirror-slot)
+        firm mirror-imaginary, initial-imaginary.get(mirror-slot)
+
+        # Quantize dispersion frequency to exact 10.0-second
+        # harmonics.
+        firm raw-omega, square-root(multiply(9.81, wave-number))
+        firm harmonic-step, round-down(add(divide(raw-omega, base-omega), 0.5))
+
+        firm harmonic-clamped
+          fork
+            case is-below(harmonic-step, 1.0)
+              1.0
+            miss
+              harmonic-step
+
+        firm phase, multiply(multiply(harmonic-clamped, base-omega), phase-time)
+        firm phase-cosine, cosine(phase)
+        firm phase-sine, sine(phase)
+        firm base-cosine-real, multiply(base-real, phase-cosine)
+        firm base-sine-imaginary, multiply(base-imaginary, phase-sine)
+        firm mirror-cosine-real, multiply(mirror-real, phase-cosine)
+        firm mirror-sine-imaginary, multiply(mirror-imaginary, phase-sine)
+
+        firm spectrum-real
+          add subtract(base-cosine-real, base-sine-imaginary)
+            subtract(mirror-cosine-real, mirror-sine-imaginary)
+
+        firm base-sine-real, multiply(base-real, phase-sine)
+        firm base-cosine-imaginary, multiply(base-imaginary, phase-cosine)
+
+        firm mirror-negative-real
+          multiply(mirror-real, subtract(0.0, phase-sine))
+
+        firm mirror-cosine-imaginary, multiply(mirror-imaginary, phase-cosine)
+
+        firm spectrum-imaginary
+          add add(base-sine-real, base-cosine-imaginary)
+            subtract(mirror-negative-real, mirror-cosine-imaginary)
+
+        save height-real.{slot}, spectrum-real
+        save height-imaginary.{slot}, spectrum-imaginary
+
+        # Pack horizontal displacements Dx + i Dz (+i k_hat h
+        # for sharp trochoidal crests).
+        firm inverse-wave, divide(1.0, wave-number)
+        firm unit-x, multiply(wave-x, inverse-wave)
+        firm unit-z, multiply(wave-z, inverse-wave)
+        firm shift-x-real, multiply(subtract(0.0, unit-x), spectrum-imaginary)
+        firm shift-x-imaginary, multiply(unit-x, spectrum-real)
+        firm shift-z-real, multiply(subtract(0.0, unit-z), spectrum-imaginary)
+        firm shift-z-imaginary, multiply(unit-z, spectrum-real)
+        save displacement-real.{slot}, subtract(shift-x-real, shift-z-imaginary)
+        save displacement-imaginary.{slot}, add(shift-x-imaginary, shift-z-real)
+
+        # Pack surface slopes sx + i sz into one complex IFFT.
+        firm slope-x-real, multiply(subtract(0.0, wave-x), spectrum-imaginary)
+        firm slope-x-imaginary, multiply(wave-x, spectrum-real)
+        firm slope-z-real, multiply(subtract(0.0, wave-z), spectrum-imaginary)
+        firm slope-z-imaginary, multiply(wave-z, spectrum-real)
+        save slope-real.{slot}, subtract(slope-x-real, slope-z-imaginary)
+        save slope-imaginary.{slot}, add(slope-x-imaginary, slope-z-real)
+
+      save grid-x, add(grid-x, 1)
+
+    save grid-z, add(grid-z, 1)
+
+  firm height-out
+    inverse-transform-2d
+      bind input-real, height-real
+      bind input-imaginary, height-imaginary
+      bind bit-reverse, bit-reverse
+      bind twiddle-cosine, twiddle-cosine
+      bind twiddle-sine, twiddle-sine
+
+  firm displacement-out
+    inverse-transform-2d
+      bind input-real, displacement-real
+      bind input-imaginary, displacement-imaginary
+      bind bit-reverse, bit-reverse
+      bind twiddle-cosine, twiddle-cosine
+      bind twiddle-sine, twiddle-sine
+
+  firm slope-out
+    inverse-transform-2d
+      bind input-real, slope-real
+      bind input-imaginary, slope-imaginary
+      bind bit-reverse, bit-reverse
+      bind twiddle-cosine, twiddle-cosine
+      bind twiddle-sine, twiddle-sine
+
+  firm final-height, height-out.real
+  firm final-displacement-x, displacement-out.real
+  firm final-displacement-z, displacement-out.imaginary
+
+  flex minimum-height, 1000.0
+  flex maximum-height, -1000.0
+  flex cell-index, 0
+
+  walk case, is-below(cell-index, cell-count)
+    firm elevation, final-height.get(cell-index)
+
+    case is-below(elevation, minimum-height)
+      save minimum-height, elevation
+
+    case is-above(elevation, maximum-height)
+      save maximum-height, elevation
+
+    save final-displacement-x.{cell-index}
+      multiply(final-displacement-x.get(cell-index), settings.choppiness)
+
+    save final-displacement-z.{cell-index}
+      multiply(final-displacement-z.get(cell-index), settings.choppiness)
+
+    save cell-index, add(cell-index, 1)
+
+  firm jacobian-grid
+    compute-jacobian
+      bind displacement-x, final-displacement-x
+      bind displacement-z, final-displacement-z
+      bind domain-length, settings.domain-length
+
+  back
+    make ocean-cascade
+      bind height, final-height
+      bind displacement-x, final-displacement-x
+      bind displacement-z, final-displacement-z
+      bind slope-x, slope-out.real
+      bind slope-z, slope-out.imaginary
+      bind jacobian, jacobian-grid
+      bind minimum-height, minimum-height
+      bind maximum-height, maximum-height
+
+task dilate-block-bounds
+  take raw-blocks, like list, like float
+  take detail-maximum, like float
+  like list, like float
+
+  firm dilated-blocks, make-zero-grid(1024)
+  flex out-z, 0
+
+  walk case, is-below(out-z, 32)
+    flex out-x, 0
+
+    walk case, is-below(out-x, 32)
+      flex neighbor-peak, -1000.0
+      flex offset-z, -1
+
+      walk case, is-maximum(offset-z, 1)
+        firm wrapped-z, bitwise-and(add(out-z, offset-z), 31)
+        flex offset-x, -1
+
+        walk case, is-maximum(offset-x, 1)
+          firm wrapped-x, bitwise-and(add(out-x, offset-x), 31)
+          firm candidate, raw-blocks.get(add(shift-left(wrapped-z, 5), wrapped-x))
+
+          case is-above(candidate, neighbor-peak)
+            save neighbor-peak, candidate
+
+          save offset-x, add(offset-x, 1)
+
+        save offset-z, add(offset-z, 1)
+
+      save dilated-blocks.{add(shift-left(out-z, 5), out-x)}
+        add(add(neighbor-peak, detail-maximum), 0.25)
+
+      save out-x, add(out-x, 1)
+
+    save out-z, add(out-z, 1)
+
+  back dilated-blocks
+
+task build-block-bounds
+  take primary-height, like list, like float
+  take detail-maximum, like float
+  like list, like float
+
+  firm raw-blocks, make-zero-grid(1024)
+  flex block-z, 0
+
+  walk case, is-below(block-z, 32)
+    flex block-x, 0
+
+    walk case, is-below(block-x, 32)
+      flex peak, -1000.0
+      flex local-z, 0
+
+      walk case, is-below(local-z, 8)
+        firm row-offset, shift-left(add(shift-left(block-z, 3), local-z), 8)
+        flex local-x, 0
+
+        walk case, is-below(local-x, 8)
+          firm column-slot, add(shift-left(block-x, 3), local-x)
+          firm sample, primary-height.get(add(row-offset, column-slot))
+
+          case is-above(sample, peak)
+            save peak, sample
+
+          save local-x, add(local-x, 1)
+
+        save local-z, add(local-z, 1)
+
+      save raw-blocks.{add(shift-left(block-z, 5), block-x)}, peak
+      save block-x, add(block-x, 1)
+
+    save block-z, add(block-z, 1)
+
+  back dilate-block-bounds(raw-blocks, detail-maximum)
+
+# ---- Bilinear grid sampling and choppy inversion ----
+
+task sample-bilinear
+  take grid, like list, like float
+  take scaled, like plane-point
+  like float
+
+  firm floor-x, round-down(scaled.x)
+  firm floor-z, round-down(scaled.z)
+  firm fraction-x, subtract(scaled.x, floor-x)
+  firm fraction-z, subtract(scaled.z, floor-z)
+  firm start-x, bitwise-and(to-number(floor-x), 255)
+  firm start-z, bitwise-and(to-number(floor-z), 255)
+  firm next-x, bitwise-and(add(start-x, 1), 255)
+  firm next-z, bitwise-and(add(start-z, 1), 255)
+  firm row-zero, shift-left(start-z, 8)
+  firm row-one, shift-left(next-z, 8)
+  firm bottom-left, grid.get(add(row-zero, start-x))
+  firm bottom-right, grid.get(add(row-zero, next-x))
+  firm top-left, grid.get(add(row-one, start-x))
+  firm top-right, grid.get(add(row-one, next-x))
+  firm edge-zero, mix-pair(pair(bottom-left, bottom-right), fraction-x)
+  firm edge-one, mix-pair(pair(top-left, top-right), fraction-x)
+
+  back mix-pair(pair(edge-zero, edge-one), fraction-z)
+
+task scale-point
+  take point, like plane-point
+  take factor, like float
+  like plane-point
+
+  back pair(multiply(point.x, factor), multiply(point.z, factor))
+
+task sample-combined
+  take primary-grid, like list, like float
+  take detail-grid, like list, like float
+  take point, like plane-point
+  like float
+
+  firm primary-sample
+    sample-bilinear(primary-grid, scale-point(point, divide(256.0, 180.0)))
+
+  firm detail-sample
+    sample-bilinear(detail-grid, scale-point(point, divide(256.0, 23.0)))
+
+  back add(primary-sample, detail-sample)
+
+task invert-choppy-point
+  take world-point, like plane-point
+  take two-pass, like boolean
+  take primary-displacement-x, like list, like float
+  take primary-displacement-z, like list, like float
+  take detail-displacement-x, like list, like float
+  take detail-displacement-z, like list, like float
+  like plane-point
+
+  firm shift-x-one
+    sample-combined
+      bind primary-grid, primary-displacement-x
+      bind detail-grid, detail-displacement-x
+      bind point, world-point
+
+  firm shift-z-one
+    sample-combined
+      bind primary-grid, primary-displacement-z
+      bind detail-grid, detail-displacement-z
+      bind point, world-point
+
+  firm pass-one
+    pair subtract(world-point.x, shift-x-one)
+      subtract(world-point.z, shift-z-one)
+
+  case not(two-pass)
+    back pass-one
+
+  firm shift-x-two
+    sample-combined
+      bind primary-grid, primary-displacement-x
+      bind detail-grid, detail-displacement-x
+      bind point, pass-one
+
+  firm shift-z-two
+    sample-combined
+      bind primary-grid, primary-displacement-z
+      bind detail-grid, detail-displacement-z
+      bind point, pass-one
+
+  back
+    pair subtract(world-point.x, shift-x-two)
+      subtract(world-point.z, shift-z-two)
+
+# ---- Volumetric sunlit cumulus clouds and Rayleigh-Mie sky ----
+
+task sample-sky
+  take query, like sky-query
+  like color
+
+  firm direction, query.direction
+  firm sun, query.sun
+
+  firm elevation
+    fork
+      case is-above(direction.y, 0.0)
+        direction.y
+      miss
+        0.0
+
+  firm zenith-factor, power(elevation, 0.44)
+  firm sun-dot, clamp-unit(dot-vector(direction, sun))
+  firm sun-square, multiply(sun-dot, sun-dot)
+  firm sun-fourth, multiply(sun-square, sun-square)
+  firm sun-sixth, multiply(sun-fourth, sun-square)
+  firm sun-twelfth, multiply(sun-sixth, sun-sixth)
+  firm sun-twenty-fourth, multiply(sun-twelfth, sun-twelfth)
+
+  firm mie-broad
+    multiply(multiply(sun-fourth, sun-dot), square-root(sun-dot))
+
+  firm mie-tight
+    multiply(multiply(sun-twenty-fourth, sun-twenty-fourth), sun-fourth)
+
+  firm horizon-gap, subtract(1.0, zenith-factor)
+
+  firm horizon-band
+    multiply(multiply(horizon-gap, horizon-gap), horizon-gap)
+
+  firm horizon-glow, multiply(horizon-band, sun-square)
+
+  firm horizon-tint
+    make color
+      bind red, 0.22
+      bind green, 0.36
+      bind blue, 0.52
+
+  firm zenith-tint
+    make color
+      bind red, 0.010
+      bind green, 0.072
+      bind blue, 0.33
+
+  firm rayleigh
+    mix-color
+      bind first, horizon-tint
+      bind second, zenith-tint
+      bind factor, zenith-factor
+
+  flex red
+    add
+      add(rayleigh.red, add(multiply(mie-broad, 0.42), multiply(mie-tight, 1.35)))
+      multiply(horizon-glow, 0.30)
+
+  flex green
+    add
+      add(rayleigh.green, add(multiply(mie-broad, 0.25), multiply(mie-tight, 0.90)))
+      multiply(horizon-glow, 0.18)
+
+  flex blue
+    add
+      add(rayleigh.blue, add(multiply(mie-broad, 0.10), multiply(mie-tight, 0.44)))
+      multiply(horizon-glow, 0.07)
+
+  case query.include-sun-disk
+    firm angular-gap, subtract(sun-dot, 1.0)
+    firm corona, exponent(multiply(angular-gap, 480.0))
+    firm solar-disk, exponent(multiply(angular-gap, 7200.0))
+
+    save red
+      add(red, add(multiply(corona, 1.28), multiply(solar-disk, 32.0)))
+
+    save green
+      add(green, add(multiply(corona, 0.90), multiply(solar-disk, 24.5)))
+
+    save blue
+      add(blue, add(multiply(corona, 0.48), multiply(solar-disk, 15.0)))
+
+  # Sculpted backlit maritime cumulus clouds with cool bases and
+  # golden rims.
+  case
+    and
+      query.include-clouds
+      is-above(elevation, 0.014)
+
+    firm dome-distance, divide(1.0, add(elevation, 0.095))
+
+    firm cloud-horizontal
+      add(multiply(multiply(direction.x, dome-distance), 1.65), 2.15)
+
+    firm cloud-vertical
+      add(multiply(multiply(direction.z, dome-distance), 1.65), 0.45)
+
+    firm warp-horizontal, multiply(cloud-horizontal, 0.46)
+    firm warp-vertical, multiply(cloud-vertical, 0.46)
+    firm warp-x, subtract(value-noise(warp-horizontal, warp-vertical), 0.5)
+
+    firm warp-z
+      subtract
+        value-noise(add(warp-horizontal, 17.3), add(warp-vertical, 9.1))
+        0.5
+
+    firm cloud-point
+      pair add(cloud-horizontal, multiply(warp-x, 0.92))
+        add(cloud-vertical, multiply(warp-z, 0.92))
+
+    firm cloud-octaves
+      fork
+        case query.include-sun-disk
+          5
+        miss
+          3
+
+    firm base-cloud, fractal-cloud-noise(cloud-point, cloud-octaves)
+    firm cloud-density, smooth-ramp(pair(0.49, 0.67), base-cloud)
+    firm horizon-fade, smooth-ramp(pair(0.014, 0.15), elevation)
+
+    firm cumulus-alpha
+      multiply multiply(cloud-density, horizon-fade)
+        exponent(multiply(-0.085, dome-distance))
+
+    case is-above(cumulus-alpha, 0.002)
+      firm sun-point
+        pair add(cloud-point.x, multiply(sun.x, 0.30))
+          add(cloud-point.z, multiply(sun.z, 0.30))
+
+      firm shadow-octaves
+        fork
+          case query.include-sun-disk
+            3
+          miss
+            2
+
+      firm sun-sample, fractal-cloud-noise(sun-point, shadow-octaves)
+
+      firm lit-term
+        multiply
+          clamp-unit(add(multiply(subtract(base-cloud, sun-sample), 4.6), 0.45))
+          0.86
+
+      firm direct-lit
+        clamp-unit(add(lit-term, multiply(subtract(1.0, cloud-density), 0.24)))
+
+      firm rim-transmit, subtract(1.0, multiply(cloud-density, 0.60))
+
+      firm silver-lining
+        multiply(multiply(multiply(sun-sixth, sun-dot), rim-transmit), 1.42)
+
+      firm shadow-tint
+        make color
+          bind red, 0.13
+          bind green, 0.21
+          bind blue, 0.36
+
+      firm sunlit-tint
+        make color
+          bind red, 1.22
+          bind green, 1.08
+          bind blue, 0.90
+
+      firm lit-cloud
+        mix-color
+          bind first, shadow-tint
+          bind second, sunlit-tint
+          bind factor, direct-lit
+
+      firm alpha, clamp-pair(cumulus-alpha, pair(0.0, 0.95))
+
+      save red
+        mix-pair pair(red, add(lit-cloud.red, multiply(silver-lining, 1.38)))
+          alpha
+
+      save green
+        mix-pair
+          pair(green, add(lit-cloud.green, multiply(silver-lining, 0.94)))
+          alpha
+
+      save blue
+        mix-pair pair(blue, add(lit-cloud.blue, multiply(silver-lining, 0.46)))
+          alpha
+
+    case query.include-sun-disk
+      firm scaled-x, multiply(direction.x, dome-distance)
+      firm scaled-z, multiply(direction.z, dome-distance)
+
+      firm cirrus-point
+        pair add(add(multiply(scaled-x, 0.32), multiply(scaled-z, 0.16)), 8.4)
+          add(subtract(multiply(scaled-z, 0.92), multiply(scaled-x, 0.42)), 3.2)
+
+      firm cirrus-field, fractal-cloud-noise(cirrus-point, 3)
+
+      firm cirrus-mask
+        multiply(smooth-ramp(pair(0.58, 0.78), cirrus-field), 0.26)
+
+      firm cirrus-alpha
+        multiply(cirrus-mask, smooth-ramp(pair(0.08, 0.26), elevation))
+
+      save red, mix-pair(pair(red, 0.92), cirrus-alpha)
+      save green, mix-pair(pair(green, 0.88), cirrus-alpha)
+      save blue, mix-pair(pair(blue, 0.88), cirrus-alpha)
+
+  back
+    make color
+      bind red, red
+      bind green, green
+      bind blue, blue
+
+# ---- ACES Filmic tone mapping and IEC 61966-2-1 sRGB ----
+
+task encode-srgb-byte
+  take linear-value, like float
+  like number
+
+  firm exposed, multiply(linear-value, 1.12)
+  firm numerator, multiply(exposed, add(multiply(2.51, exposed), 0.03))
+
+  firm denominator
+    add(multiply(exposed, add(multiply(2.43, exposed), 0.59)), 0.14)
+
+  firm mapped, clamp-unit(divide(numerator, denominator))
+
+  firm encoded
+    fork
+      case is-maximum(mapped, 0.0031308)
+        multiply(12.92, mapped)
+      miss
+        subtract(multiply(1.055, power(mapped, divide(1.0, 2.4))), 0.055)
+
+  firm quantized, to-number(add(multiply(encoded, 255.0), 0.5))
+
+  case is-below(quantized, 0)
+    back 0
+  case is-above(quantized, 255)
+    back 255
+
+  back quantized
+
+task pack-color
+  take radiance, like color
+  like number
+
+  firm red-byte, encode-srgb-byte(radiance.red)
+  firm green-byte, encode-srgb-byte(radiance.green)
+  firm blue-byte, encode-srgb-byte(radiance.blue)
+
+  back
+    bitwise-or
+      bitwise-or(shift-left(red-byte, 16), shift-left(green-byte, 8))
+      blue-byte
+
+# ---- Raymarching and physically based ocean shading ----
+
+task shade-pixel
+  take direction, like vector
+  take camera, like vector
+  take sun, like vector
+  take height-limits, like plane-point
+  take block-bounds, like list, like float
+  take primary-height, like list, like float
+  take primary-displacement-x, like list, like float
+  take primary-displacement-z, like list, like float
+  take primary-slope-x, like list, like float
+  take primary-slope-z, like list, like float
+  take primary-jacobian, like list, like float
+  take detail-height, like list, like float
+  take detail-displacement-x, like list, like float
+  take detail-displacement-z, like list, like float
+  take detail-slope-x, like list, like float
+  take detail-slope-z, like list, like float
+  take detail-jacobian, like list, like float
+  like number
+
+  case is-minimum(direction.y, 0.002)
+    firm sky-request
+      make sky-query
+        bind direction, direction
+        bind sun, sun
+        bind include-sun-disk, true
+        bind include-clouds, true
+
+    back pack-color(sample-sky(sky-request))
+
+  firm march-bounds, pair(0.05, 3200.0)
+
+  firm start-distance
+    fork
+      case is-below(direction.y, -0.0001)
+        clamp-pair divide(subtract(height-limits.z, camera.y), direction.y)
+          march-bounds
+      miss
+        0.05
+
+  firm maximum-distance
+    fork
+      case is-below(direction.y, -0.0001)
+        clamp-pair divide(subtract(height-limits.x, camera.y), direction.y)
+          march-bounds
+      miss
+        3200.0
+
+  firm block-scale, divide(32.0, 180.0)
+
+  flex march-distance, start-distance
+  flex previous-distance, start-distance
+  flex hit-found, false
+  flex march-step, 0
+
+  walk case
+    and
+      is-below(march-step, 520)
+      is-below(march-distance, maximum-distance)
+      not(hit-found)
+
+    firm sample-x, add(camera.x, multiply(direction.x, march-distance))
+    firm sample-y, add(camera.y, multiply(direction.y, march-distance))
+    firm sample-z, add(camera.z, multiply(direction.z, march-distance))
+    firm raw-block-x, to-number(round-down(multiply(sample-x, block-scale)))
+    firm raw-block-z, to-number(round-down(multiply(sample-z, block-scale)))
+
+    firm block-slot
+      add shift-left(bitwise-and(raw-block-z, 31), 5)
+        bitwise-and(raw-block-x, 31)
+
+    case is-maximum(sample-y, block-bounds.get(block-slot))
+      firm material
+        invert-choppy-point
+          bind world-point, pair(sample-x, sample-z)
+          bind two-pass, is-maximum(march-distance, 85.0)
+          bind primary-displacement-x, primary-displacement-x
+          bind primary-displacement-z, primary-displacement-z
+          bind detail-displacement-x, detail-displacement-x
+          bind detail-displacement-z, detail-displacement-z
+
+      firm water-y
+        sample-combined
+          bind primary-grid, primary-height
+          bind detail-grid, detail-height
+          bind point, material
+
+      case is-maximum(sample-y, water-y)
+        save hit-found, true
+
+    case not(hit-found)
+      save previous-distance, march-distance
+
+      save march-distance
+        add(march-distance, add(0.09, multiply(0.015, march-distance)))
+
+    save march-step, add(march-step, 1)
+
+  case not(hit-found)
+    firm miss-request
+      make sky-query
+        bind direction, direction
+        bind sun, sun
+        bind include-sun-disk, true
+        bind include-clouds, true
+
+    back pack-color(sample-sky(miss-request))
+
+  # 7-step bisection refinement for razor-sharp choppy wave
+  # silhouettes.
+  flex low-distance, previous-distance
+  flex high-distance, march-distance
+  firm near-field, is-maximum(march-distance, 85.0)
+  flex refine-step, 0
+
+  walk case, is-below(refine-step, 7)
+    firm middle-distance, multiply(0.5, add(low-distance, high-distance))
+
+    firm middle-point
+      pair add(camera.x, multiply(direction.x, middle-distance))
+        add(camera.z, multiply(direction.z, middle-distance))
+
+    firm middle-y, add(camera.y, multiply(direction.y, middle-distance))
+
+    firm middle-material
+      invert-choppy-point
+        bind world-point, middle-point
+        bind two-pass, near-field
+        bind primary-displacement-x, primary-displacement-x
+        bind primary-displacement-z, primary-displacement-z
+        bind detail-displacement-x, detail-displacement-x
+        bind detail-displacement-z, detail-displacement-z
+
+    firm middle-water
+      sample-combined
+        bind primary-grid, primary-height
+        bind detail-grid, detail-height
+        bind point, middle-material
+
+    fork
+      case is-maximum(middle-y, middle-water)
+        save high-distance, middle-distance
+      miss
+        save low-distance, middle-distance
+
+    save refine-step, add(refine-step, 1)
+
+  firm hit-distance, multiply(0.5, add(low-distance, high-distance))
+  firm hit-y, add(camera.y, multiply(direction.y, hit-distance))
+
+  firm hit-point
+    pair add(camera.x, multiply(direction.x, hit-distance))
+      add(camera.z, multiply(direction.z, hit-distance))
+
+  firm material
+    invert-choppy-point
+      bind world-point, hit-point
+      bind two-pass, true
+      bind primary-displacement-x, primary-displacement-x
+      bind primary-displacement-z, primary-displacement-z
+      bind detail-displacement-x, detail-displacement-x
+      bind detail-displacement-z, detail-displacement-z
+
+  # Cold surface fetch: distance-filtered slopes, foreground
+  # capillary ripples, Jacobian.
+  firm primary-point, scale-point(material, divide(256.0, 180.0))
+  firm detail-point, scale-point(material, divide(256.0, 23.0))
+  firm detail-fade, exponent(multiply(-0.0048, hit-distance))
+
+  firm base-slope-x
+    add sample-bilinear(primary-slope-x, primary-point)
+      multiply(sample-bilinear(detail-slope-x, detail-point), detail-fade)
+
+  firm base-slope-z
+    add sample-bilinear(primary-slope-z, primary-point)
+      multiply(sample-bilinear(detail-slope-z, detail-point), detail-fade)
+
+  firm ripple-fade, exponent(multiply(-0.036, hit-distance))
+
+  firm ripple-warp
+    multiply
+      subtract(value-noise(multiply(material.x, 4.4), multiply(material.z, 4.4)), 0.5)
+      1.6
+
+  firm wave-one
+    cosine
+      add(add(multiply(material.x, 9.5), multiply(material.z, 11.2)), ripple-warp)
+
+  firm wave-two
+    cosine(subtract(multiply(material.x, 16.4), multiply(material.z, 13.1)))
+
+  firm wave-three
+    cosine(add(multiply(material.x, 27.3), multiply(material.z, 29.8)))
+
+  firm micro-x
+    add add(multiply(wave-one, 0.024), multiply(wave-two, 0.015))
+      multiply(wave-three, 0.009)
+
+  firm micro-z
+    add add(multiply(wave-one, 0.027), multiply(wave-two, -0.012))
+      multiply(wave-three, 0.010)
+
+  firm raw-normal
+    make vector
+      bind x, subtract(0.0, add(base-slope-x, multiply(ripple-fade, micro-x)))
+      bind y, 1.0
+      bind z, subtract(0.0, add(base-slope-z, multiply(ripple-fade, micro-z)))
+
+  firm normal, normalize-vector(raw-normal)
+
+  firm view
+    make vector
+      bind x, subtract(0.0, direction.x)
+      bind y, subtract(0.0, direction.y)
+      bind z, subtract(0.0, direction.z)
+
+  firm raw-normal-view, dot-vector(normal, view)
+  firm normal-dot-view, clamp-pair(raw-normal-view, pair(0.02, 1.0))
+  firm fresnel, fresnel-schlick(normal-dot-view)
+  firm reflect-scale, multiply(2.0, raw-normal-view)
+  firm raw-reflect-y, add(direction.y, multiply(reflect-scale, normal.y))
+
+  firm clamped-reflect-y
+    fork
+      case is-above(raw-reflect-y, 0.02)
+        raw-reflect-y
+      miss
+        0.02
+
+  firm raw-reflect
+    make vector
+      bind x, add(direction.x, multiply(reflect-scale, normal.x))
+      bind y, clamped-reflect-y
+      bind z, add(direction.z, multiply(reflect-scale, normal.z))
+
+  firm reflection-request
+    make sky-query
+      bind direction, normalize-vector(raw-reflect)
+      bind sun, sun
+      bind include-sun-disk, false
+      bind include-clouds, true
+
+  firm reflection, sample-sky(reflection-request)
+
+  # Deep sapphire troughs and backlit emerald-turquoise crest
+  # subsurface scatter.
+  firm combined-jacobian
+    add multiply(sample-bilinear(primary-jacobian, primary-point), 0.55)
+      multiply(sample-bilinear(detail-jacobian, detail-point), 0.45)
+
+  firm normal-dot-sun, clamp-unit(dot-vector(normal, sun))
+
+  firm raw-scatter
+    make vector
+      bind x, add(subtract(0.0, sun.x), multiply(normal.x, 0.42))
+      bind y, add(subtract(0.0, sun.y), multiply(normal.y, 0.42))
+      bind z, add(subtract(0.0, sun.z), multiply(normal.z, 0.42))
+
+  firm back-dot
+    clamp-unit(dot-vector(view, normalize-vector(raw-scatter)))
+
+  firm back-power
+    multiply multiply(multiply(back-dot, back-dot), back-dot)
+      square-root(back-dot)
+
+  firm crest-height, smooth-ramp(pair(0.22, 1.95), hit-y)
+
+  firm thin-crest
+    clamp-unit(multiply(subtract(1.08, combined-jacobian), 0.92))
+
+  firm subsurface-shape
+    multiply(crest-height, add(0.58, multiply(thin-crest, 0.68)))
+
+  firm ambient-scatter
+    multiply(add(multiply(normal-dot-sun, 0.40), 0.24), 0.32)
+
+  firm subsurface
+    multiply
+      multiply(subsurface-shape, add(multiply(back-power, 1.62), ambient-scatter))
+      exponent(multiply(-0.0038, hit-distance))
+
+  firm depth-lit, add(0.45, multiply(0.55, normal.y))
+
+  firm body-color
+    make color
+      bind red, add(multiply(0.0014, depth-lit), multiply(0.006, subsurface))
+      bind green, add(multiply(0.013, depth-lit), multiply(0.185, subsurface))
+      bind blue, add(multiply(0.035, depth-lit), multiply(0.190, subsurface))
+
+  firm base-water
+    mix-color
+      bind first, body-color
+      bind second, reflection
+      bind factor, fresnel
+
+  # Dual-lobe Smith-GGX sun specular glint with distance
+  # roughness filtering.
+  firm raw-half
+    make vector
+      bind x, add(view.x, sun.x)
+      bind y, add(view.y, sun.y)
+      bind z, add(view.z, sun.z)
+
+  firm half-vector, normalize-vector(raw-half)
+  firm normal-dot-half, clamp-unit(dot-vector(normal, half-vector))
+  firm view-dot-half, clamp-unit(dot-vector(view, half-vector))
+
+  firm roughness-sharp
+    clamp-pair add(0.011, multiply(0.00024, hit-distance))
+      pair(0.011, 0.22)
+
+  firm roughness-sheen
+    clamp-pair add(0.044, multiply(0.00038, hit-distance))
+      pair(0.044, 0.30)
+
+  firm combined-distribution
+    add multiply(ggx-distribution(normal-dot-half, roughness-sharp), 0.74)
+      multiply(ggx-distribution(normal-dot-half, roughness-sheen), 0.26)
+
+  firm geometry-factor, divide(roughness-sharp, 2.0)
+  firm one-minus-factor, subtract(1.0, geometry-factor)
+
+  firm geometry-view
+    divide normal-dot-view
+      add(multiply(normal-dot-view, one-minus-factor), geometry-factor)
+
+  firm geometry-sun
+    divide normal-dot-sun
+      add(multiply(normal-dot-sun, one-minus-factor), geometry-factor)
+
+  firm specular-top
+    multiply
+      multiply(combined-distribution, multiply(geometry-view, geometry-sun))
+      fresnel-schlick(view-dot-half)
+
+  firm specular-bottom
+    add(multiply(multiply(4.0, normal-dot-view), normal-dot-sun), 0.001)
+
+  firm sun-glint
+    multiply(divide(specular-top, specular-bottom), normal-dot-sun)
+
+  # Multi-scale lacy whitecap crest foam with perforated seafoam
+  # lace and spindrift.
+  firm slope-steepness
+    add multiply(base-slope-x, base-slope-x)
+      multiply(base-slope-z, base-slope-z)
+
+  firm fold-signal
+    add(subtract(0.95, combined-jacobian), multiply(slope-steepness, 0.36))
+
+  firm crest-fold
+    multiply clamp-unit(multiply(fold-signal, 3.10))
+      smooth-ramp(pair(0.48, 1.48), hit-y)
+
+  firm foam-low
+    multiply
+      value-noise(multiply(material.x, 2.4), multiply(material.z, 2.4))
+      0.36
+
+  firm foam-mid
+    multiply
+      value-noise(multiply(material.x, 7.1), multiply(material.z, 7.1))
+      0.34
+
+  firm foam-high
+    multiply
+      value-noise(multiply(material.x, 18.5), multiply(material.z, 18.5))
+      0.30
+
+  firm foam-detail, add(add(foam-low, foam-mid), foam-high)
+
+  firm crest-input
+    subtract add(multiply(crest-fold, 1.44), multiply(foam-detail, 0.88))
+      0.48
+
+  firm crest-foam, smooth-ramp(pair(0.42, 0.72), crest-input)
+
+  firm wind-along
+    add(multiply(material.x, 0.65), multiply(material.z, 0.76))
+
+  firm wind-across
+    subtract(multiply(material.z, 0.65), multiply(material.x, 0.76))
+
+  firm streak-noise
+    value-noise(multiply(wind-along, 0.44), multiply(wind-across, 2.45))
+
+  firm wisp-input
+    add(multiply(crest-fold, 0.76), multiply(streak-noise, 0.46))
+
+  firm spindrift
+    multiply(smooth-ramp(pair(0.56, 0.86), wisp-input), 0.34)
+
+  firm raw-foam
+    fork
+      case is-above(crest-foam, spindrift)
+        crest-foam
+      miss
+        spindrift
+
+  firm foam-amount
+    multiply clamp-unit(raw-foam), exponent(multiply(-0.0008, hit-distance))
+
+  firm specular-damp, subtract(1.0, multiply(foam-amount, 0.88))
+
+  flex water-red
+    add(base-water.red, multiply(multiply(sun-glint, 36.0), specular-damp))
+
+  flex water-green
+    add base-water.green, multiply(multiply(sun-glint, 28.0), specular-damp)
+
+  flex water-blue
+    add(base-water.blue, multiply(multiply(sun-glint, 18.5), specular-damp))
+
+  case is-above(foam-amount, 0.004)
+    firm shade-red, add(0.28, multiply(normal-dot-sun, 1.02))
+    firm shade-green, add(0.34, multiply(normal-dot-sun, 0.94))
+    firm shade-blue, add(0.42, multiply(normal-dot-sun, 0.82))
+
+    firm thin-foam
+      make color
+        bind red, multiply(0.46, shade-red)
+        bind green, multiply(0.78, shade-green)
+        bind blue, multiply(0.82, shade-blue)
+
+    firm thick-foam
+      make color
+        bind red, multiply(1.05, shade-red)
+        bind green, multiply(1.04, shade-green)
+        bind blue, multiply(1.02, shade-blue)
+
+    firm foam-color
+      mix-color
+        bind first, thin-foam
+        bind second, thick-foam
+        bind factor, foam-amount
+
+    save water-red, mix-pair(pair(water-red, foam-color.red), foam-amount)
+
+    save water-green
+      mix-pair(pair(water-green, foam-color.green), foam-amount)
+
+    save water-blue
+      mix-pair(pair(water-blue, foam-color.blue), foam-amount)
+
+  # Atmospheric marine horizon haze.
+  firm haze-factor
+    subtract(1.0, exponent(multiply(-0.0016, hit-distance)))
+
+  firm horizon-direction
+    make vector
+      bind x, direction.x
+      bind y, 0.012
+      bind z, direction.z
+
+  firm horizon-request
+    make sky-query
+      bind direction, horizon-direction
+      bind sun, sun
+      bind include-sun-disk, false
+      bind include-clouds, false
+
+  firm horizon-color, sample-sky(horizon-request)
+
+  firm shaded-water
+    make color
+      bind red, water-red
+      bind green, water-green
+      bind blue, water-blue
+
+  firm final-color
+    mix-color
+      bind first, shaded-water
+      bind second, horizon-color
+      bind factor, haze-factor
+
+  back pack-color(final-color)
+
+# ---- Pure-Term CRC-32 and parallel multi-IDAT PNG encoder ----
+
+task build-checksum-table
+  like list, like number
+
+  flex table, like list, like number
+    make list
+
+  flex entry, 0
+
+  walk case, is-below(entry, 256)
+    flex value, entry
+    flex bit-step, 0
+
+    walk case, is-below(bit-step, 8)
+      fork
+        case is-equal(bitwise-and(value, 1), 1)
+          save value
+            bitwise-exclusive-or(unsigned-shift-right(value, 1), 3988292384)
+        miss
+          save value, unsigned-shift-right(value, 1)
+
+      save bit-step, add(bit-step, 1)
+
+    table.push(value)
+
+    save entry, add(entry, 1)
+
+  back table
+
+task make-png-stream
+  take reserve-bytes, like number
+  like png-stream
+
+  firm builder, make-byte-builder()
+
+  builder.reserve(reserve-bytes)
+
+  back
+    make png-stream
+      bind builder, builder
+      bind checksum-table, build-checksum-table()
+      bind checksum, 4294967295
+      bind adler-low, 1
+      bind adler-high, 0
+
+task write-raw-word
+  take stream, like png-stream
+  take value, like number
+  like void
+
+  stream.builder.append-byte
+    bitwise-and(unsigned-shift-right(value, 24), 255)
+
+  stream.builder.append-byte
+    bitwise-and(unsigned-shift-right(value, 16), 255)
+
+  stream.builder.append-byte
+    bitwise-and(unsigned-shift-right(value, 8), 255)
+
+  stream.builder.append-byte(bitwise-and(value, 255))
+
+task write-checked-byte
+  take stream, like png-stream
+  take octet, like number
+  like void
+
+  stream.builder.append-byte(octet)
+
+  firm table-index
+    bitwise-and(bitwise-exclusive-or(stream.checksum, octet), 255)
+
+  firm lookup, stream.checksum-table.get(table-index)
+
+  save stream.checksum
+    bitwise-exclusive-or(unsigned-shift-right(stream.checksum, 8), lookup)
+
+task write-checked-word
+  take stream, like png-stream
+  take value, like number
+  like void
+
+  flex shift-amount, 24
+
+  walk case, is-minimum(shift-amount, 0)
+    write-checked-byte stream
+      bitwise-and(unsigned-shift-right(value, shift-amount), 255)
+
+    save shift-amount, subtract(shift-amount, 8)
+
+task begin-chunk
+  take stream, like png-stream
+  take payload-length, like number
+  take chunk-tag, like number
+  like void
+
+  write-raw-word(stream, payload-length)
+
+  save stream.checksum, 4294967295
+
+  write-checked-word(stream, chunk-tag)
+
+task finish-chunk
+  take stream, like png-stream
+  like void
+
+  write-raw-word stream, bitwise-exclusive-or(stream.checksum, 4294967295)
+
+task write-adler-byte
+  take stream, like png-stream
+  take octet, like number
+  like void
+
+  write-checked-byte(stream, octet)
+
+  save stream.adler-low, add(stream.adler-low, octet)
+  save stream.adler-high, add(stream.adler-high, stream.adler-low)
+
+task band-row-boundary
+  take band-index, like number
+  take band-count, like number
+  take height, like number
+  like number
+
+  case is-equal(band-index, 0)
+    back 0
+  case is-minimum(band-index, band-count)
+    back height
+
+  # Allocate 2 pure-sky bands (zero FFT), 9 horizon/mid-ocean
+  # bands, and 5 foreground bands.
+  firm fraction, divide(to-decimal(band-index), to-decimal(band-count))
+
+  firm curved
+    fork
+      case is-below(fraction, 0.13)
+        multiply(fraction, 3.0)
+      case is-below(fraction, 0.69)
+        add(0.39, multiply(subtract(fraction, 0.13), 0.50))
+      miss
+        add(0.67, multiply(subtract(fraction, 0.69), 1.064516))
+
+  firm boundary, to-number(add(multiply(curved, to-decimal(height)), 0.5))
+
+  case is-above(boundary, height)
+    back height
+
+  back boundary
+
+task encode-sky-band
+  take slice, like band-slice
+  take sun, like vector
+  like band-packet
+
+  firm start-row, slice.start-row
+  firm band-rows, slice.band-rows
+  firm is-last-band, slice.is-last-band
+  firm width, slice.width
+  firm height, slice.height
+  firm pitch-sine, -0.140
+  firm pitch-cosine, 0.990151
+  firm focal, 1.35
+  firm width-float, to-decimal(width)
+  firm height-float, to-decimal(height)
+  firm aspect, divide(width-float, height-float)
+  firm row-bytes, add(1, multiply(width, 3))
+  firm raw-band-bytes, multiply(band-rows, row-bytes)
+  firm rows-per-block, divide(65535, row-bytes)
+
+  firm block-count
+    divide(add(band-rows, subtract(rows-per-block, 1)), rows-per-block)
+
+  firm payload-length, add(raw-band-bytes, multiply(block-count, 5))
+  firm stream, make-png-stream(add(payload-length, 16))
+
+  begin-chunk
+    bind stream, stream
+    bind payload-length, payload-length
+    bind chunk-tag, 1229209940
+
+  flex block-index, 0
+
+  walk case, is-below(block-index, block-count)
+    firm row-offset, multiply(block-index, rows-per-block)
+    firm rows-left, subtract(band-rows, row-offset)
+
+    firm block-rows
+      fork
+        case is-above(rows-left, rows-per-block)
+          rows-per-block
+        miss
+          rows-left
+
+    firm block-bytes, multiply(block-rows, row-bytes)
+
+    firm final-flag
+      fork
+        case
+          and
+            is-last-band
+            is-equal(block-rows, rows-left)
+
+          1
+        miss
+          0
+
+    firm complement, bitwise-exclusive-or(block-bytes, 65535)
+
+    write-checked-byte(stream, final-flag)
+    write-checked-byte(stream, bitwise-and(block-bytes, 255))
+
+    write-checked-byte stream
+      bitwise-and(unsigned-shift-right(block-bytes, 8), 255)
+
+    write-checked-byte(stream, bitwise-and(complement, 255))
+
+    write-checked-byte stream
+      bitwise-and(unsigned-shift-right(complement, 8), 255)
+
+    flex block-step, 0
+
+    walk case, is-below(block-step, block-rows)
+      firm row, add(add(start-row, row-offset), block-step)
+
+      firm screen-y
+        subtract 1.0
+          divide(multiply(add(to-decimal(row), 0.5), 2.0), height-float)
+
+      firm ray-y
+        add(multiply(screen-y, pitch-cosine), multiply(focal, pitch-sine))
+
+      firm ray-z
+        subtract(multiply(focal, pitch-cosine), multiply(screen-y, pitch-sine))
+
+      firm vertical-depth-square
+        add(multiply(ray-y, ray-y), multiply(ray-z, ray-z))
+
+      write-adler-byte(stream, 0)
+
+      flex column, 0
+
+      walk case, is-below(column, width)
+        firm normalized-x
+          subtract
+            divide(multiply(add(to-decimal(column), 0.5), 2.0), width-float)
+            1.0
+
+        firm screen-x, multiply(normalized-x, aspect)
+
+        firm inverse-length
+          divide 1.0
+            square-root(add(multiply(screen-x, screen-x), vertical-depth-square))
+
+        firm ray-direction
+          make vector
+            bind x, multiply(screen-x, inverse-length)
+            bind y, multiply(ray-y, inverse-length)
+            bind z, multiply(ray-z, inverse-length)
+
+        firm sky-request
+          make sky-query
+            bind direction, ray-direction
+            bind sun, sun
+            bind include-sun-disk, true
+            bind include-clouds, true
+
+        firm packed-color, pack-color(sample-sky(sky-request))
+
+        write-adler-byte stream
+          bitwise-and(unsigned-shift-right(packed-color, 16), 255)
+
+        write-adler-byte stream
+          bitwise-and(unsigned-shift-right(packed-color, 8), 255)
+
+        write-adler-byte(stream, bitwise-and(packed-color, 255))
+
+        save column, add(column, 1)
+
+      save stream.adler-low, modulo(stream.adler-low, 65521)
+      save stream.adler-high, modulo(stream.adler-high, 65521)
+      save block-step, add(block-step, 1)
+
+    save block-index, add(block-index, 1)
+
+  finish-chunk(stream)
+
+  back
+    make band-packet
+      bind chunk-text, to-base64(stream.builder.finish())
+      bind adler-low, stream.adler-low
+      bind adler-high, stream.adler-high
+      bind raw-length, raw-band-bytes
+
+task render-band-packet
+  take band-index, like number
+  take band-count, like number
+  take width, like number
+  take height, like number
+  take phase-time, like float
+  like band-packet
+
+  firm start-row
+    band-row-boundary
+      bind band-index, band-index
+      bind band-count, band-count
+      bind height, height
+
+  firm end-row
+    band-row-boundary
+      bind band-index, add(band-index, 1)
+      bind band-count, band-count
+      bind height, height
+
+  firm band-rows, subtract(end-row, start-row)
+  firm is-last-band, is-equal(add(band-index, 1), band-count)
+
+  firm raw-sun
+    make vector
+      bind x, 0.28
+      bind y, 0.165
+      bind z, 0.9457
+
+  firm sun, normalize-vector(raw-sun)
+
+  # Pure-sky bands never intersect the ocean heightfield, so
+  # skip 2D FFT synthesis on those threads.
+  firm bottom-screen-y
+    subtract 1.0
+      divide multiply(add(to-decimal(subtract(end-row, 1)), 0.5), 2.0)
+        to-decimal(height)
+
+  firm bottom-ray-y
+    add(multiply(bottom-screen-y, 0.990151), multiply(1.35, -0.140))
+
+  case is-above(bottom-ray-y, 0.01)
+    firm sky-slice
+      make band-slice
+        bind start-row, start-row
+        bind band-rows, band-rows
+        bind is-last-band, is-last-band
+        bind width, width
+        bind height, height
+
+    back encode-sky-band(sky-slice, sun)
+
+  firm bit-reverse, build-bit-reverse-table()
+  firm twiddle-cosine, build-twiddle-table(false)
+  firm twiddle-sine, build-twiddle-table(true)
+
+  # Primary 180m deep swells and 23m wind chop with contractive
+  # choppiness for smooth, artifact-free raymarch inversion.
+  firm primary-settings
+    make cascade-settings
+      bind domain-length, 180.0
+      bind wind-speed, 19.0
+      bind wind-x, 0.65
+      bind wind-z, 0.76
+      bind scale-factor, 0.0000034
+      bind choppiness, 0.94
+      bind minimum-wave, 0.0
+      bind smoothing-length, 0.18
+      bind seed, 322423550
+
+  firm detail-settings
+    make cascade-settings
+      bind domain-length, 23.0
+      bind wind-speed, 13.0
+      bind wind-x, 0.74
+      bind wind-z, 0.67
+      bind scale-factor, 0.00016
+      bind choppiness, 0.78
+      bind minimum-wave, 0.28
+      bind smoothing-length, 0.024
+      bind seed, 2654435769
+
+  firm primary
+    synthesize-cascade
+      bind settings, primary-settings
+      bind phase-time, phase-time
+      bind bit-reverse, bit-reverse
+      bind twiddle-cosine, twiddle-cosine
+      bind twiddle-sine, twiddle-sine
+
+  firm detail
+    synthesize-cascade
+      bind settings, detail-settings
+      bind phase-time, phase-time
+      bind bit-reverse, bit-reverse
+      bind twiddle-cosine, twiddle-cosine
+      bind twiddle-sine, twiddle-sine
+
+  firm block-bounds
+    build-block-bounds(primary.height, detail.maximum-height)
+
+  firm height-limits
+    pair subtract(add(primary.minimum-height, detail.minimum-height), 0.25)
+      add(add(primary.maximum-height, detail.maximum-height), 0.25)
+
+  firm camera
+    make vector
+      bind x, 30.0
+      bind y, 5.1
+      bind z, 5.0
+
+  firm pitch-sine, -0.140
+  firm pitch-cosine, 0.990151
+  firm focal, 1.35
+  firm width-float, to-decimal(width)
+  firm height-float, to-decimal(height)
+  firm aspect, divide(width-float, height-float)
+
+  # Encode this band directly into a complete PNG IDAT chunk
+  # with CRC-32 and Adler-32.
+  firm row-bytes, add(1, multiply(width, 3))
+  firm raw-band-bytes, multiply(band-rows, row-bytes)
+  firm rows-per-block, divide(65535, row-bytes)
+
+  firm block-count
+    divide(add(band-rows, subtract(rows-per-block, 1)), rows-per-block)
+
+  firm payload-length, add(raw-band-bytes, multiply(block-count, 5))
+  firm stream, make-png-stream(add(payload-length, 16))
+
+  begin-chunk
+    bind stream, stream
+    bind payload-length, payload-length
+    bind chunk-tag, 1229209940
+
+  flex block-index, 0
+
+  walk case, is-below(block-index, block-count)
+    firm row-offset, multiply(block-index, rows-per-block)
+    firm rows-left, subtract(band-rows, row-offset)
+
+    firm block-rows
+      fork
+        case is-above(rows-left, rows-per-block)
+          rows-per-block
+        miss
+          rows-left
+
+    firm block-bytes, multiply(block-rows, row-bytes)
+
+    firm final-flag
+      fork
+        case
+          and
+            is-last-band
+            is-equal(block-rows, rows-left)
+
+          1
+        miss
+          0
+
+    firm complement, bitwise-exclusive-or(block-bytes, 65535)
+
+    write-checked-byte(stream, final-flag)
+    write-checked-byte(stream, bitwise-and(block-bytes, 255))
+
+    write-checked-byte stream
+      bitwise-and(unsigned-shift-right(block-bytes, 8), 255)
+
+    write-checked-byte(stream, bitwise-and(complement, 255))
+
+    write-checked-byte stream
+      bitwise-and(unsigned-shift-right(complement, 8), 255)
+
+    flex block-step, 0
+
+    walk case, is-below(block-step, block-rows)
+      firm row, add(add(start-row, row-offset), block-step)
+
+      firm screen-y
+        subtract 1.0
+          divide(multiply(add(to-decimal(row), 0.5), 2.0), height-float)
+
+      firm ray-y
+        add(multiply(screen-y, pitch-cosine), multiply(focal, pitch-sine))
+
+      firm ray-z
+        subtract(multiply(focal, pitch-cosine), multiply(screen-y, pitch-sine))
+
+      firm vertical-depth-square
+        add(multiply(ray-y, ray-y), multiply(ray-z, ray-z))
+
+      write-adler-byte(stream, 0)
+
+      flex column, 0
+
+      walk case, is-below(column, width)
+        firm normalized-x
+          subtract
+            divide(multiply(add(to-decimal(column), 0.5), 2.0), width-float)
+            1.0
+
+        firm screen-x, multiply(normalized-x, aspect)
+
+        firm inverse-length
+          divide 1.0
+            square-root(add(multiply(screen-x, screen-x), vertical-depth-square))
+
+        firm ray-direction
+          make vector
+            bind x, multiply(screen-x, inverse-length)
+            bind y, multiply(ray-y, inverse-length)
+            bind z, multiply(ray-z, inverse-length)
+
+        firm packed-color
+          shade-pixel
+            bind direction, ray-direction
+            bind camera, camera
+            bind sun, sun
+            bind height-limits, height-limits
+            bind block-bounds, block-bounds
+            bind primary-height, primary.height
+            bind primary-displacement-x, primary.displacement-x
+            bind primary-displacement-z, primary.displacement-z
+            bind primary-slope-x, primary.slope-x
+            bind primary-slope-z, primary.slope-z
+            bind primary-jacobian, primary.jacobian
+            bind detail-height, detail.height
+            bind detail-displacement-x, detail.displacement-x
+            bind detail-displacement-z, detail.displacement-z
+            bind detail-slope-x, detail.slope-x
+            bind detail-slope-z, detail.slope-z
+            bind detail-jacobian, detail.jacobian
+
+        write-adler-byte stream
+          bitwise-and(unsigned-shift-right(packed-color, 16), 255)
+
+        write-adler-byte stream
+          bitwise-and(unsigned-shift-right(packed-color, 8), 255)
+
+        write-adler-byte(stream, bitwise-and(packed-color, 255))
+
+        save column, add(column, 1)
+
+      save stream.adler-low, modulo(stream.adler-low, 65521)
+      save stream.adler-high, modulo(stream.adler-high, 65521)
+      save block-step, add(block-step, 1)
+
+    save block-index, add(block-index, 1)
+
+  finish-chunk(stream)
+
+  back
+    make band-packet
+      bind chunk-text, to-base64(stream.builder.finish())
+      bind adler-low, stream.adler-low
+      bind adler-high, stream.adler-high
+      bind raw-length, raw-band-bytes
+
+task assemble-png
+  take width, like number
+  take height, like number
+  take packets, like list, like band-packet
+  like byte-builder
+
+  firm estimated-size
+    add(multiply(add(1, multiply(width, 3)), height), 4096)
+
+  firm stream, make-png-stream(estimated-size)
+
+  # 8-byte PNG signature and 13-byte IHDR chunk (8-bit RGB).
+  write-raw-word(stream, 2303741511)
+  write-raw-word(stream, 218765834)
+
+  begin-chunk
+    bind stream, stream
+    bind payload-length, 13
+    bind chunk-tag, 1229472850
+
+  write-checked-word(stream, width)
+  write-checked-word(stream, height)
+  write-checked-word(stream, 134348800)
+  write-checked-byte(stream, 0)
+  finish-chunk(stream)
+
+  # Leading IDAT chunk carrying the 2-byte zlib header (120, 1).
+  begin-chunk
+    bind stream, stream
+    bind payload-length, 2
+    bind chunk-tag, 1229209940
+
+  write-checked-byte(stream, 120)
+  write-checked-byte(stream, 1)
+  finish-chunk(stream)
+
+  # Zero-copy append of each parallel band IDAT chunk +
+  # homomorphic Adler-32 merge.
+  flex combined-low, 1
+  flex combined-high, 0
+
+  walk packets
+    take packet
+
+    case is-above(packet.raw-length, 0)
+      stream.builder.append(from-base64(packet.chunk-text))
+
+      firm previous-sum, modulo(add(combined-low, 65520), 65521)
+      firm length-modulo, modulo(packet.raw-length, 65521)
+      firm next-low, add(add(combined-low, packet.adler-low), 65520)
+
+      firm next-high
+        add add(combined-high, packet.adler-high)
+          multiply(previous-sum, length-modulo)
+
+      save combined-low, modulo(next-low, 65521)
+      save combined-high, modulo(next-high, 65521)
+
+  # Final IDAT chunk carrying the combined 4-byte Adler-32
+  # checksum + IEND chunk.
+  begin-chunk
+    bind stream, stream
+    bind payload-length, 4
+    bind chunk-tag, 1229209940
+
+  write-checked-word stream
+    bitwise-or(shift-left(combined-high, 16), combined-low)
+
+  finish-chunk(stream)
+  write-raw-word(stream, 0)
+  write-raw-word(stream, 1229278788)
+  write-raw-word(stream, 2923585666)
+
+  back stream.builder
+
+# ---- Environment configuration and entry point ----
+
+task read-integer-variable
+  take name, like text
+  take fallback, like number
+  like number
+
+  case not(has-variable(name))
+    back fallback
+
+  sift read-number(variable(name))
+    case some
+      firm parsed, to-number(value)
+
+      case is-above(parsed, 0)
+        back parsed
+
+      back fallback
+
+    case none
+      back fallback
+
+task read-float-variable
+  take name, like text
+  take fallback, like float
+  like float
+
+  case not(has-variable(name))
+    back fallback
+
+  sift read-number(variable(name))
+    case some
+      back value
+    case none
+      back fallback
+
+task run, mark async
+  like void
+
+  firm output-path
+    fork
+      case has-variable('TERM_OCEAN_OUTPUT')
+        variable('TERM_OCEAN_OUTPUT')
+      miss
+        'term-ocean.png'
+
+  firm width, read-integer-variable('TERM_OCEAN_WIDTH', 1200)
+  firm height, read-integer-variable('TERM_OCEAN_HEIGHT', 1200)
+  firm raw-time, read-float-variable('TERM_OCEAN_TIME', 0.0)
+
+  # Normalize phase time modulo 10.0 seconds for bit-exact loop
+  # wrap.
+  firm cycle-count, round-down(divide(raw-time, 10.0))
+  firm phase-time, subtract(raw-time, multiply(cycle-count, 10.0))
+
+  firm band-count
+    fork
+      case is-minimum(height, 128)
+        16
+      miss
+        1
+
+  flex band-indices, like list, like number
+    make list
+
+  flex packets, like list, like band-packet
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, band-count)
+    band-indices.push(index)
+
+    packets.push
+      make band-packet
+        bind chunk-text, ''
+        bind adler-low, 1
+        bind adler-high, 0
+        bind raw-length, 0
+
+    save index, add(index, 1)
+
+  walk band-indices, mark parallel
+    take band-index
+    take slot-index
+
+    firm packet
+      render-band-packet
+        bind band-index, band-index
+        bind band-count, band-count
+        bind width, width
+        bind height, height
+        bind phase-time, phase-time
+
+    save packets.{slot-index}, packet
+
+  firm png-builder
+    assemble-png
+      bind width, width
+      bind height, height
+      bind packets, packets
+
+  write-bytes(output-path, png-builder.finish(), wait true)
+  log('rendered {width}x{height} ocean to {output-path}')

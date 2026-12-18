@@ -1,0 +1,946 @@
+# Sparse 4x4x4 voxel bricks, VoxelRT `BitTestHalf64` 64-bit occupancy
+# masks, cone-filtered optical mip summaries, two-level 3D DDA
+# ray-grid traversal, and procedural zero-triangle botanical and
+# geological brick builders for `@tree/graphics/3d/voxel`.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/float
+  find absolute
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+load ../../math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+load ./schema
+  find sparse-voxel-grid
+  find voxel-brick
+  find voxel-hit
+  find voxel-material
+
+# Deterministic integer spatial hash in [0, 1] with zero PRNG state.
+task spatial-hash-unit, mark private
+  take x, like number
+  take y, like number
+  take z, like number
+  take seed, like number
+  like float
+
+  firm h0, add(multiply(x, 374761393), multiply(y, 668265263))
+  firm h1, add(h0, add(multiply(z, 2147483647), multiply(seed, 1274126177)))
+  firm mixed, bitwise-exclusive-or(h1, unsigned-shift-right(h1, 13))
+  firm masked, bitwise-and(mixed, 65535)
+
+  back divide(to-decimal(masked), 65535.0)
+
+# Map local 4x4x4 brick coordinates `(0..3, 0..3, 0..3)` to a linear
+# bit index in `0..63`.
+task brick-voxel-index
+  take local-x, like number
+  take local-y, like number
+  take local-z, like number
+  like number
+
+  back add(local-x, add(multiply(local-y, 4), multiply(local-z, 16)))
+
+# VoxelRT `BitTestHalf64`: test bit `bit-index` (`0..63`) across the
+# split low/high 32-bit occupancy masks without 64-bit GPU emulation.
+task bit-test-half-64
+  take occupancy-low, like number
+  take occupancy-high, like number
+  take bit-index, like number
+  like boolean
+
+  fork test, is-below(bit-index, 0)
+    hold back false
+
+  fork test, is-minimum(bit-index, 64)
+    hold back false
+
+  fork test, is-below(bit-index, 32)
+    hold
+      firm mask, shift-left(1, bit-index)
+      back is-above(bitwise-and(occupancy-low, mask), 0)
+
+  firm high-shift, subtract(bit-index, 32)
+  firm high-mask, shift-left(1, high-shift)
+
+  back is-above(bitwise-and(occupancy-high, high-mask), 0)
+
+# Construct an empty 4x4x4 sparse voxel brick with zeroed occupancy.
+task make-empty-brick
+  like voxel-brick
+
+  flex materials, like list, like number
+    make list
+  flex normals, like list, like vector-3
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 64)
+    hook step
+      materials.push(0)
+      normals.push(make-vector-3(0.0, 1.0, 0.0))
+      save index, add(index, 1)
+
+  back
+    make voxel-brick
+      bind occupancy-low, 0
+      bind occupancy-high, 0
+      bind material-indices, materials
+      bind normals, normals
+      bind coverage, 0.0
+      bind mean-albedo, make-vector-3(0.0, 0.0, 0.0)
+      bind mean-normal, make-vector-3(0.0, 1.0, 0.0)
+
+# Count occupied voxels in a 4x4x4 brick using `bit-test-half-64`.
+task count-brick-voxels
+  take brick, like voxel-brick
+  like number
+
+  flex total, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 64)
+    hook step
+      fork test
+        hook test
+          bit-test-half-64
+            bind occupancy-low, brick.occupancy-low
+            bind occupancy-high, brick.occupancy-high
+            bind bit-index, index
+        hold
+          save total, add(total, 1)
+
+      save index, add(index, 1)
+
+  back total
+
+# Set a single voxel inside a 4x4x4 brick, updating its split 64-bit
+# occupancy mask, material index, normalized normal, and coverage.
+task set-brick-voxel
+  take brick, like voxel-brick
+  take local-x, like number
+  take local-y, like number
+  take local-z, like number
+  take material-index, like number
+  take normal, like vector-3
+  like voxel-brick
+
+  fork test
+    hook test
+      or
+        is-below(local-x, 0)
+        is-minimum(local-x, 4)
+        is-below(local-y, 0)
+        is-minimum(local-y, 4)
+        is-below(local-z, 0)
+        is-minimum(local-z, 4)
+    hold back brick
+
+  firm bit-index, brick-voxel-index(local-x, local-y, local-z)
+  flex next-low, brick.occupancy-low
+  flex next-high, brick.occupancy-high
+
+  fork test, is-below(bit-index, 32)
+    hold
+      save next-low, bitwise-or(next-low, shift-left(1, bit-index))
+    miss
+      save next-high
+        bitwise-or(next-high, shift-left(1, subtract(bit-index, 32)))
+
+  brick.material-indices.set(bit-index, material-index)
+  brick.normals.set(bit-index, normal.normalize())
+
+  firm updated-pre
+    make voxel-brick
+      bind occupancy-low, next-low
+      bind occupancy-high, next-high
+      bind material-indices, brick.material-indices
+      bind normals, brick.normals
+      bind coverage, brick.coverage
+      bind mean-albedo, brick.mean-albedo
+      bind mean-normal, brick.mean-normal
+
+  firm occupied, count-brick-voxels(updated-pre)
+  firm coverage, divide(to-decimal(occupied), 64.0)
+
+  back
+    make voxel-brick
+      bind occupancy-low, next-low
+      bind occupancy-high, next-high
+      bind material-indices, brick.material-indices
+      bind normals, brick.normals
+      bind coverage, coverage
+      bind mean-albedo, brick.mean-albedo
+      bind mean-normal, brick.mean-normal
+
+# Compute the GigaVoxels-style cone-filtered optical mip summary
+# (`coverage`, `mean-albedo`, `mean-normal`) across all occupied
+# voxels in `brick` for continuous, pop-free distant LOD blending.
+task build-cone-mip-brick
+  take brick, like voxel-brick
+  take materials, like list, like voxel-material
+  like voxel-brick
+
+  flex occupied, 0
+  flex sum-r, 0.0
+  flex sum-g, 0.0
+  flex sum-b, 0.0
+  flex sum-nx, 0.0
+  flex sum-ny, 0.0
+  flex sum-nz, 0.0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 64)
+    hook step
+      fork test
+        hook test
+          bit-test-half-64
+            bind occupancy-low, brick.occupancy-low
+            bind occupancy-high, brick.occupancy-high
+            bind bit-index, index
+        hold
+          save occupied, add(occupied, 1)
+          firm mat-index, brick.material-indices.get(index)
+
+          fork test
+            hook test
+              and
+                is-minimum(mat-index, 0)
+                is-below(mat-index, materials.length)
+            hold
+              firm mat, materials.get(mat-index)
+              save sum-r, add(sum-r, mat.albedo.x)
+              save sum-g, add(sum-g, mat.albedo.y)
+              save sum-b, add(sum-b, mat.albedo.z)
+
+          firm normal, brick.normals.get(index)
+          save sum-nx, add(sum-nx, normal.x)
+          save sum-ny, add(sum-ny, normal.y)
+          save sum-nz, add(sum-nz, normal.z)
+
+      save index, add(index, 1)
+
+  fork test, is-equal(occupied, 0)
+    hold
+      back
+        make voxel-brick
+          bind occupancy-low, brick.occupancy-low
+          bind occupancy-high, brick.occupancy-high
+          bind material-indices, brick.material-indices
+          bind normals, brick.normals
+          bind coverage, 0.0
+          bind mean-albedo, make-vector-3(0.0, 0.0, 0.0)
+          bind mean-normal, make-vector-3(0.0, 1.0, 0.0)
+
+  firm inverse-count, divide(1.0, to-decimal(occupied))
+  firm coverage, divide(to-decimal(occupied), 64.0)
+  firm mean-albedo
+    make-vector-3
+      bind x, multiply(sum-r, inverse-count)
+      bind y, multiply(sum-g, inverse-count)
+      bind z, multiply(sum-b, inverse-count)
+  firm normal-raw, make-vector-3(sum-nx, sum-ny, sum-nz)
+  flex mean-normal, make-vector-3(0.0, 1.0, 0.0)
+
+  fork test, is-above(normal-raw.length(), 0.0001)
+    hold
+      save mean-normal, normal-raw.normalize()
+
+  back
+    make voxel-brick
+      bind occupancy-low, brick.occupancy-low
+      bind occupancy-high, brick.occupancy-high
+      bind material-indices, brick.material-indices
+      bind normals, brick.normals
+      bind coverage, coverage
+      bind mean-albedo, mean-albedo
+      bind mean-normal, mean-normal
+
+# Construct an empty two-level sparse voxel grid.
+task make-sparse-grid
+  take grid-size-x, like number
+  take grid-size-y, like number
+  take grid-size-z, like number
+  take voxel-scale, like float
+  take origin, like vector-3
+  take materials, like list, like voxel-material
+  like sparse-voxel-grid
+
+  firm total-slots, multiply(grid-size-x, multiply(grid-size-y, grid-size-z))
+  flex brick-indices, like list, like number
+    make list
+  flex empty-bricks, like list, like voxel-brick
+    make list
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total-slots)
+    hook step
+      brick-indices.push(-1)
+      save index, add(index, 1)
+
+  back
+    make sparse-voxel-grid
+      bind grid-size-x, grid-size-x
+      bind grid-size-y, grid-size-y
+      bind grid-size-z, grid-size-z
+      bind brick-size, 4
+      bind voxel-scale, voxel-scale
+      bind origin, origin
+      bind coarse-mask-low, 0
+      bind coarse-mask-high, 0
+      bind brick-indices, brick-indices
+      bind bricks, empty-bricks
+      bind materials, materials
+
+# Compute the coarse 64-bit occupancy bit index for brick `(bx, by, bz)`.
+task grid-coarse-bit, mark private
+  take grid, like sparse-voxel-grid
+  take brick-x, like number
+  take brick-y, like number
+  take brick-z, like number
+  like number
+
+  firm cx, bitwise-and(brick-x, 3)
+  firm cy, bitwise-and(brick-y, 3)
+  firm cz, bitwise-and(brick-z, 3)
+
+  back add(cx, add(multiply(cy, 4), multiply(cz, 16)))
+
+# Insert a `voxel-brick` into `grid` at brick coordinates `(bx, by, bz)`,
+# computing its cone-filtered mip summary and updating the coarse mask.
+task insert-grid-brick
+  take grid, like sparse-voxel-grid
+  take brick-x, like number
+  take brick-y, like number
+  take brick-z, like number
+  take brick, like voxel-brick
+  like sparse-voxel-grid
+
+  fork test
+    hook test
+      or
+        is-below(brick-x, 0)
+        is-minimum(brick-x, grid.grid-size-x)
+        is-below(brick-y, 0)
+        is-minimum(brick-y, grid.grid-size-y)
+        is-below(brick-z, 0)
+        is-minimum(brick-z, grid.grid-size-z)
+    hold back grid
+
+  firm mipped, build-cone-mip-brick(brick, grid.materials)
+  firm brick-index, grid.bricks.length
+  grid.bricks.push(mipped)
+
+  firm slot-index, add(brick-x, add(multiply(brick-y, grid.grid-size-x), multiply(brick-z, multiply(grid.grid-size-x, grid.grid-size-y))))
+
+  grid.brick-indices.set(slot-index, brick-index)
+
+  firm coarse-bit, grid-coarse-bit(grid, brick-x, brick-y, brick-z)
+  flex next-low, grid.coarse-mask-low
+  flex next-high, grid.coarse-mask-high
+
+  fork test, is-below(coarse-bit, 32)
+    hold
+      save next-low, bitwise-or(next-low, shift-left(1, coarse-bit))
+    miss
+      save next-high
+        bitwise-or(next-high, shift-left(1, subtract(coarse-bit, 32)))
+
+  back
+    make sparse-voxel-grid
+      bind grid-size-x, grid.grid-size-x
+      bind grid-size-y, grid.grid-size-y
+      bind grid-size-z, grid.grid-size-z
+      bind brick-size, grid.brick-size
+      bind voxel-scale, grid.voxel-scale
+      bind origin, grid.origin
+      bind coarse-mask-low, next-low
+      bind coarse-mask-high, next-high
+      bind brick-indices, grid.brick-indices
+      bind bricks, grid.bricks
+      bind materials, grid.materials
+
+# Trace a ray through `grid` using exact two-level 3D Amanatides-Woo
+# DDA with `BitTestHalf64` empty-space skipping. Zero triangles.
+task trace-sparse-grid
+  take grid, like sparse-voxel-grid
+  take ray-origin, like vector-3
+  take ray-direction, like vector-3
+  take maximum-distance, like float
+    fall 256.0
+  like voxel-hit
+
+  firm miss-hit
+    make voxel-hit
+      bind hit, false
+      bind distance, maximum-distance
+      bind position, ray-origin
+      bind normal, make-vector-3(0.0, 1.0, 0.0)
+      bind material-index, 0
+      bind brick-index, -1
+      bind step-count, 0
+
+  firm unit-direction, ray-direction.normalize()
+  firm total-voxels-x, multiply(grid.grid-size-x, 4)
+  firm total-voxels-y, multiply(grid.grid-size-y, 4)
+  firm total-voxels-z, multiply(grid.grid-size-z, 4)
+  firm world-max-x
+    add(grid.origin.x, multiply(to-decimal(total-voxels-x), grid.voxel-scale))
+  firm world-max-y
+    add(grid.origin.y, multiply(to-decimal(total-voxels-y), grid.voxel-scale))
+  firm world-max-z
+    add(grid.origin.z, multiply(to-decimal(total-voxels-z), grid.voxel-scale))
+
+  # Ray-AABB intersection against outer grid volume.
+  flex entry-distance, 0.0
+  flex exit-distance, maximum-distance
+
+  fork test, is-above(absolute(unit-direction.x), 0.000001)
+    hold
+      firm inv-x, divide(1.0, unit-direction.x)
+      firm tx0, multiply(subtract(grid.origin.x, ray-origin.x), inv-x)
+      firm tx1, multiply(subtract(world-max-x, ray-origin.x), inv-x)
+      flex min-x, tx0
+      flex max-x, tx1
+      fork test, is-above(min-x, max-x)
+        hold
+          save min-x, tx1
+          save max-x, tx0
+      fork test, is-above(min-x, entry-distance)
+        hold save entry-distance, min-x
+      fork test, is-below(max-x, exit-distance)
+        hold save exit-distance, max-x
+    miss
+      fork test
+        hook test
+          or
+            is-below(ray-origin.x, grid.origin.x)
+            is-above(ray-origin.x, world-max-x)
+        hold back miss-hit
+
+  fork test, is-above(absolute(unit-direction.y), 0.000001)
+    hold
+      firm inv-y, divide(1.0, unit-direction.y)
+      firm ty0, multiply(subtract(grid.origin.y, ray-origin.y), inv-y)
+      firm ty1, multiply(subtract(world-max-y, ray-origin.y), inv-y)
+      flex min-y, ty0
+      flex max-y, ty1
+      fork test, is-above(min-y, max-y)
+        hold
+          save min-y, ty1
+          save max-y, ty0
+      fork test, is-above(min-y, entry-distance)
+        hold save entry-distance, min-y
+      fork test, is-below(max-y, exit-distance)
+        hold save exit-distance, max-y
+    miss
+      fork test
+        hook test
+          or
+            is-below(ray-origin.y, grid.origin.y)
+            is-above(ray-origin.y, world-max-y)
+        hold back miss-hit
+
+  fork test, is-above(absolute(unit-direction.z), 0.000001)
+    hold
+      firm inv-z, divide(1.0, unit-direction.z)
+      firm tz0, multiply(subtract(grid.origin.z, ray-origin.z), inv-z)
+      firm tz1, multiply(subtract(world-max-z, ray-origin.z), inv-z)
+      flex min-z, tz0
+      flex max-z, tz1
+      fork test, is-above(min-z, max-z)
+        hold
+          save min-z, tz1
+          save max-z, tz0
+      fork test, is-above(min-z, entry-distance)
+        hold save entry-distance, min-z
+      fork test, is-below(max-z, exit-distance)
+        hold save exit-distance, max-z
+    miss
+      fork test
+        hook test
+          or
+            is-below(ray-origin.z, grid.origin.z)
+            is-above(ray-origin.z, world-max-z)
+        hold back miss-hit
+
+  fork test, is-above(entry-distance, exit-distance)
+    hold back miss-hit
+
+  fork test, is-below(exit-distance, 0.0)
+    hold back miss-hit
+
+  firm start-distance, add(entry-distance, 0.0001)
+  firm start-world
+    ray-origin.add-vector(unit-direction.scale(start-distance))
+  firm inverse-scale, divide(1.0, grid.voxel-scale)
+
+  firm local-start-x, multiply(subtract(start-world.x, grid.origin.x), inverse-scale)
+  firm local-start-y, multiply(subtract(start-world.y, grid.origin.y), inverse-scale)
+  firm local-start-z, multiply(subtract(start-world.z, grid.origin.z), inverse-scale)
+
+  flex voxel-x, to-number(round-down(local-start-x))
+  flex voxel-y, to-number(round-down(local-start-y))
+  flex voxel-z, to-number(round-down(local-start-z))
+
+  fork test, is-below(voxel-x, 0)
+    hold save voxel-x, 0
+  fork test, is-minimum(voxel-x, total-voxels-x)
+    hold save voxel-x, subtract(total-voxels-x, 1)
+
+  fork test, is-below(voxel-y, 0)
+    hold save voxel-y, 0
+  fork test, is-minimum(voxel-y, total-voxels-y)
+    hold save voxel-y, subtract(total-voxels-y, 1)
+
+  fork test, is-below(voxel-z, 0)
+    hold save voxel-z, 0
+  fork test, is-minimum(voxel-z, total-voxels-z)
+    hold save voxel-z, subtract(total-voxels-z, 1)
+
+  flex step-x, 1
+  fork test, is-below(unit-direction.x, 0.0)
+    hold save step-x, -1
+
+  flex step-y, 1
+  fork test, is-below(unit-direction.y, 0.0)
+    hold save step-y, -1
+
+  flex step-z, 1
+  fork test, is-below(unit-direction.z, 0.0)
+    hold save step-z, -1
+
+  flex delta-x, 1000000.0
+  flex next-x, 1000000.0
+  fork test, is-above(absolute(unit-direction.x), 0.000001)
+    hold
+      save delta-x, absolute(divide(grid.voxel-scale, unit-direction.x))
+      flex bound-x, to-decimal(voxel-x)
+      fork test, is-above(step-x, 0)
+        hold save bound-x, to-decimal(add(voxel-x, 1))
+      firm world-bx, add(grid.origin.x, multiply(bound-x, grid.voxel-scale))
+      save next-x, add(start-distance, divide(subtract(world-bx, start-world.x), unit-direction.x))
+
+  flex delta-y, 1000000.0
+  flex next-y, 1000000.0
+  fork test, is-above(absolute(unit-direction.y), 0.000001)
+    hold
+      save delta-y, absolute(divide(grid.voxel-scale, unit-direction.y))
+      flex bound-y, to-decimal(voxel-y)
+      fork test, is-above(step-y, 0)
+        hold save bound-y, to-decimal(add(voxel-y, 1))
+      firm world-by, add(grid.origin.y, multiply(bound-y, grid.voxel-scale))
+      save next-y, add(start-distance, divide(subtract(world-by, start-world.y), unit-direction.y))
+
+  flex delta-z, 1000000.0
+  flex next-z, 1000000.0
+  fork test, is-above(absolute(unit-direction.z), 0.000001)
+    hold
+      save delta-z, absolute(divide(grid.voxel-scale, unit-direction.z))
+      flex bound-z, to-decimal(voxel-z)
+      fork test, is-above(step-z, 0)
+        hold save bound-z, to-decimal(add(voxel-z, 1))
+      firm world-bz, add(grid.origin.z, multiply(bound-z, grid.voxel-scale))
+      save next-z, add(start-distance, divide(subtract(world-bz, start-world.z), unit-direction.z))
+
+  flex current-distance, start-distance
+  flex face-normal, make-vector-3(0.0, 1.0, 0.0)
+  flex steps, 0
+  firm max-steps, add(total-voxels-x, add(total-voxels-y, add(total-voxels-z, 16)))
+
+  walk test
+    hook test
+      and
+        is-below(steps, max-steps)
+        is-maximum(current-distance, exit-distance)
+        is-minimum(voxel-x, 0)
+        is-below(voxel-x, total-voxels-x)
+        is-minimum(voxel-y, 0)
+        is-below(voxel-y, total-voxels-y)
+        is-minimum(voxel-z, 0)
+        is-below(voxel-z, total-voxels-z)
+    hook step
+      firm brick-x, unsigned-shift-right(voxel-x, 2)
+      firm brick-y, unsigned-shift-right(voxel-y, 2)
+      firm brick-z, unsigned-shift-right(voxel-z, 2)
+      firm slot-index, add(brick-x, add(multiply(brick-y, grid.grid-size-x), multiply(brick-z, multiply(grid.grid-size-x, grid.grid-size-y))))
+      firm brick-index, grid.brick-indices.get(slot-index)
+
+      fork test, is-minimum(brick-index, 0)
+        hold
+          firm brick, grid.bricks.get(brick-index)
+          firm local-x, bitwise-and(voxel-x, 3)
+          firm local-y, bitwise-and(voxel-y, 3)
+          firm local-z, bitwise-and(voxel-z, 3)
+          firm bit-index, brick-voxel-index(local-x, local-y, local-z)
+
+          fork test
+            hook test
+              bit-test-half-64
+                bind occupancy-low, brick.occupancy-low
+                bind occupancy-high, brick.occupancy-high
+                bind bit-index, bit-index
+            hold
+              firm stored-normal, brick.normals.get(bit-index)
+              firm blended-normal
+                stored-normal.scale(0.75).add-vector(face-normal.scale(0.25)).normalize()
+              firm hit-position
+                ray-origin.add-vector(unit-direction.scale(current-distance))
+
+              back
+                make voxel-hit
+                  bind hit, true
+                  bind distance, current-distance
+                  bind position, hit-position
+                  bind normal, blended-normal
+                  bind material-index, brick.material-indices.get(bit-index)
+                  bind brick-index, brick-index
+                  bind step-count, add(steps, 1)
+
+      # Advance DDA to the next voxel boundary.
+      fork test
+        hook test
+          and
+            is-maximum(next-x, next-y)
+            is-maximum(next-x, next-z)
+        hold
+          save current-distance, next-x
+          save next-x, add(next-x, delta-x)
+          save voxel-x, add(voxel-x, step-x)
+          save face-normal, make-vector-3(subtract(0.0, to-decimal(step-x)), 0.0, 0.0)
+        miss
+          fork test, is-maximum(next-y, next-z)
+            hold
+              save current-distance, next-y
+              save next-y, add(next-y, delta-y)
+              save voxel-y, add(voxel-y, step-y)
+              save face-normal, make-vector-3(0.0, subtract(0.0, to-decimal(step-y)), 0.0)
+            miss
+              save current-distance, next-z
+              save next-z, add(next-z, delta-z)
+              save voxel-z, add(voxel-z, step-z)
+              save face-normal, make-vector-3(0.0, 0.0, subtract(0.0, to-decimal(step-z)))
+
+      save steps, add(steps, 1)
+
+  back miss-hit
+
+# ---- Procedural zero-triangle botanical and geological brick builders ----
+
+# Build a sharp discrete conifer needle-cluster brick with a central
+# woody twig and radiating needle-spray tufts plus genuine internal air
+# gaps (coverage ~0.35-0.55) so sky peeks through and dappled shadows
+# cast crisp pools of sunlight.
+task build-needle-cluster-brick
+  take seed, like number
+  take needle-material-index, like number
+  take bark-material-index, like number
+  like voxel-brick
+
+  flex brick, make-empty-brick()
+  flex z, 0
+
+  walk test
+    hook test, is-below(z, 4)
+    hook step
+      flex y, 0
+      walk test
+        hook test, is-below(y, 4)
+        hook step
+          flex x, 0
+          walk test
+            hook test, is-below(x, 4)
+            hook step
+              firm dx, subtract(to-decimal(x), 1.5)
+              firm dy, subtract(to-decimal(y), 1.5)
+              firm dz, subtract(to-decimal(z), 1.5)
+              firm radial, square-root(add(multiply(dx, dx), add(multiply(dy, dy), multiply(dz, dz))))
+              firm noise, spatial-hash-unit(x, y, z, seed)
+
+              # Central woody twig along y=1..2, x=1..2, z=1..2.
+              fork test
+                hook test
+                  and
+                    is-equal(x, 1)
+                    is-equal(z, 1)
+                    is-minimum(y, 1)
+                    is-maximum(y, 2)
+                hold
+                  save brick
+                    set-brick-voxel
+                      bind brick, brick
+                      bind local-x, x
+                      bind local-y, y
+                      bind local-z, z
+                      bind material-index, bark-material-index
+                      bind normal, make-vector-3(dx, 0.25, dz).normalize()
+                miss
+                  # Discrete needle-spray tufts with air gaps so coverage stays ~0.38-0.52.
+                  firm spray-gate, subtract(1.92, multiply(radial, 0.52))
+                  fork test
+                    hook test
+                      and
+                        is-below(radial, 2.25)
+                        is-above(add(noise, spray-gate), 1.48)
+                    hold
+                      firm normal
+                        make-vector-3
+                          bind x, add(dx, multiply(subtract(noise, 0.5), 0.6))
+                          bind y, add(dy, 0.55)
+                          bind z, add(dz, multiply(subtract(noise, 0.5), 0.6))
+                      save brick
+                        set-brick-voxel
+                          bind brick, brick
+                          bind local-x, x
+                          bind local-y, y
+                          bind local-z, z
+                          bind material-index, needle-material-index
+                          bind normal, normal.normalize()
+
+              save x, add(x, 1)
+          save y, add(y, 1)
+      save z, add(z, 1)
+
+  back brick
+
+# Build a 3D forest-floor brick with overlapping fallen needle litter,
+# organic emerald moss cushions, and embedded pitted volcanic pebbles.
+task build-forest-floor-brick
+  take seed, like number
+  take litter-material-index, like number
+  take moss-material-index, like number
+  take stone-material-index, like number
+  like voxel-brick
+
+  flex brick, make-empty-brick()
+  flex z, 0
+
+  walk test
+    hook test, is-below(z, 4)
+    hook step
+      flex x, 0
+      walk test
+        hook test, is-below(x, 4)
+        hook step
+          firm height-noise, spatial-hash-unit(x, 0, z, seed)
+          firm material-noise, spatial-hash-unit(x, 7, z, add(seed, 31))
+          flex surface-y, 1
+
+          fork test, is-above(height-noise, 0.58)
+            hold save surface-y, 2
+
+          flex y, 0
+          walk test
+            hook test, is-maximum(y, surface-y)
+            hook step
+              flex chosen-material, litter-material-index
+              flex normal, make-vector-3(0.0, 1.0, 0.0)
+
+              fork test, is-equal(y, surface-y)
+                hold
+                  fork test, is-above(material-noise, 0.72)
+                    hold
+                      save chosen-material, stone-material-index
+                      save normal
+                        make-vector-3
+                          bind x, subtract(height-noise, 0.5)
+                          bind y, 0.85
+                          bind z, subtract(material-noise, 0.5)
+                    miss
+                      fork test, is-above(material-noise, 0.42)
+                        hold
+                          save chosen-material, moss-material-index
+                          save normal
+                            make-vector-3
+                              bind x, multiply(subtract(height-noise, 0.5), 0.35)
+                              bind y, 0.95
+                              bind z, multiply(subtract(material-noise, 0.5), 0.35)
+                        miss
+                          save chosen-material, litter-material-index
+                          save normal
+                            make-vector-3
+                              bind x, multiply(subtract(material-noise, 0.5), 0.45)
+                              bind y, 0.92
+                              bind z, multiply(subtract(height-noise, 0.5), 0.45)
+
+              save brick
+                set-brick-voxel
+                  bind brick, brick
+                  bind local-x, x
+                  bind local-y, y
+                  bind local-z, z
+                  bind material-index, chosen-material
+                  bind normal, normal.normalize()
+
+              save y, add(y, 1)
+          save x, add(x, 1)
+      save z, add(z, 1)
+
+  back brick
+
+# Build a sharp Voronoi-fractured volcanic boulder brick with pitted
+# vesicles, pale-green lichen crusts on side facets, and emerald moss
+# caps on upward-facing ledges (no smooth potato rocks).
+task build-faceted-boulder-brick
+  take seed, like number
+  take stone-material-index, like number
+  take lichen-material-index, like number
+  take moss-material-index, like number
+  like voxel-brick
+
+  flex brick, make-empty-brick()
+  flex z, 0
+
+  walk test
+    hook test, is-below(z, 4)
+    hook step
+      flex y, 0
+      walk test
+        hook test, is-below(y, 4)
+        hook step
+          flex x, 0
+          walk test
+            hook test, is-below(x, 4)
+            hook step
+              firm dx, subtract(to-decimal(x), 1.5)
+              firm dy, subtract(to-decimal(y), 1.35)
+              firm dz, subtract(to-decimal(z), 1.5)
+
+              # Three intersecting Voronoi fracture planes define crisp rock facets.
+              firm plane-a, add(multiply(dx, 0.72), add(multiply(dy, 0.55), multiply(dz, 0.42)))
+              firm plane-b, add(multiply(subtract(0.0, dx), 0.64), add(multiply(dy, 0.58), multiply(dz, 0.50)))
+              firm plane-c, add(multiply(dx, 0.25), add(multiply(dy, 0.80), multiply(subtract(0.0, dz), 0.55)))
+              firm facet-metric, absolute(plane-a)
+              flex max-facet, facet-metric
+
+              fork test, is-above(absolute(plane-b), max-facet)
+                hold save max-facet, absolute(plane-b)
+              fork test, is-above(absolute(plane-c), max-facet)
+                hold save max-facet, absolute(plane-c)
+
+              firm vesicle, spatial-hash-unit(x, y, z, add(seed, 53))
+              firm inside-rock, is-below(add(max-facet, multiply(vesicle, 0.28)), 1.65)
+
+              fork test, inside-rock
+                hold
+                  flex facet-normal, make-vector-3(dx, add(dy, 0.45), dz).normalize()
+                  flex chosen-material, stone-material-index
+
+                  fork test
+                    hook test
+                      and
+                        is-above(facet-normal.y, 0.68)
+                        is-minimum(y, 2)
+                    hold
+                      save chosen-material, moss-material-index
+                    miss
+                      fork test
+                        hook test
+                          and
+                            is-above(vesicle, 0.62)
+                            is-minimum(y, 1)
+                        hold
+                          save chosen-material, lichen-material-index
+
+                  save brick
+                    set-brick-voxel
+                      bind brick, brick
+                      bind local-x, x
+                      bind local-y, y
+                      bind local-z, z
+                      bind material-index, chosen-material
+                      bind normal, facet-normal
+
+              save x, add(x, 1)
+          save y, add(y, 1)
+      save z, add(z, 1)
+
+  back brick
+
+# Build a 3D alpine creek cobble brick with multi-colored rounded river
+# stones, dark glossy wet-stone shoreline transition, and a clear
+# shallow water meniscus.
+task build-creek-cobble-brick
+  take seed, like number
+  take cobble-material-index, like number
+  take stone-material-index, like number
+  take water-material-index, like number
+  like voxel-brick
+
+  flex brick, make-empty-brick()
+  flex z, 0
+
+  walk test
+    hook test, is-below(z, 4)
+    hook step
+      flex x, 0
+      walk test
+        hook test, is-below(x, 4)
+        hook step
+          firm cobble-noise, spatial-hash-unit(x, 3, z, add(seed, 97))
+
+          # Submerged riverbed cobble base at y=0.
+          flex base-mat, cobble-material-index
+          fork test, is-above(cobble-noise, 0.55)
+            hold save base-mat, stone-material-index
+
+          firm cobble-normal
+            make-vector-3
+              bind x, multiply(subtract(cobble-noise, 0.5), 0.7)
+              bind y, 0.90
+              bind z, multiply(subtract(0.5, cobble-noise), 0.7)
+
+          save brick
+            set-brick-voxel
+              bind brick, brick
+              bind local-x, x
+              bind local-y, 0
+              bind local-z, z
+              bind material-index, base-mat
+              bind normal, cobble-normal.normalize()
+
+          # Shallow water surface or emergent wet cobble crest at y=1.
+          fork test, is-above(cobble-noise, 0.76)
+            hold
+              save brick
+                set-brick-voxel
+                  bind brick, brick
+                  bind local-x, x
+                  bind local-y, 1
+                  bind local-z, z
+                  bind material-index, cobble-material-index
+                  bind normal, cobble-normal.normalize()
+            miss
+              save brick
+                set-brick-voxel
+                  bind brick, brick
+                  bind local-x, x
+                  bind local-y, 1
+                  bind local-z, z
+                  bind material-index, water-material-index
+                  bind normal, make-vector-3(0.0, 1.0, 0.0)
+
+          save x, add(x, 1)
+      save z, add(z, 1)
+
+  back brick

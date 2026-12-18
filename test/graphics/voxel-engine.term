@@ -1,0 +1,300 @@
+# Comprehensive unit, GPU four-target compilation, register-pressure,
+# physical optics, and three-pass deferred rendering test suite for
+# `@tree/graphics/3d/voxel`.
+
+load @term/base/float
+  find absolute
+
+load @term/base/text
+  find contains
+
+load ../../deck/graphics/code/math
+  find make-vector-3
+
+load ../../deck/graphics/code/3d/voxel/base
+  find aces-filmic-tonemap
+  find bit-test-half-64
+  find build-cone-mip-brick
+  find build-creek-cobble-brick
+  find build-faceted-boulder-brick
+  find build-forest-floor-brick
+  find build-needle-cluster-brick
+  find compile-voxel-gpu-pipeline
+  find count-brick-voxels
+  find evaluate-dual-lobe-ggx
+  find evaluate-physical-sky
+  find evaluate-water-caustics
+  find evaluate-water-shading
+  find insert-grid-brick
+  find linear-to-srgb
+  find make-alpine-conifer-preset
+  find make-backend-pipeline-spec
+  find make-default-voxel-materials
+  find make-empty-brick
+  find make-irradiance-grid
+  find make-sparse-grid
+  find make-voxel-camera
+  find render-voxel-frame
+  find schlick-fresnel
+  find set-brick-voxel
+  find trace-sparse-grid
+  find write-ppm-image
+
+task build-alpine-demo-grid
+  firm materials, make-default-voxel-materials()
+  flex grid, make-sparse-grid(4, 3, 4, 0.25, make-vector-3(-2.0, 0.0, -2.0), materials)
+
+  # Forest floor + shallow creek channel at y = 0.
+  flex gz, 0
+  walk test
+    hook test, is-below(gz, 4)
+    hook step
+      flex gx, 0
+      walk test
+        hook test, is-below(gx, 4)
+        hook step
+          fork test, is-equal(gx, 1)
+            hold
+              firm cobble, build-creek-cobble-brick(add(multiply(gz, 7), gx), 7, 4, 5)
+              save grid, insert-grid-brick(grid, gx, 0, gz, cobble)
+            miss
+              firm floor-brick, build-forest-floor-brick(add(multiply(gz, 13), gx), 0, 3, 4)
+              save grid, insert-grid-brick(grid, gx, 0, gz, floor-brick)
+          save gx, add(gx, 1)
+      save gz, add(gz, 1)
+
+  # Voronoi-fractured volcanic boulder beside the creek.
+  firm boulder, build-faceted-boulder-brick(42, 4, 6, 3)
+  save grid, insert-grid-brick(grid, 2, 1, 2, boulder)
+
+  # Backlit conifer needle-spray canopy clusters casting dappled shadows.
+  firm crown-a, build-needle-cluster-brick(17, 2, 1)
+  firm crown-b, build-needle-cluster-brick(29, 2, 1)
+  save grid, insert-grid-brick(grid, 1, 2, 1, crown-a)
+  save grid, insert-grid-brick(grid, 2, 2, 1, crown-b)
+
+  back grid
+
+test 'BitTestHalf64, brick packing, cone-mip coverage, and procedural builders'
+  firm materials, make-default-voxel-materials()
+  flex brick, make-empty-brick()
+
+  want, is-equal(count-brick-voxels(brick), 0)
+  want, is-equal(bit-test-half-64(brick.occupancy-low, brick.occupancy-high, 0), false)
+
+  # Test both low 32-bit half (bit 5) and high 32-bit half (bit 45).
+  save brick, set-brick-voxel(brick, 1, 1, 0, 4, make-vector-3(0.0, 1.0, 0.0))
+  save brick, set-brick-voxel(brick, 1, 3, 2, 2, make-vector-3(0.0, 1.0, 0.0))
+
+  want, is-equal(count-brick-voxels(brick), 2)
+  want, bit-test-half-64(brick.occupancy-low, brick.occupancy-high, 5)
+  want, bit-test-half-64(brick.occupancy-low, brick.occupancy-high, 45)
+  want, is-equal(bit-test-half-64(brick.occupancy-low, brick.occupancy-high, 6), false)
+
+  firm mipped, build-cone-mip-brick(brick, materials)
+  want, is-above(mipped.coverage, 0.03)
+  want, is-below(mipped.coverage, 0.04)
+  want, is-above(mipped.mean-albedo.y, 0.1)
+
+  # Verify all 4 procedural zero-triangle brick builders.
+  firm needles, build-needle-cluster-brick(11, 2, 1)
+  firm floor-brick, build-forest-floor-brick(19, 0, 3, 4)
+  firm boulder, build-faceted-boulder-brick(23, 4, 6, 3)
+  firm creek, build-creek-cobble-brick(37, 7, 4, 5)
+
+  want, is-above(needles.coverage, 0.20)
+  want, is-below(needles.coverage, 0.70)
+  want, is-above(count-brick-voxels(floor-brick), 24)
+  want, is-above(count-brick-voxels(boulder), 12)
+  want, is-above(count-brick-voxels(creek), 24)
+
+test 'two-level 3D DDA traversal hits solid bricks and skips empty space'
+  firm grid, build-alpine-demo-grid()
+
+  # Ray aimed downward at the faceted volcanic boulder brick.
+  firm hit-boulder
+    trace-sparse-grid
+      bind grid, grid
+      bind ray-origin, make-vector-3(0.5, 4.0, 0.5)
+      bind ray-direction, make-vector-3(0.0, -1.0, 0.0)
+      bind maximum-distance, 32.0
+
+  want, hit-boulder.hit
+  want, is-above(hit-boulder.distance, 1.0)
+  want, is-below(hit-boulder.distance, 4.5)
+  want, is-above(hit-boulder.normal.length(), 0.99)
+
+  # Ray aimed cleanly upward into empty sky misses the grid.
+  firm hit-sky
+    trace-sparse-grid
+      bind grid, grid
+      bind ray-origin, make-vector-3(0.5, 4.0, 0.5)
+      bind ray-direction, make-vector-3(0.0, 1.0, 0.0)
+      bind maximum-distance, 32.0
+
+  want, is-equal(hit-sky.hit, false)
+
+test 'physical optics: IEC sRGB, ACES, Fresnel, dual-lobe GGX, sky, and unified water'
+  firm preset, make-alpine-conifer-preset()
+
+  # Exact IEC 61966-2-1 linear-to-sRGB linear toe and power curve.
+  want, is-below(absolute(subtract(linear-to-srgb(0.0), 0.0)), 0.0001)
+  want, is-below(absolute(subtract(linear-to-srgb(0.002), 0.02584)), 0.0002)
+  want, is-above(linear-to-srgb(0.5), 0.72)
+  want, is-below(linear-to-srgb(0.5), 0.75)
+  want, is-below(aces-filmic-tonemap(10.0), 1.0001)
+
+  # Schlick Fresnel grazing reflectance > normal incidence.
+  want, is-above(schlick-fresnel(0.05, 0.02), schlick-fresnel(0.95, 0.02))
+
+  # Dual-lobe Smith-GGX specular glint responds to aligned sun/view.
+  firm glint
+    evaluate-dual-lobe-ggx
+      bind normal, make-vector-3(0.0, 1.0, 0.0)
+      bind view-direction, make-vector-3(-0.58, 0.56, 0.59).normalize()
+      bind sun-direction, preset.sun-direction
+      bind primary-roughness, 0.14
+      bind glint-roughness, 0.03
+      bind base-reflectance, 0.02
+
+  want, is-above(glint, 0.01)
+
+  # Physical Rayleigh+Mie+cloud sky has zenith blue > red and bright sunward glow.
+  firm zenith-sky, evaluate-physical-sky(make-vector-3(0.0, 1.0, 0.0), preset)
+  firm sun-sky, evaluate-physical-sky(preset.sun-direction, preset)
+  want, is-above(zenith-sky.z, zenith-sky.x)
+  want, is-above(sun-sky.x, zenith-sky.x)
+
+  # Unified water shading works for both shallow creek and deep open ocean.
+  firm caustics, evaluate-water-caustics(make-vector-3(0.4, 0.1, 0.8), preset.sun-direction)
+  want, is-minimum(caustics, 0.0)
+
+  firm creek-color
+    evaluate-water-shading
+      bind world-position, make-vector-3(0.2, 0.25, 0.3)
+      bind normal, make-vector-3(0.0, 1.0, 0.0)
+      bind view-direction, make-vector-3(0.0, 0.6, 0.8).normalize()
+      bind preset, preset
+      bind water-depth, 0.35
+      bind wave-crest-height, 0.05
+      bind jacobian-foam, 0.0
+
+  firm ocean-color
+    evaluate-water-shading
+      bind world-position, make-vector-3(2.4, 0.0, 1.8)
+      bind normal, make-vector-3(0.08, 0.99, -0.06).normalize()
+      bind view-direction, make-vector-3(0.0, 0.35, 0.93).normalize()
+      bind preset, preset
+      bind water-depth, 12.0
+      bind wave-crest-height, 0.85
+      bind jacobian-foam, 0.25
+
+  want, is-above(creek-color.y, 0.02)
+  want, is-above(ocean-color.z, 0.04)
+
+test 'compile-voxel-gpu-pipeline produces valid SPIR-V 1.6, WGSL, MSL 3.0, PTX 8.0 and Pass 1 < 96 regs'
+  firm pipeline, compile-voxel-gpu-pipeline()
+
+  # Pass 1: Primary G-Buffer (geometry ONLY, safely under Metal 128-reg cliff).
+  want, is-equal(pipeline.primary-gbuffer.name, 'voxel_primary_gbuffer')
+  want, pipeline.primary-gbuffer.spirv-validation.ok
+  want, contains(pipeline.primary-gbuffer.wgsl, '@compute')
+  want, contains(pipeline.primary-gbuffer.msl, 'kernel void')
+  want, contains(pipeline.primary-gbuffer.ptx, '.visible .entry')
+  want, is-below(pipeline.primary-gbuffer.estimated-live-registers, 96)
+
+  # Pass 2: Deferred Lighting (dappled shadows, GTAO, backlit SSS, 2-bounce GI).
+  want, is-equal(pipeline.deferred-lighting.name, 'voxel_deferred_lighting')
+  want, pipeline.deferred-lighting.spirv-validation.ok
+  want, contains(pipeline.deferred-lighting.wgsl, '@compute')
+  want, contains(pipeline.deferred-lighting.msl, 'kernel void')
+  want, contains(pipeline.deferred-lighting.ptx, '.visible .entry')
+
+  # Pass 3: Edge-Stopping Denoise + ACES Filmic + sRGB Composite.
+  want, is-equal(pipeline.denoise-composite.name, 'voxel_denoise_composite')
+  want, pipeline.denoise-composite.spirv-validation.ok
+  want, contains(pipeline.denoise-composite.wgsl, '@compute')
+  want, contains(pipeline.denoise-composite.msl, 'kernel void')
+  want, contains(pipeline.denoise-composite.ptx, '.visible .entry')
+
+  # Verify cross-backend runtime pipeline descriptors.
+  firm webgpu-spec, make-backend-pipeline-spec(pipeline, 'webgpu')
+  firm metal-spec, make-backend-pipeline-spec(pipeline, 'metal')
+  firm vulkan-spec, make-backend-pipeline-spec(pipeline, 'vulkan')
+
+  want, is-equal(webgpu-spec.shader-format, 'wgsl')
+  want, is-equal(metal-spec.shader-format, 'msl-3.0')
+  want, is-equal(vulkan-spec.shader-format, 'spirv-1.6')
+
+test 'three-pass CPU deferred render produces non-uniform lit/shadowed HDR frame and writes hero PPM'
+  firm grid, build-alpine-demo-grid()
+  firm preset, make-alpine-conifer-preset()
+  firm irradiance, make-irradiance-grid(8, 4, 8, make-vector-3(-2.0, 0.0, -2.0), 0.5, preset)
+
+  firm small-camera
+    make-voxel-camera
+      bind position, make-vector-3(-2.6, 2.1, 3.2)
+      bind target, make-vector-3(0.0, 0.8, 0.0)
+      bind world-up, make-vector-3(0.0, 1.0, 0.0)
+      bind vertical-fov-radians, 0.95
+      bind width, 32
+      bind height, 24
+      bind stationary-sample-index, 0
+
+  firm frame, render-voxel-frame(grid, small-camera, preset, irradiance)
+  want, is-equal(frame.width, 32)
+  want, is-equal(frame.height, 24)
+  want, is-equal(frame.pixels.length, multiply(multiply(32, 24), 4))
+
+  # Verify non-uniform lit/shadowed/sky luminance and valid byte bounds.
+  flex min-luma, 255
+  flex max-luma, 0
+  flex index, 0
+  firm total-pixels, multiply(32, 24)
+
+  walk test
+    hook test, is-below(index, total-pixels)
+    hook step
+      firm base, multiply(index, 4)
+      firm r, frame.pixels.get(base)
+      firm g, frame.pixels.get(add(base, 1))
+      firm b, frame.pixels.get(add(base, 2))
+      firm a, frame.pixels.get(add(base, 3))
+
+      want, is-minimum(r, 0)
+      want, is-maximum(r, 255)
+      want, is-minimum(g, 0)
+      want, is-maximum(g, 255)
+      want, is-minimum(b, 0)
+      want, is-maximum(b, 255)
+      want, is-equal(a, 255)
+
+      firm luma, divide(add(r, add(g, b)), 3)
+      fork test, is-below(luma, min-luma)
+        hold save min-luma, luma
+      fork test, is-above(luma, max-luma)
+        hold save max-luma, luma
+
+      save index, add(index, 1)
+
+  # Strong photographic dynamic range between dark shadow cavities and sunlit sky/foliage.
+  want, is-above(subtract(max-luma, min-luma), 45)
+
+  # Render crisp 128x96 hero preview frame for automated visual inspection.
+  firm hero-camera
+    make-voxel-camera
+      bind position, make-vector-3(-2.6, 2.1, 3.2)
+      bind target, make-vector-3(0.0, 0.8, 0.0)
+      bind world-up, make-vector-3(0.0, 1.0, 0.0)
+      bind vertical-fov-radians, 0.95
+      bind width, 128
+      bind height, 96
+      bind stationary-sample-index, 0
+
+  firm hero-frame, render-voxel-frame(grid, hero-camera, preset, irradiance)
+  firm wrote
+    write-ppm-image
+      bind path, '/Users/lancepollard/base/crew/cluesurf/deck/term/deck/tree/tmp/voxel-hero-preview.ppm'
+      bind frame, hero-frame
+
+  want, wrote
