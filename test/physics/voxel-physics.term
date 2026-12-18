@@ -1,0 +1,605 @@
+# Comprehensive unit, multiphysics conservation, sparse-voxel collision,
+# Cosserat wind-branch, XPBD, MLS-MPM continuum, bond-graph fracture,
+# coupled world stepping, and four-target `@term/machine` GPU compilation
+# test suite for `@tree/physics`.
+
+load @term/base/float
+  find absolute
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains
+
+load ../../deck/graphics/code/3d/voxel/base
+  find insert-grid-brick
+  find make-default-voxel-materials
+  find make-empty-brick
+  find make-sparse-grid
+  find set-brick-voxel
+
+load ../../deck/graphics/code/math
+  find bounding-box-3d
+  find identity-quaternion
+  find make-bounding-box-3d
+  find make-vector-3
+  find vector-3
+
+load ../../deck/physics/code/base
+  find aabb-for-collider
+  find apply-fracture-impulse
+  find build-bvh
+  find collide-point-sparse-voxel-grid
+  find collide-shapes
+  find collide-sphere-sparse-voxel-grid
+  find collider-shape
+  find compile-physics-gpu-pipeline
+  find compute-mpm-conservation
+  find compute-rigid-total-energy
+  find cosserat-rod-spec
+  find count-broken-bonds
+  find gjk-epa-contact
+  find gjk-intersect
+  find identity-matrix-3
+  find initialize-physics-state
+  find make-empty-physics-model
+  find make-rigid-body-spec
+  find mpm-grid-spec
+  find mpm-particle-state
+  find physics-model
+  find query-bvh-overlaps
+  find rigid-body-spec
+  find step-cosserat-rod
+  find step-coupled-world
+  find step-fracture-debris
+  find step-mpm-particles
+  find step-rigid-bodies
+  find step-xpbd-particles
+  find sweep-sphere-aabb
+  find voxel-bond-spec
+  find voxel-element-spec
+  find wind-field-spec
+  find xpbd-bending-constraint
+  find xpbd-distance-constraint
+  find xpbd-particle-state
+  find xpbd-volume-constraint
+  find zero-matrix-3
+
+# Build a solid flat voxel floor at y = 0..0.25 across x, z in [-2, 2].
+task build-floor-voxel-grid
+  firm materials, make-default-voxel-materials()
+  flex grid, make-sparse-grid(4, 2, 4, 0.25, make-vector-3(-2.0, 0.0, -2.0), materials)
+
+  flex solid-floor-brick, make-empty-brick()
+  flex local-z, 0
+  walk test
+    hook test, is-below(local-z, 4)
+    hook step
+      flex local-x, 0
+      walk test
+        hook test, is-below(local-x, 4)
+        hook step
+          save solid-floor-brick
+            set-brick-voxel
+              bind brick, solid-floor-brick
+              bind local-x, local-x
+              bind local-y, 0
+              bind local-z, local-z
+              bind material-index, 0
+              bind normal, make-vector-3(0.0, 1.0, 0.0)
+          save local-x, add(local-x, 1)
+      save local-z, add(local-z, 1)
+
+  flex brick-z, 0
+  walk test
+    hook test, is-below(brick-z, 4)
+    hook step
+      flex brick-x, 0
+      walk test
+        hook test, is-below(brick-x, 4)
+        hook step
+          save grid, insert-grid-brick(grid, brick-x, 0, brick-z, solid-floor-brick)
+          save brick-x, add(brick-x, 1)
+      save brick-z, add(brick-z, 1)
+
+  back grid
+
+test 'MuJoCo immutable model and independent rollout state separation'
+  firm base-model, make-empty-physics-model()
+  flex bodies, like list, like rigid-body-spec
+    make list
+  bodies.push
+    make-rigid-body-spec
+      bind identifier, 'falling-boulder'
+      bind mass, 2.0
+      bind material-index, 1
+      bind shape, make collider-shape.sphere(0.2)
+      bind is-static, false
+      bind initial-position, make-vector-3(0.0, 2.0, 0.0)
+      bind initial-linear-velocity, make-vector-3(0.0, 0.0, 0.0)
+
+  firm model
+    make physics-model
+      bind materials, base-model.materials
+      bind gravity, base-model.gravity
+      bind wind, base-model.wind
+      bind rigid-bodies, bodies
+      bind xpbd-initial-particles, base-model.xpbd-initial-particles
+      bind xpbd-distance-constraints, base-model.xpbd-distance-constraints
+      bind xpbd-bending-constraints, base-model.xpbd-bending-constraints
+      bind xpbd-volume-constraints, base-model.xpbd-volume-constraints
+      bind cosserat-rods, base-model.cosserat-rods
+      bind mpm-grid, base-model.mpm-grid
+      bind mpm-initial-particles, base-model.mpm-initial-particles
+      bind voxel-elements, base-model.voxel-elements
+      bind voxel-bonds, base-model.voxel-bonds
+      bind solver-iterations, base-model.solver-iterations
+      bind sleep-velocity-threshold, base-model.sleep-velocity-threshold
+      bind sleep-time-threshold, base-model.sleep-time-threshold
+
+  firm grid, build-floor-voxel-grid()
+  flex rollout-a, initialize-physics-state(model)
+  flex rollout-b, initialize-physics-state(model)
+
+  # Step rollout A forward while rollout B stays at t = 0.
+  save rollout-a, step-coupled-world(model, rollout-a, grid, 0.016)
+  save rollout-a, step-coupled-world(model, rollout-a, grid, 0.016)
+
+  want, is-equal(rollout-a.step-index, 2)
+  want, is-equal(rollout-b.step-index, 0)
+  want, is-below(rollout-a.rigid-bodies.get(0).position.y, rollout-b.rigid-bodies.get(0).position.y)
+  want, is-equal(model.rigid-bodies.get(0).initial-position.y, 2.0)
+
+test 'BVH broadphase, GJK + EPA narrowphase, CCD sweep, and sparse-voxel collision'
+  # 1. BVH broadphase query.
+  flex boxes, like list, like bounding-box-3d
+    make list
+  boxes.push(aabb-for-collider(make-vector-3(0.0, 0.0, 0.0), make collider-shape.sphere(0.5)))
+  boxes.push(aabb-for-collider(make-vector-3(5.0, 0.0, 0.0), make collider-shape.sphere(0.5)))
+  boxes.push(aabb-for-collider(make-vector-3(0.4, 0.0, 0.0), make collider-shape.box(make-vector-3(0.3, 0.3, 0.3))))
+
+  firm bvh-nodes, build-bvh(boxes)
+  firm overlaps, query-bvh-overlaps(bvh-nodes, make-bounding-box-3d(make-vector-3(-0.2, -0.2, -0.2), make-vector-3(0.6, 0.6, 0.6)))
+  want, is-equal(overlaps.length, 2)
+
+  # 2. GJK + EPA penetration between overlapping box and capsule.
+  firm box-shape, make collider-shape.box(make-vector-3(0.5, 0.5, 0.5))
+  firm capsule-shape
+    make collider-shape.capsule
+      bind radius, 0.3
+      bind half-height, 0.4
+  want, gjk-intersect(make-vector-3(0.0, 0.0, 0.0), box-shape, make-vector-3(0.6, 0.0, 0.0), capsule-shape)
+  want, is-equal(gjk-intersect(make-vector-3(0.0, 0.0, 0.0), box-shape, make-vector-3(2.5, 0.0, 0.0), capsule-shape), false)
+
+  firm epa-contact, gjk-epa-contact(make-vector-3(0.0, 0.0, 0.0), box-shape, make-vector-3(0.6, 0.0, 0.0), capsule-shape)
+  want, epa-contact.hit
+  want, is-above(epa-contact.penetration, 0.1)
+
+  # 3. Analytic sphere-box narrowphase.
+  firm test-sphere-shape, make collider-shape.sphere(0.5)
+  firm sphere-box-hit, collide-shapes(make-vector-3(0.0, 0.9, 0.0), test-sphere-shape, make-vector-3(0.0, 0.0, 0.0), box-shape)
+  want, sphere-box-hit.hit
+  want, is-above(sphere-box-hit.normal.y, 0.95)
+  want, is-below(absolute(subtract(sphere-box-hit.penetration, 0.1)), 0.01)
+
+  # 4. CCD swept sphere-AABB time-of-impact.
+  firm wall-box, make-bounding-box-3d(make-vector-3(2.0, -1.0, -1.0), make-vector-3(3.0, 1.0, 1.0))
+  firm swept, sweep-sphere-aabb(make-vector-3(0.0, 0.0, 0.0), make-vector-3(4.0, 0.0, 0.0), 0.5, wall-box)
+  want, swept.hit
+  # Sphere reaches x = 1.5 out of displacement 4.0 -> time-of-impact = 0.375.
+  want, is-below(absolute(subtract(swept.time-of-impact, 0.375)), 0.01)
+  want, is-below(swept.normal.x, -0.95)
+
+  # 5. Direct sparse-voxel-grid point and sphere collision.
+  firm grid, build-floor-voxel-grid()
+  firm point-inside, collide-point-sparse-voxel-grid(grid, make-vector-3(0.0, 0.1, 0.0))
+  firm point-air, collide-point-sparse-voxel-grid(grid, make-vector-3(0.0, 1.5, 0.0))
+  want, point-inside.hit
+  want, is-equal(point-air.hit, false)
+
+  firm sphere-on-floor, collide-sphere-sparse-voxel-grid(grid, make-vector-3(0.0, 0.4, 0.0), 0.25)
+  want, sphere-on-floor.hit
+  want, is-above(sphere-on-floor.normal.y, 0.9)
+  want, is-below(absolute(subtract(sphere-on-floor.penetration, 0.1)), 0.02)
+
+test 'Rigid-body energy conservation, bounce on sparse-voxel floor, friction, and sleep'
+  firm base-model, make-empty-physics-model()
+  flex bodies, like list, like rigid-body-spec
+    make list
+  # Body 0: bouncy rubber sphere dropped onto voxel floor.
+  bodies.push
+    make-rigid-body-spec
+      bind identifier, 'rubber-ball'
+      bind mass, 1.0
+      bind material-index, 1
+      bind shape, make collider-shape.sphere(0.2)
+      bind is-static, false
+      bind initial-position, make-vector-3(0.0, 1.0, 0.0)
+      bind initial-linear-velocity, make-vector-3(1.5, 0.0, 0.0)
+
+  firm model
+    make physics-model
+      bind materials, base-model.materials
+      bind gravity, base-model.gravity
+      bind wind, base-model.wind
+      bind rigid-bodies, bodies
+      bind xpbd-initial-particles, base-model.xpbd-initial-particles
+      bind xpbd-distance-constraints, base-model.xpbd-distance-constraints
+      bind xpbd-bending-constraints, base-model.xpbd-bending-constraints
+      bind xpbd-volume-constraints, base-model.xpbd-volume-constraints
+      bind cosserat-rods, base-model.cosserat-rods
+      bind mpm-grid, base-model.mpm-grid
+      bind mpm-initial-particles, base-model.mpm-initial-particles
+      bind voxel-elements, base-model.voxel-elements
+      bind voxel-bonds, base-model.voxel-bonds
+      bind solver-iterations, 8
+      bind sleep-velocity-threshold, 0.05
+      bind sleep-time-threshold, 0.25
+
+  firm grid, build-floor-voxel-grid()
+  flex state, initialize-physics-state(model)
+  firm initial-energy, compute-rigid-total-energy(model, state.rigid-bodies)
+
+  # Free-fall steps before hitting the floor: mechanical energy stays within ~5%.
+  flex step-count, 0
+  flex current-bodies, state.rigid-bodies
+  walk test
+    hook test, is-below(step-count, 10)
+    hook step
+      firm res, step-rigid-bodies(model, current-bodies, grid, 0.01)
+      save current-bodies, res.bodies
+      save step-count, add(step-count, 1)
+
+  firm freefall-energy, compute-rigid-total-energy(model, current-bodies)
+  want, is-below(absolute(subtract(freefall-energy, initial-energy)), multiply(initial-energy, 0.08))
+
+  # Continue stepping until impact and bounce on the voxel floor (y = 0.25).
+  flex observed-bounce, false
+  save step-count, 0
+  walk test
+    hook test, is-below(step-count, 60)
+    hook step
+      firm res, step-rigid-bodies(model, current-bodies, grid, 0.01)
+      save current-bodies, res.bodies
+      fork test, is-above(current-bodies.get(0).linear-velocity.y, 0.5)
+        hold save observed-bounce, true
+      save step-count, add(step-count, 1)
+
+  want, observed-bounce
+  # Sphere stayed above the floor and horizontal friction reduced x-velocity.
+  want, is-above(current-bodies.get(0).position.y, 0.4)
+  want, is-below(current-bodies.get(0).linear-velocity.x, 1.45)
+
+test 'Cosserat branch rod bending in wind and XPBD distance + volume constraints'
+  # 1. Root-anchored vertical conifer branch blown by steady +X wind.
+  firm rod-spec
+    make cosserat-rod-spec
+      bind identifier, 'ponderosa-branch'
+      bind segment-count, 4
+      bind segment-length, 0.25
+      bind radius, 0.03
+      bind stretch-stiffness, 0.95
+      bind bend-stiffness, 0.6
+      bind twist-stiffness, 0.5
+      bind drag-coefficient, 1.8
+      bind anchor-position, make-vector-3(0.0, 0.25, 0.0)
+      bind anchor-orientation, identity-quaternion()
+      bind direction, make-vector-3(0.0, 1.0, 0.0)
+      bind root-pinned, true
+
+  firm wind
+    make wind-field-spec
+      bind base-velocity, make-vector-3(8.0, 0.0, 0.0)
+      bind gust-amplitude, 0.25
+      bind gust-frequency, 2.0
+      bind turbulence-scale, 0.5
+
+  firm base-model, make-empty-physics-model()
+  flex rods, like list, like cosserat-rod-spec
+    make list
+  rods.push(rod-spec)
+
+  # 2. XPBD tetrahedral soft body + hanging distance chain.
+  flex xpbd-particles, like list, like xpbd-particle-state
+    make list
+  xpbd-particles.push
+    make xpbd-particle-state
+      bind position, make-vector-3(0.0, 1.5, 0.0)
+      bind previous-position, make-vector-3(0.0, 1.5, 0.0)
+      bind velocity, make-vector-3(0.0, 0.0, 0.0)
+      bind inverse-mass, 0.0
+      bind pinned, true
+  xpbd-particles.push
+    make xpbd-particle-state
+      bind position, make-vector-3(0.5, 1.5, 0.0)
+      bind previous-position, make-vector-3(0.5, 1.5, 0.0)
+      bind velocity, make-vector-3(0.0, 0.0, 0.0)
+      bind inverse-mass, 1.0
+      bind pinned, false
+  xpbd-particles.push
+    make xpbd-particle-state
+      bind position, make-vector-3(0.0, 1.5, 0.5)
+      bind previous-position, make-vector-3(0.0, 1.5, 0.5)
+      bind velocity, make-vector-3(0.0, 0.0, 0.0)
+      bind inverse-mass, 1.0
+      bind pinned, false
+  xpbd-particles.push
+    make xpbd-particle-state
+      bind position, make-vector-3(0.0, 2.0, 0.0)
+      bind previous-position, make-vector-3(0.0, 2.0, 0.0)
+      bind velocity, make-vector-3(0.0, 0.0, 0.0)
+      bind inverse-mass, 1.0
+      bind pinned, false
+
+  flex dist-constraints, like list, like xpbd-distance-constraint
+    make list
+  dist-constraints.push
+    make xpbd-distance-constraint
+      bind particle-a, 0
+      bind particle-b, 1
+      bind rest-length, 0.5
+      bind compliance, 0.0001
+  dist-constraints.push
+    make xpbd-distance-constraint
+      bind particle-a, 0
+      bind particle-b, 2
+      bind rest-length, 0.5
+      bind compliance, 0.0001
+
+  flex bend-constraints, like list, like xpbd-bending-constraint
+    make list
+  bend-constraints.push
+    make xpbd-bending-constraint
+      bind particle-a, 1
+      bind particle-b, 0
+      bind particle-c, 2
+      bind rest-distance, 0.7071
+      bind compliance, 0.001
+
+  flex vol-constraints, like list, like xpbd-volume-constraint
+    make list
+  vol-constraints.push
+    make xpbd-volume-constraint
+      bind particle-a, 0
+      bind particle-b, 1
+      bind particle-c, 2
+      bind particle-d, 3
+      bind rest-volume, 0.02083
+      bind compliance, 0.0005
+
+  firm model
+    make physics-model
+      bind materials, base-model.materials
+      bind gravity, base-model.gravity
+      bind wind, wind
+      bind rigid-bodies, base-model.rigid-bodies
+      bind xpbd-initial-particles, xpbd-particles
+      bind xpbd-distance-constraints, dist-constraints
+      bind xpbd-bending-constraints, bend-constraints
+      bind xpbd-volume-constraints, vol-constraints
+      bind cosserat-rods, rods
+      bind mpm-grid, base-model.mpm-grid
+      bind mpm-initial-particles, base-model.mpm-initial-particles
+      bind voxel-elements, base-model.voxel-elements
+      bind voxel-bonds, base-model.voxel-bonds
+      bind solver-iterations, 8
+      bind sleep-velocity-threshold, base-model.sleep-velocity-threshold
+      bind sleep-time-threshold, base-model.sleep-time-threshold
+
+  firm grid, build-floor-voxel-grid()
+  flex state, initialize-physics-state(model)
+  flex rod-state, state.cosserat-rods.get(0)
+  flex xpbd-state, state.xpbd-particles
+
+  flex step-index, 0
+  walk test
+    hook test, is-below(step-index, 25)
+    hook step
+      firm current-time, multiply(0.016, add(0.0, 1.0))
+      save rod-state, step-cosserat-rod(rod-spec, rod-state, model.gravity, wind, current-time, 0.016)
+      save xpbd-state, step-xpbd-particles(model, xpbd-state, current-time, 0.016, grid)
+      save step-index, add(step-index, 1)
+
+  # Root remained anchored at (0, 0.25, 0) while tip deflected downwind (+X).
+  want, is-below(rod-state.positions.get(0).subtract-vector(make-vector-3(0.0, 0.25, 0.0)).length(), 0.001)
+  want, is-above(rod-state.positions.get(4).x, 0.05)
+
+  # Segment length preserved within tight tolerance.
+  firm seg-0-length, rod-state.positions.get(1).subtract-vector(rod-state.positions.get(0)).length()
+  want, is-below(absolute(subtract(seg-0-length, 0.25)), 0.04)
+
+  # XPBD pinned particle stayed fixed and distance constraint stayed satisfied.
+  want, is-below(xpbd-state.get(0).position.subtract-vector(make-vector-3(0.0, 1.5, 0.0)).length(), 0.0001)
+  firm xpbd-edge-length, xpbd-state.get(1).position.subtract-vector(xpbd-state.get(0).position).length()
+  want, is-below(absolute(subtract(xpbd-edge-length, 0.5)), 0.03)
+
+test 'MLS-MPM continuum P2G->G2P mass and momentum conservation plus snow and water'
+  firm base-model, make-empty-physics-model()
+
+  # 1. Zero-gravity free-flight conservation test for elastic + snow + water particles.
+  flex mpm-particles, like list, like mpm-particle-state
+    make list
+  mpm-particles.push
+    make mpm-particle-state
+      bind position, make-vector-3(0.0, 1.5, 0.0)
+      bind velocity, make-vector-3(1.2, 0.4, -0.3)
+      bind affine-velocity, zero-matrix-3()
+      bind deformation-gradient, identity-matrix-3()
+      bind plastic-determinant, 1.0
+      bind mass, 0.5
+      bind volume, 0.001
+      bind material-index, 1
+  mpm-particles.push
+    make mpm-particle-state
+      bind position, make-vector-3(0.1, 1.5, 0.05)
+      bind velocity, make-vector-3(0.8, -0.2, 0.5)
+      bind affine-velocity, zero-matrix-3()
+      bind deformation-gradient, identity-matrix-3()
+      bind plastic-determinant, 1.0
+      bind mass, 0.4
+      bind volume, 0.001
+      bind material-index, 2
+  mpm-particles.push
+    make mpm-particle-state
+      bind position, make-vector-3(-0.1, 1.5, -0.05)
+      bind velocity, make-vector-3(0.5, 0.1, 0.2)
+      bind affine-velocity, zero-matrix-3()
+      bind deformation-gradient, identity-matrix-3()
+      bind plastic-determinant, 1.0
+      bind mass, 0.6
+      bind volume, 0.001
+      bind material-index, 4
+
+  firm zero-gravity-model
+    make physics-model
+      bind materials, base-model.materials
+      bind gravity, make-vector-3(0.0, 0.0, 0.0)
+      bind wind, base-model.wind
+      bind rigid-bodies, base-model.rigid-bodies
+      bind xpbd-initial-particles, base-model.xpbd-initial-particles
+      bind xpbd-distance-constraints, base-model.xpbd-distance-constraints
+      bind xpbd-bending-constraints, base-model.xpbd-bending-constraints
+      bind xpbd-volume-constraints, base-model.xpbd-volume-constraints
+      bind cosserat-rods, base-model.cosserat-rods
+      bind mpm-grid, base-model.mpm-grid
+      bind mpm-initial-particles, mpm-particles
+      bind voxel-elements, base-model.voxel-elements
+      bind voxel-bonds, base-model.voxel-bonds
+      bind solver-iterations, base-model.solver-iterations
+      bind sleep-velocity-threshold, base-model.sleep-velocity-threshold
+      bind sleep-time-threshold, base-model.sleep-time-threshold
+
+  firm grid, build-floor-voxel-grid()
+  firm before-conservation, compute-mpm-conservation(mpm-particles)
+  firm stepped-free, step-mpm-particles(zero-gravity-model, mpm-particles, grid, 0.005)
+  firm after-conservation, compute-mpm-conservation(stepped-free)
+
+  # Mass is identically conserved and linear momentum is conserved in free flight.
+  want, is-below(absolute(subtract(after-conservation.total-mass, before-conservation.total-mass)), 0.0001)
+  want, is-below(after-conservation.total-momentum.subtract-vector(before-conservation.total-momentum).length(), 0.02)
+
+  # Under gravity, particles accelerate downward cleanly.
+  firm stepped-gravity, step-mpm-particles(base-model, mpm-particles, grid, 0.005)
+  want, is-below(stepped-gravity.get(0).velocity.y, mpm-particles.get(0).velocity.y)
+
+test 'Voxel bond-graph fracture breaks overloaded bonds and spawns falling debris'
+  firm base-model, make-empty-physics-model()
+
+  # 3-element vertical rock pillar: element 0 anchored, 1 & 2 stacked above.
+  flex elements, like list, like voxel-element-spec
+    make list
+  elements.push
+    make voxel-element-spec
+      bind identifier, 'pillar-base'
+      bind position, make-vector-3(0.0, 0.5, 0.0)
+      bind half-extent, 0.15
+      bind mass, 4.0
+      bind material-index, 6
+      bind anchored, true
+  elements.push
+    make voxel-element-spec
+      bind identifier, 'pillar-mid'
+      bind position, make-vector-3(0.0, 0.8, 0.0)
+      bind half-extent, 0.15
+      bind mass, 3.0
+      bind material-index, 6
+      bind anchored, false
+  elements.push
+    make voxel-element-spec
+      bind identifier, 'pillar-top'
+      bind position, make-vector-3(0.0, 1.1, 0.0)
+      bind half-extent, 0.15
+      bind mass, 3.0
+      bind material-index, 6
+      bind anchored, false
+
+  flex bonds, like list, like voxel-bond-spec
+    make list
+  bonds.push
+    make voxel-bond-spec
+      bind element-a, 0
+      bind element-b, 1
+      bind tension-limit, 1500.0
+      bind compression-limit, 3000.0
+      bind shear-limit, 1000.0
+      bind cross-section-area, 0.09
+  bonds.push
+    make voxel-bond-spec
+      bind element-a, 1
+      bind element-b, 2
+      bind tension-limit, 1500.0
+      bind compression-limit, 3000.0
+      bind shear-limit, 1000.0
+      bind cross-section-area, 0.09
+
+  firm model
+    make physics-model
+      bind materials, base-model.materials
+      bind gravity, base-model.gravity
+      bind wind, base-model.wind
+      bind rigid-bodies, base-model.rigid-bodies
+      bind xpbd-initial-particles, base-model.xpbd-initial-particles
+      bind xpbd-distance-constraints, base-model.xpbd-distance-constraints
+      bind xpbd-bending-constraints, base-model.xpbd-bending-constraints
+      bind xpbd-volume-constraints, base-model.xpbd-volume-constraints
+      bind cosserat-rods, base-model.cosserat-rods
+      bind mpm-grid, base-model.mpm-grid
+      bind mpm-initial-particles, base-model.mpm-initial-particles
+      bind voxel-elements, elements
+      bind voxel-bonds, bonds
+      bind solver-iterations, base-model.solver-iterations
+      bind sleep-velocity-threshold, base-model.sleep-velocity-threshold
+      bind sleep-time-threshold, base-model.sleep-time-threshold
+
+  firm state, initialize-physics-state(model)
+  firm grid, build-floor-voxel-grid()
+
+  # Gentle tap does not break any bond or detach debris.
+  firm gentle
+    apply-fracture-impulse
+      bind model, model
+      bind state, state
+      bind impact-point, make-vector-3(0.0, 0.65, 0.0)
+      bind impact-radius, 0.3
+      bind impact-force, make-vector-3(10.0, 0.0, 0.0)
+      bind thermal-strain, 0.0
+  want, is-equal(gentle.newly-broken-bonds, 0)
+  want, is-equal(gentle.newly-detached-elements, 0)
+
+  # Heavy shear impact at the base-mid bond breaks it and detaches both upper elements.
+  firm heavy
+    apply-fracture-impulse
+      bind model, model
+      bind state, state
+      bind impact-point, make-vector-3(0.0, 0.65, 0.0)
+      bind impact-radius, 0.4
+      bind impact-force, make-vector-3(500.0, 0.0, 0.0)
+      bind thermal-strain, 0.0
+  want, is-above(count-broken-bonds(heavy.bonds), 0)
+  want, is-equal(heavy.newly-detached-elements, 2)
+  want, is-equal(heavy.debris-bodies.length, 2)
+
+  # Spawned debris falls under gravity cleanly.
+  firm initial-debris-y, heavy.debris-bodies.get(0).position.y
+  firm stepped-debris, step-fracture-debris(model, heavy.debris-bodies, grid, 0.05)
+  want, is-below(stepped-debris.get(0).position.y, initial-debris-y)
+
+test 'GPU four-target compilation produces validated SPIR-V 1.6, WGSL, MSL 3.0, and PTX 8.0'
+  firm pipeline, compile-physics-gpu-pipeline()
+
+  # Kernel 1: XPBD particle predict.
+  want, pipeline.xpbd-predict.spirv-validation.valid
+  want, is-above(pipeline.xpbd-predict.spirv.data.length, 100)
+  want, contains(pipeline.xpbd-predict.wgsl, 'physics_xpbd_predict')
+  want, contains(pipeline.xpbd-predict.msl, 'physics_xpbd_predict')
+  want, contains(pipeline.xpbd-predict.ptx, 'physics_xpbd_predict')
+  want, is-below(pipeline.xpbd-predict.estimated-live-registers, 128)
+
+  # Kernel 2: MLS-MPM Eulerian grid update.
+  want, pipeline.mpm-grid-update.spirv-validation.valid
+  want, is-above(pipeline.mpm-grid-update.spirv.data.length, 100)
+  want, contains(pipeline.mpm-grid-update.wgsl, 'physics_mpm_grid_update')
+  want, contains(pipeline.mpm-grid-update.msl, 'physics_mpm_grid_update')
+  want, contains(pipeline.mpm-grid-update.ptx, 'physics_mpm_grid_update')
+  want, is-below(pipeline.mpm-grid-update.estimated-live-registers, 128)

@@ -1,0 +1,286 @@
+# Voxel bond-graph fracture solver (NVIDIA Blast + Voxcraft-sim style).
+# Structural voxel elements are linked by breakable 6-DOF beam bonds
+# with tension, compression, shear, and thermal-expansion stress limits.
+# Impact impulses break overloaded bonds, BFS detects disconnected
+# unanchored islands, and detached elements spawn free-falling rigid
+# debris bodies colliding against `@tree/graphics/3d/voxel` grids.
+mark stable
+
+load @term/base/float
+  find absolute
+  find square-root
+
+load @term/base/list
+  find list
+
+load ../../../graphics/code/3d/voxel/schema
+  find sparse-voxel-grid
+
+load ../../../graphics/code/math
+  find identity-quaternion
+  find make-vector-3
+  find vector-3
+
+load ../collision
+  find collide-sphere-sparse-voxel-grid
+
+load ../schema
+  find physics-model
+  find physics-state
+  find rigid-body-state
+  find voxel-bond-spec
+  find voxel-bond-state
+  find voxel-element-spec
+
+# Result of applying a fracture impulse to a voxel bond graph.
+form fracture-step-result
+  link bonds, like list, like voxel-bond-state
+  link detached-elements, like list, like boolean
+  link debris-bodies, like list, like rigid-body-state
+  link newly-broken-bonds, like number
+  link newly-detached-elements, like number
+
+# Count currently broken bonds in `bonds`.
+task count-broken-bonds
+  take bonds, like list, like voxel-bond-state
+  like number
+
+  flex total, 0
+  flex index, 0
+  walk test
+    hook test, is-below(index, bonds.length)
+    hook step
+      fork test, bonds.get(index).broken
+        hold save total, add(total, 1)
+      save index, add(index, 1)
+  back total
+
+# Apply a localized impact impulse and optional thermal expansion delta
+# to the voxel bond graph, breaking overloaded bonds, running BFS from
+# anchored support elements, and spawning rigid debris for detached islands.
+task apply-fracture-impulse
+  take model, like physics-model
+  take state, like physics-state
+  take impact-point, like vector-3
+  take impact-radius, like float
+  take impact-force, like vector-3
+  take thermal-strain, like float
+  like fracture-step-result
+
+  flex next-bonds, like list, like voxel-bond-state
+    make list
+  flex newly-broken, 0
+
+  # 1. Propagate impact impulse and thermal strain into each intact bond.
+  flex bond-index, 0
+  walk test
+    hook test, is-below(bond-index, model.voxel-bonds.length)
+    hook step
+      firm bond-spec, model.voxel-bonds.get(bond-index)
+      firm bond-state, state.voxel-bonds.get(bond-index)
+
+      fork test, bond-state.broken
+        hold next-bonds.push(bond-state)
+        miss
+          firm element-a, model.voxel-elements.get(bond-spec.element-a)
+          firm element-b, model.voxel-elements.get(bond-spec.element-b)
+          firm midpoint, element-a.position.add-vector(element-b.position).scale(0.5)
+          firm distance, midpoint.subtract-vector(impact-point).length()
+
+          flex attenuation, 0.0
+          fork test, is-below(distance, impact-radius)
+            hold save attenuation, subtract(1.0, divide(distance, impact-radius))
+
+          firm bond-axis, element-b.position.subtract-vector(element-a.position).normalize()
+          firm local-force, impact-force.scale(attenuation)
+          firm axial-force, local-force.dot(bond-axis)
+          firm shear-vector, local-force.subtract-vector(bond-axis.scale(axial-force))
+          firm shear-force, shear-vector.length()
+
+          firm area, bond-spec.cross-section-area
+          firm axial-stress, divide(axial-force, area)
+          firm shear-stress, divide(shear-force, area)
+          firm material-a, model.materials.get(element-a.material-index)
+          firm thermal-stress, multiply(absolute(thermal-strain), material-a.young-modulus)
+
+          flex axial-ratio, 0.0
+          fork test, is-minimum(axial-stress, 0.0)
+            hold save axial-ratio, divide(add(axial-stress, thermal-stress), bond-spec.tension-limit)
+            miss save axial-ratio, divide(add(absolute(axial-stress), thermal-stress), bond-spec.compression-limit)
+
+          firm shear-ratio, divide(shear-stress, bond-spec.shear-limit)
+          firm equivalent-ratio, square-root(add(multiply(axial-ratio, axial-ratio), multiply(shear-ratio, shear-ratio)))
+
+          firm next-health, subtract(bond-state.health, equivalent-ratio)
+          firm total-stress, add(bond-state.accumulated-stress, add(absolute(axial-stress), shear-stress))
+
+          fork test, is-maximum(next-health, 0.0)
+            hold
+              save newly-broken, add(newly-broken, 1)
+              next-bonds.push
+                make voxel-bond-state
+                  bind health, 0.0
+                  bind broken, true
+                  bind accumulated-stress, total-stress
+            miss
+              next-bonds.push
+                make voxel-bond-state
+                  bind health, next-health
+                  bind broken, false
+                  bind accumulated-stress, total-stress
+      save bond-index, add(bond-index, 1)
+
+  # 2. BFS from all anchored elements over intact bonds to find supported set.
+  firm element-count, model.voxel-elements.length
+  flex supported, like list, like boolean
+    make list
+  flex queue, like list, like number
+    make list
+
+  flex element-index, 0
+  walk test
+    hook test, is-below(element-index, element-count)
+    hook step
+      firm element, model.voxel-elements.get(element-index)
+      fork test, element.anchored
+        hold
+          supported.push(true)
+          queue.push(element-index)
+        miss
+          supported.push(false)
+      save element-index, add(element-index, 1)
+
+  flex head, 0
+  walk test
+    hook test, is-below(head, queue.length)
+    hook step
+      firm current, queue.get(head)
+      save head, add(head, 1)
+
+      save bond-index, 0
+      walk test
+        hook test, is-below(bond-index, model.voxel-bonds.length)
+        hook step
+          fork test, is-equal(next-bonds.get(bond-index).broken, false)
+            hold
+              firm bond-spec, model.voxel-bonds.get(bond-index)
+              fork test
+                hook test
+                  and
+                    is-equal(bond-spec.element-a, current)
+                    is-equal(supported.get(bond-spec.element-b), false)
+                hold
+                  supported.set(bond-spec.element-b, true)
+                  queue.push(bond-spec.element-b)
+              fork test
+                hook test
+                  and
+                    is-equal(bond-spec.element-b, current)
+                    is-equal(supported.get(bond-spec.element-a), false)
+                hold
+                  supported.set(bond-spec.element-a, true)
+                  queue.push(bond-spec.element-a)
+          save bond-index, add(bond-index, 1)
+
+  # 3. Copy existing debris and spawn new rigid debris for newly detached elements.
+  flex next-detached, like list, like boolean
+    make list
+  flex next-debris, like list, like rigid-body-state
+    make list
+
+  flex debris-index, 0
+  walk test
+    hook test, is-below(debris-index, state.debris-bodies.length)
+    hook step
+      next-debris.push(state.debris-bodies.get(debris-index))
+      save debris-index, add(debris-index, 1)
+
+  flex newly-detached, 0
+  save element-index, 0
+  walk test
+    hook test, is-below(element-index, element-count)
+    hook step
+      firm was-detached, state.voxel-element-detached.get(element-index)
+      firm is-supported, supported.get(element-index)
+
+      fork test
+        hook test
+          and
+            is-equal(was-detached, false)
+            is-equal(is-supported, false)
+        hold
+          next-detached.push(true)
+          save newly-detached, add(newly-detached, 1)
+          firm element, model.voxel-elements.get(element-index)
+          firm offset, element.position.subtract-vector(impact-point)
+          firm distance, add(offset.length(), 0.25)
+          firm launch-velocity, impact-force.scale(divide(0.001, multiply(element.mass, distance)))
+          next-debris.push
+            make rigid-body-state
+              bind position, element.position
+              bind orientation, identity-quaternion()
+              bind linear-velocity, launch-velocity
+              bind angular-velocity, make-vector-3(0.0, 0.0, 0.0)
+              bind force-accumulator, make-vector-3(0.0, 0.0, 0.0)
+              bind torque-accumulator, make-vector-3(0.0, 0.0, 0.0)
+              bind is-sleeping, false
+              bind sleep-timer, 0.0
+              bind active, true
+        miss
+          next-detached.push(was-detached)
+      save element-index, add(element-index, 1)
+
+  back
+    make fracture-step-result
+      bind bonds, next-bonds
+      bind detached-elements, next-detached
+      bind debris-bodies, next-debris
+      bind newly-broken-bonds, newly-broken
+      bind newly-detached-elements, newly-detached
+
+# Integrate spawned free-falling fracture debris bodies against gravity
+# and a `@tree/graphics/3d/voxel` `sparse-voxel-grid`.
+task step-fracture-debris
+  take model, like physics-model
+  take debris-bodies, like list, like rigid-body-state
+  take voxel-grid, like sparse-voxel-grid
+  take delta-time, like float
+  like list, like rigid-body-state
+
+  flex next-debris, like list, like rigid-body-state
+    make list
+  firm damping-factor, divide(1.0, add(1.0, multiply(delta-time, 0.05)))
+  firm debris-radius, 0.12
+
+  flex index, 0
+  walk test
+    hook test, is-below(index, debris-bodies.length)
+    hook step
+      firm body, debris-bodies.get(index)
+      flex velocity, body.linear-velocity.add-vector(model.gravity.scale(delta-time)).scale(damping-factor)
+      flex position, body.position.add-vector(velocity.scale(delta-time))
+
+      firm voxel-hit, collide-sphere-sparse-voxel-grid(voxel-grid, position, debris-radius)
+      fork test, voxel-hit.hit
+        hold
+          save position, position.add-vector(voxel-hit.normal.scale(voxel-hit.penetration))
+          firm normal-speed, velocity.dot(voxel-hit.normal)
+          fork test, is-below(normal-speed, 0.0)
+            hold
+              firm bounced, velocity.subtract-vector(voxel-hit.normal.scale(multiply(1.25, normal-speed)))
+              save velocity, bounced.scale(0.8)
+
+      next-debris.push
+        make rigid-body-state
+          bind position, position
+          bind orientation, body.orientation
+          bind linear-velocity, velocity
+          bind angular-velocity, body.angular-velocity
+          bind force-accumulator, make-vector-3(0.0, 0.0, 0.0)
+          bind torque-accumulator, make-vector-3(0.0, 0.0, 0.0)
+          bind is-sleeping, false
+          bind sleep-timer, 0.0
+          bind active, body.active
+      save index, add(index, 1)
+
+  back next-debris

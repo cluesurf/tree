@@ -1,0 +1,518 @@
+# Deterministic rigid-body sequential impulse solver (Jolt / Box2D v3
+# style) with unconditionally stable Pade velocity damping
+# `1 / (1 + delta-time * damping)`, Baumgarte position stabilization,
+# penetration slop, Coulomb friction cone clamping, resting sleep
+# detection, and direct collision against `@tree/graphics/3d/voxel`
+# `sparse-voxel-grid` worlds.
+mark stable
+
+load @term/base/float
+  find absolute
+  find square-root
+
+load @term/base/list
+  find list
+
+load ../../../graphics/code/3d/voxel/schema
+  find sparse-voxel-grid
+
+load ../../../graphics/code/math
+  find clamp-float
+  find make-vector-3
+  find quaternion
+  find vector-3
+
+load ../collision
+  find aabb-for-collider
+  find aabb-overlaps
+  find collide-shapes
+  find collide-sphere-sparse-voxel-grid
+
+load ../schema
+  find collider-shape
+  find contact-manifold
+  find physics-material
+  find physics-model
+  find rigid-body-spec
+  find rigid-body-state
+
+# Estimate an effective bounding sphere radius for any collider shape
+# so rigid bodies collide smoothly with sparse voxel grids.
+task collider-bounding-radius, mark private
+  take shape, like collider-shape
+  like float
+
+  sift shape
+    case sphere
+      back shape.radius
+    case box
+      back shape.half-extents.length()
+    case capsule
+      back add(shape.half-height, shape.radius)
+
+# Integrate an orientation quaternion by angular velocity over `delta-time`.
+task integrate-orientation, mark private
+  take orientation, like quaternion
+  take angular-velocity, like vector-3
+  take delta-time, like float
+  like quaternion
+
+  firm half-step, multiply(0.5, delta-time)
+  firm spin
+    make quaternion
+      bind x, multiply(angular-velocity.x, half-step)
+      bind y, multiply(angular-velocity.y, half-step)
+      bind z, multiply(angular-velocity.z, half-step)
+      bind w, 0.0
+  firm delta-quaternion, spin.multiply-quaternion(orientation)
+
+  firm next-orientation
+    make quaternion
+      bind x, add(orientation.x, delta-quaternion.x)
+      bind y, add(orientation.y, delta-quaternion.y)
+      bind z, add(orientation.z, delta-quaternion.z)
+      bind w, add(orientation.w, delta-quaternion.w)
+
+  back next-orientation.normalize()
+
+# Generate all active rigid-vs-rigid and rigid-vs-voxel contact manifolds.
+task generate-rigid-contacts
+  take model, like physics-model
+  take bodies, like list, like rigid-body-state
+  take voxel-grid, like sparse-voxel-grid
+  like list, like contact-manifold
+
+  flex manifolds, like list, like contact-manifold
+    make list
+
+  # 1. Rigid body vs static sparse voxel grid.
+  flex index-a, 0
+  walk test
+    hook test, is-below(index-a, bodies.length)
+    hook step
+      firm spec-a, model.rigid-bodies.get(index-a)
+      firm state-a, bodies.get(index-a)
+      fork test
+        hook test
+          and
+            state-a.active
+            is-equal(spec-a.is-static, false)
+        hold
+          firm radius, collider-bounding-radius(spec-a.shape)
+          firm voxel-hit, collide-sphere-sparse-voxel-grid(voxel-grid, state-a.position, radius)
+          fork test, voxel-hit.hit
+            hold
+              firm material-a, model.materials.get(spec-a.material-index)
+              manifolds.push
+                make contact-manifold
+                  bind body-a, index-a
+                  bind body-b, -1
+                  bind point, voxel-hit.point
+                  bind normal, voxel-hit.normal
+                  bind penetration, voxel-hit.penetration
+                  bind friction, material-a.friction
+                  bind restitution, material-a.restitution
+                  bind normal-impulse, 0.0
+                  bind tangent-impulse, 0.0
+      save index-a, add(index-a, 1)
+
+  # 2. Rigid body vs rigid body pairs (broadphase AABB + narrowphase).
+  save index-a, 0
+  walk test
+    hook test, is-below(index-a, bodies.length)
+    hook step
+      firm spec-a, model.rigid-bodies.get(index-a)
+      firm state-a, bodies.get(index-a)
+      firm box-a, aabb-for-collider(state-a.position, spec-a.shape)
+
+      flex index-b, add(index-a, 1)
+      walk test
+        hook test, is-below(index-b, bodies.length)
+        hook step
+          firm spec-b, model.rigid-bodies.get(index-b)
+          firm state-b, bodies.get(index-b)
+          fork test
+            hook test
+              and
+                state-a.active
+                state-b.active
+                or
+                  is-equal(spec-a.is-static, false)
+                  is-equal(spec-b.is-static, false)
+            hold
+              firm box-b, aabb-for-collider(state-b.position, spec-b.shape)
+              fork test, aabb-overlaps(box-a, box-b)
+                hold
+                  firm hit, collide-shapes(state-a.position, spec-a.shape, state-b.position, spec-b.shape)
+                  fork test, hit.hit
+                    hold
+                      firm material-a, model.materials.get(spec-a.material-index)
+                      firm material-b, model.materials.get(spec-b.material-index)
+                      firm combined-friction, square-root(multiply(material-a.friction, material-b.friction))
+                      flex combined-restitution, material-a.restitution
+                      fork test, is-above(material-b.restitution, combined-restitution)
+                        hold save combined-restitution, material-b.restitution
+                      manifolds.push
+                        make contact-manifold
+                          bind body-a, index-a
+                          bind body-b, index-b
+                          bind point, hit.point
+                          bind normal, hit.normal
+                          bind penetration, hit.penetration
+                          bind friction, combined-friction
+                          bind restitution, combined-restitution
+                          bind normal-impulse, 0.0
+                          bind tangent-impulse, 0.0
+          save index-b, add(index-b, 1)
+      save index-a, add(index-a, 1)
+
+  back manifolds
+
+# Result of one rigid-body solver step: updated bodies and active contacts.
+form rigid-step-result
+  link bodies, like list, like rigid-body-state
+  link contacts, like list, like contact-manifold
+
+# Advance all rigid bodies in `bodies` by `delta-time` seconds using
+# symplectic Euler, Box2D v3 Pade velocity damping, iterative sequential
+# impulses with Baumgarte bias and Coulomb friction, and sleep tracking.
+task step-rigid-bodies
+  take model, like physics-model
+  take bodies, like list, like rigid-body-state
+  take voxel-grid, like sparse-voxel-grid
+  take delta-time, like float
+  like rigid-step-result
+
+  flex next-bodies, like list, like rigid-body-state
+    make list
+
+  # Box2D v3 unconditionally stable Pade velocity damping factor.
+  firm linear-damping-factor, divide(1.0, add(1.0, multiply(delta-time, 0.02)))
+  firm angular-damping-factor, divide(1.0, add(1.0, multiply(delta-time, 0.04)))
+
+  # 1. Integrate forces and gravity into tentative velocities.
+  flex index, 0
+  walk test
+    hook test, is-below(index, bodies.length)
+    hook step
+      firm spec, model.rigid-bodies.get(index)
+      firm current, bodies.get(index)
+
+      fork test
+        hook test
+          or
+            spec.is-static
+            is-equal(current.active, false)
+            current.is-sleeping
+        hold
+          next-bodies.push(current)
+        miss
+          firm force-acceleration, current.force-accumulator.scale(spec.inverse-mass)
+          firm total-acceleration, model.gravity.add-vector(force-acceleration)
+          firm next-linear
+            current.linear-velocity.add-vector(total-acceleration.scale(delta-time)).scale(linear-damping-factor)
+
+          firm angular-acceleration
+            make-vector-3
+              bind x, multiply(current.torque-accumulator.x, spec.inverse-inertia-diagonal.x)
+              bind y, multiply(current.torque-accumulator.y, spec.inverse-inertia-diagonal.y)
+              bind z, multiply(current.torque-accumulator.z, spec.inverse-inertia-diagonal.z)
+          firm next-angular
+            current.angular-velocity.add-vector(angular-acceleration.scale(delta-time)).scale(angular-damping-factor)
+
+          next-bodies.push
+            make rigid-body-state
+              bind position, current.position
+              bind orientation, current.orientation
+              bind linear-velocity, next-linear
+              bind angular-velocity, next-angular
+              bind force-accumulator, make-vector-3(0.0, 0.0, 0.0)
+              bind torque-accumulator, make-vector-3(0.0, 0.0, 0.0)
+              bind is-sleeping, false
+              bind sleep-timer, current.sleep-timer
+              bind active, current.active
+      save index, add(index, 1)
+
+  # 2. Generate contacts at predicted positions.
+  flex predicted-bodies, like list, like rigid-body-state
+    make list
+  save index, 0
+  walk test
+    hook test, is-below(index, next-bodies.length)
+    hook step
+      firm spec, model.rigid-bodies.get(index)
+      firm body, next-bodies.get(index)
+      fork test
+        hook test
+          or
+            spec.is-static
+            body.is-sleeping
+        hold predicted-bodies.push(body)
+        miss
+          predicted-bodies.push
+            make rigid-body-state
+              bind position, body.position.add-vector(body.linear-velocity.scale(delta-time))
+              bind orientation, integrate-orientation(body.orientation, body.angular-velocity, delta-time)
+              bind linear-velocity, body.linear-velocity
+              bind angular-velocity, body.angular-velocity
+              bind force-accumulator, body.force-accumulator
+              bind torque-accumulator, body.torque-accumulator
+              bind is-sleeping, body.is-sleeping
+              bind sleep-timer, body.sleep-timer
+              bind active, body.active
+      save index, add(index, 1)
+
+  flex manifolds, generate-rigid-contacts(model, predicted-bodies, voxel-grid)
+
+  # 3. Sequential impulse solver (Box2D-style Baumgarte bias + slop + Coulomb cone).
+  firm baumgarte-factor, 0.2
+  firm penetration-slop, 0.002
+  firm restitution-threshold, 0.4
+
+  flex iteration, 0
+  walk test
+    hook test, is-below(iteration, model.solver-iterations)
+    hook step
+      flex manifold-index, 0
+      walk test
+        hook test, is-below(manifold-index, manifolds.length)
+        hook step
+          firm manifold, manifolds.get(manifold-index)
+          firm body-a, next-bodies.get(manifold.body-a)
+          firm spec-a, model.rigid-bodies.get(manifold.body-a)
+          firm inverse-mass-a, spec-a.inverse-mass
+
+          flex velocity-b, make-vector-3(0.0, 0.0, 0.0)
+          flex inverse-mass-b, 0.0
+          fork test, is-minimum(manifold.body-b, 0)
+            hold
+              firm body-b-read, next-bodies.get(manifold.body-b)
+              firm spec-b-read, model.rigid-bodies.get(manifold.body-b)
+              save velocity-b, body-b-read.linear-velocity
+              save inverse-mass-b, spec-b-read.inverse-mass
+
+          firm total-inverse-mass, add(inverse-mass-a, inverse-mass-b)
+          fork test, is-above(total-inverse-mass, 0.0000001)
+            hold
+              firm relative-velocity, body-a.linear-velocity.subtract-vector(velocity-b)
+              firm normal-speed, relative-velocity.dot(manifold.normal)
+
+              flex effective-restitution, 0.0
+              fork test
+                hook test
+                  and
+                    is-equal(iteration, 0)
+                    is-below(normal-speed, subtract(0.0, restitution-threshold))
+                hold save effective-restitution, manifold.restitution
+
+              flex slop-penetration, subtract(manifold.penetration, penetration-slop)
+              fork test, is-below(slop-penetration, 0.0)
+                hold save slop-penetration, 0.0
+              firm baumgarte-bias, multiply(divide(baumgarte-factor, delta-time), slop-penetration)
+
+              firm delta-normal-impulse
+                divide
+                  add(multiply(subtract(0.0, add(1.0, effective-restitution)), normal-speed), baumgarte-bias)
+                  total-inverse-mass
+
+              firm previous-normal-impulse, manifold.normal-impulse
+              flex next-normal-impulse, add(previous-normal-impulse, delta-normal-impulse)
+              fork test, is-below(next-normal-impulse, 0.0)
+                hold save next-normal-impulse, 0.0
+              firm applied-normal-impulse, subtract(next-normal-impulse, previous-normal-impulse)
+
+              firm impulse-vector, manifold.normal.scale(applied-normal-impulse)
+              flex updated-velocity-a, body-a.linear-velocity.add-vector(impulse-vector.scale(inverse-mass-a))
+              flex updated-velocity-b, velocity-b.subtract-vector(impulse-vector.scale(inverse-mass-b))
+
+              # Coulomb friction along tangential relative velocity.
+              firm relative-after-normal, updated-velocity-a.subtract-vector(updated-velocity-b)
+              firm tangent-raw
+                relative-after-normal.subtract-vector
+                  manifold.normal.scale(relative-after-normal.dot(manifold.normal))
+              firm tangent-speed, tangent-raw.length()
+
+              flex next-tangent-impulse, manifold.tangent-impulse
+              fork test, is-above(tangent-speed, 0.000001)
+                hold
+                  firm tangent-axis, tangent-raw.scale(divide(1.0, tangent-speed))
+                  firm raw-tangent-delta, divide(subtract(0.0, tangent-speed), total-inverse-mass)
+                  firm maximum-friction, multiply(manifold.friction, next-normal-impulse)
+                  firm clamped-tangent
+                    clamp-float
+                      bind value, add(manifold.tangent-impulse, raw-tangent-delta)
+                      bind minimum-value, subtract(0.0, maximum-friction)
+                      bind maximum-value, maximum-friction
+                  firm applied-tangent, subtract(clamped-tangent, manifold.tangent-impulse)
+                  save next-tangent-impulse, clamped-tangent
+                  firm friction-vector, tangent-axis.scale(applied-tangent)
+                  save updated-velocity-a, updated-velocity-a.add-vector(friction-vector.scale(inverse-mass-a))
+                  save updated-velocity-b, updated-velocity-b.subtract-vector(friction-vector.scale(inverse-mass-b))
+
+              next-bodies.set
+                manifold.body-a
+                make rigid-body-state
+                  bind position, body-a.position
+                  bind orientation, body-a.orientation
+                  bind linear-velocity, updated-velocity-a
+                  bind angular-velocity, body-a.angular-velocity
+                  bind force-accumulator, body-a.force-accumulator
+                  bind torque-accumulator, body-a.torque-accumulator
+                  bind is-sleeping, false
+                  bind sleep-timer, body-a.sleep-timer
+                  bind active, body-a.active
+
+              fork test, is-minimum(manifold.body-b, 0)
+                hold
+                  firm body-b-write, next-bodies.get(manifold.body-b)
+                  next-bodies.set
+                    manifold.body-b
+                    make rigid-body-state
+                      bind position, body-b-write.position
+                      bind orientation, body-b-write.orientation
+                      bind linear-velocity, updated-velocity-b
+                      bind angular-velocity, body-b-write.angular-velocity
+                      bind force-accumulator, body-b-write.force-accumulator
+                      bind torque-accumulator, body-b-write.torque-accumulator
+                      bind is-sleeping, false
+                      bind sleep-timer, body-b-write.sleep-timer
+                      bind active, body-b-write.active
+
+              manifolds.set
+                manifold-index
+                make contact-manifold
+                  bind body-a, manifold.body-a
+                  bind body-b, manifold.body-b
+                  bind point, manifold.point
+                  bind normal, manifold.normal
+                  bind penetration, manifold.penetration
+                  bind friction, manifold.friction
+                  bind restitution, manifold.restitution
+                  bind normal-impulse, next-normal-impulse
+                  bind tangent-impulse, next-tangent-impulse
+
+          save manifold-index, add(manifold-index, 1)
+      save iteration, add(iteration, 1)
+
+  # 4. Integrate positions, resolve residual overlap, and update sleep state.
+  flex final-bodies, like list, like rigid-body-state
+    make list
+  save index, 0
+  walk test
+    hook test, is-below(index, next-bodies.length)
+    hook step
+      firm spec, model.rigid-bodies.get(index)
+      firm body, next-bodies.get(index)
+      fork test
+        hook test
+          or
+            spec.is-static
+            is-equal(body.active, false)
+            body.is-sleeping
+        hold final-bodies.push(body)
+        miss
+          flex next-position, body.position.add-vector(body.linear-velocity.scale(delta-time))
+          firm next-orientation, integrate-orientation(body.orientation, body.angular-velocity, delta-time)
+
+          # Direct position projection out of any occupied voxel cell.
+          firm radius, collider-bounding-radius(spec.shape)
+          firm post-voxel, collide-sphere-sparse-voxel-grid(voxel-grid, next-position, radius)
+          fork test, post-voxel.hit
+            hold save next-position, next-position.add-vector(post-voxel.normal.scale(post-voxel.penetration))
+
+          firm speed, body.linear-velocity.length()
+          firm angular-speed, body.angular-velocity.length()
+          flex next-sleep-timer, 0.0
+          flex next-sleeping, false
+          flex final-linear, body.linear-velocity
+          flex final-angular, body.angular-velocity
+
+          fork test
+            hook test
+              and
+                post-voxel.hit
+                is-below(speed, model.sleep-velocity-threshold)
+                is-below(angular-speed, model.sleep-velocity-threshold)
+            hold
+              save next-sleep-timer, add(body.sleep-timer, delta-time)
+              fork test, is-minimum(next-sleep-timer, model.sleep-time-threshold)
+                hold
+                  save next-sleeping, true
+                  save final-linear, make-vector-3(0.0, 0.0, 0.0)
+                  save final-angular, make-vector-3(0.0, 0.0, 0.0)
+
+          final-bodies.push
+            make rigid-body-state
+              bind position, next-position
+              bind orientation, next-orientation
+              bind linear-velocity, final-linear
+              bind angular-velocity, final-angular
+              bind force-accumulator, make-vector-3(0.0, 0.0, 0.0)
+              bind torque-accumulator, make-vector-3(0.0, 0.0, 0.0)
+              bind is-sleeping, next-sleeping
+              bind sleep-timer, next-sleep-timer
+              bind active, body.active
+      save index, add(index, 1)
+
+  back
+    make rigid-step-result
+      bind bodies, final-bodies
+      bind contacts, manifolds
+
+# Compute total translational + rotational kinetic energy across all active
+# dynamic rigid bodies.
+task compute-rigid-kinetic-energy
+  take model, like physics-model
+  take bodies, like list, like rigid-body-state
+  like float
+
+  flex total, 0.0
+  flex index, 0
+  walk test
+    hook test, is-below(index, bodies.length)
+    hook step
+      firm spec, model.rigid-bodies.get(index)
+      firm body, bodies.get(index)
+      fork test
+        hook test
+          and
+            body.active
+            is-equal(spec.is-static, false)
+        hold
+          firm linear-energy, multiply(0.5, multiply(spec.mass, body.linear-velocity.length-squared()))
+          firm rot-x, multiply(spec.inertia-diagonal.x, multiply(body.angular-velocity.x, body.angular-velocity.x))
+          firm rot-y, multiply(spec.inertia-diagonal.y, multiply(body.angular-velocity.y, body.angular-velocity.y))
+          firm rot-z, multiply(spec.inertia-diagonal.z, multiply(body.angular-velocity.z, body.angular-velocity.z))
+          firm rotational-energy, multiply(0.5, add(add(rot-x, rot-y), rot-z))
+          save total, add(total, add(linear-energy, rotational-energy))
+      save index, add(index, 1)
+
+  back total
+
+# Compute total mechanical energy (kinetic + gravitational potential)
+# across all active dynamic rigid bodies.
+task compute-rigid-total-energy
+  take model, like physics-model
+  take bodies, like list, like rigid-body-state
+  like float
+
+  flex total, compute-rigid-kinetic-energy(model, bodies)
+  firm gravity-magnitude, model.gravity.length()
+
+  flex index, 0
+  walk test
+    hook test, is-below(index, bodies.length)
+    hook step
+      firm spec, model.rigid-bodies.get(index)
+      firm body, bodies.get(index)
+      fork test
+        hook test
+          and
+            body.active
+            is-equal(spec.is-static, false)
+        hold
+          firm potential, multiply(spec.mass, multiply(gravity-magnitude, body.position.y))
+          save total, add(total, potential)
+      save index, add(index, 1)
+
+  back total

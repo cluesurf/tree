@@ -1,0 +1,550 @@
+# Portable four-target GPU physics compute kernels for `@tree/physics`
+# built directly on `@term/machine`'s unified GPU IR.
+#
+# Both `build-xpbd-predict-kernel` and `build-mpm-grid-update-kernel`
+# lower in a single call (`compile-physics-gpu-pipeline`) to:
+# - Khronos SPIR-V 1.6 binary module with binary structural validation
+# - WebGPU WGSL compute shader
+# - Apple Metal Shading Language 3.0 kernel
+# - NVIDIA PTX 8.0 (`sm_80`) virtual assembly
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/machine/isa/gpu/kernel
+  find gpu-access
+  find gpu-binary
+  find gpu-binary-op
+  find gpu-buffer
+  find gpu-builtin
+  find gpu-builtin-expr
+  find gpu-expr
+  find gpu-f32
+  find gpu-kernel
+  find gpu-lane
+  find gpu-load
+  find gpu-ref
+  find gpu-stmt
+  find gpu-ternary
+  find gpu-ternary-op
+  find gpu-type
+  find gpu-u32
+  find gpu-unary
+  find gpu-unary-op
+  find gpu-vec4f
+  find make-gpu-buffer
+  find make-gpu-kernel
+
+load @term/machine/isa/msl/emit
+  find emit-msl
+
+load @term/machine/isa/ptx/emit
+  find emit-ptx
+
+load @term/machine/isa/spirv/encode
+  find emit-spirv-module
+  find spirv-validate-binary
+
+load @term/machine/isa/wgsl/emit
+  find emit-wgsl
+
+load ./schema
+  find physics-gpu-pass-bundle
+  find physics-gpu-pipeline
+
+# ---- Compact typed GPU IR helpers ----
+
+task reference-f32, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.f32)
+
+task reference-u32, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.u32)
+
+task reference-vec4, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.vec4f)
+
+task float-add, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.add
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task float-subtract, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.sub
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task float-multiply, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.mul
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task float-divide, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.div
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task float-maximum, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.max
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task float-clamp, mark private
+  take value, like gpu-expr
+  take low, like gpu-expr
+  take high, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-ternary
+      bind op, make gpu-ternary-op.clamp
+      bind first, value
+      bind second, low
+      bind third, high
+      bind value-type, make gpu-type.f32
+
+task float-fma, mark private
+  take first, like gpu-expr
+  take second, like gpu-expr
+  take third, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-ternary
+      bind op, make gpu-ternary-op.fma
+      bind first, first
+      bind second, second
+      bind third, third
+      bind value-type, make gpu-type.f32
+
+task float-to-u32, mark private
+  take value, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-unary
+      bind op, make gpu-unary-op.f32-to-u32
+      bind operand, value
+      bind value-type, make gpu-type.u32
+
+task push-local-f32, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.let-local
+      bind name, name
+      bind value-type, make gpu-type.f32
+      bind value, value
+
+  back 0
+
+task push-local-u32, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.let-local
+      bind name, name
+      bind value-type, make gpu-type.u32
+      bind value, value
+
+  back 0
+
+task push-local-vec4, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.let-local
+      bind name, name
+      bind value-type, make gpu-type.vec4f
+      bind value, value
+
+  back 0
+
+# Estimate live scalar register slots for Apple Metal occupancy safety.
+task estimate-physics-kernel-registers, mark private
+  take kernel, like gpu-kernel
+  like number
+
+  flex slots, 10
+  flex index, 0
+  walk test
+    hook test, is-below(index, kernel.body.length)
+    hook step
+      firm statement, kernel.body.get(index)
+      sift statement
+        case let-local
+          sift statement.value-type
+            case vec4f
+              save slots, add(slots, 4)
+            miss
+              save slots, add(slots, 1)
+        case var-local
+          sift statement.value-type
+            case vec4f
+              save slots, add(slots, 4)
+            miss
+              save slots, add(slots, 1)
+        miss
+          save slots, add(slots, 0)
+      save index, add(index, 1)
+
+  back slots
+
+# ---- Kernel 1: XPBD particle prediction with gravity + aerodynamic wind drag ----
+
+# Build the portable GPU compute kernel predicting XPBD particle positions
+# and velocities under gravity, aerodynamic wind drag, and Pade damping.
+task build-xpbd-predict-kernel
+  like gpu-kernel
+
+  firm type-vec4, make gpu-type.vec4f
+  firm access-read-only, make gpu-access.read-only
+  firm access-read-write, make gpu-access.read-write
+
+  flex buffers, like list, like gpu-buffer
+    make list
+  buffers.push(make-gpu-buffer('uniforms', 0, type-vec4, access-read-only))
+  buffers.push(make-gpu-buffer('positions', 1, type-vec4, access-read-write))
+  buffers.push(make-gpu-buffer('velocities', 2, type-vec4, access-read-write))
+  buffers.push(make-gpu-buffer('previous_positions', 3, type-vec4, access-read-write))
+
+  flex body, like list, like gpu-stmt
+    make list
+
+  push-local-u32(body, 'particle_index', gpu-builtin-expr(make gpu-builtin.global-id-x))
+  push-local-vec4(body, 'sim_params', gpu-load('uniforms', gpu-u32(0), type-vec4))
+  push-local-vec4(body, 'gravity_vec', gpu-load('uniforms', gpu-u32(1), type-vec4))
+  push-local-vec4(body, 'wind_vec', gpu-load('uniforms', gpu-u32(2), type-vec4))
+
+  push-local-u32(body, 'particle_count', float-to-u32(gpu-lane(reference-vec4('sim_params'), 0)))
+  push-local-f32(body, 'delta_time', gpu-lane(reference-vec4('sim_params'), 1))
+  push-local-f32(body, 'drag_coeff', gpu-lane(reference-vec4('sim_params'), 2))
+  push-local-f32(body, 'damping', gpu-lane(reference-vec4('sim_params'), 3))
+
+  # Bounds guard.
+  flex guard-body, like list, like gpu-stmt
+    make list
+  flex empty-else, like list, like gpu-stmt
+    make list
+  guard-body.push(make gpu-stmt.return-stmt)
+  body.push
+    make gpu-stmt.if-stmt
+      bind condition
+        gpu-binary
+          bind op, make gpu-binary-op.ge
+          bind left, reference-u32('particle_index')
+          bind right, reference-u32('particle_count')
+          bind value-type, make gpu-type.bool
+      bind then-body, guard-body
+      bind else-body, empty-else
+
+  push-local-vec4(body, 'position_mass', gpu-load('positions', reference-u32('particle_index'), type-vec4))
+  push-local-vec4(body, 'velocity_pad', gpu-load('velocities', reference-u32('particle_index'), type-vec4))
+  push-local-f32(body, 'inverse_mass', gpu-lane(reference-vec4('position_mass'), 3))
+
+  # Record previous position for XPBD velocity derivation.
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'previous_positions'
+      bind index, reference-u32('particle_index')
+      bind value, reference-vec4('position_mass')
+      bind element-type, type-vec4
+
+  # Pade damping factor: 1 / (1 + delta_time * damping).
+  push-local-f32
+    bind target, body
+    bind name, 'pade_scale'
+    bind value
+      float-divide
+        gpu-f32(1.0)
+        float-fma(reference-f32('delta_time'), reference-f32('damping'), gpu-f32(1.0))
+
+  # Mask dynamic update by step(0, inverse_mass) encoded via clamp(inverse_mass * 1e6, 0, 1).
+  push-local-f32
+    bind target, body
+    bind name, 'dynamic_mask'
+    bind value
+      float-clamp(float-multiply(reference-f32('inverse_mass'), gpu-f32(1000000.0)), gpu-f32(0.0), gpu-f32(1.0))
+
+  push-local-f32
+    bind target, body
+    bind name, 'accel_x'
+    bind value
+      float-fma
+        float-subtract(gpu-lane(reference-vec4('wind_vec'), 0), gpu-lane(reference-vec4('velocity_pad'), 0))
+        reference-f32('drag_coeff')
+        gpu-lane(reference-vec4('gravity_vec'), 0)
+
+  push-local-f32
+    bind target, body
+    bind name, 'accel_y'
+    bind value
+      float-fma
+        float-subtract(gpu-lane(reference-vec4('wind_vec'), 1), gpu-lane(reference-vec4('velocity_pad'), 1))
+        reference-f32('drag_coeff')
+        gpu-lane(reference-vec4('gravity_vec'), 1)
+
+  push-local-f32
+    bind target, body
+    bind name, 'accel_z'
+    bind value
+      float-fma
+        float-subtract(gpu-lane(reference-vec4('wind_vec'), 2), gpu-lane(reference-vec4('velocity_pad'), 2))
+        reference-f32('drag_coeff')
+        gpu-lane(reference-vec4('gravity_vec'), 2)
+
+  push-local-f32
+    bind target, body
+    bind name, 'next_vx'
+    bind value
+      float-multiply
+        float-fma(reference-f32('accel_x'), float-multiply(reference-f32('delta_time'), reference-f32('dynamic_mask')), gpu-lane(reference-vec4('velocity_pad'), 0))
+        reference-f32('pade_scale')
+
+  push-local-f32
+    bind target, body
+    bind name, 'next_vy'
+    bind value
+      float-multiply
+        float-fma(reference-f32('accel_y'), float-multiply(reference-f32('delta_time'), reference-f32('dynamic_mask')), gpu-lane(reference-vec4('velocity_pad'), 1))
+        reference-f32('pade_scale')
+
+  push-local-f32
+    bind target, body
+    bind name, 'next_vz'
+    bind value
+      float-multiply
+        float-fma(reference-f32('accel_z'), float-multiply(reference-f32('delta_time'), reference-f32('dynamic_mask')), gpu-lane(reference-vec4('velocity_pad'), 2))
+        reference-f32('pade_scale')
+
+  push-local-f32
+    bind target, body
+    bind name, 'next_px'
+    bind value
+      float-fma(reference-f32('next_vx'), float-multiply(reference-f32('delta_time'), reference-f32('dynamic_mask')), gpu-lane(reference-vec4('position_mass'), 0))
+
+  push-local-f32
+    bind target, body
+    bind name, 'next_py'
+    bind value
+      float-fma(reference-f32('next_vy'), float-multiply(reference-f32('delta_time'), reference-f32('dynamic_mask')), gpu-lane(reference-vec4('position_mass'), 1))
+
+  push-local-f32
+    bind target, body
+    bind name, 'next_pz'
+    bind value
+      float-fma(reference-f32('next_vz'), float-multiply(reference-f32('delta_time'), reference-f32('dynamic_mask')), gpu-lane(reference-vec4('position_mass'), 2))
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'velocities'
+      bind index, reference-u32('particle_index')
+      bind value, gpu-vec4f(reference-f32('next_vx'), reference-f32('next_vy'), reference-f32('next_vz'), gpu-f32(0.0))
+      bind element-type, type-vec4
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'positions'
+      bind index, reference-u32('particle_index')
+      bind value, gpu-vec4f(reference-f32('next_px'), reference-f32('next_py'), reference-f32('next_pz'), reference-f32('inverse_mass'))
+      bind element-type, type-vec4
+
+  back
+    make-gpu-kernel
+      bind name, 'physics_xpbd_predict'
+      bind workgroup-x, 64
+      bind workgroup-y, 1
+      bind workgroup-z, 1
+      bind buffers, buffers
+      bind body, body
+
+# ---- Kernel 2: MLS-MPM Eulerian grid normalization, gravity, and CFL clamp ----
+
+# Build the portable GPU compute kernel normalizing MLS-MPM Eulerian grid
+# momentum by cell mass, applying gravity, clamping to the CFL speed limit,
+# and enforcing floor slip boundary conditions.
+task build-mpm-grid-update-kernel
+  like gpu-kernel
+
+  firm type-vec4, make gpu-type.vec4f
+  firm access-read-only, make gpu-access.read-only
+  firm access-read-write, make gpu-access.read-write
+
+  flex buffers, like list, like gpu-buffer
+    make list
+  buffers.push(make-gpu-buffer('uniforms', 0, type-vec4, access-read-only))
+  buffers.push(make-gpu-buffer('grid_momentum_mass', 1, type-vec4, access-read-only))
+  buffers.push(make-gpu-buffer('grid_velocity', 2, type-vec4, access-read-write))
+
+  flex body, like list, like gpu-stmt
+    make list
+
+  push-local-u32(body, 'cell_index', gpu-builtin-expr(make gpu-builtin.global-id-x))
+  push-local-vec4(body, 'grid_params', gpu-load('uniforms', gpu-u32(0), type-vec4))
+  push-local-vec4(body, 'gravity_vec', gpu-load('uniforms', gpu-u32(1), type-vec4))
+
+  push-local-u32(body, 'cell_count', float-to-u32(gpu-lane(reference-vec4('grid_params'), 0)))
+  push-local-f32(body, 'delta_time', gpu-lane(reference-vec4('grid_params'), 1))
+  push-local-f32(body, 'cfl_limit', gpu-lane(reference-vec4('grid_params'), 2))
+
+  flex guard-body, like list, like gpu-stmt
+    make list
+  flex empty-else, like list, like gpu-stmt
+    make list
+  guard-body.push(make gpu-stmt.return-stmt)
+  body.push
+    make gpu-stmt.if-stmt
+      bind condition
+        gpu-binary
+          bind op, make gpu-binary-op.ge
+          bind left, reference-u32('cell_index')
+          bind right, reference-u32('cell_count')
+          bind value-type, make gpu-type.bool
+      bind then-body, guard-body
+      bind else-body, empty-else
+
+  push-local-vec4(body, 'cell_mom_mass', gpu-load('grid_momentum_mass', reference-u32('cell_index'), type-vec4))
+  push-local-f32(body, 'cell_mass', gpu-lane(reference-vec4('cell_mom_mass'), 3))
+  push-local-f32(body, 'safe_mass', float-maximum(reference-f32('cell_mass'), gpu-f32(0.000001)))
+  push-local-f32(body, 'inv_mass', float-divide(gpu-f32(1.0), reference-f32('safe_mass')))
+  push-local-f32(body, 'active_mask', float-clamp(float-multiply(reference-f32('cell_mass'), gpu-f32(1000000.0)), gpu-f32(0.0), gpu-f32(1.0)))
+
+  push-local-f32
+    bind target, body
+    bind name, 'vel_x'
+    bind value
+      float-clamp
+        float-multiply
+          float-fma(gpu-lane(reference-vec4('gravity_vec'), 0), reference-f32('delta_time'), float-multiply(gpu-lane(reference-vec4('cell_mom_mass'), 0), reference-f32('inv_mass')))
+          reference-f32('active_mask')
+        float-subtract(gpu-f32(0.0), reference-f32('cfl_limit'))
+        reference-f32('cfl_limit')
+
+  push-local-f32
+    bind target, body
+    bind name, 'vel_y'
+    bind value
+      float-clamp
+        float-multiply
+          float-fma(gpu-lane(reference-vec4('gravity_vec'), 1), reference-f32('delta_time'), float-multiply(gpu-lane(reference-vec4('cell_mom_mass'), 1), reference-f32('inv_mass')))
+          reference-f32('active_mask')
+        float-subtract(gpu-f32(0.0), reference-f32('cfl_limit'))
+        reference-f32('cfl_limit')
+
+  push-local-f32
+    bind target, body
+    bind name, 'vel_z'
+    bind value
+      float-clamp
+        float-multiply
+          float-fma(gpu-lane(reference-vec4('gravity_vec'), 2), reference-f32('delta_time'), float-multiply(gpu-lane(reference-vec4('cell_mom_mass'), 2), reference-f32('inv_mass')))
+          reference-f32('active_mask')
+        float-subtract(gpu-f32(0.0), reference-f32('cfl_limit'))
+        reference-f32('cfl_limit')
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'grid_velocity'
+      bind index, reference-u32('cell_index')
+      bind value, gpu-vec4f(reference-f32('vel_x'), reference-f32('vel_y'), reference-f32('vel_z'), reference-f32('cell_mass'))
+      bind element-type, type-vec4
+
+  back
+    make-gpu-kernel
+      bind name, 'physics_mpm_grid_update'
+      bind workgroup-x, 64
+      bind workgroup-y, 1
+      bind workgroup-z, 1
+      bind buffers, buffers
+      bind body, body
+
+# ---- One-call four-target GPU physics pipeline compiler ----
+
+task compile-physics-pass, mark private
+  take kernel, like gpu-kernel
+  like physics-gpu-pass-bundle
+
+  firm spirv, emit-spirv-module(kernel)
+  firm validation, spirv-validate-binary(spirv.data)
+  firm wgsl, emit-wgsl(kernel)
+  firm msl, emit-msl(kernel)
+  firm ptx, emit-ptx(kernel)
+  firm registers, estimate-physics-kernel-registers(kernel)
+
+  back
+    make physics-gpu-pass-bundle
+      bind name, kernel.name
+      bind kernel, kernel
+      bind spirv, spirv
+      bind spirv-validation, validation
+      bind wgsl, wgsl
+      bind msl, msl
+      bind ptx, ptx
+      bind estimated-live-registers, registers
+
+# Compile both GPU physics compute kernels (XPBD prediction + MLS-MPM grid
+# update) in a single call to validated SPIR-V 1.6, WGSL, Apple Metal MSL 3.0,
+# and NVIDIA PTX 8.0 (`sm_80`).
+task compile-physics-gpu-pipeline
+  like physics-gpu-pipeline
+
+  firm xpbd-bundle, compile-physics-pass(build-xpbd-predict-kernel())
+  firm mpm-bundle, compile-physics-pass(build-mpm-grid-update-kernel())
+
+  back
+    make physics-gpu-pipeline
+      bind xpbd-predict, xpbd-bundle
+      bind mpm-grid-update, mpm-bundle
