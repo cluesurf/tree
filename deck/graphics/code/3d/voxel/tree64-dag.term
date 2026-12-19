@@ -1,0 +1,3549 @@
+# Production pure-Term `Tree64` (`4^3` split-32-bit bitmask
+# sparse voxel DAG) botanical tree compiler, 6 unique branching
+# Ponderosa pine and California Black Oak archetypes, CPU
+# reference ray tracer, and WebGPU 1.0 WGSL `VoxelRT` traversal
+# emitter for `@tree/graphics/3d/voxel`.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find unsigned-shift-right
+
+load @term/base/float
+  find absolute
+  find cosine
+  find round
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @term/base/lace/sink
+  find text-sink
+  find write-line
+  find write-text
+
+load @term/base/list
+  find list
+
+# Compiled sparse 4-level `Tree64` (`256^3` per archetype)
+# forest payload packed into flat unsigned 32-bit GPU buffers
+# with zero 64-bit integer emulation.
+form compiled-tree64-forest, mark shared
+  link archetype-count, like number
+  link node-count, like number
+  link voxel-count, like number
+  link archetype-roots, like list, like number
+  link node-words, like list, like number
+  link node-summary-words, like list, like number
+  link voxel-words, like list, like number
+
+# CPU reference ray intersection result against a compiled
+# `Tree64` volume.
+form tree64-cpu-hit, mark shared
+  link hit, like boolean
+  link distance, like float
+  link material, like number
+  link ambient-occlusion, like float
+  link tint, like float
+  link normal-x, like float
+  link normal-y, like float
+  link normal-z, like float
+  link steps, like number
+
+form vector-triple, mark hide
+  link x, like float
+  link y, like float
+  link z, like float
+
+form orthonormal-frame, mark hide
+  link axis-x, like vector-triple
+  link axis-y, like vector-triple
+  link axis-z, like vector-triple
+
+# Reusable sparse brick scratch workspace (`64^3` leaf bricks)
+# avoiding any dense `256^3` allocation across archetype bakes.
+form tree-volume-builder, mark hide
+  link brick-slot-map, like list, like number
+  link touched-brick-keys, like list, like number
+  link brick-mask-low, like list, like number
+  link brick-mask-high, like list, like number
+  link brick-voxels, like list, like number
+  link bit-powers, like list, like number
+  link div-four, like list, like number
+  link mod-four, like list, like number
+  link level-one-present, like list, like number
+  link level-one-node-indices, like list, like number
+  link level-two-present, like list, like number
+  link level-two-node-indices, like list, like number
+  link touched-level-two, like list, like number
+
+form forest-buffers, mark hide
+  link archetype-roots, like list, like number
+  link node-words, like list, like number
+  link node-summary-words, like list, like number
+  link voxel-words, like list, like number
+
+form pine-blueprint, mark hide
+  link archetype-index, like number
+  link seed-value, like float
+  link trunk-base-radius, like float
+  link trunk-top-radius, like float
+  link trunk-top-y, like float
+  link crown-start-y, like float
+  link crown-end-y, like float
+  link tier-count, like number
+  link branches-per-tier, like number
+  link maximum-reach, like float
+  link lean-x, like float
+  link lean-z, like float
+  link flag-bias-x, like float
+  link flag-bias-z, like float
+  link flat-top, like boolean
+  link has-snags, like boolean
+  link tip-brightness, like float
+
+form oak-blueprint, mark hide
+  link archetype-index, like number
+  link seed-value, like float
+  link trunk-base-radius, like float
+  link trunk-crotch-radius, like float
+  link crotch-y, like float
+  link crown-top-y, like float
+  link primary-count, like number
+  link horizontal-reach, like float
+
+task clamp-decimal, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task clamp-integer, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task minimum-decimal, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-decimal, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task fractional-part, mark private
+  take value, like float
+  like float
+
+  back subtract(value, round-down(value))
+
+# Deterministic unit-interval hash with zero mutable PRNG state.
+task hash-unit, mark private
+  take seed-value, like float
+  like float
+
+  firm angle, add(multiply(seed-value, 12.9898), 78.233)
+  firm wave, multiply(sine(angle), 43758.5453)
+
+  back fractional-part(wave)
+
+task make-triple, mark private
+  take x, like float
+  take y, like float
+  take z, like float
+  like vector-triple
+
+  back
+    make vector-triple
+      bind x, x
+      bind y, y
+      bind z, z
+
+task add-triple, mark private
+  take left, like vector-triple
+  take right, like vector-triple
+  like vector-triple
+
+  back
+    make-triple
+      bind x, add(left.x, right.x)
+      bind y, add(left.y, right.y)
+      bind z, add(left.z, right.z)
+
+task subtract-triple, mark private
+  take left, like vector-triple
+  take right, like vector-triple
+  like vector-triple
+
+  back
+    make-triple
+      bind x, subtract(left.x, right.x)
+      bind y, subtract(left.y, right.y)
+      bind z, subtract(left.z, right.z)
+
+task scale-triple, mark private
+  take vector, like vector-triple
+  take factor, like float
+  like vector-triple
+
+  back
+    make-triple
+      bind x, multiply(vector.x, factor)
+      bind y, multiply(vector.y, factor)
+      bind z, multiply(vector.z, factor)
+
+task length-triple, mark private
+  take vector, like vector-triple
+  like float
+
+  firm xx, multiply(vector.x, vector.x)
+  firm yy, multiply(vector.y, vector.y)
+  firm zz, multiply(vector.z, vector.z)
+
+  back square-root(add(add(xx, yy), zz))
+
+task normalize-triple, mark private
+  take vector, like vector-triple
+  like vector-triple
+
+  firm magnitude, length-triple(vector)
+
+  case is-maximum(magnitude, 0.000001)
+    back
+      make-triple
+        bind x, 0.0
+        bind y, 1.0
+        bind z, 0.0
+
+  back scale-triple(vector, divide(1.0, magnitude))
+
+task cross-triple, mark private
+  take left, like vector-triple
+  take right, like vector-triple
+  like vector-triple
+
+  firm cx, subtract(multiply(left.y, right.z), multiply(left.z, right.y))
+  firm cy, subtract(multiply(left.z, right.x), multiply(left.x, right.z))
+  firm cz, subtract(multiply(left.x, right.y), multiply(left.y, right.x))
+
+  back
+    make-triple
+      bind x, cx
+      bind y, cy
+      bind z, cz
+
+task build-transverse-frame, mark private
+  take forward-axis, like vector-triple
+  like orthonormal-frame
+
+  firm unit-y, normalize-triple(forward-axis)
+
+  flex reference
+    make-triple
+      bind x, 0.0
+      bind y, 1.0
+      bind z, 0.0
+
+  case is-above(absolute(unit-y.y), 0.90)
+    save reference
+      make-triple
+        bind x, 1.0
+        bind y, 0.0
+        bind z, 0.0
+
+  firm unit-x, normalize-triple(cross-triple(unit-y, reference))
+  firm unit-z, normalize-triple(cross-triple(unit-x, unit-y))
+
+  back
+    make orthonormal-frame
+      bind axis-x, unit-x
+      bind axis-y, unit-y
+      bind axis-z, unit-z
+
+# Quantize a unit 3D normal into packed 16-bit octahedral pair
+# (`oct-x | (oct-y << 8)`, each channel `0..255`).
+task encode-octahedral-pair, mark private
+  take normal-x, like float
+  take normal-y, like float
+  take normal-z, like float
+  like number
+
+  firm l1-norm
+    add(add(absolute(normal-x), absolute(normal-y)), absolute(normal-z))
+
+  flex ox, 0.0
+  flex oy, 1.0
+
+  case is-above(l1-norm, 0.000001)
+    firm inverse-l1, divide(1.0, l1-norm)
+    save ox, multiply(normal-x, inverse-l1)
+    save oy, multiply(normal-y, inverse-l1)
+
+    case is-below(normal-z, 0.0)
+      firm old-x, ox
+      firm old-y, oy
+      flex sign-x, -1.0
+      flex sign-y, -1.0
+
+      case is-minimum(old-x, 0.0)
+        save sign-x, 1.0
+
+      case is-minimum(old-y, 0.0)
+        save sign-y, 1.0
+
+      save ox, multiply(subtract(1.0, absolute(old-y)), sign-x)
+      save oy, multiply(subtract(1.0, absolute(old-x)), sign-y)
+
+  firm scaled-x, multiply(add(multiply(ox, 0.5), 0.5), 255.0)
+  firm scaled-y, multiply(add(multiply(oy, 0.5), 0.5), 255.0)
+
+  firm qx
+    clamp-integer
+      bind value, to-number(round(scaled-x))
+      bind minimum-value, 0
+      bind maximum-value, 255
+
+  firm qy
+    clamp-integer
+      bind value, to-number(round(scaled-y))
+      bind minimum-value, 0
+      bind maximum-value, 255
+
+  back add(qx, multiply(qy, 256))
+
+# Decode a quantized 8-bit octahedral normal pair (`0..255`
+# each) back to a unit 3D vector.
+task decode-octahedral-normal, mark private
+  take quantized-x, like number
+  take quantized-y, like number
+  like vector-triple
+
+  firm ox
+    subtract(multiply(divide(to-decimal(quantized-x), 255.0), 2.0), 1.0)
+
+  firm oy
+    subtract(multiply(divide(to-decimal(quantized-y), 255.0), 2.0), 1.0)
+
+  firm oz, subtract(subtract(1.0, absolute(ox)), absolute(oy))
+
+  flex nx, ox
+  flex ny, oy
+
+  case is-below(oz, 0.0)
+    firm fold, subtract(0.0, oz)
+
+    fork
+      case is-minimum(nx, 0.0)
+        save nx, subtract(nx, fold)
+      miss
+        save nx, add(nx, fold)
+
+    fork
+      case is-minimum(ny, 0.0)
+        save ny, subtract(ny, fold)
+      miss
+        save ny, add(ny, fold)
+
+  back
+    normalize-triple
+      make-triple
+        bind x, nx
+        bind y, ny
+        bind z, oz
+
+# Pack one occupied voxel or node summary word into an unsigned
+# 32-bit integer (`mat4 | ao6 | tint6 | octX8 | octY8`).
+task pack-voxel-word, mark private
+  take material, like number
+  take ambient-occlusion-six, like number
+  take tint-six, like number
+  take oct-pair, like number
+  like number
+
+  firm clamped-material
+    clamp-integer
+      bind value, material
+      bind minimum-value, 0
+      bind maximum-value, 15
+
+  firm clamped-ao
+    clamp-integer
+      bind value, ambient-occlusion-six
+      bind minimum-value, 0
+      bind maximum-value, 63
+
+  firm clamped-tint
+    clamp-integer
+      bind value, tint-six
+      bind minimum-value, 0
+      bind maximum-value, 63
+
+  firm low-fields
+    add add(clamped-material, multiply(clamped-ao, 16))
+      multiply(clamped-tint, 1024)
+
+  back add(low-fields, multiply(oct-pair, 65536))
+
+task is-wood-material, mark private
+  take material, like number
+  like boolean
+
+  sift material
+    case 0
+      back true
+    case 1
+      back true
+    case 6
+      back true
+    case 7
+      back true
+    case 13
+      back true
+    case 14
+      back true
+    case 15
+      back true
+    miss back false
+
+# Count set bits in an unsigned 32-bit integer in O(1) via SWAR.
+task count-bits-32, mark private
+  take mask, like number
+  like number
+
+  firm s1
+    subtract(mask, bitwise-and(unsigned-shift-right(mask, 1), 1431655765))
+
+  firm s2
+    add bitwise-and(s1, 858993459)
+      bitwise-and(unsigned-shift-right(s1, 2), 858993459)
+
+  firm s3, bitwise-and(add(s2, unsigned-shift-right(s2, 4)), 252645135)
+  firm s4, add(s3, unsigned-shift-right(s3, 8))
+  firm s5, add(s4, unsigned-shift-right(s4, 16))
+
+  back bitwise-and(s5, 63)
+
+# Count set bits across split low/high 32-bit occupancy masks.
+task count-mask-bits-64
+  take mask-low, like number
+  take mask-high, like number
+  like number
+
+  back add(count-bits-32(mask-low), count-bits-32(mask-high))
+
+# Count set bits strictly below `child-index` (`0..63`) in split
+# low/high 32-bit masks, matching WGSL `prefixPopcnt64`.
+task prefix-popcount-64
+  take mask-low, like number
+  take mask-high, like number
+  take child-index, like number
+  like number
+
+  flex half-mask, mask-low
+  flex count, 0
+  flex local-bit, child-index
+
+  case is-minimum(child-index, 32)
+    save count, count-bits-32(mask-low)
+    save half-mask, mask-high
+    save local-bit, subtract(child-index, 32)
+
+  flex bit-cursor, 0
+
+  walk case, is-below(bit-cursor, local-bit)
+    case
+      is-equal(bitwise-and(unsigned-shift-right(half-mask, bit-cursor), 1), 1)
+
+      save count, add(count, 1)
+
+    save bit-cursor, add(bit-cursor, 1)
+
+  back count
+
+# Build reusable sparse brick scratch tables once for all 6
+# trees.
+task make-tree-volume-builder, mark private
+  like tree-volume-builder
+
+  flex bit-powers, like list, like number
+    make list
+
+  flex power-value, 1
+  flex power-index, 0
+
+  walk case, is-below(power-index, 32)
+    bit-powers.push(power-value)
+
+    save power-value, multiply(power-value, 2)
+    save power-index, add(power-index, 1)
+
+  flex div-four, like list, like number
+    make list
+
+  flex mod-four, like list, like number
+    make list
+
+  flex lut-index, 0
+
+  walk case, is-below(lut-index, 256)
+    div-four.push(unsigned-shift-right(lut-index, 2))
+    mod-four.push(bitwise-and(lut-index, 3))
+
+    save lut-index, add(lut-index, 1)
+
+  flex brick-slot-map, like list, like number
+    make list
+
+  flex brick-index, 0
+
+  walk case, is-below(brick-index, 262144)
+    brick-slot-map.push(-1)
+
+    save brick-index, add(brick-index, 1)
+
+  flex level-one-present, like list, like number
+    make list
+
+  flex level-one-node-indices, like list, like number
+    make list
+
+  flex level-one-cursor, 0
+
+  walk case, is-below(level-one-cursor, 64)
+    level-one-present.push(0)
+    level-one-node-indices.push(0)
+
+    save level-one-cursor, add(level-one-cursor, 1)
+
+  flex level-two-present, like list, like number
+    make list
+
+  flex level-two-node-indices, like list, like number
+    make list
+
+  flex level-two-cursor, 0
+
+  walk case, is-below(level-two-cursor, 4096)
+    level-two-present.push(0)
+    level-two-node-indices.push(0)
+
+    save level-two-cursor, add(level-two-cursor, 1)
+
+  flex touched-brick-keys, like list, like number
+    make list
+
+  flex brick-mask-low, like list, like number
+    make list
+
+  flex brick-mask-high, like list, like number
+    make list
+
+  flex brick-voxels, like list, like number
+    make list
+
+  flex touched-level-two, like list, like number
+    make list
+
+  back
+    make tree-volume-builder
+      bind brick-slot-map, brick-slot-map
+      bind touched-brick-keys, touched-brick-keys
+      bind brick-mask-low, brick-mask-low
+      bind brick-mask-high, brick-mask-high
+      bind brick-voxels, brick-voxels
+      bind bit-powers, bit-powers
+      bind div-four, div-four
+      bind mod-four, mod-four
+      bind level-one-present, level-one-present
+      bind level-one-node-indices, level-one-node-indices
+      bind level-two-present, level-two-present
+      bind level-two-node-indices, level-two-node-indices
+      bind touched-level-two, touched-level-two
+
+# Clear only touched entries in O(touched bricks) between trees.
+task reset-tree-volume-builder, mark private
+  take builder, like tree-volume-builder
+  like tree-volume-builder
+
+  firm touched-brick-count, builder.touched-brick-keys.length
+  flex brick-cursor, 0
+
+  walk case, is-below(brick-cursor, touched-brick-count)
+    firm brick-key, builder.touched-brick-keys.get(brick-cursor)
+
+    builder.brick-slot-map.set(brick-key, -1)
+
+    save brick-cursor, add(brick-cursor, 1)
+
+  firm touched-level-two-count, builder.touched-level-two.length
+  flex level-two-cursor, 0
+
+  walk case, is-below(level-two-cursor, touched-level-two-count)
+    firm level-two-key, builder.touched-level-two.get(level-two-cursor)
+
+    builder.level-two-present.set(level-two-key, 0)
+
+    save level-two-cursor, add(level-two-cursor, 1)
+
+  flex level-one-cursor, 0
+
+  walk case, is-below(level-one-cursor, 64)
+    builder.level-one-present.set(level-one-cursor, 0)
+
+    save level-one-cursor, add(level-one-cursor, 1)
+
+  flex fresh-brick-keys, like list, like number
+    make list
+
+  flex fresh-level-two, like list, like number
+    make list
+
+  back
+    make tree-volume-builder
+      bind brick-slot-map, builder.brick-slot-map
+      bind touched-brick-keys, fresh-brick-keys
+      bind brick-mask-low, builder.brick-mask-low
+      bind brick-mask-high, builder.brick-mask-high
+      bind brick-voxels, builder.brick-voxels
+      bind bit-powers, builder.bit-powers
+      bind div-four, builder.div-four
+      bind mod-four, builder.mod-four
+      bind level-one-present, builder.level-one-present
+      bind level-one-node-indices, builder.level-one-node-indices
+      bind level-two-present, builder.level-two-present
+      bind level-two-node-indices, builder.level-two-node-indices
+      bind touched-level-two, fresh-level-two
+
+# Insert one micro-voxel into the sparse `4x4x4` brick builder
+# with wood-over-foliage priority and outer-AO foliage
+# resolution.
+task set-builder-voxel, mark private
+  take builder, like tree-volume-builder
+  take voxel-x, like number
+  take voxel-y, like number
+  take voxel-z, like number
+  take material, like number
+  take ambient-occlusion-six, like number
+  take tint-six, like number
+  take oct-pair, like number
+  like number
+
+  case or(is-below(voxel-x, 6), is-above(voxel-x, 249))
+    back 0
+  case or(is-below(voxel-y, 3), is-above(voxel-y, 252))
+    back 0
+  case or(is-below(voxel-z, 6), is-above(voxel-z, 249))
+    back 0
+
+  firm brick-x, builder.div-four.get(voxel-x)
+  firm brick-y, builder.div-four.get(voxel-y)
+  firm brick-z, builder.div-four.get(voxel-z)
+
+  firm brick-key
+    add(brick-x, add(multiply(brick-z, 64), multiply(brick-y, 4096)))
+
+  flex slot, builder.brick-slot-map.get(brick-key)
+
+  case is-below(slot, 0)
+    save slot, builder.touched-brick-keys.length
+
+    builder.brick-slot-map.set(brick-key, slot)
+    builder.touched-brick-keys.push(brick-key)
+
+    fork
+      case is-below(slot, builder.brick-mask-low.length)
+        builder.brick-mask-low.set(slot, 0)
+        builder.brick-mask-high.set(slot, 0)
+      miss
+        builder.brick-mask-low.push(0)
+        builder.brick-mask-high.push(0)
+
+        flex fill-cursor, 0
+
+        walk case, is-below(fill-cursor, 64)
+          builder.brick-voxels.push(0)
+
+          save fill-cursor, add(fill-cursor, 1)
+
+  firm local-x, builder.mod-four.get(voxel-x)
+  firm local-z, builder.mod-four.get(voxel-z)
+  firm local-y, builder.mod-four.get(voxel-y)
+
+  firm child-index
+    add(local-x, add(multiply(local-z, 4), multiply(local-y, 16)))
+
+  firm voxel-slot, add(multiply(slot, 64), child-index)
+  flex is-occupied, false
+
+  fork
+    case is-below(child-index, 32)
+      firm bit-value, builder.bit-powers.get(child-index)
+      firm current-low, builder.brick-mask-low.get(slot)
+      save is-occupied, is-above(bitwise-and(current-low, bit-value), 0)
+    miss
+      firm high-bit, subtract(child-index, 32)
+      firm bit-value, builder.bit-powers.get(high-bit)
+      firm current-high, builder.brick-mask-high.get(slot)
+      save is-occupied, is-above(bitwise-and(current-high, bit-value), 0)
+
+  case is-occupied
+    firm existing-word, builder.brick-voxels.get(voxel-slot)
+    firm existing-material, bitwise-and(existing-word, 15)
+    firm existing-wood, is-wood-material(existing-material)
+    firm incoming-wood, is-wood-material(material)
+
+    case and(existing-wood, not(incoming-wood))
+      back 0
+
+    case and(not(existing-wood), not(incoming-wood))
+      firm existing-ao
+        bitwise-and(unsigned-shift-right(existing-word, 4), 63)
+
+      case is-maximum(ambient-occlusion-six, existing-ao)
+        back 0
+
+  firm packed-word
+    pack-voxel-word
+      bind material, material
+      bind ambient-occlusion-six, ambient-occlusion-six
+      bind tint-six, tint-six
+      bind oct-pair, oct-pair
+
+  builder.brick-voxels.set(voxel-slot, packed-word)
+
+  case not(is-occupied)
+    fork
+      case is-below(child-index, 32)
+        firm bit-value, builder.bit-powers.get(child-index)
+        firm next-low, bitwise-or(builder.brick-mask-low.get(slot), bit-value)
+
+        builder.brick-mask-low.set(slot, next-low)
+      miss
+        firm high-bit, subtract(child-index, 32)
+        firm bit-value, builder.bit-powers.get(high-bit)
+        firm next-high, bitwise-or(builder.brick-mask-high.get(slot), bit-value)
+
+        builder.brick-mask-high.set(slot, next-high)
+
+  back 1
+
+# Compute precomputed 3D canopy internal ambient occlusion
+# (`0..63`) based on height, radial exposure from trunk center,
+# and upward normal exposure.
+task compute-canopy-ao, mark private
+  take voxel-x, like float
+  take voxel-y, like float
+  take voxel-z, like float
+  take normal-y, like float
+  take exposure-boost, like float
+  like number
+
+  firm dx, subtract(voxel-x, 128.0)
+  firm dz, subtract(voxel-z, 128.0)
+  firm radial, square-root(add(multiply(dx, dx), multiply(dz, dz)))
+
+  firm radial-term
+    clamp-decimal
+      bind value, divide(radial, 92.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm height-term
+    clamp-decimal
+      bind value, divide(voxel-y, 240.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm up-term
+    clamp-decimal
+      bind value, add(multiply(normal-y, 0.5), 0.5)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm raw-ao
+    add
+      add add(0.16, multiply(radial-term, 0.34)), multiply(height-term, 0.24)
+      add(multiply(up-term, 0.16), exposure-boost)
+
+  firm clamped-ao
+    clamp-decimal
+      bind value, raw-ao
+      bind minimum-value, 0.04
+      bind maximum-value, 1.0
+
+  back
+    clamp-integer
+      bind value, to-number(round(multiply(clamped-ao, 63.0)))
+      bind minimum-value, 2
+      bind maximum-value, 63
+
+# Deterministic 6-bit micro-hash tint (`0..63`) from integer
+# voxel coordinates.
+task voxel-tint-six, mark private
+  take voxel-x, like number
+  take voxel-y, like number
+  take voxel-z, like number
+  take salt, like number
+  like number
+
+  firm mixed
+    add add(multiply(voxel-x, 37), multiply(voxel-y, 91))
+      add(multiply(voxel-z, 17), multiply(salt, 53))
+
+  back bitwise-and(mixed, 63)
+
+# Rasterize a tapered woody trunk or branch segment via one
+# tight Y-slab-clipped pass with true cylindrical outward
+# normals and watertight 1.8-voxel outer bark shells.
+task stamp-wood-segment, mark private
+  take builder, like tree-volume-builder
+  take start-point, like vector-triple
+  take end-point, like vector-triple
+  take start-radius, like float
+  take end-radius, like float
+  take base-material, like number
+  take species-seed, like float
+  take allow-accents, like boolean
+  like number
+
+  firm delta, subtract-triple(end-point, start-point)
+  firm segment-length, length-triple(delta)
+
+  case is-below(segment-length, 0.25)
+    back 0
+
+  firm tangent, scale-triple(delta, divide(1.0, segment-length))
+
+  firm inverse-length-squared
+    divide(1.0, multiply(segment-length, segment-length))
+
+  firm max-radius, maximum-decimal(start-radius, end-radius)
+  firm pad, add(max-radius, 0.9)
+  firm low-y, minimum-decimal(start-point.y, end-point.y)
+  firm high-y, maximum-decimal(start-point.y, end-point.y)
+
+  firm min-y
+    clamp-integer
+      bind value, to-number(round-down(subtract(low-y, pad)))
+      bind minimum-value, 3
+      bind maximum-value, 252
+
+  firm max-y
+    clamp-integer
+      bind value, to-number(round-down(add(high-y, pad)))
+      bind minimum-value, 3
+      bind maximum-value, 252
+
+  firm has-slope-y, is-above(absolute(delta.y), 0.5)
+  flex inv-dy, 0.0
+
+  case has-slope-y
+    save inv-dy, divide(1.0, delta.y)
+
+  flex y-cursor, min-y
+
+  walk case, is-maximum(y-cursor, max-y)
+    firm py, add(to-decimal(y-cursor), 0.5)
+    firm dy-start, subtract(py, start-point.y)
+    flex t-low, 0.0
+    flex t-high, 1.0
+
+    case has-slope-y
+      firm ta, multiply(subtract(dy-start, pad), inv-dy)
+      firm tb, multiply(add(dy-start, pad), inv-dy)
+
+      save t-low
+        clamp-decimal
+          bind value, minimum-decimal(ta, tb)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      save t-high
+        clamp-decimal
+          bind value, maximum-decimal(ta, tb)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+    firm xa, add(start-point.x, multiply(delta.x, t-low))
+    firm xb, add(start-point.x, multiply(delta.x, t-high))
+    firm za, add(start-point.z, multiply(delta.z, t-low))
+    firm zb, add(start-point.z, multiply(delta.z, t-high))
+
+    firm min-x
+      clamp-integer
+        bind value
+          to-number(round-down(subtract(minimum-decimal(xa, xb), pad)))
+        bind minimum-value, 6
+        bind maximum-value, 249
+
+    firm max-x
+      clamp-integer
+        bind value, to-number(round-down(add(maximum-decimal(xa, xb), pad)))
+        bind minimum-value, 6
+        bind maximum-value, 249
+
+    firm min-z
+      clamp-integer
+        bind value
+          to-number(round-down(subtract(minimum-decimal(za, zb), pad)))
+        bind minimum-value, 6
+        bind maximum-value, 249
+
+    firm max-z
+      clamp-integer
+        bind value, to-number(round-down(add(maximum-decimal(za, zb), pad)))
+        bind minimum-value, 6
+        bind maximum-value, 249
+
+    flex z-cursor, min-z
+
+    walk case, is-maximum(z-cursor, max-z)
+      firm pz, add(to-decimal(z-cursor), 0.5)
+      firm dz-start, subtract(pz, start-point.z)
+      flex x-cursor, min-x
+
+      walk case, is-maximum(x-cursor, max-x)
+        firm px, add(to-decimal(x-cursor), 0.5)
+        firm dx-start, subtract(px, start-point.x)
+
+        firm projection
+          add add(multiply(dx-start, delta.x), multiply(dy-start, delta.y))
+            multiply(dz-start, delta.z)
+
+        firm fraction
+          clamp-decimal
+            bind value, multiply(projection, inverse-length-squared)
+            bind minimum-value, 0.0
+            bind maximum-value, 1.0
+
+        firm radial-x
+          subtract(px, add(start-point.x, multiply(delta.x, fraction)))
+
+        firm radial-y
+          subtract(py, add(start-point.y, multiply(delta.y, fraction)))
+
+        firm radial-z
+          subtract(pz, add(start-point.z, multiply(delta.z, fraction)))
+
+        firm dist-squared
+          add add(multiply(radial-x, radial-x), multiply(radial-y, radial-y))
+            multiply(radial-z, radial-z)
+
+        firm radius-here
+          add start-radius, multiply(subtract(end-radius, start-radius), fraction)
+
+        firm outer-limit, multiply(radius-here, radius-here)
+        flex inner-limit, -1.0
+
+        case is-above(radius-here, 2.2)
+          firm inner-r, subtract(radius-here, 1.35)
+          save inner-limit, multiply(inner-r, inner-r)
+
+        case
+          and
+            is-maximum(dist-squared, outer-limit)
+            is-minimum(dist-squared, inner-limit)
+
+          flex nx, tangent.x
+          flex ny, tangent.y
+          flex nz, tangent.z
+
+          case is-minimum(dist-squared, 0.01)
+            firm inv-dist, divide(1.0, square-root(dist-squared))
+            save nx, multiply(radial-x, inv-dist)
+            save ny, multiply(radial-y, inv-dist)
+            save nz, multiply(radial-z, inv-dist)
+
+          case is-above(radius-here, 2.2)
+            firm ripple
+              multiply(sine(add(multiply(py, 0.35), multiply(px, 0.9))), 0.14)
+
+            firm rx, add(nx, multiply(tangent.z, ripple))
+            firm rz, subtract(nz, multiply(tangent.x, ripple))
+
+            firm r-len
+              square-root
+                add(add(multiply(rx, rx), multiply(ny, ny)), multiply(rz, rz))
+
+            case is-above(r-len, 0.0001)
+              firm inv-r, divide(1.0, r-len)
+              save nx, multiply(rx, inv-r)
+              save ny, multiply(ny, inv-r)
+              save nz, multiply(rz, inv-r)
+
+          flex material-here, base-material
+
+          case allow-accents
+            firm accent-roll
+              hash-unit
+                add add(multiply(px, 0.31), multiply(py, 0.19))
+                  add(multiply(pz, 0.43), species-seed)
+
+            case
+              and
+                is-below(y-cursor, 40)
+                is-below(nz, -0.15)
+                is-above(accent-roll, 0.64)
+
+              save material-here, 15
+
+            case
+              and
+                is-above(y-cursor, 75)
+                is-above(ny, 0.25)
+                is-above(accent-roll, 0.90)
+
+              save material-here, 14
+
+          firm oct-pair
+            encode-octahedral-pair
+              bind normal-x, nx
+              bind normal-y, ny
+              bind normal-z, nz
+
+          firm ao-value
+            compute-canopy-ao
+              bind voxel-x, px
+              bind voxel-y, py
+              bind voxel-z, pz
+              bind normal-y, ny
+              bind exposure-boost, -0.14
+
+          firm tint-value
+            voxel-tint-six
+              bind voxel-x, x-cursor
+              bind voxel-y, y-cursor
+              bind voxel-z, z-cursor
+              bind salt, base-material
+
+          set-builder-voxel
+            bind builder, builder
+            bind voxel-x, x-cursor
+            bind voxel-y, y-cursor
+            bind voxel-z, z-cursor
+            bind material, material-here
+            bind ambient-occlusion-six, ao-value
+            bind tint-six, tint-value
+            bind oct-pair, oct-pair
+
+        save x-cursor, add(x-cursor, 1)
+
+      save z-cursor, add(z-cursor, 1)
+
+    save y-cursor, add(y-cursor, 1)
+
+  back 1
+
+# Grow one explicit 3D radiating Ponderosa pine needle fascicle
+# whorl (`spoke-count` discrete curved needle spokes radiating
+# `36..72 deg` outward and upward from a twig node, zero
+# spheres).
+task stamp-pine-fascicle-whorl, mark private
+  take builder, like tree-volume-builder
+  take node-center, like vector-triple
+  take twig-axis, like vector-triple
+  take spoke-count, like number
+  take spoke-length, like float
+  take crown-height-fraction, like float
+  take tip-brightness, like float
+  take whorl-seed, like float
+  like number
+
+  firm frame, build-transverse-frame(twig-axis)
+  firm golden-angle, 2.39996323
+  firm center-x, to-number(round-down(node-center.x))
+  firm center-y, to-number(round-down(node-center.y))
+  firm center-z, to-number(round-down(node-center.z))
+
+  # Snug papery basal fascicle sheath right at the twig collar.
+  firm sheath-oct
+    encode-octahedral-pair
+      bind normal-x, frame.axis-y.x
+      bind normal-y, frame.axis-y.y
+      bind normal-z, frame.axis-y.z
+
+  set-builder-voxel
+    bind builder, builder
+    bind voxel-x, center-x
+    bind voxel-y, center-y
+    bind voxel-z, center-z
+    bind material, 12
+    bind ambient-occlusion-six, 22
+    bind tint-six, 24
+    bind oct-pair, sheath-oct
+
+  flex spoke-index, 0
+
+  walk case, is-below(spoke-index, spoke-count)
+    firm spoke-seed
+      add(whorl-seed, multiply(to-decimal(spoke-index), 13.71))
+
+    firm roll-a, hash-unit(spoke-seed)
+    firm roll-b, hash-unit(add(spoke-seed, 4.19))
+    firm roll-c, hash-unit(add(spoke-seed, 9.37))
+
+    firm azimuth
+      add multiply(to-decimal(spoke-index), golden-angle)
+        multiply(whorl-seed, 0.77)
+
+    firm splay-angle, add(0.64, multiply(roll-a, 0.60))
+    firm cosine-splay, cosine(splay-angle)
+    firm sine-splay, sine(splay-angle)
+    firm cosine-azimuth, cosine(azimuth)
+    firm sine-azimuth, sine(azimuth)
+
+    firm radial-direction
+      add-triple scale-triple(frame.axis-x, cosine-azimuth)
+        scale-triple(frame.axis-z, sine-azimuth)
+
+    firm base-direction
+      normalize-triple
+        add-triple scale-triple(frame.axis-y, cosine-splay)
+          scale-triple(radial-direction, sine-splay)
+
+    firm length-here
+      multiply(spoke-length, add(0.80, multiply(roll-b, 0.36)))
+
+    firm step-count
+      clamp-integer
+        bind value, to-number(round(length-here))
+        bind minimum-value, 5
+        bind maximum-value, 14
+
+    firm is-dry-basal, is-above(roll-c, 0.89)
+
+    # Hoist spoke radiating normal once per spoke instead of per
+    # step.
+    firm needle-normal
+      normalize-triple
+        make-triple
+          bind x
+            add multiply(base-direction.x, 0.72), multiply(radial-direction.x, 0.28)
+          bind y, add(multiply(base-direction.y, 0.58), 0.46)
+          bind z
+            add multiply(base-direction.z, 0.72), multiply(radial-direction.z, 0.28)
+
+    firm oct-pair
+      encode-octahedral-pair
+        bind normal-x, needle-normal.x
+        bind normal-y, needle-normal.y
+        bind normal-z, needle-normal.z
+
+    flex step-index, 1
+
+    walk case, is-maximum(step-index, step-count)
+      firm fraction, divide(to-decimal(step-index), to-decimal(step-count))
+      firm distance-here, multiply(fraction, length-here)
+      firm upward-curve, multiply(multiply(fraction, fraction), 2.1)
+      firm px, add(node-center.x, multiply(base-direction.x, distance-here))
+
+      firm py
+        add add(node-center.y, multiply(base-direction.y, distance-here))
+          upward-curve
+
+      firm pz, add(node-center.z, multiply(base-direction.z, distance-here))
+
+      firm ao-boost
+        add subtract(multiply(fraction, 0.22), 0.14)
+          multiply(crown-height-fraction, 0.08)
+
+      firm ao-value
+        compute-canopy-ao
+          bind voxel-x, px
+          bind voxel-y, py
+          bind voxel-z, pz
+          bind normal-y, needle-normal.y
+          bind exposure-boost, ao-boost
+
+      flex material-here, 3
+
+      fork
+        case and(is-dry-basal, is-below(fraction, 0.30))
+          save material-here, 5
+        case
+          or
+            is-below(fraction, 0.28)
+            is-below(ao-value, 30)
+
+          save material-here, 2
+        case
+          or
+            is-above(fraction, subtract(0.84, tip-brightness))
+            is-above(ao-value, 51)
+
+          save material-here, 4
+        miss
+          save material-here, 3
+
+      firm vx, to-number(round-down(px))
+      firm vy, to-number(round-down(py))
+      firm vz, to-number(round-down(pz))
+
+      firm tint-value
+        voxel-tint-six
+          bind voxel-x, vx
+          bind voxel-y, vy
+          bind voxel-z, vz
+          bind salt, add(spoke-index, 11)
+
+      set-builder-voxel
+        bind builder, builder
+        bind voxel-x, vx
+        bind voxel-y, vy
+        bind voxel-z, vz
+        bind material, material-here
+        bind ambient-occlusion-six, ao-value
+        bind tint-six, tint-value
+        bind oct-pair, oct-pair
+
+      # Slightly fuller mid-spoke tuft so brushes hold
+      # silhouette cleanly.
+      case
+        and
+          is-above(fraction, 0.34)
+          is-below(fraction, 0.78)
+
+        firm side-x
+          to-number(round-down(add(px, multiply(frame.axis-x.x, 0.9))))
+
+        firm side-y, to-number(round-down(add(py, 0.7)))
+
+        firm side-z
+          to-number(round-down(add(pz, multiply(frame.axis-z.z, 0.9))))
+
+        set-builder-voxel
+          bind builder, builder
+          bind voxel-x, side-x
+          bind voxel-y, side-y
+          bind voxel-z, side-z
+          bind material, material-here
+          bind ambient-occlusion-six, ao-value
+          bind tint-six, tint-value
+          bind oct-pair, oct-pair
+
+      save step-index, add(step-index, 1)
+
+    save spoke-index, add(spoke-index, 1)
+
+  back 1
+
+# Grow radiating needle fascicle whorls along an outer pine
+# shoot extending PAST the woody tip (`u = 0.24..1.08`) so zero
+# bare wooden spears ever poke into the sky.
+task populate-pine-shoot-foliage, mark private
+  take builder, like tree-volume-builder
+  take shoot-start, like vector-triple
+  take shoot-end, like vector-triple
+  take whorl-count, like number
+  take spoke-count, like number
+  take spoke-length, like float
+  take crown-height-fraction, like float
+  take tip-brightness, like float
+  take shoot-seed, like float
+  like number
+
+  firm delta, subtract-triple(shoot-end, shoot-start)
+  firm shoot-axis, normalize-triple(delta)
+  flex whorl-index, 0
+
+  walk case, is-below(whorl-index, whorl-count)
+    firm t-ratio
+      divide to-decimal(whorl-index)
+        maximum-decimal(to-decimal(subtract(whorl-count, 1)), 1.0)
+
+    firm along, add(0.24, multiply(t-ratio, 0.84))
+    firm whorl-center, add-triple(shoot-start, scale-triple(delta, along))
+
+    firm length-taper
+      multiply(spoke-length, subtract(1.08, multiply(t-ratio, 0.20)))
+
+    stamp-pine-fascicle-whorl
+      bind builder, builder
+      bind node-center, whorl-center
+      bind twig-axis, shoot-axis
+      bind spoke-count, spoke-count
+      bind spoke-length, length-taper
+      bind crown-height-fraction, crown-height-fraction
+      bind tip-brightness, tip-brightness
+      bind whorl-seed
+        add(shoot-seed, multiply(to-decimal(whorl-index), 29.3))
+
+    save whorl-index, add(whorl-index, 1)
+
+  # Terminal needle rosette cap right past the woody tip.
+  firm cap-center, add-triple(shoot-start, scale-triple(delta, 1.06))
+
+  firm cap-axis
+    normalize-triple
+      make-triple
+        bind x, shoot-axis.x
+        bind y, add(shoot-axis.y, 0.35)
+        bind z, shoot-axis.z
+
+  stamp-pine-fascicle-whorl
+    bind builder, builder
+    bind node-center, cap-center
+    bind twig-axis, cap-axis
+    bind spoke-count, add(spoke-count, 2)
+    bind spoke-length, multiply(spoke-length, 0.88)
+    bind crown-height-fraction, crown-height-fraction
+    bind tip-brightness, add(tip-brightness, 0.06)
+    bind whorl-seed, add(shoot-seed, 173.9)
+
+  back 1
+
+# Build one unique Ponderosa Pine archetype (`0..3`) from its
+# real connected woody skeleton out to tertiary twigs and
+# explicit 3D radiating needle fascicles.
+task build-ponderosa-pine, mark private
+  take builder, like tree-volume-builder
+  take blueprint, like pine-blueprint
+  like number
+
+  # 1. Curved gnarled trunk (`y = 4 .. trunk-top-y`) with root flare.
+  firm trunk-segments, 12
+  flex trunk-index, 0
+
+  walk case, is-below(trunk-index, trunk-segments)
+    firm u0, divide(to-decimal(trunk-index), to-decimal(trunk-segments))
+
+    firm u1
+      divide(to-decimal(add(trunk-index, 1)), to-decimal(trunk-segments))
+
+    firm y0, add(4.0, multiply(u0, subtract(blueprint.trunk-top-y, 4.0)))
+    firm y1, add(4.0, multiply(u1, subtract(blueprint.trunk-top-y, 4.0)))
+
+    firm sway0-x
+      add multiply(blueprint.lean-x, multiply(u0, u0))
+        multiply(sine(add(multiply(u0, 5.1), blueprint.seed-value)), 2.4)
+
+    firm sway1-x
+      add multiply(blueprint.lean-x, multiply(u1, u1))
+        multiply(sine(add(multiply(u1, 5.1), blueprint.seed-value)), 2.4)
+
+    firm sway0-z
+      add multiply(blueprint.lean-z, multiply(u0, u0))
+        multiply(cosine(add(multiply(u0, 4.3), blueprint.seed-value)), 2.2)
+
+    firm sway1-z
+      add multiply(blueprint.lean-z, multiply(u1, u1))
+        multiply(cosine(add(multiply(u1, 4.3), blueprint.seed-value)), 2.2)
+
+    firm radius-delta
+      subtract(blueprint.trunk-top-radius, blueprint.trunk-base-radius)
+
+    firm r0
+      multiply(add(blueprint.trunk-base-radius, multiply(radius-delta, u0)), 0.38)
+
+    firm r1
+      multiply(add(blueprint.trunk-base-radius, multiply(radius-delta, u1)), 0.38)
+
+    firm p0
+      make-triple
+        bind x, add(128.0, sway0-x)
+        bind y, y0
+        bind z, add(128.0, sway0-z)
+
+    firm p1
+      make-triple
+        bind x, add(128.0, sway1-x)
+        bind y, y1
+        bind z, add(128.0, sway1-z)
+
+    case is-above(y1, 26.0)
+      stamp-wood-segment
+        bind builder, builder
+        bind start-point, p0
+        bind end-point, p1
+        bind start-radius, r0
+        bind end-radius, r1
+        bind base-material, 0
+        bind species-seed, blueprint.seed-value
+        bind allow-accents, false
+
+    save trunk-index, add(trunk-index, 1)
+
+  # 2. Optional weathered windward deadwood snag stubs (`mat 13`).
+  case blueprint.has-snags
+    flex snag-index, 0
+
+    walk case, is-below(snag-index, 2)
+      firm snag-y, add(22.0, multiply(to-decimal(snag-index), 18.0))
+
+      firm snag-u
+        divide(subtract(snag-y, 4.0), subtract(blueprint.trunk-top-y, 4.0))
+
+      firm trunk-cx
+        add(128.0, multiply(blueprint.lean-x, multiply(snag-u, snag-u)))
+
+      firm trunk-cz
+        add(128.0, multiply(blueprint.lean-z, multiply(snag-u, snag-u)))
+
+      firm snag-angle, add(3.45, multiply(to-decimal(snag-index), 0.72))
+
+      firm snag-start
+        make-triple
+          bind x, trunk-cx
+          bind y, snag-y
+          bind z, trunk-cz
+
+      firm snag-mid
+        make-triple
+          bind x, add(trunk-cx, multiply(cosine(snag-angle), 18.0))
+          bind y, subtract(snag-y, 2.5)
+          bind z, add(trunk-cz, multiply(sine(snag-angle), 18.0))
+
+      firm snag-tip
+        make-triple
+          bind x, add(snag-mid.x, multiply(cosine(add(snag-angle, 0.25)), 11.0))
+          bind y, add(snag-mid.y, 3.0)
+          bind z, add(snag-mid.z, multiply(sine(add(snag-angle, 0.25)), 11.0))
+
+      stamp-wood-segment
+        bind builder, builder
+        bind start-point, snag-start
+        bind end-point, snag-mid
+        bind start-radius, 2.4
+        bind end-radius, 1.5
+        bind base-material, 13
+        bind species-seed, blueprint.seed-value
+        bind allow-accents, false
+
+      stamp-wood-segment
+        bind builder, builder
+        bind start-point, snag-mid
+        bind end-point, snag-tip
+        bind start-radius, 1.5
+        bind end-radius, 0.8
+        bind base-material, 13
+        bind species-seed, blueprint.seed-value
+        bind allow-accents, false
+
+      save snag-index, add(snag-index, 1)
+
+  # 3. Tiered gnarled primary boughs -> forked secondary limbs ->
+  #    tertiary twigs -> explicit radiating 3D pine-needle fascicles.
+  firm golden-angle, 2.39996323
+
+  firm crown-span
+    subtract(blueprint.crown-end-y, blueprint.crown-start-y)
+
+  firm total-tiers, blueprint.tier-count
+  flex tier-index, 0
+
+  walk case, is-below(tier-index, total-tiers)
+    firm tier-fraction
+      divide to-decimal(tier-index)
+        maximum-decimal(to-decimal(subtract(total-tiers, 1)), 1.0)
+
+    firm tier-y
+      add(blueprint.crown-start-y, multiply(tier-fraction, crown-span))
+
+    firm trunk-u
+      clamp-decimal
+        bind value
+          divide(subtract(tier-y, 4.0), subtract(blueprint.trunk-top-y, 4.0))
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+    firm anchor-x
+      add add(128.0, multiply(blueprint.lean-x, multiply(trunk-u, trunk-u)))
+        multiply(sine(add(multiply(trunk-u, 5.1), blueprint.seed-value)), 2.4)
+
+    firm anchor-z
+      add add(128.0, multiply(blueprint.lean-z, multiply(trunk-u, trunk-u)))
+        multiply(cosine(add(multiply(trunk-u, 4.3), blueprint.seed-value)), 2.2)
+
+    # Crown silhouette envelope: broad flat-topped veteran vs
+    # conical pine.
+    flex envelope, subtract(1.06, multiply(tier-fraction, 0.72))
+
+    case blueprint.flat-top
+      save envelope
+        subtract(1.08, multiply(multiply(tier-fraction, tier-fraction), 0.58))
+
+    flex tier-branches, blueprint.branches-per-tier
+
+    case is-above(tier-fraction, 0.72)
+      save tier-branches
+        clamp-integer
+          bind value, subtract(blueprint.branches-per-tier, 1)
+          bind minimum-value, 3
+          bind maximum-value, 6
+
+    flex branch-index, 0
+
+    walk case, is-below(branch-index, tier-branches)
+      firm branch-seed
+        add add(blueprint.seed-value, multiply(to-decimal(tier-index), 31.7))
+          multiply(to-decimal(branch-index), 11.3)
+
+      firm roll-a, hash-unit(branch-seed)
+      firm roll-b, hash-unit(add(branch-seed, 5.7))
+      firm roll-c, hash-unit(add(branch-seed, 12.1))
+
+      firm branch-turn
+        multiply divide(to-decimal(branch-index), to-decimal(tier-branches))
+          6.2831853
+
+      firm azimuth
+        add add(multiply(to-decimal(tier-index), golden-angle), branch-turn)
+          multiply(subtract(roll-a, 0.5), 0.44)
+
+      firm dir-x, cosine(azimuth)
+      firm dir-z, sine(azimuth)
+
+      # Wind flagging asymmetry for wind-sculpted archetypes.
+      firm flag-dot
+        add multiply(dir-x, blueprint.flag-bias-x)
+          multiply(dir-z, blueprint.flag-bias-z)
+
+      firm flag-scale
+        clamp-decimal
+          bind value, add(1.0, flag-dot)
+          bind minimum-value, 0.52
+          bind maximum-value, 1.38
+
+      firm bough-reach
+        multiply multiply(blueprint.maximum-reach, envelope)
+          multiply(flag-scale, add(0.84, multiply(roll-b, 0.30)))
+
+      firm start-y-here, add(tier-y, multiply(subtract(roll-c, 0.5), 4.5))
+      firm droop-y, multiply(subtract(0.32, tier-fraction), -10.0)
+      firm rise-y, add(6.0, multiply(tier-fraction, 18.0))
+
+      # Primary bough wood stops at 74% of reach so needles
+      # envelop tips.
+      firm wood-reach, multiply(bough-reach, 0.74)
+
+      firm bough-start
+        make-triple
+          bind x, anchor-x
+          bind y, start-y-here
+          bind z, anchor-z
+
+      firm bough-mid
+        make-triple
+          bind x, add(anchor-x, multiply(dir-x, multiply(wood-reach, 0.55)))
+          bind y, add(start-y-here, droop-y)
+          bind z, add(anchor-z, multiply(dir-z, multiply(wood-reach, 0.55)))
+
+      firm bough-end
+        make-triple
+          bind x, add(anchor-x, multiply(dir-x, wood-reach))
+          bind y, add(add(start-y-here, droop-y), rise-y)
+          bind z, add(anchor-z, multiply(dir-z, wood-reach))
+
+      firm bough-radius
+        maximum-decimal
+          multiply(subtract(1.0, multiply(tier-fraction, 0.55)), 1.65)
+          0.85
+
+      stamp-wood-segment
+        bind builder, builder
+        bind start-point, bough-start
+        bind end-point, bough-mid
+        bind start-radius, bough-radius
+        bind end-radius, multiply(bough-radius, 0.68)
+        bind base-material, 0
+        bind species-seed, branch-seed
+        bind allow-accents, false
+
+      stamp-wood-segment
+        bind builder, builder
+        bind start-point, bough-mid
+        bind end-point, bough-end
+        bind start-radius, multiply(bough-radius, 0.68)
+        bind end-radius, 0.72
+        bind base-material, 1
+        bind species-seed, branch-seed
+        bind allow-accents, false
+
+      # Populate lush overlapping needle sprays starting near inner bough through tips.
+      firm bough-inner
+        add-triple bough-start
+          scale-triple(subtract-triple(bough-mid, bough-start), 0.35)
+
+      populate-pine-shoot-foliage
+        bind builder, builder
+        bind shoot-start, bough-inner
+        bind shoot-end, bough-end
+        bind whorl-count, 4
+        bind spoke-count, 8
+        bind spoke-length, add(11.8, multiply(subtract(1.0, tier-fraction), 3.0))
+        bind crown-height-fraction, tier-fraction
+        bind tip-brightness, blueprint.tip-brightness
+        bind shoot-seed, add(branch-seed, 41.0)
+
+      # Two forked secondary lateral limbs -> tertiary shoots +
+      # whorls.
+      flex side-index, 0
+
+      walk case, is-below(side-index, 2)
+        flex side-sign, -1.0
+
+        case is-equal(side-index, 1)
+          save side-sign, 1.0
+
+        firm sec-seed
+          add(branch-seed, multiply(to-decimal(add(side-index, 1)), 59.3))
+
+        firm sec-angle
+          add azimuth
+            multiply(side-sign, add(0.46, multiply(hash-unit(sec-seed), 0.28)))
+
+        firm sec-length
+          multiply bough-reach
+            add(0.36, multiply(hash-unit(add(sec-seed, 2.3)), 0.14))
+
+        firm sec-origin-blend, add(0.42, multiply(to-decimal(side-index), 0.18))
+
+        firm sec-start
+          add-triple bough-start
+            scale-triple(subtract-triple(bough-end, bough-start), sec-origin-blend)
+
+        firm sec-end
+          make-triple
+            bind x, add(sec-start.x, multiply(cosine(sec-angle), sec-length))
+            bind y, add(sec-start.y, add(4.5, multiply(tier-fraction, 6.0)))
+            bind z, add(sec-start.z, multiply(sine(sec-angle), sec-length))
+
+        stamp-wood-segment
+          bind builder, builder
+          bind start-point, sec-start
+          bind end-point, sec-end
+          bind start-radius, 1.3
+          bind end-radius, 0.72
+          bind base-material, 1
+          bind species-seed, sec-seed
+          bind allow-accents, false
+
+        populate-pine-shoot-foliage
+          bind builder, builder
+          bind shoot-start, sec-start
+          bind shoot-end, sec-end
+          bind whorl-count, 3
+          bind spoke-count, 7
+          bind spoke-length, add(8.5, multiply(subtract(1.0, tier-fraction), 2.5))
+          bind crown-height-fraction, tier-fraction
+          bind tip-brightness, blueprint.tip-brightness
+          bind shoot-seed, add(sec-seed, 83.0)
+
+        # Tertiary lateral twig forked off secondary limb.
+        firm tert-angle, add(sec-angle, multiply(side-sign, -0.44))
+        firm tert-length, multiply(sec-length, 0.56)
+
+        firm tert-start
+          add-triple sec-start
+            scale-triple(subtract-triple(sec-end, sec-start), 0.52)
+
+        firm tert-end
+          make-triple
+            bind x, add(tert-start.x, multiply(cosine(tert-angle), tert-length))
+            bind y, add(tert-start.y, 4.0)
+            bind z, add(tert-start.z, multiply(sine(tert-angle), tert-length))
+
+        stamp-wood-segment
+          bind builder, builder
+          bind start-point, tert-start
+          bind end-point, tert-end
+          bind start-radius, 0.85
+          bind end-radius, 0.58
+          bind base-material, 1
+          bind species-seed, add(sec-seed, 19.0)
+          bind allow-accents, false
+
+        populate-pine-shoot-foliage
+          bind builder, builder
+          bind shoot-start, tert-start
+          bind shoot-end, tert-end
+          bind whorl-count, 2
+          bind spoke-count, 7
+          bind spoke-length, 8.2
+          bind crown-height-fraction, tier-fraction
+          bind tip-brightness, add(blueprint.tip-brightness, 0.05)
+          bind shoot-seed, add(sec-seed, 127.0)
+
+        save side-index, add(side-index, 1)
+
+      save branch-index, add(branch-index, 1)
+
+    save tier-index, add(tier-index, 1)
+
+  # 4. Lush apical needle candle / veteran crown cap covering the
+  #    trunk top so zero bare wooden spike pokes into the sky.
+  firm top-x
+    add add(128.0, blueprint.lean-x)
+      multiply(sine(add(5.1, blueprint.seed-value)), 2.4)
+
+  firm top-z
+    add add(128.0, blueprint.lean-z)
+      multiply(cosine(add(4.3, blueprint.seed-value)), 2.2)
+
+  firm apex-start
+    make-triple
+      bind x, top-x
+      bind y, subtract(blueprint.trunk-top-y, 12.0)
+      bind z, top-z
+
+  firm apex-end
+    make-triple
+      bind x, top-x
+      bind y, minimum-decimal(add(blueprint.trunk-top-y, 14.0), 246.0)
+      bind z, top-z
+
+  populate-pine-shoot-foliage
+    bind builder, builder
+    bind shoot-start, apex-start
+    bind shoot-end, apex-end
+    bind whorl-count, 4
+    bind spoke-count, 10
+    bind spoke-length, 10.5
+    bind crown-height-fraction, 1.0
+    bind tip-brightness, add(blueprint.tip-brightness, 0.10)
+    bind shoot-seed, add(blueprint.seed-value, 401.0)
+
+  back 1
+
+# Stamp one layered flat-cupped 7-lobed California Black Oak
+# leaf fan (`12..22` voxels) tilted along an organic laminar
+# plane with smooth cupped leaf-blade normals.
+task stamp-oak-leaf-fan, mark private
+  take builder, like tree-volume-builder
+  take fan-origin, like vector-triple
+  take midrib-axis, like vector-triple
+  take crown-height-fraction, like float
+  take fan-seed, like float
+  like number
+
+  firm unit-midrib, normalize-triple(midrib-axis)
+  firm frame, build-transverse-frame(unit-midrib)
+  firm roll-angle, multiply(subtract(hash-unit(fan-seed), 0.5), 1.35)
+  firm cos-roll, cosine(roll-angle)
+  firm sin-roll, sine(roll-angle)
+
+  firm side-axis
+    normalize-triple
+      add-triple scale-triple(frame.axis-x, cos-roll)
+        scale-triple(frame.axis-z, sin-roll)
+
+  flex blade-normal
+    normalize-triple(cross-triple(unit-midrib, side-axis))
+
+  case is-below(blade-normal.y, 0.0)
+    save blade-normal, scale-triple(blade-normal, -1.0)
+
+  firm leaf-length, add(5.6, multiply(hash-unit(add(fan-seed, 3.1)), 2.4))
+
+  firm max-half-width
+    add(2.6, multiply(hash-unit(add(fan-seed, 6.7)), 1.3))
+
+  firm length-steps
+    clamp-integer
+      bind value, to-number(round(leaf-length))
+      bind minimum-value, 5
+      bind maximum-value, 8
+
+  # Precompute left, midrib, and right V-cupped laminar leaf
+  # normals once per fan instead of allocating inside the inner
+  # pixel loop.
+  firm left-normal
+    normalize-triple
+      add-triple blade-normal, scale-triple(side-axis, 0.24)
+
+  firm right-normal
+    normalize-triple
+      add-triple blade-normal, scale-triple(side-axis, -0.24)
+
+  firm left-oct
+    encode-octahedral-pair
+      bind normal-x, left-normal.x
+      bind normal-y, left-normal.y
+      bind normal-z, left-normal.z
+
+  firm center-oct
+    encode-octahedral-pair
+      bind normal-x, blade-normal.x
+      bind normal-y, blade-normal.y
+      bind normal-z, blade-normal.z
+
+  firm right-oct
+    encode-octahedral-pair
+      bind normal-x, right-normal.x
+      bind normal-y, right-normal.y
+      bind normal-z, right-normal.z
+
+  flex step-u, 0
+
+  walk case, is-maximum(step-u, length-steps)
+    firm u-frac, divide(to-decimal(step-u), to-decimal(length-steps))
+
+    # 7-lobed oak leaf silhouette margin profile.
+    firm base-envelope, sine(multiply(u-frac, 3.14159265))
+
+    firm lobe-wave
+      add(0.62, multiply(0.38, absolute(sine(multiply(u-frac, 10.995574)))))
+
+    firm half-width-here
+      multiply(multiply(max-half-width, base-envelope), lobe-wave)
+
+    firm half-cells, to-number(round-down(half-width-here))
+    flex step-v, subtract(0, half-cells)
+
+    walk case, is-maximum(step-v, half-cells)
+      firm v-offset, to-decimal(step-v)
+      firm cup-lift, multiply(absolute(v-offset), 0.24)
+      firm arch-drop, multiply(multiply(u-frac, u-frac), -0.95)
+      firm dist-along, multiply(u-frac, leaf-length)
+      firm normal-lift, add(cup-lift, arch-drop)
+
+      firm px
+        add add(fan-origin.x, multiply(unit-midrib.x, dist-along))
+          add(multiply(side-axis.x, v-offset), multiply(blade-normal.x, normal-lift))
+
+      firm py
+        add add(fan-origin.y, multiply(unit-midrib.y, dist-along))
+          add(multiply(side-axis.y, v-offset), multiply(blade-normal.y, normal-lift))
+
+      firm pz
+        add add(fan-origin.z, multiply(unit-midrib.z, dist-along))
+          add(multiply(side-axis.z, v-offset), multiply(blade-normal.z, normal-lift))
+
+      flex oct-pair, center-oct
+      flex normal-y-here, blade-normal.y
+
+      fork
+        case is-below(step-v, 0)
+          save oct-pair, left-oct
+          save normal-y-here, left-normal.y
+        case is-above(step-v, 0)
+          save oct-pair, right-oct
+          save normal-y-here, right-normal.y
+
+      firm ao-boost
+        subtract
+          add(multiply(crown-height-fraction, 0.24), multiply(u-frac, 0.14))
+          0.28
+
+      firm ao-value
+        compute-canopy-ao
+          bind voxel-x, px
+          bind voxel-y, py
+          bind voxel-z, pz
+          bind normal-y, normal-y-here
+          bind exposure-boost, ao-boost
+
+      flex material-here, 9
+
+      fork
+        case is-below(ao-value, 31)
+          save material-here, 8
+        case is-above(ao-value, 43)
+          save material-here, 11
+        case is-above(ao-value, 37)
+          save material-here, 10
+        miss
+          save material-here, 9
+
+      firm vx, to-number(round-down(px))
+      firm vy, to-number(round-down(py))
+      firm vz, to-number(round-down(pz))
+
+      firm tint-value
+        voxel-tint-six
+          bind voxel-x, vx
+          bind voxel-y, vy
+          bind voxel-z, vz
+          bind salt, add(step-u, 23)
+
+      set-builder-voxel
+        bind builder, builder
+        bind voxel-x, vx
+        bind voxel-y, vy
+        bind voxel-z, vz
+        bind material, material-here
+        bind ambient-occlusion-six, ao-value
+        bind tint-six, tint-value
+        bind oct-pair, oct-pair
+
+      save step-v, add(step-v, 1)
+
+    save step-u, add(step-u, 1)
+
+  back 1
+
+# Populate layered overlapping oak leaf sprays around a tertiary
+# hardwood twig (`u = 0.25..1.08`), leaving authentic irregular
+# sunlit sky-gaps through the inner dark hardwood limb forks.
+task populate-oak-twig-spray, mark private
+  take builder, like tree-volume-builder
+  take twig-start, like vector-triple
+  take twig-end, like vector-triple
+  take cluster-count, like number
+  take fans-per-cluster, like number
+  take crown-height-fraction, like float
+  take twig-seed, like float
+  like number
+
+  firm delta, subtract-triple(twig-end, twig-start)
+  firm twig-axis, normalize-triple(delta)
+  firm frame, build-transverse-frame(twig-axis)
+  firm golden-angle, 2.39996323
+  flex cluster-index, 0
+
+  walk case, is-below(cluster-index, cluster-count)
+    firm ratio
+      divide to-decimal(cluster-index)
+        maximum-decimal(to-decimal(subtract(cluster-count, 1)), 1.0)
+
+    firm along, add(0.26, multiply(ratio, 0.82))
+    firm cluster-center, add-triple(twig-start, scale-triple(delta, along))
+    flex fan-index, 0
+
+    walk case, is-below(fan-index, fans-per-cluster)
+      firm fan-seed
+        add add(twig-seed, multiply(to-decimal(cluster-index), 23.1))
+          multiply(to-decimal(fan-index), 7.9)
+
+      firm roll-a, hash-unit(fan-seed)
+      firm roll-b, hash-unit(add(fan-seed, 4.3))
+
+      firm azimuth
+        add multiply(to-decimal(fan-index), golden-angle), multiply(roll-a, 0.9)
+
+      firm radial-offset, add(1.2, multiply(roll-b, 5.2))
+
+      firm radial-vector
+        add-triple scale-triple(frame.axis-x, cosine(azimuth))
+          scale-triple(frame.axis-z, sine(azimuth))
+
+      firm fan-origin
+        add-triple cluster-center
+          add-triple scale-triple(radial-vector, radial-offset)
+            make-triple
+              bind x, 0.0
+              bind y, multiply(subtract(roll-a, 0.35), 4.5)
+              bind z, 0.0
+
+      firm fan-direction
+        normalize-triple
+          add-triple scale-triple(radial-vector, 0.72)
+            add-triple scale-triple(twig-axis, 0.48)
+              make-triple
+                bind x, 0.0
+                bind y, add(0.18, multiply(roll-b, 0.36))
+                bind z, 0.0
+
+      stamp-oak-leaf-fan
+        bind builder, builder
+        bind fan-origin, fan-origin
+        bind midrib-axis, fan-direction
+        bind crown-height-fraction, crown-height-fraction
+        bind fan-seed, fan-seed
+
+      save fan-index, add(fan-index, 1)
+
+    save cluster-index, add(cluster-index, 1)
+
+  back 1
+
+# Build one unique California Black Oak archetype (`4..5`) with
+# a furrowed dark hardwood crotch, crooked
+# primary/secondary/tertiary limb forks, and sunlit 7-lobed oak
+# leaf canopies.
+task build-black-oak, mark private
+  take builder, like tree-volume-builder
+  take blueprint, like oak-blueprint
+  like number
+
+  # 1. Furrowed gnarled dark hardwood trunk up to main crotch.
+  firm trunk-steps, 6
+  flex trunk-cursor, 0
+
+  walk case, is-below(trunk-cursor, trunk-steps)
+    firm u0, divide(to-decimal(trunk-cursor), to-decimal(trunk-steps))
+
+    firm u1
+      divide(to-decimal(add(trunk-cursor, 1)), to-decimal(trunk-steps))
+
+    firm y0, add(4.0, multiply(u0, subtract(blueprint.crotch-y, 4.0)))
+    firm y1, add(4.0, multiply(u1, subtract(blueprint.crotch-y, 4.0)))
+
+    firm sway0-x
+      multiply(sine(add(multiply(u0, 3.2), blueprint.seed-value)), 3.8)
+
+    firm sway1-x
+      multiply(sine(add(multiply(u1, 3.2), blueprint.seed-value)), 3.8)
+
+    firm sway0-z
+      multiply(cosine(add(multiply(u0, 2.7), blueprint.seed-value)), 3.4)
+
+    firm sway1-z
+      multiply(cosine(add(multiply(u1, 2.7), blueprint.seed-value)), 3.4)
+
+    firm oak-radius-delta
+      subtract(blueprint.trunk-crotch-radius, blueprint.trunk-base-radius)
+
+    firm r0
+      multiply(add(blueprint.trunk-base-radius, multiply(oak-radius-delta, u0)), 0.36)
+
+    firm r1
+      multiply(add(blueprint.trunk-base-radius, multiply(oak-radius-delta, u1)), 0.36)
+
+    case is-above(y1, subtract(blueprint.crotch-y, 8.0))
+      stamp-wood-segment
+        bind builder, builder
+        bind start-point
+          make-triple
+            bind x, add(128.0, sway0-x)
+            bind y, y0
+            bind z, add(128.0, sway0-z)
+        bind end-point
+          make-triple
+            bind x, add(128.0, sway1-x)
+            bind y, y1
+            bind z, add(128.0, sway1-z)
+        bind start-radius, r0
+        bind end-radius, r1
+        bind base-material, 6
+        bind species-seed, blueprint.seed-value
+        bind allow-accents, false
+
+    save trunk-cursor, add(trunk-cursor, 1)
+
+  firm crotch-center
+    make-triple
+      bind x, add(128.0, multiply(sine(add(3.2, blueprint.seed-value)), 3.8))
+      bind y, blueprint.crotch-y
+      bind z
+        add(128.0, multiply(cosine(add(2.7, blueprint.seed-value)), 3.4))
+
+  # 2. Gnarled ascending/spreading primary hardwood boughs ->
+  #    3 crooked secondary forks -> 3 tertiary twigs + leaf sprays.
+  firm crown-rise, subtract(blueprint.crown-top-y, blueprint.crotch-y)
+  firm total-primaries, blueprint.primary-count
+  flex primary-index, 0
+
+  walk case, is-below(primary-index, total-primaries)
+    firm prim-seed
+      add(blueprint.seed-value, multiply(to-decimal(primary-index), 37.3))
+
+    firm roll-a, hash-unit(prim-seed)
+    firm roll-b, hash-unit(add(prim-seed, 4.9))
+    firm roll-c, hash-unit(add(prim-seed, 9.7))
+
+    firm primary-turn
+      multiply divide(to-decimal(primary-index), to-decimal(total-primaries))
+        6.2831853
+
+    firm base-azimuth
+      add(primary-turn, multiply(subtract(roll-a, 0.5), 0.42))
+
+    firm reach
+      multiply(blueprint.horizontal-reach, add(0.76, multiply(roll-b, 0.30)))
+
+    firm peak-y
+      add blueprint.crotch-y
+        multiply(crown-rise, add(0.68, multiply(roll-c, 0.24)))
+
+    firm elbow-angle
+      add(base-azimuth, multiply(subtract(roll-b, 0.5), 0.46))
+
+    firm p1
+      make-triple
+        bind x
+          add crotch-center.x
+            multiply(cosine(base-azimuth), multiply(reach, 0.32))
+        bind y
+          add(crotch-center.y, multiply(subtract(peak-y, crotch-center.y), 0.40))
+        bind z
+          add crotch-center.z, multiply(sine(base-azimuth), multiply(reach, 0.32))
+
+    firm p2
+      make-triple
+        bind x
+          add crotch-center.x
+            multiply(cosine(elbow-angle), multiply(reach, 0.54))
+        bind y
+          add(crotch-center.y, multiply(subtract(peak-y, crotch-center.y), 0.64))
+        bind z
+          add(crotch-center.z, multiply(sine(elbow-angle), multiply(reach, 0.54)))
+
+    stamp-wood-segment
+      bind builder, builder
+      bind start-point, crotch-center
+      bind end-point, p1
+      bind start-radius, multiply(blueprint.trunk-crotch-radius, 0.34)
+      bind end-radius, multiply(blueprint.trunk-crotch-radius, 0.24)
+      bind base-material, 6
+      bind species-seed, prim-seed
+      bind allow-accents, false
+
+    stamp-wood-segment
+      bind builder, builder
+      bind start-point, p1
+      bind end-point, p2
+      bind start-radius, multiply(blueprint.trunk-crotch-radius, 0.24)
+      bind end-radius, 1.35
+      bind base-material, 7
+      bind species-seed, add(prim-seed, 5.0)
+      bind allow-accents, false
+
+    # 3 crooked secondary forks per primary hardwood bough.
+    flex sec-index, 0
+
+    walk case, is-below(sec-index, 3)
+      firm sec-seed
+        add(prim-seed, multiply(to-decimal(add(sec-index, 1)), 53.7))
+
+      firm sec-roll-a, hash-unit(sec-seed)
+      firm sec-roll-b, hash-unit(add(sec-seed, 3.7))
+      firm fan-spread, multiply(subtract(to-decimal(sec-index), 1.0), 0.64)
+
+      firm sec-azimuth
+        add elbow-angle
+          add(fan-spread, multiply(subtract(sec-roll-a, 0.5), 0.32))
+
+      firm sec-reach, multiply(reach, add(0.32, multiply(sec-roll-b, 0.14)))
+      firm sec-rise, add(16.0, multiply(sec-roll-a, 24.0))
+      flex sec-start, p2
+
+      case is-equal(sec-index, 0)
+        save sec-start
+          add-triple(p1, scale-triple(subtract-triple(p2, p1), 0.58))
+
+      firm sec-end-raw-x
+        add(sec-start.x, multiply(cosine(sec-azimuth), sec-reach))
+
+      firm sec-end-raw-z
+        add(sec-start.z, multiply(sine(sec-azimuth), sec-reach))
+
+      firm sec-dx, subtract(sec-end-raw-x, 128.0)
+      firm sec-dz, subtract(sec-end-raw-z, 128.0)
+
+      firm sec-rad-ratio
+        clamp-decimal
+          bind value
+            divide
+              square-root(add(multiply(sec-dx, sec-dx), multiply(sec-dz, sec-dz)))
+              blueprint.horizontal-reach
+          bind minimum-value, 0.0
+          bind maximum-value, 1.1
+
+      firm sec-dome-cap
+        subtract blueprint.crown-top-y
+          multiply(multiply(sec-rad-ratio, sec-rad-ratio), 102.0)
+
+      firm sec-end-y
+        minimum-decimal(add(sec-start.y, sec-rise), sec-dome-cap)
+
+      firm sec-end
+        make-triple
+          bind x, sec-end-raw-x
+          bind y, sec-end-y
+          bind z, sec-end-raw-z
+
+      stamp-wood-segment
+        bind builder, builder
+        bind start-point, sec-start
+        bind end-point, sec-end
+        bind start-radius, 1.8
+        bind end-radius, 0.95
+        bind base-material, 7
+        bind species-seed, sec-seed
+        bind allow-accents, false
+
+      firm sec-height-fraction
+        clamp-decimal
+          bind value
+            divide subtract(sec-end.y, blueprint.crotch-y)
+              maximum-decimal(crown-rise, 1.0)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      # 3 crooked tertiary hardwood twigs (wood stops at 72%
+      # reach) + oak leaf fans.
+      flex tert-index, 0
+
+      walk case, is-below(tert-index, 3)
+        firm tert-seed
+          add(sec-seed, multiply(to-decimal(add(tert-index, 1)), 29.1))
+
+        firm tert-roll, hash-unit(tert-seed)
+        firm tert-spread, multiply(subtract(to-decimal(tert-index), 1.0), 0.68)
+
+        firm tert-azimuth
+          add sec-azimuth
+            add(tert-spread, multiply(subtract(tert-roll, 0.5), 0.28))
+
+        firm tert-reach, multiply(sec-reach, 0.52)
+        firm tert-anchor-t, add(0.42, multiply(to-decimal(tert-index), 0.22))
+
+        firm tert-start
+          add-triple sec-start
+            scale-triple(subtract-triple(sec-end, sec-start), tert-anchor-t)
+
+        firm tert-raw-x
+          add(tert-start.x, multiply(cosine(tert-azimuth), tert-reach))
+
+        firm tert-raw-z
+          add(tert-start.z, multiply(sine(tert-azimuth), tert-reach))
+
+        firm tert-dx, subtract(tert-raw-x, 128.0)
+        firm tert-dz, subtract(tert-raw-z, 128.0)
+
+        firm tert-rad-ratio
+          clamp-decimal
+            bind value
+              divide
+                square-root(add(multiply(tert-dx, tert-dx), multiply(tert-dz, tert-dz)))
+                blueprint.horizontal-reach
+            bind minimum-value, 0.0
+            bind maximum-value, 1.1
+
+        firm tert-dome-cap
+          subtract blueprint.crown-top-y
+            multiply(multiply(tert-rad-ratio, tert-rad-ratio), 104.0)
+
+        firm tert-end
+          make-triple
+            bind x, tert-raw-x
+            bind y
+              minimum-decimal add(tert-start.y, add(6.0, multiply(tert-roll, 14.0)))
+                tert-dome-cap
+            bind z, tert-raw-z
+
+        firm wood-tip
+          add-triple tert-start
+            scale-triple(subtract-triple(tert-end, tert-start), 0.72)
+
+        stamp-wood-segment
+          bind builder, builder
+          bind start-point, tert-start
+          bind end-point, wood-tip
+          bind start-radius, 0.92
+          bind end-radius, 0.55
+          bind base-material, 7
+          bind species-seed, tert-seed
+          bind allow-accents, false
+
+        populate-oak-twig-spray
+          bind builder, builder
+          bind twig-start, tert-start
+          bind twig-end, tert-end
+          bind cluster-count, 5
+          bind fans-per-cluster, 6
+          bind crown-height-fraction, sec-height-fraction
+          bind twig-seed, add(tert-seed, 71.0)
+
+        save tert-index, add(tert-index, 1)
+
+      save sec-index, add(sec-index, 1)
+
+    save primary-index, add(primary-index, 1)
+
+  # 3. Upper central hardwood leader & crown dome so central rays
+  #    and silhouette read as an authentic continuous oak crown.
+  firm leader-end
+    make-triple
+      bind x, add(crotch-center.x, 1.5)
+      bind y, subtract(blueprint.crown-top-y, 20.0)
+      bind z, subtract(crotch-center.z, 1.0)
+
+  stamp-wood-segment
+    bind builder, builder
+    bind start-point, crotch-center
+    bind end-point, leader-end
+    bind start-radius, multiply(blueprint.trunk-crotch-radius, 0.52)
+    bind end-radius, 1.5
+    bind base-material, 7
+    bind species-seed, add(blueprint.seed-value, 99.0)
+    bind allow-accents, false
+
+  firm mid-leader
+    add-triple crotch-center
+      scale-triple(subtract-triple(leader-end, crotch-center), 0.54)
+
+  populate-oak-twig-spray
+    bind builder, builder
+    bind twig-start, mid-leader
+    bind twig-end, leader-end
+    bind cluster-count, 3
+    bind fans-per-cluster, 4
+    bind crown-height-fraction, 0.58
+    bind twig-seed, add(blueprint.seed-value, 211.0)
+
+  flex crown-spoke, 0
+
+  walk case, is-below(crown-spoke, 4)
+    firm angle, add(multiply(to-decimal(crown-spoke), 1.5707963), 0.38)
+
+    firm spoke-end
+      make-triple
+        bind x, add(leader-end.x, multiply(cosine(angle), 24.0))
+        bind y, minimum-decimal(add(leader-end.y, 16.0), 244.0)
+        bind z, add(leader-end.z, multiply(sine(angle), 24.0))
+
+    populate-oak-twig-spray
+      bind builder, builder
+      bind twig-start, leader-end
+      bind twig-end, spoke-end
+      bind cluster-count, 4
+      bind fans-per-cluster, 5
+      bind crown-height-fraction, 0.96
+      bind twig-seed
+        add(blueprint.seed-value, multiply(to-decimal(crown-spoke), 47.0))
+
+    save crown-spoke, add(crown-spoke, 1)
+
+  back 1
+
+# Compute a pre-filtered summary voxel word from a contiguous
+# slice of child voxel or child summary words
+# (`mat4 | ao6 | coverage6 | avgOctNx8 | avgOctNy8`). Prefers
+# sunlit outer foliage so distant trees stay sharp and green.
+task summarize-packed-words, mark private
+  take source-words, like list, like number
+  take start-index, like number
+  take count, like number
+  take maximum-slots, like number
+  like number
+
+  flex sum-ao, 0
+  flex best-material, 0
+  flex best-oct, 32896
+  flex best-score, -1
+  flex offset, 0
+
+  walk case, is-below(offset, count)
+    firm word, source-words.get(add(start-index, offset))
+    firm material, bitwise-and(word, 15)
+    firm ao-six, bitwise-and(unsigned-shift-right(word, 4), 63)
+    save sum-ao, add(sum-ao, ao-six)
+    flex score, ao-six
+
+    case not(is-wood-material(material))
+      save score, add(score, 80)
+
+    case is-above(score, best-score)
+      save best-score, score
+      save best-material, material
+      save best-oct, unsigned-shift-right(word, 16)
+
+    save offset, add(offset, 1)
+
+  firm average-ao
+    clamp-integer
+      bind value
+        to-number
+          round(divide(to-decimal(sum-ao), maximum-decimal(to-decimal(count), 1.0)))
+      bind minimum-value, 1
+      bind maximum-value, 63
+
+  firm coverage-ratio
+    divide to-decimal(count)
+      maximum-decimal(to-decimal(maximum-slots), 1.0)
+
+  firm coverage-six
+    clamp-integer
+      bind value, to-number(round(multiply(coverage-ratio, 63.0)))
+      bind minimum-value, 1
+      bind maximum-value, 63
+
+  back
+    pack-voxel-word
+      bind material, best-material
+      bind ambient-occlusion-six, average-ao
+      bind tint-six, coverage-six
+      bind oct-pair, best-oct
+
+# Pack one built sparse brick volume into the shared 4-level
+# `Tree64` GPU buffers and return its root node index.
+task flush-builder-to-tree64, mark private
+  take builder, like tree-volume-builder
+  take buffers, like forest-buffers
+  like number
+
+  # 1. Mark active Level 2 (`16^3`) and Level 1 (`4^3`) ancestors.
+  firm touched-brick-count, builder.touched-brick-keys.length
+  flex touched-cursor, 0
+
+  walk case, is-below(touched-cursor, touched-brick-count)
+    firm brick-key, builder.touched-brick-keys.get(touched-cursor)
+    firm brick-x, bitwise-and(brick-key, 63)
+    firm brick-z, bitwise-and(unsigned-shift-right(brick-key, 6), 63)
+    firm brick-y, unsigned-shift-right(brick-key, 12)
+    firm l2-x, unsigned-shift-right(brick-x, 2)
+    firm l2-z, unsigned-shift-right(brick-z, 2)
+    firm l2-y, unsigned-shift-right(brick-y, 2)
+    firm l2-key, add(l2-x, add(multiply(l2-z, 16), multiply(l2-y, 256)))
+
+    case is-equal(builder.level-two-present.get(l2-key), 0)
+      builder.level-two-present.set(l2-key, 1)
+      builder.touched-level-two.push(l2-key)
+
+    firm l1-x, unsigned-shift-right(l2-x, 2)
+    firm l1-z, unsigned-shift-right(l2-z, 2)
+    firm l1-y, unsigned-shift-right(l2-y, 2)
+    firm l1-key, add(l1-x, add(multiply(l1-z, 4), multiply(l1-y, 16)))
+
+    builder.level-one-present.set(l1-key, 1)
+
+    save touched-cursor, add(touched-cursor, 1)
+
+  # 2. Reserve Level 0 Root node slot.
+  firm root-node-index, buffers.node-summary-words.length
+
+  buffers.node-words.push(0)
+  buffers.node-words.push(0)
+  buffers.node-words.push(0)
+  buffers.node-summary-words.push(0)
+
+  # 3. Reserve active Level 1 child nodes in exact XZY `0..63` order.
+  firm level-one-base-index, buffers.node-summary-words.length
+
+  flex root-mask-low, 0
+  flex root-mask-high, 0
+  flex level-one-count, 0
+  flex c1, 0
+
+  walk case, is-below(c1, 64)
+    case is-equal(builder.level-one-present.get(c1), 1)
+      fork
+        case is-below(c1, 32)
+          save root-mask-low
+            bitwise-or(root-mask-low, builder.bit-powers.get(c1))
+        miss
+          save root-mask-high
+            bitwise-or(root-mask-high, builder.bit-powers.get(subtract(c1, 32)))
+
+      firm node-index, buffers.node-summary-words.length
+
+      builder.level-one-node-indices.set(c1, node-index)
+      buffers.node-words.push(0)
+      buffers.node-words.push(0)
+      buffers.node-words.push(0)
+      buffers.node-summary-words.push(0)
+
+      save level-one-count, add(level-one-count, 1)
+
+    save c1, add(c1, 1)
+
+  firm root-word-offset, multiply(root-node-index, 3)
+
+  buffers.node-words.set root-word-offset
+    multiply(level-one-base-index, 4)
+
+  buffers.node-words.set(add(root-word-offset, 1), root-mask-low)
+  buffers.node-words.set(add(root-word-offset, 2), root-mask-high)
+
+  # 4. Reserve Level 2 child nodes for each active Level 1 node.
+  flex l1-loop, 0
+
+  walk case, is-below(l1-loop, 64)
+    case is-equal(builder.level-one-present.get(l1-loop), 1)
+      firm l1-node-index, builder.level-one-node-indices.get(l1-loop)
+      firm l1-x, bitwise-and(l1-loop, 3)
+      firm l1-z, bitwise-and(unsigned-shift-right(l1-loop, 2), 3)
+      firm l1-y, unsigned-shift-right(l1-loop, 4)
+      firm l2-base-index, buffers.node-summary-words.length
+      flex l1-mask-low, 0
+      flex l1-mask-high, 0
+      flex c2, 0
+
+      walk case, is-below(c2, 64)
+        firm dx, bitwise-and(c2, 3)
+        firm dz, bitwise-and(unsigned-shift-right(c2, 2), 3)
+        firm dy, unsigned-shift-right(c2, 4)
+        firm l2-x, add(multiply(l1-x, 4), dx)
+        firm l2-z, add(multiply(l1-z, 4), dz)
+        firm l2-y, add(multiply(l1-y, 4), dy)
+        firm l2-key, add(l2-x, add(multiply(l2-z, 16), multiply(l2-y, 256)))
+
+        case is-equal(builder.level-two-present.get(l2-key), 1)
+          fork
+            case is-below(c2, 32)
+              save l1-mask-low, bitwise-or(l1-mask-low, builder.bit-powers.get(c2))
+            miss
+              save l1-mask-high
+                bitwise-or(l1-mask-high, builder.bit-powers.get(subtract(c2, 32)))
+
+          firm l2-node-index, buffers.node-summary-words.length
+
+          builder.level-two-node-indices.set(l2-key, l2-node-index)
+          buffers.node-words.push(0)
+          buffers.node-words.push(0)
+          buffers.node-words.push(0)
+          buffers.node-summary-words.push(0)
+
+        save c2, add(c2, 1)
+
+      firm l1-word-offset, multiply(l1-node-index, 3)
+
+      buffers.node-words.set(l1-word-offset, multiply(l2-base-index, 4))
+      buffers.node-words.set(add(l1-word-offset, 1), l1-mask-low)
+      buffers.node-words.set(add(l1-word-offset, 2), l1-mask-high)
+
+    save l1-loop, add(l1-loop, 1)
+
+  # 5. Emit Level 3 leaf nodes and contiguous occupied micro-voxels.
+  firm touched-level-two-count, builder.touched-level-two.length
+  flex l2-cursor, 0
+
+  walk case, is-below(l2-cursor, touched-level-two-count)
+    firm l2-key, builder.touched-level-two.get(l2-cursor)
+    firm l2-node-index, builder.level-two-node-indices.get(l2-key)
+    firm l2-x, bitwise-and(l2-key, 15)
+    firm l2-z, bitwise-and(unsigned-shift-right(l2-key, 4), 15)
+    firm l2-y, unsigned-shift-right(l2-key, 8)
+    firm l3-base-index, buffers.node-summary-words.length
+    flex l2-mask-low, 0
+    flex l2-mask-high, 0
+    flex l3-count, 0
+    flex c3, 0
+
+    walk case, is-below(c3, 64)
+      firm dx, bitwise-and(c3, 3)
+      firm dz, bitwise-and(unsigned-shift-right(c3, 2), 3)
+      firm dy, unsigned-shift-right(c3, 4)
+      firm bx, add(multiply(l2-x, 4), dx)
+      firm bz, add(multiply(l2-z, 4), dz)
+      firm by, add(multiply(l2-y, 4), dy)
+      firm brick-key, add(bx, add(multiply(bz, 64), multiply(by, 4096)))
+      firm slot, builder.brick-slot-map.get(brick-key)
+
+      case is-minimum(slot, 0)
+        fork
+          case is-below(c3, 32)
+            save l2-mask-low, bitwise-or(l2-mask-low, builder.bit-powers.get(c3))
+          miss
+            save l2-mask-high
+              bitwise-or(l2-mask-high, builder.bit-powers.get(subtract(c3, 32)))
+
+        firm voxel-base-index, buffers.voxel-words.length
+        firm leaf-mask-low, builder.brick-mask-low.get(slot)
+        firm leaf-mask-high, builder.brick-mask-high.get(slot)
+        firm slot-base, multiply(slot, 64)
+        flex leaf-voxel-count, 0
+
+        case is-above(leaf-mask-low, 0)
+          flex low-byte, 0
+
+          walk case, is-below(low-byte, 4)
+            firm byte-shift, multiply(low-byte, 8)
+
+            firm byte-bits
+              bitwise-and(unsigned-shift-right(leaf-mask-low, byte-shift), 255)
+
+            case is-above(byte-bits, 0)
+              flex bit-in-byte, 0
+
+              walk case, is-below(bit-in-byte, 8)
+                case
+                  is-above bitwise-and(byte-bits, builder.bit-powers.get(bit-in-byte))
+                    0
+
+                  firm c4, add(byte-shift, bit-in-byte)
+
+                  buffers.voxel-words.push(builder.brick-voxels.get(add(slot-base, c4)))
+
+                  save leaf-voxel-count, add(leaf-voxel-count, 1)
+
+                save bit-in-byte, add(bit-in-byte, 1)
+
+            save low-byte, add(low-byte, 1)
+
+        case is-above(leaf-mask-high, 0)
+          flex high-byte, 0
+
+          walk case, is-below(high-byte, 4)
+            firm byte-shift, multiply(high-byte, 8)
+
+            firm byte-bits
+              bitwise-and(unsigned-shift-right(leaf-mask-high, byte-shift), 255)
+
+            case is-above(byte-bits, 0)
+              flex bit-in-byte, 0
+
+              walk case, is-below(bit-in-byte, 8)
+                case
+                  is-above bitwise-and(byte-bits, builder.bit-powers.get(bit-in-byte))
+                    0
+
+                  firm c4, add(32, add(byte-shift, bit-in-byte))
+
+                  buffers.voxel-words.push(builder.brick-voxels.get(add(slot-base, c4)))
+
+                  save leaf-voxel-count, add(leaf-voxel-count, 1)
+
+                save bit-in-byte, add(bit-in-byte, 1)
+
+            save high-byte, add(high-byte, 1)
+
+        firm leaf-summary
+          summarize-packed-words
+            bind source-words, buffers.voxel-words
+            bind start-index, voxel-base-index
+            bind count, leaf-voxel-count
+            bind maximum-slots, 64
+
+        buffers.node-words.push(add(multiply(voxel-base-index, 4), 1))
+        buffers.node-words.push(leaf-mask-low)
+        buffers.node-words.push(leaf-mask-high)
+        buffers.node-summary-words.push(leaf-summary)
+
+        save l3-count, add(l3-count, 1)
+
+      save c3, add(c3, 1)
+
+    firm l2-word-offset, multiply(l2-node-index, 3)
+
+    buffers.node-words.set(l2-word-offset, multiply(l3-base-index, 4))
+    buffers.node-words.set(add(l2-word-offset, 1), l2-mask-low)
+    buffers.node-words.set(add(l2-word-offset, 2), l2-mask-high)
+
+    firm l2-summary
+      summarize-packed-words
+        bind source-words, buffers.node-summary-words
+        bind start-index, l3-base-index
+        bind count, l3-count
+        bind maximum-slots, 64
+
+    buffers.node-summary-words.set(l2-node-index, l2-summary)
+
+    save l2-cursor, add(l2-cursor, 1)
+
+  # 6. Back-propagate pre-filtered summaries up to Level 1 and Root.
+  flex sum-l1-cursor, 0
+
+  walk case, is-below(sum-l1-cursor, 64)
+    case is-equal(builder.level-one-present.get(sum-l1-cursor), 1)
+      firm l1-node-index, builder.level-one-node-indices.get(sum-l1-cursor)
+      firm l1-word-offset, multiply(l1-node-index, 3)
+
+      firm l2-base
+        unsigned-shift-right(buffers.node-words.get(l1-word-offset), 2)
+
+      firm l1-mask-low, buffers.node-words.get(add(l1-word-offset, 1))
+      firm l1-mask-high, buffers.node-words.get(add(l1-word-offset, 2))
+      firm l2-child-count, count-mask-bits-64(l1-mask-low, l1-mask-high)
+
+      firm l1-summary
+        summarize-packed-words
+          bind source-words, buffers.node-summary-words
+          bind start-index, l2-base
+          bind count, l2-child-count
+          bind maximum-slots, 64
+
+      buffers.node-summary-words.set(l1-node-index, l1-summary)
+
+    save sum-l1-cursor, add(sum-l1-cursor, 1)
+
+  firm root-summary
+    summarize-packed-words
+      bind source-words, buffers.node-summary-words
+      bind start-index, level-one-base-index
+      bind count, level-one-count
+      bind maximum-slots, 64
+
+  buffers.node-summary-words.set(root-node-index, root-summary)
+  buffers.archetype-roots.push(root-node-index)
+
+  back root-node-index
+
+# Compile all 6 unique branching botanical tree archetypes into
+# one packed `compiled-tree64-forest` ready for WebGPU upload.
+task compile-tree64-forest
+  like compiled-tree64-forest
+
+  flex builder, make-tree-volume-builder()
+
+  flex archetype-roots, like list, like number
+    make list
+
+  flex node-words, like list, like number
+    make list
+
+  flex node-summary-words, like list, like number
+    make list
+
+  flex voxel-words, like list, like number
+    make list
+
+  firm buffers
+    make forest-buffers
+      bind archetype-roots, archetype-roots
+      bind node-words, node-words
+      bind node-summary-words, node-summary-words
+      bind voxel-words, voxel-words
+
+  # Archetype 0: Old-Growth Veteran Ponderosa Pine (flat-topped,
+  # sweeping weathered lower boughs and tiered needle shelves).
+  build-ponderosa-pine
+    bind builder, builder
+    bind blueprint
+      make pine-blueprint
+        bind archetype-index, 0
+        bind seed-value, 1.37
+        bind trunk-base-radius, 9.6
+        bind trunk-top-radius, 2.8
+        bind trunk-top-y, 214.0
+        bind crown-start-y, 20.0
+        bind crown-end-y, 210.0
+        bind tier-count, 7
+        bind branches-per-tier, 5
+        bind maximum-reach, 92.0
+        bind lean-x, 2.5
+        bind lean-z, -1.5
+        bind flag-bias-x, 0.06
+        bind flag-bias-z, 0.04
+        bind flat-top, true
+        bind has-snags, false
+        bind tip-brightness, 0.04
+
+  flush-builder-to-tree64(builder, buffers)
+
+  save builder, reset-tree-volume-builder(builder)
+
+  # Archetype 1: Tall Conical Ponderosa Pine (ascending tiered
+  # whorls tapering cleanly into a lush apical needle candle).
+  build-ponderosa-pine
+    bind builder, builder
+    bind blueprint
+      make pine-blueprint
+        bind archetype-index, 1
+        bind seed-value, 4.91
+        bind trunk-base-radius, 8.2
+        bind trunk-top-radius, 1.8
+        bind trunk-top-y, 228.0
+        bind crown-start-y, 22.0
+        bind crown-end-y, 222.0
+        bind tier-count, 9
+        bind branches-per-tier, 4
+        bind maximum-reach, 84.0
+        bind lean-x, -1.8
+        bind lean-z, 2.0
+        bind flag-bias-x, 0.0
+        bind flag-bias-z, 0.0
+        bind flat-top, false
+        bind has-snags, false
+        bind tip-brightness, 0.07
+
+  flush-builder-to-tree64(builder, buffers)
+
+  save builder, reset-tree-volume-builder(builder)
+
+  # Archetype 2: Wind-Sculpted Leaning Ponderosa Pine (flagged
+  # leeward limbs on +X/+Z plus weathered windward snag stubs).
+  build-ponderosa-pine
+    bind builder, builder
+    bind blueprint
+      make pine-blueprint
+        bind archetype-index, 2
+        bind seed-value, 8.63
+        bind trunk-base-radius, 8.6
+        bind trunk-top-radius, 2.1
+        bind trunk-top-y, 218.0
+        bind crown-start-y, 32.0
+        bind crown-end-y, 214.0
+        bind tier-count, 7
+        bind branches-per-tier, 4
+        bind maximum-reach, 86.0
+        bind lean-x, 15.0
+        bind lean-z, 9.0
+        bind flag-bias-x, 0.34
+        bind flag-bias-z, 0.22
+        bind flat-top, false
+        bind has-snags, true
+        bind tip-brightness, 0.03
+
+  flush-builder-to-tree64(builder, buffers)
+
+  save builder, reset-tree-volume-builder(builder)
+
+  # Archetype 3: Young Full-Skirt Ponderosa Sapling (lush
+  # vibrant overlapping boughs from low skirt to sunlit apex).
+  build-ponderosa-pine
+    bind builder, builder
+    bind blueprint
+      make pine-blueprint
+        bind archetype-index, 3
+        bind seed-value, 13.27
+        bind trunk-base-radius, 6.2
+        bind trunk-top-radius, 1.4
+        bind trunk-top-y, 232.0
+        bind crown-start-y, 12.0
+        bind crown-end-y, 226.0
+        bind tier-count, 9
+        bind branches-per-tier, 5
+        bind maximum-reach, 78.0
+        bind lean-x, 1.2
+        bind lean-z, -1.2
+        bind flag-bias-x, 0.0
+        bind flag-bias-z, 0.0
+        bind flat-top, false
+        bind has-snags, false
+        bind tip-brightness, 0.14
+
+  flush-builder-to-tree64(builder, buffers)
+
+  save builder, reset-tree-volume-builder(builder)
+
+  # Archetype 4: Broad Gnarled California Black Oak (low dark
+  # hardwood crotch, crooked arching limbs, 7-lobed leaf dome).
+  build-black-oak
+    bind builder, builder
+    bind blueprint
+      make oak-blueprint
+        bind archetype-index, 4
+        bind seed-value, 19.83
+        bind trunk-base-radius, 7.8
+        bind trunk-crotch-radius, 5.4
+        bind crotch-y, 54.0
+        bind crown-top-y, 228.0
+        bind primary-count, 6
+        bind horizontal-reach, 90.0
+
+  flush-builder-to-tree64(builder, buffers)
+
+  save builder, reset-tree-volume-builder(builder)
+
+  # Archetype 5: Tall Woodland California Black Oak (taller
+  # ascending hardwood crown with stepped sunlit leaf shelves).
+  build-black-oak
+    bind builder, builder
+    bind blueprint
+      make oak-blueprint
+        bind archetype-index, 5
+        bind seed-value, 27.41
+        bind trunk-base-radius, 6.6
+        bind trunk-crotch-radius, 4.6
+        bind crotch-y, 76.0
+        bind crown-top-y, 242.0
+        bind primary-count, 5
+        bind horizontal-reach, 72.0
+
+  flush-builder-to-tree64(builder, buffers)
+
+  back
+    make compiled-tree64-forest
+      bind archetype-count, buffers.archetype-roots.length
+      bind node-count, buffers.node-summary-words.length
+      bind voxel-count, buffers.voxel-words.length
+      bind archetype-roots, buffers.archetype-roots
+      bind node-words, buffers.node-words
+      bind node-summary-words, buffers.node-summary-words
+      bind voxel-words, buffers.voxel-words
+
+# Test a single bit or 2x2x2 sub-octant mask against split
+# 32-bit node masks on CPU, matching WGSL `bitTestHalf64`.
+task bit-test-half-64-cpu, mark private
+  take mask-low, like number
+  take mask-high, like number
+  take shift-amount, like number
+  take test-mask, like number
+  like boolean
+
+  flex half-mask, mask-low
+  flex local-shift, shift-amount
+
+  case is-minimum(shift-amount, 32)
+    save half-mask, mask-high
+    save local-shift, subtract(shift-amount, 32)
+
+  firm shifted, unsigned-shift-right(half-mask, local-shift)
+  back is-above(bitwise-and(shifted, test-mask), 0)
+
+# Reference CPU hierarchical 4-level DDA ray tracer over the
+# exact packed `Tree64` buffers (`node-words`,
+# `node-summary-words`, `voxel-words`) in `[0, 1]^3` local
+# volume coordinates.
+task trace-tree64-cpu
+  take forest, like compiled-tree64-forest
+  take root-node-index, like number
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take direction-x, like float
+  take direction-y, like float
+  take direction-z, like float
+  take maximum-distance, like float
+  take minimum-scale-exponent, like number
+  take maximum-steps, like number
+  like tree64-cpu-hit
+
+  firm abs-dx, absolute(direction-x)
+  firm abs-dy, absolute(direction-y)
+  firm abs-dz, absolute(direction-z)
+  firm active-x, is-minimum(abs-dx, 0.0000001)
+  firm active-y, is-minimum(abs-dy, 0.0000001)
+  firm active-z, is-minimum(abs-dz, 0.0000001)
+
+  case
+    and
+      not(active-x)
+      not(active-y)
+      not(active-z)
+
+    back
+      make tree64-cpu-hit
+        bind hit, false
+        bind distance, 1000000000.0
+        bind material, 0
+        bind ambient-occlusion, 1.0
+        bind tint, 0.0
+        bind normal-x, 0.0
+        bind normal-y, 1.0
+        bind normal-z, 0.0
+        bind steps, 0
+
+  # Clip ray against `[0.0, 1.0]^3` box.
+  flex t-entry, 0.0
+  flex t-exit, maximum-distance
+
+  fork
+    case active-x
+      firm inv-x, divide(1.0, direction-x)
+      firm xa, multiply(subtract(0.0, origin-x), inv-x)
+      firm xb, multiply(subtract(1.0, origin-x), inv-x)
+      save t-entry, maximum-decimal(t-entry, minimum-decimal(xa, xb))
+      save t-exit, minimum-decimal(t-exit, maximum-decimal(xa, xb))
+    case
+      or
+        is-below(origin-x, 0.0)
+        is-minimum(origin-x, 1.0)
+
+      save t-exit, -1.0
+
+  fork
+    case active-y
+      firm inv-y, divide(1.0, direction-y)
+      firm ya, multiply(subtract(0.0, origin-y), inv-y)
+      firm yb, multiply(subtract(1.0, origin-y), inv-y)
+      save t-entry, maximum-decimal(t-entry, minimum-decimal(ya, yb))
+      save t-exit, minimum-decimal(t-exit, maximum-decimal(ya, yb))
+    case
+      or
+        is-below(origin-y, 0.0)
+        is-minimum(origin-y, 1.0)
+
+      save t-exit, -1.0
+
+  fork
+    case active-z
+      firm inv-z, divide(1.0, direction-z)
+      firm za, multiply(subtract(0.0, origin-z), inv-z)
+      firm zb, multiply(subtract(1.0, origin-z), inv-z)
+      save t-entry, maximum-decimal(t-entry, minimum-decimal(za, zb))
+      save t-exit, minimum-decimal(t-exit, maximum-decimal(za, zb))
+    case
+      or
+        is-below(origin-z, 0.0)
+        is-minimum(origin-z, 1.0)
+
+      save t-exit, -1.0
+
+  case is-minimum(t-entry, t-exit)
+    back
+      make tree64-cpu-hit
+        bind hit, false
+        bind distance, 1000000000.0
+        bind material, 0
+        bind ambient-occlusion, 1.0
+        bind tint, 0.0
+        bind normal-x, 0.0
+        bind normal-y, 1.0
+        bind normal-z, 0.0
+        bind steps, 0
+
+  # Hierarchical 4-level DDA marching from `t-entry` to
+  # `t-exit`.
+  flex current-t, t-entry
+  flex step-count, 0
+
+  walk case
+    and
+      is-below(step-count, maximum-steps)
+      is-below(current-t, t-exit)
+
+    save step-count, add(step-count, 1)
+    firm sample-t, add(current-t, 0.00001)
+
+    firm px
+      clamp-decimal
+        bind value, add(origin-x, multiply(direction-x, sample-t))
+        bind minimum-value, 0.0
+        bind maximum-value, 0.999999
+
+    firm py
+      clamp-decimal
+        bind value, add(origin-y, multiply(direction-y, sample-t))
+        bind minimum-value, 0.0
+        bind maximum-value, 0.999999
+
+    firm pz
+      clamp-decimal
+        bind value, add(origin-z, multiply(direction-z, sample-t))
+        bind minimum-value, 0.0
+        bind maximum-value, 0.999999
+
+    firm vx
+      clamp-integer
+        bind value, to-number(round-down(multiply(px, 256.0)))
+        bind minimum-value, 0
+        bind maximum-value, 255
+
+    firm vy
+      clamp-integer
+        bind value, to-number(round-down(multiply(py, 256.0)))
+        bind minimum-value, 0
+        bind maximum-value, 255
+
+    firm vz
+      clamp-integer
+        bind value, to-number(round-down(multiply(pz, 256.0)))
+        bind minimum-value, 0
+        bind maximum-value, 255
+
+    # Descend from root through levels
+    # `scale-exp = 21, 19, 17, 15`.
+    flex node-index, root-node-index
+    flex scale-exp, 21
+    flex level-shift, 6
+    flex cell-size, 0.25
+    flex descending, true
+    flex depth-cursor, 0
+
+    walk case, and(is-below(depth-cursor, 4), descending)
+      save depth-cursor, add(depth-cursor, 1)
+      firm word-offset, multiply(node-index, 3)
+      firm word-zero, forest.node-words.get(word-offset)
+      firm mask-low, forest.node-words.get(add(word-offset, 1))
+      firm mask-high, forest.node-words.get(add(word-offset, 2))
+      firm is-leaf, is-equal(bitwise-and(word-zero, 1), 1)
+      firm child-pointer, unsigned-shift-right(word-zero, 2)
+      firm cx, bitwise-and(unsigned-shift-right(vx, level-shift), 3)
+      firm cz, bitwise-and(unsigned-shift-right(vz, level-shift), 3)
+      firm cy, bitwise-and(unsigned-shift-right(vy, level-shift), 3)
+      firm child-index, add(cx, add(multiply(cz, 4), multiply(cy, 16)))
+
+      firm occupied
+        bit-test-half-64-cpu
+          bind mask-low, mask-low
+          bind mask-high, mask-high
+          bind shift-amount, child-index
+          bind test-mask, 1
+
+      fork
+        case occupied
+          case
+            or
+              is-leaf
+              is-maximum(scale-exp, minimum-scale-exponent)
+
+            firm packed-offset
+              add child-pointer
+                prefix-popcount-64
+                  bind mask-low, mask-low
+                  bind mask-high, mask-high
+                  bind child-index, child-index
+
+            flex packed-word, 0
+
+            fork
+              case is-leaf
+                save packed-word, forest.voxel-words.get(packed-offset)
+              miss
+                save packed-word, forest.node-summary-words.get(packed-offset)
+
+            firm hit-material, bitwise-and(packed-word, 15)
+            firm ao-six, bitwise-and(unsigned-shift-right(packed-word, 4), 63)
+            firm tint-six, bitwise-and(unsigned-shift-right(packed-word, 10), 63)
+            firm oct-x, bitwise-and(unsigned-shift-right(packed-word, 16), 255)
+            firm oct-y, bitwise-and(unsigned-shift-right(packed-word, 24), 255)
+            flex normal, decode-octahedral-normal(oct-x, oct-y)
+
+            firm thin-foliage
+              or
+                and
+                  is-minimum(hit-material, 2)
+                  is-maximum(hit-material, 5)
+                and
+                  is-minimum(hit-material, 8)
+                  is-maximum(hit-material, 11)
+
+            firm dot-view
+              add
+                add(multiply(normal.x, direction-x), multiply(normal.y, direction-y))
+                multiply(normal.z, direction-z)
+
+            case and(thin-foliage, is-above(dot-view, 0.0))
+              save normal, scale-triple(normal, -1.0)
+
+            back
+              make tree64-cpu-hit
+                bind hit, true
+                bind distance, current-t
+                bind material, hit-material
+                bind ambient-occlusion
+                  add(0.12, multiply(divide(to-decimal(ao-six), 63.0), 0.88))
+                bind tint, divide(to-decimal(tint-six), 63.0)
+                bind normal-x, normal.x
+                bind normal-y, normal.y
+                bind normal-z, normal.z
+                bind steps, step-count
+
+          # Descend to child node.
+          save node-index
+            add child-pointer
+              prefix-popcount-64
+                bind mask-low, mask-low
+                bind mask-high, mask-high
+                bind child-index, child-index
+
+          save scale-exp, subtract(scale-exp, 2)
+          save level-shift, subtract(level-shift, 2)
+          save cell-size, multiply(cell-size, 0.25)
+        miss
+          # Empty cell: test 2x2x2 sub-octant for double-stride
+          # empty skip.
+          firm octant-shift, bitwise-and(child-index, 42)
+
+          firm octant-occupied
+            bit-test-half-64-cpu
+              bind mask-low, mask-low
+              bind mask-high, mask-high
+              bind shift-amount, octant-shift
+              bind test-mask, 3342387
+
+          case not(octant-occupied)
+            save cell-size, multiply(cell-size, 2.0)
+
+          save descending, false
+
+    # Advance ray to the exit boundary of the empty cell of
+    # width `cell-size`.
+    flex next-t, t-exit
+
+    case active-x
+      firm cell-x, multiply(round-down(divide(px, cell-size)), cell-size)
+      flex edge-x, cell-x
+
+      case is-above(direction-x, 0.0)
+        save edge-x, add(cell-x, cell-size)
+
+      firm tx, divide(subtract(edge-x, origin-x), direction-x)
+      save next-t, minimum-decimal(next-t, tx)
+
+    case active-y
+      firm cell-y, multiply(round-down(divide(py, cell-size)), cell-size)
+      flex edge-y, cell-y
+
+      case is-above(direction-y, 0.0)
+        save edge-y, add(cell-y, cell-size)
+
+      firm ty, divide(subtract(edge-y, origin-y), direction-y)
+      save next-t, minimum-decimal(next-t, ty)
+
+    case active-z
+      firm cell-z, multiply(round-down(divide(pz, cell-size)), cell-size)
+      flex edge-z, cell-z
+
+      case is-above(direction-z, 0.0)
+        save edge-z, add(cell-z, cell-size)
+
+      firm tz, divide(subtract(edge-z, origin-z), direction-z)
+      save next-t, minimum-decimal(next-t, tz)
+
+    save current-t, maximum-decimal(next-t, add(current-t, 0.00005))
+
+  back
+    make tree64-cpu-hit
+      bind hit, false
+      bind distance, 1000000000.0
+      bind material, 0
+      bind ambient-occlusion, 1.0
+      bind tint, 0.0
+      bind normal-x, 0.0
+      bind normal-y, 1.0
+      bind normal-z, 0.0
+      bind steps, step-count
+
+task emit-line, mark private
+  take sink, like text-sink
+  take content, like text
+  like text-sink
+
+  write-text(sink, content)
+  write-line(sink)
+
+  back sink
+
+# Emit pure-u32 WebGPU 1.0 WGSL `VoxelRT` `Tree64` traversal
+# helpers expecting caller-bound storage buffers `tree64Nodes`,
+# `tree64Summaries`, and `tree64Voxels` (`array<u32>`).
+task emit-tree64-wgsl-helpers
+  take sink, like text-sink
+  like text-sink
+
+  emit-line sink
+    '// Generated by @tree/graphics/3d/voxel/tree64-dag.term'
+
+  emit-line(sink, 'struct Tree64Hit \{')
+  emit-line(sink, '  t: f32,')
+  emit-line(sink, '  normal: vec3<f32>,')
+  emit-line(sink, '  matId: u32,')
+  emit-line(sink, '  ao: f32,')
+  emit-line(sink, '  tint: f32,')
+  emit-line(sink, '  steps: u32,')
+  emit-line(sink, '\};')
+  emit-line(sink, '')
+  emit-line(sink, 'fn decodeOctNormal8(qx: u32, qy: u32) -> vec3<f32> \{')
+  emit-line(sink, '  let ox = (f32(qx) / 255.0) * 2.0 - 1.0;')
+  emit-line(sink, '  let oy = (f32(qy) / 255.0) * 2.0 - 1.0;')
+  emit-line(sink, '  var n = vec3<f32>(ox, oy, 1.0 - abs(ox) - abs(oy));')
+  emit-line(sink, '  let fold = max(-n.z, 0.0);')
+  emit-line(sink, '  n.x = n.x + select(fold, -fold, n.x >= 0.0);')
+  emit-line(sink, '  n.y = n.y + select(fold, -fold, n.y >= 0.0);')
+  emit-line(sink, '  return normalize(n);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  emit-line sink
+    'fn bitTestHalf64(lo: u32, hi: u32, shift: u32, testMask: u32) -> bool \{'
+
+  emit-line(sink, '  let halfMask = select(hi, lo, shift < 32u);')
+
+  emit-line sink
+    '  return ((halfMask >> (shift & 31u)) & testMask) != 0u;'
+
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  emit-line sink
+    'fn prefixPopcnt64(lo: u32, hi: u32, idx: u32) -> u32 \{'
+
+  emit-line(sink, '  var halfMask: u32 = lo;')
+  emit-line(sink, '  var count: u32 = 0u;')
+  emit-line(sink, '  if (idx >= 32u) \{')
+  emit-line(sink, '    count = countOneBits(lo);')
+  emit-line(sink, '    halfMask = hi;')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  let belowMask: u32 = (1u << (idx & 31u)) - 1u;')
+  emit-line(sink, '  return count + countOneBits(halfMask & belowMask);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  emit-line sink
+    'fn mirrorPosTree64(p: vec3<f32>, d: vec3<f32>, checkBounds: bool) -> vec3<f32> \{'
+
+  emit-line sink
+    '  var mirrored = bitcast<vec3<f32>>(bitcast<vec3<u32>>(p) ^ vec3<u32>(0x7FFFFFu));'
+
+  emit-line sink
+    '  if (checkBounds && (any(p < vec3<f32>(1.0)) || any(p >= vec3<f32>(2.0)))) \{'
+
+  emit-line(sink, '    mirrored = vec3<f32>(3.0) - p;')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  return select(p, mirrored, d > vec3<f32>(0.0));')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  emit-line sink
+    'fn getTree64CellIndex(pos: vec3<f32>, scaleExp: u32) -> u32 \{'
+
+  emit-line(sink, '  let shift = scaleExp & 31u;')
+
+  emit-line sink
+    '  let cell = (bitcast<vec3<u32>>(pos) >> vec3<u32>(shift)) & vec3<u32>(3u);'
+
+  emit-line(sink, '  return cell.x | (cell.z << 2u) | (cell.y << 4u);')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  emit-line sink
+    'fn floorScaleTree64(pos: vec3<f32>, scaleExp: u32) -> vec3<f32> \{'
+
+  emit-line(sink, '  let mask = 0xFFFFFFFFu << (scaleExp & 31u);')
+
+  emit-line sink
+    '  return bitcast<vec3<f32>>(bitcast<vec3<u32>>(pos) & vec3<u32>(mask));'
+
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+  emit-line(sink, 'fn traceTree64Volume(')
+  emit-line(sink, '  localRo: vec3<f32>,')
+  emit-line(sink, '  localRd: vec3<f32>,')
+  emit-line(sink, '  rootNodeIdx: u32,')
+  emit-line(sink, '  maxDistNorm: f32,')
+  emit-line(sink, '  minScaleExp: u32,')
+  emit-line(sink, '  maxSteps: u32')
+  emit-line(sink, ') -> Tree64Hit \{')
+
+  emit-line sink
+    '  var result = Tree64Hit(1e9, vec3<f32>(0.0, 1.0, 0.0), 0u, 1.0, 0.0, 0u);'
+
+  emit-line(sink, '  let absDir = abs(localRd);')
+  emit-line(sink, '  let activeAxis = absDir >= vec3<f32>(1e-7);')
+  emit-line(sink, '  if (!any(activeAxis)) \{')
+  emit-line(sink, '    return result;')
+  emit-line(sink, '  \}')
+
+  emit-line sink
+    '  let invDir = vec3<f32>(-1.0) / max(absDir, vec3<f32>(1e-7));'
+
+  emit-line(sink, '')
+  emit-line(sink, '  var mirrorMask: u32 = 0u;')
+
+  emit-line sink
+    '  if (localRd.x > 0.0) \{ mirrorMask = mirrorMask | 3u; \}'
+
+  emit-line sink
+    '  if (localRd.z > 0.0) \{ mirrorMask = mirrorMask | 12u; \}'
+
+  emit-line sink
+    '  if (localRd.y > 0.0) \{ mirrorMask = mirrorMask | 48u; \}'
+
+  emit-line(sink, '')
+
+  emit-line sink
+    '  let origin = mirrorPosTree64(localRo + vec3<f32>(1.0), localRd, true);'
+
+  emit-line sink
+    '  if ((!activeAxis.x && (origin.x < 1.0 || origin.x >= 2.0)) ||'
+
+  emit-line sink
+    '      (!activeAxis.y && (origin.y < 1.0 || origin.y >= 2.0)) ||'
+
+  emit-line sink
+    '      (!activeAxis.z && (origin.z < 1.0 || origin.z >= 2.0))) \{'
+
+  emit-line(sink, '    return result;')
+  emit-line(sink, '  \}')
+  emit-line(sink, '')
+
+  emit-line sink
+    '  var pos = clamp(origin, vec3<f32>(1.0), vec3<f32>(1.9999999));'
+
+  emit-line(sink, '  var lastT: f32 = 0.0;')
+  emit-line(sink, '  if (any(pos != origin)) \{')
+  emit-line(sink, '    let rawT0 = (vec3<f32>(2.0) - origin) * invDir;')
+  emit-line(sink, '    let rawT1 = (vec3<f32>(1.0) - origin) * invDir;')
+
+  emit-line sink
+    '    let t0 = select(vec3<f32>(-1e20), rawT0, activeAxis);'
+
+  emit-line sink
+    '    let t1 = select(vec3<f32>(1e20), rawT1, activeAxis);'
+
+  emit-line sink, '    let tEntry = max(max(t0.x, t0.y), max(t0.z, 0.0));'
+  emit-line(sink, '    let tExit = min(min(t1.x, t1.y), t1.z);')
+  emit-line(sink, '    if (tEntry >= tExit || tEntry > maxDistNorm) \{')
+  emit-line(sink, '      return result;')
+  emit-line(sink, '    \}')
+
+  emit-line sink
+    '    pos = clamp(origin - absDir * tEntry, vec3<f32>(1.0), vec3<f32>(1.9999999));'
+
+  emit-line(sink, '    lastT = tEntry;')
+  emit-line(sink, '  \}')
+  emit-line(sink, '')
+  emit-line(sink, '  // Register-only 3-slot scalar stack (ZERO array<u32, N> dynamic indexing -> ZERO Apple Metal DRAM spill!).')
+  emit-line(sink, '  var st0: u32 = rootNodeIdx;')
+  emit-line(sink, '  var st1: u32 = rootNodeIdx;')
+  emit-line(sink, '  var st2: u32 = rootNodeIdx;')
+  emit-line(sink, '  var scaleExp: i32 = 21;')
+  emit-line(sink, '  var nodeIdx: u32 = rootNodeIdx;')
+  emit-line(sink, '  var nodeWord0: u32 = tree64Nodes[nodeIdx * 3u];')
+
+  emit-line sink
+    '  var nodeMaskLo: u32 = tree64Nodes[nodeIdx * 3u + 1u];'
+
+  emit-line sink
+    '  var nodeMaskHi: u32 = tree64Nodes[nodeIdx * 3u + 2u];'
+
+  emit-line(sink, '  var isLeaf: bool = (nodeWord0 & 1u) != 0u;')
+  emit-line(sink, '  var childPtr: u32 = nodeWord0 >> 2u;')
+  emit-line(sink, '  var childIdx: u32 = 0u;')
+  emit-line(sink, '  var hitFound: bool = false;')
+  emit-line(sink, '  var hitCoarse: bool = false;')
+  emit-line(sink, '  var steps: u32 = 0u;')
+  emit-line(sink, '')
+
+  emit-line sink
+    '  for (var iter: u32 = 0u; iter < maxSteps; iter = iter + 1u) \{'
+
+  emit-line(sink, '    steps = iter + 1u;')
+
+  emit-line sink
+    '    childIdx = getTree64CellIndex(pos, u32(scaleExp)) ^ mirrorMask;'
+
+  emit-line(sink, '')
+
+  emit-line sink
+    '    while (bitTestHalf64(nodeMaskLo, nodeMaskHi, childIdx, 1u)) \{'
+
+  emit-line(sink, '      if (isLeaf) \{')
+  emit-line(sink, '        hitFound = true;')
+  emit-line(sink, '        hitCoarse = false;')
+  emit-line(sink, '        break;')
+  emit-line(sink, '      \}')
+  emit-line(sink, '      if (u32(scaleExp) <= minScaleExp) \{')
+  emit-line(sink, '        hitFound = true;')
+  emit-line(sink, '        hitCoarse = true;')
+  emit-line(sink, '        break;')
+  emit-line(sink, '      \}')
+
+  emit-line(sink, '      if (scaleExp == 21) \{ st0 = nodeIdx; \} else if (scaleExp == 19) \{ st1 = nodeIdx; \} else \{ st2 = nodeIdx; \}')
+
+  emit-line sink
+    '      nodeIdx = childPtr + prefixPopcnt64(nodeMaskLo, nodeMaskHi, childIdx);'
+
+  emit-line(sink, '      nodeWord0 = tree64Nodes[nodeIdx * 3u];')
+  emit-line(sink, '      nodeMaskLo = tree64Nodes[nodeIdx * 3u + 1u];')
+  emit-line(sink, '      nodeMaskHi = tree64Nodes[nodeIdx * 3u + 2u];')
+  emit-line(sink, '      isLeaf = (nodeWord0 & 1u) != 0u;')
+  emit-line(sink, '      childPtr = nodeWord0 >> 2u;')
+  emit-line(sink, '      scaleExp = scaleExp - 2;')
+
+  emit-line sink
+    '      childIdx = getTree64CellIndex(pos, u32(scaleExp)) ^ mirrorMask;'
+
+  emit-line(sink, '    \}')
+  emit-line(sink, '    if (hitFound) \{')
+  emit-line(sink, '      break;')
+  emit-line(sink, '    \}')
+  emit-line(sink, '')
+  emit-line(sink, '    var advScaleExp: i32 = scaleExp;')
+
+  emit-line sink
+    '    if (!bitTestHalf64(nodeMaskLo, nodeMaskHi, childIdx & 0x2Au, 0x00330033u)) \{'
+
+  emit-line(sink, '      advScaleExp = advScaleExp + 1;')
+  emit-line(sink, '    \}')
+  emit-line(sink, '')
+
+  emit-line sink
+    '    let edgePos = floorScaleTree64(pos, u32(advScaleExp));'
+
+  emit-line(sink, '    let rawSide = (edgePos - origin) * invDir;')
+
+  emit-line sink
+    '    let sideDist = select(vec3<f32>(1e20), rawSide, activeAxis);'
+
+  emit-line sink
+    '    let tmax = min(min(sideDist.x, sideDist.y), sideDist.z);'
+
+  emit-line(sink, '    if (tmax > maxDistNorm) \{')
+  emit-line(sink, '      break;')
+  emit-line(sink, '    \}')
+  emit-line(sink, '    lastT = max(lastT, tmax);')
+  emit-line(sink, '')
+
+  emit-line sink
+    '    let cellSpan: i32 = i32(1u << (u32(advScaleExp) & 31u)) - 1;'
+
+  emit-line(sink, '    let hitMask = sideDist <= vec3<f32>(tmax);')
+
+  emit-line sink
+    '    let stepOffset = select(vec3<i32>(cellSpan), vec3<i32>(-1), hitMask);'
+
+  emit-line sink
+    '    let maxSiblBounds = bitcast<vec3<i32>>(edgePos) + stepOffset;'
+
+  emit-line sink
+    '    pos = min(origin - absDir * tmax, bitcast<vec3<f32>>(maxSiblBounds));'
+
+  emit-line(sink, '')
+
+  emit-line sink
+    '    let diffPos = bitcast<vec3<u32>>(pos) ^ bitcast<vec3<u32>>(edgePos);'
+
+  emit-line sink
+    '    let diffBits = (diffPos.x | diffPos.y | diffPos.z) & 0xFFAAAAAAu;'
+
+  emit-line sink
+    '    let diffExp: i32 = bitcast<i32>(firstLeadingBit(diffBits));'
+
+  emit-line(sink, '    if (diffExp > scaleExp) \{')
+  emit-line(sink, '      scaleExp = diffExp;')
+  emit-line(sink, '      if (diffExp > 21) \{')
+  emit-line(sink, '        break;')
+  emit-line(sink, '      \}')
+  emit-line(sink, '      nodeIdx = select(select(st2, st1, scaleExp == 19), st0, scaleExp == 21);')
+  emit-line(sink, '      nodeWord0 = tree64Nodes[nodeIdx * 3u];')
+  emit-line(sink, '      nodeMaskLo = tree64Nodes[nodeIdx * 3u + 1u];')
+  emit-line(sink, '      nodeMaskHi = tree64Nodes[nodeIdx * 3u + 2u];')
+  emit-line(sink, '      isLeaf = (nodeWord0 & 1u) != 0u;')
+  emit-line(sink, '      childPtr = nodeWord0 >> 2u;')
+  emit-line(sink, '    \}')
+  emit-line(sink, '  \}')
+  emit-line(sink, '')
+  emit-line(sink, '  result.steps = steps;')
+  emit-line(sink, '  if (hitFound) \{')
+
+  emit-line sink
+    '    let packedIdx = childPtr + prefixPopcnt64(nodeMaskLo, nodeMaskHi, childIdx);'
+
+  emit-line(sink, '    var packedWord: u32 = 0u;')
+  emit-line(sink, '    if (hitCoarse) \{')
+  emit-line(sink, '      packedWord = tree64Summaries[packedIdx];')
+  emit-line(sink, '    \} else \{')
+  emit-line(sink, '      packedWord = tree64Voxels[packedIdx];')
+  emit-line(sink, '    \}')
+  emit-line(sink, '    let matId = packedWord & 15u;')
+  emit-line(sink, '    let ao6 = (packedWord >> 4u) & 63u;')
+  emit-line(sink, '    let tint6 = (packedWord >> 10u) & 63u;')
+  emit-line(sink, '    let octX = (packedWord >> 16u) & 255u;')
+  emit-line(sink, '    let octY = (packedWord >> 24u) & 255u;')
+  emit-line(sink, '    var botNormal = decodeOctNormal8(octX, octY);')
+  emit-line(sink, '    let isPineLeaf = matId >= 2u && matId <= 5u;')
+  emit-line(sink, '    let isOakLeaf = matId >= 8u && matId <= 11u;')
+  emit-line(sink, '    let isThinFoliage = isPineLeaf || isOakLeaf;')
+
+  emit-line sink
+    '    if (isThinFoliage && dot(botNormal, localRd) > 0.0) \{'
+
+  emit-line(sink, '      botNormal = -botNormal;')
+  emit-line(sink, '    \}')
+  emit-line(sink, '    result.t = lastT;')
+  emit-line(sink, '    result.normal = botNormal;')
+  emit-line(sink, '    result.matId = matId;')
+  emit-line(sink, '    result.ao = 0.12 + (f32(ao6) / 63.0) * 0.88;')
+  emit-line(sink, '    result.tint = f32(tint6) / 63.0;')
+  emit-line(sink, '  \}')
+  emit-line(sink, '  return result;')
+  emit-line(sink, '\}')
+  emit-line(sink, '')
+
+  back sink

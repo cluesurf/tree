@@ -1,0 +1,187 @@
+# Unit tests for `@tree/graphics/3d/voxel` amortized volumetric sky/cloud
+# cache, spatiotemporal SVGF denoiser (temporal + 3-pass a-trous), and
+# GPU hydraulic/thermal terrain erosion baker (`svgf-sky-wgsl.term`).
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+
+load @term/base/text
+  find contains
+  find rune-code-at
+  find rune-count
+  find split
+
+load ../../deck/graphics/code/3d/voxel/svgf-sky-wgsl
+  find build-svgf-sky-wgsl-bundle
+  find emit-erosion-map-lookup-wgsl
+  find emit-sky-octahedral-lookup-wgsl
+
+task count-occurrences, mark private
+  take source, like text
+  take pattern, like text
+  like integer
+
+  firm pieces, split(source, pattern)
+
+  back subtract(pieces.length, 1)
+
+task has-balanced-delimiters, mark private
+  take source, like text
+  take open-code, like integer
+  take close-code, like integer
+  like boolean
+
+  firm total, rune-count(source)
+  flex index, 0
+  flex depth, 0
+  flex open-count, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook step
+      firm code, rune-code-at(source, index)
+
+      fork test, is-equal(code, open-code)
+        hold
+          save depth, add(depth, 1)
+          save open-count, add(open-count, 1)
+        miss
+          fork test, is-equal(code, close-code)
+            hold
+              save depth, subtract(depth, 1)
+
+              fork test, is-below(depth, 0)
+                hold back false
+
+      save index, add(index, 1)
+
+  fork test, is-equal(open-count, 0)
+    hold back false
+
+  back is-equal(depth, 0)
+
+task verify-webgpu-shader-legality, mark private
+  take source, like text
+  take expected-storage-count, like integer
+  like boolean
+
+  fork test, not(is-above(rune-count(source), 500))
+    hold back false
+
+  fork test, contains(source, 'u64')
+    hold back false
+
+  fork test, contains(source, 'rg8unorm')
+    hold back false
+
+  fork test, not(contains(source, '@compute @workgroup_size(8, 8, 1)'))
+    hold back false
+
+  firm storage-count, count-occurrences(source, 'texture_storage_2d')
+
+  fork test, not(is-equal(storage-count, expected-storage-count))
+    hold back false
+
+  fork test, is-above(storage-count, 4)
+    hold back false
+
+  fork test, not(has-balanced-delimiters(source, 123, 125))
+    hold back false
+
+  fork test, not(has-balanced-delimiters(source, 40, 41))
+    hold back false
+
+  back true
+
+test 'SVGF, sky-cloud, and terrain erosion WGSL bundle emits all 4 compute shaders and 2 lookup helpers'
+  firm bundle, build-svgf-sky-wgsl-bundle()
+
+  want verify-webgpu-shader-legality(bundle.sky-cloud-bake, 1)
+  want verify-webgpu-shader-legality(bundle.svgf-temporal, 2)
+  want verify-webgpu-shader-legality(bundle.svgf-atrous, 1)
+  want verify-webgpu-shader-legality(bundle.terrain-erosion-bake, 1)
+
+  # Exact compute entry points.
+  want contains(bundle.sky-cloud-bake, 'fn mainSkyCloudBake')
+  want contains(bundle.svgf-temporal, 'fn mainSvgfTemporal')
+  want contains(bundle.svgf-atrous, 'fn mainSvgfAtrous')
+  want contains(bundle.terrain-erosion-bake, 'fn mainErodeTerrain')
+
+  # Lookup snippets exist, are non-empty, and balance braces and parentheses.
+  want is-above(rune-count(bundle.sky-octahedral-lookup), 200)
+  want is-above(rune-count(bundle.erosion-map-lookup), 200)
+  want contains(bundle.sky-octahedral-lookup, 'fn dirToUpperOctUv(dir: vec3<f32>) -> vec2<f32>')
+  want contains(bundle.sky-octahedral-lookup, 'fn upperOctUvToDir(uv: vec2<f32>) -> vec3<f32>')
+  want contains(bundle.erosion-map-lookup, 'fn sampleTerrainErosion(xz: vec2<f32>) -> vec4<f32>')
+  want has-balanced-delimiters(bundle.sky-octahedral-lookup, 123, 125)
+  want has-balanced-delimiters(bundle.sky-octahedral-lookup, 40, 41)
+  want has-balanced-delimiters(bundle.erosion-map-lookup, 123, 125)
+  want has-balanced-delimiters(bundle.erosion-map-lookup, 40, 41)
+
+  # Standalone sink helper emitters match bundled snippets identically.
+  firm sky-sink, make-text-sink()
+  emit-sky-octahedral-lookup-wgsl(sky-sink)
+  want is-equal(finish-text(sky-sink), bundle.sky-octahedral-lookup)
+
+  firm erosion-sink, make-text-sink()
+  emit-erosion-map-lookup-wgsl(erosion-sink)
+  want is-equal(finish-text(erosion-sink), bundle.erosion-map-lookup)
+
+test 'Sky-cloud baker emits 4x4 Bayer amortization, 64-step Cloud-Lab cumulus, and 5400 m alpine cirrus'
+  firm bundle, build-svgf-sky-wgsl-bundle()
+  firm shader, bundle.sky-cloud-bake
+
+  want contains(shader, 'struct WorldUniforms')
+  want contains(shader, '@group(0) @binding(0) var<uniform> u: WorldUniforms;')
+  want contains(shader, '@group(0) @binding(1) var<uniform> skyParams: vec4<u32>;')
+  want contains(shader, '@group(0) @binding(2) var cloudCellsTex: texture_3d<f32>;')
+  want contains(shader, '@group(0) @binding(3) var cloudCellsSampler: sampler;')
+  want contains(shader, '@group(0) @binding(4) var skyCloudOut: texture_storage_2d<rgba16float, write>;')
+  want contains(shader, 'const BAYER16: array<vec2<u32>, 16>')
+  want contains(shader, 'fn evalCloudLabPhase')
+  want contains(shader, 'fn evalMultiScatterOctaves')
+  want contains(shader, 'fn evalAlpineCirrus')
+  want contains(shader, '5400.0')
+  want contains(shader, 'cs < 64')
+  want not(contains(shader, 'sunDisk'))
+
+test 'SVGF temporal and a-trous shaders enforce exact bindings, bilateral disocclusion, and edge-stopping weights'
+  firm bundle, build-svgf-sky-wgsl-bundle()
+  firm temporal, bundle.svgf-temporal
+  firm atrous, bundle.svgf-atrous
+
+  want contains(temporal, '@group(0) @binding(1) var rawGiIn: texture_2d<f32>;')
+  want contains(temporal, '@group(0) @binding(4) var prevGiHist: texture_2d<f32>;')
+  want contains(temporal, '@group(0) @binding(5) var prevMomentsHist: texture_2d<f32>;')
+  want contains(temporal, '@group(0) @binding(6) var prevNormalTex: texture_2d<f32>;')
+  want contains(temporal, '@group(0) @binding(7) var gbufAlbedoMat: texture_2d<f32>;')
+  want contains(temporal, '@group(0) @binding(8) var giOut: texture_storage_2d<rgba16float, write>;')
+  want contains(temporal, '@group(0) @binding(9) var momentsOut: texture_storage_2d<rgba16float, write>;')
+  want contains(temporal, 'dot(currN, prevN) < 0.84')
+  want contains(temporal, '0.0625')
+  want contains(temporal, 'histLen < 4.0')
+
+  want contains(atrous, '@group(0) @binding(1) var<uniform> atrousParams: vec4<u32>;')
+  want contains(atrous, '@group(0) @binding(2) var giIn: texture_2d<f32>;')
+  want contains(atrous, '@group(0) @binding(6) var momentsIn: texture_2d<f32>;')
+  want contains(atrous, '@group(0) @binding(7) var giOut: texture_storage_2d<rgba16float, write>;')
+  want contains(atrous, 'MAT_WATER')
+  want contains(atrous, 'MAT_GLASS')
+  want contains(atrous, 'pow(max(dot(nC, nQ), 0.0), 64.0)')
+  want contains(atrous, '0.045 * dC + 0.015')
+
+test 'Terrain erosion baker covers Shasta domain, preserves clearing safety radius, and computes all 4 channels'
+  firm bundle, build-svgf-sky-wgsl-bundle()
+  firm erosion, bundle.terrain-erosion-bake
+
+  want contains(erosion, '@group(0) @binding(0) var<uniform> u: WorldUniforms;')
+  want contains(erosion, '@group(0) @binding(1) var erosionOut: texture_storage_2d<rgba16float, write>;')
+  want contains(erosion, 'fn evalMassifDetail')
+  want contains(erosion, 'fn evalBaseTerrainHeight')
+  want contains(erosion, 'const DIRS8: array<vec2<f32>, 8>')
+  want contains(erosion, 'fn stepSteepest8')
+  want contains(erosion, 'smoothstep(26.0, 48.0, rClear)')
+  want contains(erosion, 'mix(-320.0, 320.0, uv.x)')
+  want contains(erosion, 'mix(-560.0, 80.0, uv.y)')
+  want contains(erosion, 'vec4<f32>(erodedHeightOffset, talusAccumulation, hydraulicFlow, soilMoisture)')
