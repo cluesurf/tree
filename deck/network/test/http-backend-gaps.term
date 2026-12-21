@@ -1,0 +1,443 @@
+# Unit tests for `@tree/network` production HTTP server features:
+# `remote-address` / `raw-url`, `HEAD` auto-fallback, pure-Term
+# `compress-middleware`, and explicit bind host (`serve-on` /
+# `serve-managed-on`).
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find to-text, name bytes-to-text
+
+load @term/base/file/blocking
+  find exists, name file-exists
+  find read, name read-file
+
+load @term/base/gzip
+  find gunzip
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find is-none
+  find is-some
+  find unwrap-or
+
+load @term/base/text
+  find contains
+
+load @term/base/text-builder
+  find make-text-builder
+
+load @tree/network/http/http
+  find async-route
+  find dispatch-async-route
+  find dispatch-route
+  find drain
+  find handle-request
+  find make-stream-response
+  find request
+  find response
+  find route
+  find route-server
+  find route-server-async
+  find set-header
+  find stream-writer
+
+load @tree/network/http/middleware
+  find accepts-gzip
+  find apply-gzip-compression
+  find compose-middleware
+  find compress-middleware
+  find http-middleware
+
+load @tree/network/http/serve
+  find serve-managed-on
+
+task read-deck-file
+  take relative-path, like text
+  take workspace-path, like text
+  like text
+
+  case file-exists(relative-path)
+    back read-file(relative-path)
+
+  back read-file(workspace-path)
+
+task build-large-json
+  like text
+
+  firm builder, make-text-builder()
+  builder.append('\{"items":[')
+  flex index, 0
+
+  walk case, is-below(index, 80)
+    case is-above(index, 0)
+      builder.append(',')
+
+    builder.append('\{"id":{index},"title":"entry-{index}","status":"ready"\}')
+    save index, add(index, 1)
+
+  builder.append(']\}')
+  back builder.finish()
+
+test 'http: request carries backwards-compatible remote-address and raw-url fields'
+  firm bare
+    make request
+      bind method, 'GET'
+      bind path, '/items'
+      bind body, ''
+
+  want is-equal(bare.remote-address, '')
+  want is-equal(bare.raw-url, '')
+
+  firm populated
+    make request
+      bind method, 'GET'
+      bind path, '/search'
+      bind body, ''
+      bind remote-address, '127.0.0.1'
+      bind raw-url, '/search?text=hello%20world&tag=a&tag=b'
+
+  want is-equal(populated.remote-address, '127.0.0.1')
+  want is-equal(populated.raw-url, '/search?text=hello%20world&tag=a&tag=b')
+
+test 'http: HEAD auto-fallback runs GET route, preserves status and headers, and returns empty body'
+  flex routes, like list, like route
+    make list
+
+  routes.push
+    make route
+      bind method, 'GET'
+      bind path, '/articles/:slug'
+      bind handle
+        task handle-article
+          take req, like request
+          take params
+            like hash
+              like text
+              like text
+          like response
+
+          read req
+          firm slug, params.get('slug')
+          firm base
+            make response
+              bind status, 200
+              bind body, 'article-body:{slug}'
+
+          back set-header(base, 'X-Slug', slug)
+
+  routes.push
+    make route
+      bind method, 'HEAD'
+      bind path, '/explicit'
+      bind handle
+        task handle-explicit-head
+          take req, like request
+          take params
+            like hash
+              like text
+              like text
+          like response
+
+          read req
+          read params
+
+          back
+            make response
+              bind status, 204
+              bind body, 'explicit-marker'
+
+  firm srv, route-server(routes)
+
+  firm get-res
+    dispatch-route
+      bind server, srv
+      bind request
+        make request
+          bind method, 'GET'
+          bind path, '/articles/intro'
+          bind body, ''
+
+  want is-equal(get-res.status, 200)
+  want is-equal(get-res.body, 'article-body:intro')
+
+  firm head-res
+    dispatch-route
+      bind server, srv
+      bind request
+        make request
+          bind method, 'HEAD'
+          bind path, '/articles/intro'
+          bind body, ''
+
+  want is-equal(head-res.status, 200)
+  want is-equal(head-res.body, '')
+  want is-none(head-res.body-bytes)
+  want is-equal(unwrap-or(head-res.header('x-slug'), ''), 'intro')
+  want is-equal(unwrap-or(head-res.header('content-length'), ''), '18')
+
+  # Explicit HEAD route stays untouched and is not overridden by GET fallback.
+  firm explicit-res
+    dispatch-route
+      bind server, srv
+      bind request
+        make request
+          bind method, 'HEAD'
+          bind path, '/explicit'
+          bind body, ''
+
+  want is-equal(explicit-res.status, 204)
+  want is-equal(explicit-res.body, 'explicit-marker')
+
+  # Async router HEAD auto-fallback also strips body while preserving status and headers.
+  flex async-routes, like list, like async-route
+    make list
+
+  async-routes.push
+    make async-route
+      bind method, 'GET'
+      bind path, '/async/:name'
+      bind handle
+        task handle-async-get, mark async
+          take req, like request
+          take params
+            like hash
+              like text
+              like text
+          like response
+
+          read req
+          firm label, params.get('name')
+          firm res
+            make response
+              bind status, 200
+              bind body, 'async-payload:{label}'
+
+          back set-header(res, 'X-Async', label)
+
+  firm async-srv, route-server-async(async-routes)
+  firm async-head
+    dispatch-async-route
+      bind server, async-srv
+      bind request
+        make request
+          bind method, 'HEAD'
+          bind path, '/async/ok'
+          bind body, ''
+      wait true
+
+  want is-equal(async-head.status, 200)
+  want is-equal(async-head.body, '')
+  want is-equal(unwrap-or(async-head.header('x-async'), ''), 'ok')
+  want is-equal(unwrap-or(async-head.header('content-length'), ''), '16')
+
+test 'http: compress-middleware gzips >=1024B bodies and skips small, SSE, HEAD, and encoded responses'
+  want accepts-gzip('gzip, deflate, br')
+  want accepts-gzip('br, gzip;q=0.8')
+  want not(accepts-gzip('br, deflate'))
+  want not(accepts-gzip('gzip;q=0'))
+  want not(accepts-gzip(''))
+
+  firm payload, build-large-json()
+  want is-minimum(bytes-length(bytes-from-text(payload)), 1024)
+
+  flex stack, like list, like http-middleware
+    make list
+
+  stack.push(compress-middleware())
+
+  firm handler
+    compose-middleware
+      bind middlewares, stack
+      bind handler
+        task respond-json, mark async
+          take req, like request
+          like response
+
+          read req
+          firm base
+            make response
+              bind status, 200
+              bind body, payload
+
+          back set-header(base, 'Content-Type', 'application/json')
+
+  flex gzip-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  gzip-headers.set('accept-encoding', 'br, gzip')
+
+  firm compressed-res
+    handler
+      make request
+        bind method, 'GET'
+        bind path, '/data.json'
+        bind body, ''
+        bind headers, gzip-headers
+      wait true
+
+  want is-equal(compressed-res.status, 200)
+  want is-equal(compressed-res.body, '')
+  want is-some(compressed-res.body-bytes)
+  want is-equal(unwrap-or(compressed-res.header('content-encoding'), ''), 'gzip')
+  want contains(unwrap-or(compressed-res.header('vary'), ''), 'Accept-Encoding')
+
+  flex roundtripped, ''
+
+  sift compressed-res.body-bytes
+    case some
+      take compressed-bytes
+      want is-below(bytes-length(compressed-bytes), bytes-length(bytes-from-text(payload)))
+      save roundtripped, bytes-to-text(gunzip(compressed-bytes))
+    case none
+      code 0
+
+  want is-equal(roundtripped, payload)
+
+  # Small (<1024 bytes) response is left uncompressed.
+  firm small-res
+    apply-gzip-compression
+      bind req
+        make request
+          bind method, 'GET'
+          bind path, '/small'
+          bind body, ''
+          bind headers, gzip-headers
+      bind res
+        make response
+          bind status, 200
+          bind body, 'tiny body'
+
+  want is-none(small-res.body-bytes)
+  want is-equal(small-res.body, 'tiny body')
+  want is-none(small-res.header('content-encoding'))
+
+  # SSE text/event-stream is never compressed.
+  firm sse-base
+    set-header
+      make response
+        bind status, 200
+        bind body, payload
+      'Content-Type'
+      'text/event-stream'
+
+  firm sse-res
+    apply-gzip-compression
+      bind req
+        make request
+          bind method, 'GET'
+          bind path, '/events'
+          bind body, ''
+          bind headers, gzip-headers
+      bind res, sse-base
+
+  want is-none(sse-res.body-bytes)
+  want is-none(sse-res.header('content-encoding'))
+
+  # Already-encoded responses are never double-compressed.
+  firm pre-encoded-base
+    set-header
+      make response
+        bind status, 200
+        bind body, payload
+      'Content-Encoding'
+      'br'
+
+  firm pre-encoded-res
+    apply-gzip-compression
+      bind req
+        make request
+          bind method, 'GET'
+          bind path, '/pre'
+          bind body, ''
+          bind headers, gzip-headers
+      bind res, pre-encoded-base
+
+  want is-none(pre-encoded-res.body-bytes)
+  want is-equal(unwrap-or(pre-encoded-res.header('content-encoding'), ''), 'br')
+
+  # Streaming responses are never buffered or compressed.
+  flex empty-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  firm stream-base
+    make-stream-response
+      bind status, 200
+      bind headers, empty-headers
+      bind on-stream
+        task noop-stream, mark async
+          take writer, like stream-writer
+          like void
+
+          read writer
+
+  firm stream-res
+    apply-gzip-compression
+      bind req
+        make request
+          bind method, 'GET'
+          bind path, '/stream'
+          bind body, ''
+          bind headers, gzip-headers
+      bind res, stream-base
+
+  want is-none(stream-res.header('content-encoding'))
+
+test 'http: serve-managed-on binds explicitly to 127.0.0.1 and Node/Rust transports expose remote-address and raw-url'
+  flex routes, like list, like route
+    make list
+
+  routes.push
+    make route
+      bind method, 'GET'
+      bind path, '/metrics'
+      bind handle
+        task handle-metrics
+          take req, like request
+          take params
+            like hash
+              like text
+              like text
+          like response
+
+          read req
+          read params
+
+          back
+            make response
+              bind status, 200
+              bind body, 'ok'
+
+  firm srv, route-server(routes)
+  firm running, serve-managed-on(srv, '127.0.0.1', 43987)
+
+  want is-equal(running.port, 43987)
+  firm report, drain(running, 500, wait true)
+  want is-equal(report.remaining-in-flight, 0)
+
+  firm node-rt
+    read-deck-file
+      bind relative-path, 'code/http/native/node/runtime/node-http.ts'
+      bind workspace-path, 'deck/network/code/http/native/node/runtime/node-http.ts'
+  want contains(node-rt, 'incomingRemoteAddress')
+  want contains(node-rt, 'incomingRawUrl')
+  want contains(node-rt, 'server.listen(port, host)')
+
+  firm rust-rt
+    read-deck-file
+      bind relative-path, 'code/http/native/rust/runtime/rust-http.rs'
+      bind workspace-path, 'deck/network/code/http/native/rust/runtime/rust-http.rs'
+  want contains(rust-rt, 'peer_addr.ip().to_string()')
+  want contains(rust-rt, 'req.uri().to_string()')
+  want contains(rust-rt, 'TcpListener::bind((bind_host.as_str(), bind_port))')

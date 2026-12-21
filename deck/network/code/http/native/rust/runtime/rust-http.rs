@@ -70,6 +70,8 @@ mod rust_http {
                 String,
                 String,
                 String,
+                String,
+                String,
                 Rc<RefCell<TermMap<String, String>>>,
                 Vec<u8>,
             ) -> Pin<Box<dyn Future<Output = WireResponse>>>,
@@ -86,7 +88,7 @@ mod rust_http {
         >,
         ws_handlers: L,
         match_ws: Rc<dyn Fn(L, String) -> Maybe<H>>,
-        make_ws_req: Rc<dyn Fn(String, String, String, Rc<RefCell<TermMap<String, String>>>) -> R>,
+        make_ws_req: Rc<dyn Fn(String, String, String, String, String, Rc<RefCell<TermMap<String, String>>>) -> R>,
         ws_check_origin: Rc<dyn Fn(H, R) -> bool>,
         ws_open: Rc<
             dyn Fn(H, R, Rc<dyn Fn(String)>, Rc<dyn Fn(Vec<u8>)>, Rc<dyn Fn(i64, String)>) -> S,
@@ -138,10 +140,11 @@ mod rust_http {
                             break;
                         }
                         accepted = listener.accept() => {
-                            let (stream, _) = match accepted {
+                            let (stream, peer_addr) = match accepted {
                                 Ok(pair) => pair,
                                 Err(_) => continue,
                             };
+                            let peer_ip = peer_addr.ip().to_string();
                             let conn_handler = handler.clone();
                             let conn_stream_starter = stream_starter.clone();
                             let conn_ws_list = ws_list.clone();
@@ -175,6 +178,7 @@ mod rust_http {
                                     let req_in_flight = conn_in_flight.clone();
                                     let req_idle_notify = conn_idle_notify.clone();
                                     let req_draining = conn_draining.clone();
+                                    let req_peer_ip = peer_ip.clone();
                                     async move {
                                         if req_draining.get() {
                                             let reply = hyper::Response::builder()
@@ -199,6 +203,7 @@ mod rust_http {
                                         let method = req.method().as_str().to_string();
                                         let path = req.uri().path().to_string();
                                         let raw_query = req.uri().query().unwrap_or("").to_string();
+                                        let raw_url = req.uri().to_string();
                                         let mut header_map = TermMap::new();
                                         for (name, value) in req.headers().iter() {
                                             let key = name.as_str().to_ascii_lowercase();
@@ -230,6 +235,8 @@ mod rust_http {
                                                         method.clone(),
                                                         path.clone(),
                                                         raw_query.clone(),
+                                                        req_peer_ip.clone(),
+                                                        raw_url.clone(),
                                                         header_rc.clone(),
                                                     );
                                                     if !req_ws_origin_checker(ws_upgrade.clone(), term_req.clone()) {
@@ -462,7 +469,7 @@ mod rust_http {
                                                 return Ok::<_, std::convert::Infallible>(reply);
                                             }
                                         }
-                                        let wire = req_handler(method, path, raw_query, header_rc, body_bytes).await;
+                                        let wire = req_handler(method, path, raw_query, req_peer_ip, raw_url, header_rc, body_bytes).await;
                                         let status = hyper::StatusCode::from_u16(wire.status as u16)
                                             .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
                                         let mut builder = hyper::Response::builder().status(status);

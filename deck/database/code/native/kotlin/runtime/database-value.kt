@@ -15,6 +15,16 @@ object databaseValue {
 
     fun boxBytes(value: ByteArray): Any = value
 
+    fun boxUuid(value: String): Any = value
+
+    fun boxJsonb(value: String): Any = value
+
+    fun boxTimestamp(value: String): Any = value
+
+    fun boxTextArray(value: List<String>): Any = value
+
+    fun boxUuidArray(value: List<String>): Any = value
+
     fun boxNull(): Any = Unit
 
     fun sqlKind(value: Any): String = when (value) {
@@ -24,6 +34,7 @@ object databaseValue {
         is Long, is Int -> "number"
         is Double, is Float -> "float"
         is ByteArray -> "bytes"
+        is List<*> -> "text-array"
         else -> "text"
     }
 
@@ -36,6 +47,9 @@ object databaseValue {
     fun sqlAsBoolean(value: Any): Boolean = (value as? Boolean) ?: false
 
     fun sqlAsBytes(value: Any): ByteArray = (value as? ByteArray) ?: ByteArray(0)
+
+    fun sqlAsTextList(value: Any): MutableList<String> =
+        ((value as? List<*>)?.map { it.toString() }?.toMutableList()) ?: mutableListOf()
 
     fun rowKeys(raw: Any): MutableList<String> =
         ((raw as? Map<*, *>)?.keys?.map { key -> key.toString() }?.toMutableList())

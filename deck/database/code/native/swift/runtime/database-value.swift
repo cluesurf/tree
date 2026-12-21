@@ -31,6 +31,26 @@ enum databaseValue {
         value as Any
     }
 
+    static func boxUuid(_ value: String) -> Any {
+        value as Any
+    }
+
+    static func boxJsonb(_ value: String) -> Any {
+        value as Any
+    }
+
+    static func boxTimestamp(_ value: String) -> Any {
+        value as Any
+    }
+
+    static func boxTextArray(_ value: SeedList<String>) -> Any {
+        value as Any
+    }
+
+    static func boxUuidArray(_ value: SeedList<String>) -> Any {
+        value as Any
+    }
+
     static func boxNull() -> Any {
         NSNull() as Any
     }
@@ -42,6 +62,7 @@ enum databaseValue {
         if value is Int { return "number" }
         if value is Double { return "float" }
         if value is Data { return "bytes" }
+        if value is SeedList<String> { return "text-array" }
         return "text"
     }
 
@@ -63,6 +84,10 @@ enum databaseValue {
 
     static func sqlAsBytes(_ value: Any) -> Data {
         (value as? Data) ?? Data()
+    }
+
+    static func sqlAsTextList(_ value: Any) -> SeedList<String> {
+        (value as? SeedList<String>) ?? SeedList<String>([])
     }
 
     static func rowKeys(_ raw: Any) -> SeedList<String> {

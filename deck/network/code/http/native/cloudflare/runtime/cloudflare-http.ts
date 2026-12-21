@@ -56,6 +56,10 @@ const cloudflareHttp = {
     return new URL((request as Request).url)
   },
 
+  requestRawUrl: (request: unknown): string => {
+    return String((request as Request).url ?? '/')
+  },
+
   addressPath: (address: unknown): string => {
     return (address as URL).pathname
   },

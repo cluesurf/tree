@@ -26,6 +26,16 @@ const databaseValue = {
 
   boxBytes: (value: Uint8Array): unknown => value,
 
+  boxUuid: (value: string): unknown => value,
+
+  boxJsonb: (value: string): unknown => value,
+
+  boxTimestamp: (value: string): unknown => value,
+
+  boxTextArray: (value: string[]): unknown => value,
+
+  boxUuidArray: (value: string[]): unknown => value,
+
   boxNull: (): unknown => null,
 
   sqlKind: (value: unknown): string => {
@@ -39,10 +49,12 @@ const databaseValue = {
     if (value instanceof Uint8Array || ArrayBuffer.isView(value)) {
       return 'bytes'
     }
+    if (Array.isArray(value)) return 'text-array'
     return 'text'
   },
 
-  sqlAsText: (value: unknown): string => String(value),
+  sqlAsText: (value: unknown): string =>
+    value instanceof Date ? value.toISOString() : String(value),
 
   sqlAsNumber: (value: unknown): number => Number(value),
 
@@ -54,6 +66,9 @@ const databaseValue = {
     value instanceof Uint8Array
       ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
       : new Uint8Array(),
+
+  sqlAsTextList: (value: unknown): string[] =>
+    Array.isArray(value) ? value.map((item) => String(item)) : [],
 
   rowKeys: (raw: unknown): string[] =>
     raw && typeof raw === 'object' ? Object.keys(raw as Record<string, unknown>) : [],

@@ -29,14 +29,29 @@ load @term/base/hash
   find get-or
 
 load @term/base/text
+  find contains
+  find index-of
+  find replace-all
+  find rune-count
   find split
+  find substring
   find to-lower-case
+  find to-upper-case
   find trim
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @term/base/gzip
+  find gzip
 
 load ./http
   find request
   find response
   find header-pair
+  find is-streaming-response
+  find is-upstream-response
   find set-header
 
 load ./cors
@@ -200,6 +215,7 @@ task apply-security-headers
       bind extra-headers, next-extra
       bind stream, res.stream
       bind upstream, res.upstream
+      bind body-bytes, res.body-bytes
 
 # Apply defensive HTTP response headers plus optional CSP
 # (interpolating `csp-nonce` when present), HSTS, and
@@ -251,6 +267,7 @@ task apply-security-headers-with-options
       bind extra-headers, next-extra
       bind stream, res.stream
       bind upstream, res.upstream
+      bind body-bytes, res.body-bytes
 
 # Middleware that attaches `X-Content-Type-Options: nosniff`,
 # `X-Frame-Options: DENY`, and
@@ -521,3 +538,169 @@ task trace-correlation-middleware
                   save answered, set-header(answered, 'traceparent', formatted)
 
           back answered
+
+# Check whether an `Accept-Encoding` header value accepts `gzip`
+# (or `x-gzip`) with a non-zero quality weight.
+task accepts-gzip
+  take accept-encoding, like text
+  like boolean
+
+  case is-equal(trim(accept-encoding), '')
+    back false
+
+  walk split(to-lower-case(accept-encoding), ',')
+    take part
+
+    firm trimmed, trim(part)
+    firm pieces, split(trimmed, ';')
+    firm coding, trim(pieces.get(0))
+    firm is-gzip-token
+      or
+        is-equal(coding, 'gzip')
+        is-equal(coding, 'x-gzip')
+
+    case is-gzip-token
+      flex rejected, false
+      flex index, 0
+
+      walk pieces
+        take piece
+
+        case is-above(index, 0)
+          firm param, replace-all(trim(piece), ' ', '')
+          firm is-zero-q
+            or
+              is-equal(param, 'q=0')
+              is-equal(param, 'q=0.0')
+              is-equal(param, 'q=0.00')
+              is-equal(param, 'q=0.000')
+
+          case is-zero-q
+            save rejected, true
+
+        save index, add(index, 1)
+
+      case not(rejected)
+        back true
+
+  back false
+
+# Compress `res` with pure-Term RFC 1952 gzip (`@term/base/gzip`)
+# when the client advertises `Accept-Encoding: gzip`, the
+# response is a buffered non-SSE, non-encoded body of at least
+# `minimum-bytes` (default 1024), and compression shrinks the
+# payload. Always appends `Vary: Accept-Encoding` when eligible.
+task apply-gzip-compression
+  take req, like request
+  take res, like response
+  take minimum-bytes, like number
+    fall 1024
+  like response
+
+  case is-equal(to-upper-case(trim(req.method)), 'HEAD')
+    back res
+
+  case or(is-streaming-response(res), is-upstream-response(res))
+    back res
+
+  firm skip-status
+    or
+      is-below(res.status, 200)
+      is-equal(res.status, 204)
+      is-equal(res.status, 304)
+
+  case skip-status
+    back res
+
+  sift res.header('content-encoding')
+    case some
+      take existing-encoding
+      firm lowered-encoding, to-lower-case(trim(existing-encoding))
+      firm already-encoded
+        and
+          is-unequal(lowered-encoding, '')
+          is-unequal(lowered-encoding, 'identity')
+
+      case already-encoded
+        back res
+    case none
+      code 0
+
+  sift res.header('content-type')
+    case some
+      take content-type
+      case contains(to-lower-case(content-type), 'text/event-stream')
+        back res
+    case none
+      code 0
+
+  flex accept-value, ''
+
+  sift req.header('accept-encoding')
+    case some
+      take raw-accept
+      save accept-value, raw-accept
+    case none
+      code 0
+
+  case not(accepts-gzip(accept-value))
+    back res
+
+  flex plain-bytes, bytes-from-text(res.body)
+
+  sift res.body-bytes
+    case some
+      take existing-bytes
+      save plain-bytes, existing-bytes
+    case none
+      code 0
+
+  firm plain-length, bytes-length(plain-bytes)
+
+  case is-below(plain-length, minimum-bytes)
+    back res
+
+  firm compressed, gzip(plain-bytes)
+  firm compressed-length, bytes-length(compressed)
+
+  case is-minimum(compressed-length, plain-length)
+    back res
+
+  firm with-vary, append-vary-header(res, 'Accept-Encoding')
+  firm with-encoding, set-header(with-vary, 'Content-Encoding', 'gzip')
+  firm with-length, set-header(with-encoding, 'Content-Length', '{compressed-length}')
+
+  back
+    make response
+      bind status, with-length.status
+      bind body, ''
+      bind headers, with-length.headers
+      bind extra-headers, with-length.extra-headers
+      bind stream, make none
+      bind upstream, with-length.upstream
+      bind body-bytes, make some, bind value, compressed
+
+# Opt-in pure-Term gzip response compression middleware using
+# `@term/base/gzip`. Compresses responses >= `minimum-bytes`
+# (default 1024) when `Accept-Encoding` includes `gzip`,
+# skipping SSE (`text/event-stream`), streaming/upstream, and
+# already-encoded responses.
+task compress-middleware
+  take minimum-bytes, like number
+    fall 1024
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-compress, mark async
+          take incoming, like request
+          take next
+            like task
+              mark async
+              take req, like request
+              like response
+          like response
+
+          firm answered, call next, incoming, wait true
+          back apply-gzip-compression(incoming, answered, minimum-bytes)

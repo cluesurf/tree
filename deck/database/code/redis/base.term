@@ -18,7 +18,12 @@ load @term/base/maybe
   find maybe
 
 load @term/base/text
+  find index-of
+  find rune-count
   find split
+  find starts-with
+  find substring
+  find to-lower-case
 
 load @term/base/text-builder
   find make-text-builder
@@ -149,6 +154,122 @@ task make-command-5, mark private
   arguments.push(fifth)
 
   back make redis-command, bind arguments, arguments
+
+# Parse a `redis://` or `rediss://` URL into a `redis-connection`.
+task parse-redis-url
+  take url, like text
+  like redis-connection
+
+  flex use-tls, false
+  flex rest, url
+  firm lowered, to-lower-case(url)
+
+  fork
+    case starts-with(lowered, 'rediss://')
+      save use-tls, true
+      save rest, substring(url, 9, rune-count(url))
+    case starts-with(lowered, 'redis://')
+      save rest, substring(url, 8, rune-count(url))
+
+  flex database-index, 0
+  firm slash-at, index-of(rest, '/')
+
+  case is-minimum(slash-at, 0)
+    firm db-part, substring(rest, add(slash-at, 1), rune-count(rest))
+    save database-index, decode-integer-text(db-part)
+    save rest, substring(rest, 0, slash-at)
+
+  flex username, ''
+  flex password, ''
+  firm at-index, index-of(rest, '@')
+
+  case is-minimum(at-index, 0)
+    firm auth-part, substring(rest, 0, at-index)
+    save rest, substring(rest, add(at-index, 1), rune-count(rest))
+    firm colon-at, index-of(auth-part, ':')
+
+    fork
+      case is-minimum(colon-at, 0)
+        save username, substring(auth-part, 0, colon-at)
+        save password, substring(auth-part, add(colon-at, 1), rune-count(auth-part))
+      miss
+        save password, auth-part
+
+  flex host, '127.0.0.1'
+  flex port, 6379
+  firm port-colon, index-of(rest, ':')
+
+  fork
+    case is-minimum(port-colon, 0)
+      firm host-piece, substring(rest, 0, port-colon)
+      firm port-piece, substring(rest, add(port-colon, 1), rune-count(rest))
+      case is-unequal(host-piece, '')
+        save host, host-piece
+      firm parsed-port, decode-integer-text(port-piece)
+      case is-above(parsed-port, 0)
+        save port, parsed-port
+    miss
+      case is-unequal(rest, '')
+        save host, rest
+
+  back
+    make redis-connection
+      bind host, host
+      bind port, port
+      bind username, username
+      bind password, password
+      bind database-index, database-index
+      bind use-tls, use-tls
+
+# Build an `AUTH <password>` or `AUTH <username> <password>` RESP
+# command.
+task redis-auth
+  take username, like text
+  take password, like text
+  like redis-command
+
+  case is-unequal(username, '')
+    back
+      make-command-3
+        bind first, 'AUTH'
+        bind second, username
+        bind third, password
+
+  back make-command-2('AUTH', password)
+
+# Build a `SELECT <database-index>` RESP command.
+task redis-select
+  take database-index, like number
+  like redis-command
+
+  back make-command-2('SELECT', '{database-index}')
+
+# Encode the RESP2 `AUTH` handshake command for `connection`, or
+# `''` when no credentials are configured.
+task encode-redis-handshake-auth
+  take connection, like redis-connection
+  like text
+
+  firm has-auth
+    or
+      is-unequal(connection.password, '')
+      is-unequal(connection.username, '')
+
+  case has-auth
+    back encode-resp-command(redis-auth(connection.username, connection.password))
+
+  back ''
+
+# Encode the RESP2 `SELECT <db>` handshake command for
+# `connection`, or `''` when targeting database 0.
+task encode-redis-handshake-select
+  take connection, like redis-connection
+  like text
+
+  case is-above(connection.database-index, 0)
+    back encode-resp-command(redis-select(connection.database-index))
+
+  back ''
 
 # Build a `GET <key>` RESP command.
 task redis-get
@@ -317,8 +438,216 @@ form redis-reply
   link value, like text
   link error-message, like text
 
+# Parsed RESP2 frame offset cursor used by pure-Term RESP2 decoding.
+form resp2-step, mark hide
+  link ok, like boolean
+  link value, like text
+  link error-message, like text
+  link is-null, like boolean
+  link is-json-raw, like boolean
+  link next-offset, like number
+
+# Escape a text value as a JSON string literal for RESP2 array
+# element serialization matching Node and Rust wire output.
+task escape-resp2-json-text, mark private
+  take source, like text
+  like text
+
+  firm builder, make-text-builder()
+  builder.append('"')
+  firm pieces, split(source, '')
+
+  walk pieces
+    take ch
+
+    sift ch
+      case '"'
+        builder.append('\\"')
+      case '\\'
+        builder.append('\\\\')
+      case '\r'
+        builder.append('\\r')
+      case '\n'
+        builder.append('\\n')
+      case '\t'
+        builder.append('\\t')
+      miss
+        builder.append(ch)
+
+  builder.append('"')
+  back builder.finish()
+
+# Decode one complete RESP2 frame (`+`, `-`, `:`, `$`, `*`)
+# starting at `offset` in `raw`.
+task decode-resp2-at
+  mark private
+  mark roam
+  take raw, like text
+  take offset, like number
+  like resp2-step
+
+  firm total, rune-count(raw)
+  firm rest, substring(raw, offset, total)
+  firm crlf, '\r\n'
+  firm line-end, index-of(rest, crlf)
+
+  case is-below(line-end, 0)
+    back
+      make resp2-step
+        bind ok, false
+        bind value, ''
+        bind error-message, 'incomplete RESP2 frame'
+        bind is-null, false
+        bind is-json-raw, false
+        bind next-offset, total
+
+  firm prefix, substring(rest, 0, 1)
+  firm header, substring(rest, 1, line-end)
+  firm after-header, add(offset, add(line-end, 2))
+
+  sift prefix
+    case '+'
+      back
+        make resp2-step
+          bind ok, true
+          bind value, header
+          bind error-message, ''
+          bind is-null, false
+          bind is-json-raw, false
+          bind next-offset, after-header
+
+    case ':'
+      back
+        make resp2-step
+          bind ok, true
+          bind value, header
+          bind error-message, ''
+          bind is-null, false
+          bind is-json-raw, false
+          bind next-offset, after-header
+
+    case '-'
+      back
+        make resp2-step
+          bind ok, false
+          bind value, ''
+          bind error-message, header
+          bind is-null, false
+          bind is-json-raw, false
+          bind next-offset, after-header
+
+    case '$'
+      firm bulk-length, decode-integer-text(header)
+
+      case is-below(bulk-length, 0)
+        back
+          make resp2-step
+            bind ok, true
+            bind value, ''
+            bind error-message, ''
+            bind is-null, true
+            bind is-json-raw, false
+            bind next-offset, after-header
+
+      firm payload-end, add(after-header, bulk-length)
+      firm frame-end, add(payload-end, 2)
+
+      case is-above(frame-end, total)
+        back
+          make resp2-step
+            bind ok, false
+            bind value, ''
+            bind error-message, 'truncated RESP2 bulk string'
+            bind is-null, false
+            bind is-json-raw, false
+            bind next-offset, total
+
+      back
+        make resp2-step
+          bind ok, true
+          bind value, substring(raw, after-header, payload-end)
+          bind error-message, ''
+          bind is-null, false
+          bind is-json-raw, false
+          bind next-offset, frame-end
+
+    case '*'
+      firm count, decode-integer-text(header)
+
+      case is-below(count, 0)
+        back
+          make resp2-step
+            bind ok, true
+            bind value, ''
+            bind error-message, ''
+            bind is-null, true
+            bind is-json-raw, false
+            bind next-offset, after-header
+
+      firm builder, make-text-builder()
+      builder.append('[')
+      flex cursor, after-header
+      flex index, 0
+
+      walk case, is-below(index, count)
+        case is-above(index, 0)
+          builder.append(',')
+
+        firm elem, decode-resp2-at(raw, cursor)
+
+        fork
+          case elem.is-null
+            builder.append('null')
+          case not(elem.ok)
+            firm err-json, escape-resp2-json-text(elem.error-message)
+            builder.append('\{"error":{err-json}\}')
+          case elem.is-json-raw
+            builder.append(elem.value)
+          miss
+            builder.append(escape-resp2-json-text(elem.value))
+
+        save cursor, elem.next-offset
+        save index, add(index, 1)
+
+      builder.append(']')
+
+      back
+        make resp2-step
+          bind ok, true
+          bind value, builder.finish()
+          bind error-message, ''
+          bind is-null, false
+          bind is-json-raw, true
+          bind next-offset, cursor
+
+    miss
+      back
+        make resp2-step
+          bind ok, false
+          bind value, ''
+          bind error-message, 'unexpected RESP2 prefix: {prefix}'
+          bind is-null, false
+          bind is-json-raw, false
+          bind next-offset, after-header
+
+# Decode a raw RESP2 wire reply frame (`+`, `-`, `:`, `$`, `*`)
+# into a typed `redis-reply`. Array replies serialize as JSON
+# arrays matching the Node and Rust wire transports.
+task decode-resp2-reply, mark roam
+  take raw, like text
+  like redis-reply
+
+  firm step, decode-resp2-at(raw, 0)
+
+  back
+    make redis-reply
+      bind ok, step.ok
+      bind value, step.value
+      bind error-message, step.error-message
+
 # Send a `redis-command` to a live Redis or Valkey server over
-# RESP2 TCP/TLS and return a typed `redis-reply`.
+# RESP2 TCP/TLS (performing `AUTH` and `SELECT` handshakes when
+# configured) and return a typed `redis-reply`.
 task send-redis-command
   mark async
   mark roam
@@ -329,6 +658,8 @@ task send-redis-command
   like redis-reply
 
   firm wire, encode-resp-command(command)
+  firm auth-wire, encode-redis-handshake-auth(connection)
+  firm select-wire, encode-redis-handshake-select(connection)
   firm raw
     host-redis-send-resp2
       bind host, connection.host
@@ -336,17 +667,19 @@ task send-redis-command
       bind use-tls, connection.use-tls
       bind wire-payload, wire
       bind timeout-milliseconds, timeout-milliseconds
+      bind database-index, connection.database-index
+      bind auth-wire, auth-wire
+      bind select-wire, select-wire
       wait true
   firm parsed, parse(raw)
   firm ok-flag, as-boolean(get-field(parsed, 'ok'))
 
-  fork test, ok-flag
-    hold
-      back
-        make redis-reply
-          bind ok, true
-          bind value, as-text(get-field(parsed, 'value'))
-          bind error-message, ''
+  case ok-flag
+    back
+      make redis-reply
+        bind ok, true
+        bind value, as-text(get-field(parsed, 'value'))
+        bind error-message, ''
 
   back
     make redis-reply

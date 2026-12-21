@@ -18,6 +18,7 @@ type NodeHttpIncoming = AsyncIterable<Buffer> & {
   complete?: boolean
   headers?: Record<string, string | string[] | undefined>
   rawHeaders?: string[]
+  socket?: { remoteAddress?: string }
   on?: (event: string, listener: (...args: unknown[]) => void) => void
 }
 
@@ -39,7 +40,7 @@ type NodeHttpOutgoing = {
 }
 
 type NodeHttpServerHandle = {
-  listen: (port: number) => NodeHttpServerHandle
+  listen: (port: number, host?: string) => NodeHttpServerHandle
   address: () => string | { port?: number } | null
   close: () => void
   closeIdleConnections?: () => void
@@ -103,13 +104,21 @@ const nodeHttp = (() => {
     listen: (
       run: (incoming: unknown, outgoing: unknown) => Promise<void> | void,
       port: number,
+      host?: string,
     ): NodeHttpServerHandle => {
       const httpMod = getBuiltin('node:http') as NodeHttpModuleBuiltin
-      return httpMod
-        .createServer((incoming, outgoing) => {
-          void run(incoming, outgoing)
-        })
-        .listen(port)
+      const server = httpMod.createServer((incoming, outgoing) => {
+        void run(incoming, outgoing)
+      })
+      return host && host.length > 0 ? server.listen(port, host) : server.listen(port)
+    },
+
+    incomingRemoteAddress: (incoming: unknown): string => {
+      return String((incoming as NodeHttpIncoming).socket?.remoteAddress ?? '')
+    },
+
+    incomingRawUrl: (incoming: unknown): string => {
+      return String((incoming as NodeHttpIncoming).url ?? '/')
     },
 
     isProduction: (): boolean => {
@@ -662,6 +671,7 @@ const nodeHttp = (() => {
       onBegin: () => void,
       onEnd: () => void,
       onReject: () => void,
+      host?: string,
     ): NodeManagedHandle => {
       const httpMod = getBuiltin('node:http') as NodeHttpModuleBuiltin
       let draining = false
@@ -707,7 +717,11 @@ const nodeHttp = (() => {
             }
           })
       })
-      server.listen(port)
+      if (host && host.length > 0) {
+        server.listen(port, host)
+      } else {
+        server.listen(port)
+      }
       const currentPort = (): number => {
         const address = server.address()
         return address !== null && typeof address === 'object' && typeof address.port === 'number'

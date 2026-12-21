@@ -1,4 +1,5 @@
 // Typed PostgreSQL connection pool runtime over Node.js `pg` (`Pool`, loaded dynamically via `import("pg")`).
+// minimal-shim-ok: Node pg.Pool TLS CA, timeout options, INT8 OID 20 parser, and error listeners
 // Reached through `native/node/database/postgres.term`.
 interface PgQueryResult {
   rows?: unknown[]
@@ -8,28 +9,53 @@ interface PgQueryResult {
 interface PgClientLike {
   query: (sql: string, params: unknown[]) => Promise<PgQueryResult>
   release?: (destroy?: boolean) => void
+  on?: (event: string, listener: (...args: unknown[]) => void) => void
 }
 
 interface PgPoolLike {
   query: (sql: string, params: unknown[]) => Promise<PgQueryResult>
   connect?: () => Promise<PgClientLike>
   end?: () => Promise<void>
+  on?: (event: string, listener: (...args: unknown[]) => void) => void
   __termDisposed?: boolean
 }
 
+interface PgPoolOptions {
+  connectionString: string
+  max: number
+  idleTimeoutMillis: number
+  ssl?: { ca: string; rejectUnauthorized: boolean }
+  connectionTimeoutMillis?: number
+  statement_timeout?: number
+  lock_timeout?: number
+  idle_in_transaction_session_timeout?: number
+  options?: string
+}
+
 interface PgPoolCtor {
-  new (options: { connectionString: string; max: number; idleTimeoutMillis: number }): PgPoolLike
+  new (options: PgPoolOptions): PgPoolLike
+}
+
+interface PgTypesLike {
+  setTypeParser?: (oid: number, parser: (value: string) => unknown) => void
 }
 
 interface PgModuleLike {
   Pool?: PgPoolCtor
-  default?: { Pool?: PgPoolCtor }
+  types?: PgTypesLike
+  default?: { Pool?: PgPoolCtor; types?: PgTypesLike }
 }
 
 interface PgPoolDock {
   connectionString: string
   max: number
   idleTimeoutMillis: number
+  sslCaPem: string
+  connectTimeoutMillis: number
+  statementTimeoutMillis: number
+  lockTimeoutMillis: number
+  idleInTransactionTimeoutMillis: number
+  startupOptions: string
   state: string
   generation: number
   pool: PgPoolLike | null
@@ -58,11 +84,27 @@ const postgres = {
     return typeof d?.state === 'string' ? d.state : 'closed'
   },
 
-  makePool: (url: string, limit: number, idle: number): PgPoolDock => {
+  makePool: (
+    url: string,
+    limit: number,
+    idle: number,
+    sslCaPem = '',
+    connectTimeoutMillis = 0,
+    statementTimeoutMillis = 0,
+    lockTimeoutMillis = 0,
+    idleInTransactionTimeoutMillis = 0,
+    startupOptions = '',
+  ): PgPoolDock => {
     const dock: PgPoolDock = {
       connectionString: url,
       max: limit,
       idleTimeoutMillis: idle,
+      sslCaPem,
+      connectTimeoutMillis,
+      statementTimeoutMillis,
+      lockTimeoutMillis,
+      idleInTransactionTimeoutMillis,
+      startupOptions,
       state: 'unopened',
       generation: 0,
       pool: null,
@@ -145,13 +187,37 @@ const postgres = {
             }
             throw new Error("The 'pg' package did not expose Pool")
           }
+          const pgTypes = pgMod?.types ?? pgMod?.default?.types
+          if (typeof pgTypes?.setTypeParser === 'function') {
+            pgTypes.setTypeParser(20, (raw: string) => {
+              const parsed = Number(raw)
+              return Number.isSafeInteger(parsed) ? parsed : BigInt(raw)
+            })
+          }
           let created: PgPoolLike
           try {
-            created = new PoolCtor({
+            const opts: PgPoolOptions = {
               connectionString: this.connectionString,
               max: this.max,
               idleTimeoutMillis: this.idleTimeoutMillis,
-            })
+            }
+            if (this.connectTimeoutMillis > 0) opts.connectionTimeoutMillis = this.connectTimeoutMillis
+            if (this.statementTimeoutMillis > 0) opts.statement_timeout = this.statementTimeoutMillis
+            if (this.lockTimeoutMillis > 0) opts.lock_timeout = this.lockTimeoutMillis
+            if (this.idleInTransactionTimeoutMillis > 0) {
+              opts.idle_in_transaction_session_timeout = this.idleInTransactionTimeoutMillis
+            }
+            if (this.startupOptions) opts.options = this.startupOptions
+            if (!this.connectionString.toLowerCase().includes('sslmode=disable')) {
+              let caPem = this.sslCaPem
+              if (!caPem && typeof process !== 'undefined' && process.env?.PGSSLROOTCERT) {
+                const fsMod = (process as unknown as { getBuiltinModule?: (m: string) => unknown }).getBuiltinModule?.('node:fs') as { readFileSync: (p: string, e: string) => string } | undefined
+                if (fsMod) caPem = fsMod.readFileSync(process.env.PGSSLROOTCERT, 'utf8')
+              }
+              if (caPem) opts.ssl = { ca: caPem, rejectUnauthorized: true }
+            }
+            created = new PoolCtor(opts)
+            created.on?.('error', () => {})
           } catch (ctorError) {
             if (this.generation === myGeneration && this.state === 'opening') {
               this.state = 'unopened'
@@ -250,6 +316,7 @@ const postgres = {
     let client: PgClientLike
     try {
       client = typeof pool.connect === 'function' ? await pool.connect() : pool
+      client.on?.('error', () => {})
     } catch (err) {
       parentDock.checkedOutClients -= 1
       parentDock.notifyDrain?.()
@@ -259,6 +326,12 @@ const postgres = {
       connectionString: parentDock.connectionString,
       max: 1,
       idleTimeoutMillis: 0,
+      sslCaPem: parentDock.sslCaPem,
+      connectTimeoutMillis: parentDock.connectTimeoutMillis,
+      statementTimeoutMillis: parentDock.statementTimeoutMillis,
+      lockTimeoutMillis: parentDock.lockTimeoutMillis,
+      idleInTransactionTimeoutMillis: parentDock.idleInTransactionTimeoutMillis,
+      startupOptions: parentDock.startupOptions,
       state: 'ready',
       generation: parentDock.generation,
       pool: null,

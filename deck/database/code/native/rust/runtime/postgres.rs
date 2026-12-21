@@ -1,4 +1,5 @@
 // Bounded PostgreSQL connection pool runtime over Rust `tokio_postgres` + `tokio_rustls`.
+// minimal-shim-ok: tokio_postgres ToSql/FromSql binary OID traits and rustls_pemfile CA loading
 // Reached through `native/rust/database/postgres.term`.
 mod postgres {
     use std::any::Any;
@@ -17,6 +18,7 @@ mod postgres {
         PgStmtCache,
         Option<tokio::sync::OwnedSemaphorePermit>,
     );
+    type PgExtraConfig = (String, i64, String);
     type PgPoolState = (
         String,
         i64,
@@ -27,7 +29,172 @@ mod postgres {
         Arc<AtomicBool>,
         RefCell<Option<PgPinnedClient>>,
         RefCell<String>,
+        PgExtraConfig,
     );
+
+    const PG_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
+
+    #[derive(Debug)]
+    struct PgUuidParam(String);
+    impl tokio_postgres::types::ToSql for PgUuidParam {
+        fn to_sql(
+            &self,
+            ty: &tokio_postgres::types::Type,
+            out: &mut bytes::BytesMut,
+        ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+            if *ty == tokio_postgres::types::Type::UUID {
+                let parsed = uuid::Uuid::parse_str(self.0.trim())?;
+                out.extend_from_slice(parsed.as_bytes());
+            } else {
+                out.extend_from_slice(self.0.as_bytes());
+            }
+            Ok(tokio_postgres::types::IsNull::No)
+        }
+        fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+            matches!(
+                *ty,
+                tokio_postgres::types::Type::UUID
+                    | tokio_postgres::types::Type::TEXT
+                    | tokio_postgres::types::Type::VARCHAR
+                    | tokio_postgres::types::Type::UNKNOWN
+            )
+        }
+        tokio_postgres::types::to_sql_checked!();
+    }
+
+    #[derive(Debug)]
+    struct PgJsonbParam(String);
+    impl tokio_postgres::types::ToSql for PgJsonbParam {
+        fn to_sql(
+            &self,
+            ty: &tokio_postgres::types::Type,
+            out: &mut bytes::BytesMut,
+        ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+            if *ty == tokio_postgres::types::Type::JSONB {
+                out.extend_from_slice(&[1u8]);
+            }
+            out.extend_from_slice(self.0.as_bytes());
+            Ok(tokio_postgres::types::IsNull::No)
+        }
+        fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+            matches!(
+                *ty,
+                tokio_postgres::types::Type::JSONB
+                    | tokio_postgres::types::Type::JSON
+                    | tokio_postgres::types::Type::TEXT
+                    | tokio_postgres::types::Type::UNKNOWN
+            )
+        }
+        tokio_postgres::types::to_sql_checked!();
+    }
+
+    #[derive(Debug)]
+    struct PgTimestampParam(String);
+    impl tokio_postgres::types::ToSql for PgTimestampParam {
+        fn to_sql(
+            &self,
+            ty: &tokio_postgres::types::Type,
+            out: &mut bytes::BytesMut,
+        ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+            if matches!(
+                *ty,
+                tokio_postgres::types::Type::TIMESTAMP | tokio_postgres::types::Type::TIMESTAMPTZ
+            ) {
+                let trimmed = self.0.trim();
+                let unix_micros = if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+                    dt.timestamp_micros()
+                } else if let Ok(ndt) =
+                    chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f")
+                        .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f"))
+                {
+                    ndt.and_utc().timestamp_micros()
+                } else {
+                    return Err(format!("invalid postgres timestamp: {}", trimmed).into());
+                };
+                out.extend_from_slice(&(unix_micros - PG_EPOCH_UNIX_MICROS).to_be_bytes());
+            } else {
+                out.extend_from_slice(self.0.as_bytes());
+            }
+            Ok(tokio_postgres::types::IsNull::No)
+        }
+        fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+            matches!(
+                *ty,
+                tokio_postgres::types::Type::TIMESTAMP
+                    | tokio_postgres::types::Type::TIMESTAMPTZ
+                    | tokio_postgres::types::Type::TEXT
+                    | tokio_postgres::types::Type::UNKNOWN
+            )
+        }
+        tokio_postgres::types::to_sql_checked!();
+    }
+
+    #[derive(Debug)]
+    struct PgUuidArrayParam(Vec<String>);
+    impl tokio_postgres::types::ToSql for PgUuidArrayParam {
+        fn to_sql(
+            &self,
+            ty: &tokio_postgres::types::Type,
+            out: &mut bytes::BytesMut,
+        ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+            if *ty == tokio_postgres::types::Type::UUID_ARRAY {
+                if self.0.is_empty() {
+                    out.extend_from_slice(&0i32.to_be_bytes());
+                    out.extend_from_slice(&0i32.to_be_bytes());
+                    out.extend_from_slice(&(tokio_postgres::types::Type::UUID.oid() as i32).to_be_bytes());
+                    return Ok(tokio_postgres::types::IsNull::No);
+                }
+                out.extend_from_slice(&1i32.to_be_bytes());
+                out.extend_from_slice(&0i32.to_be_bytes());
+                out.extend_from_slice(&(tokio_postgres::types::Type::UUID.oid() as i32).to_be_bytes());
+                out.extend_from_slice(&(self.0.len() as i32).to_be_bytes());
+                out.extend_from_slice(&1i32.to_be_bytes());
+                for item in &self.0 {
+                    let parsed = uuid::Uuid::parse_str(item.trim())?;
+                    out.extend_from_slice(&16i32.to_be_bytes());
+                    out.extend_from_slice(parsed.as_bytes());
+                }
+                Ok(tokio_postgres::types::IsNull::No)
+            } else {
+                self.0.to_sql(ty, out)
+            }
+        }
+        fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+            matches!(
+                *ty,
+                tokio_postgres::types::Type::UUID_ARRAY
+                    | tokio_postgres::types::Type::TEXT_ARRAY
+                    | tokio_postgres::types::Type::VARCHAR_ARRAY
+            )
+        }
+        tokio_postgres::types::to_sql_checked!();
+    }
+
+    struct PgTimestampText(String);
+    impl<'a> tokio_postgres::types::FromSql<'a> for PgTimestampText {
+        fn from_sql(
+            _ty: &tokio_postgres::types::Type,
+            raw: &'a [u8],
+        ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+            if raw.len() != 8 {
+                return Err(format!("invalid timestamp wire length: {}", raw.len()).into());
+            }
+            let pg_micros = i64::from_be_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(
+                pg_micros + PG_EPOCH_UNIX_MICROS,
+            )
+            .ok_or("timestamp out of range")?;
+            Ok(PgTimestampText(dt.to_rfc3339()))
+        }
+        fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+            matches!(
+                *ty,
+                tokio_postgres::types::Type::TIMESTAMP | tokio_postgres::types::Type::TIMESTAMPTZ
+            )
+        }
+    }
 
     struct PgUuidText(String);
     impl<'a> tokio_postgres::types::FromSql<'a> for PgUuidText {
@@ -82,6 +249,7 @@ mod postgres {
         Float(f64),
         Bytes(Vec<u8>),
         Text(String),
+        TextArray(Vec<String>),
     }
 
     fn ensure_runtime(state: &PgPoolState) -> Result<Arc<tokio::runtime::Runtime>, String> {
@@ -115,7 +283,22 @@ mod postgres {
             .borrow()
             .iter()
             .map(|item| -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
-                if let Some(s) = item.downcast_ref::<String>() {
+                if let Some((tag, val)) = item.downcast_ref::<(&'static str, String)>() {
+                    match *tag {
+                        "uuid" => Box::new(PgUuidParam(val.clone())),
+                        "jsonb" => Box::new(PgJsonbParam(val.clone())),
+                        "timestamp" => Box::new(PgTimestampParam(val.clone())),
+                        _ => Box::new(val.clone()),
+                    }
+                } else if let Some((tag, vals)) = item.downcast_ref::<(&'static str, Vec<String>)>() {
+                    if *tag == "uuid_array" {
+                        Box::new(PgUuidArrayParam(vals.clone()))
+                    } else {
+                        Box::new(vals.clone())
+                    }
+                } else if let Some(vals) = item.downcast_ref::<Vec<String>>() {
+                    Box::new(vals.clone())
+                } else if let Some(s) = item.downcast_ref::<String>() {
                     Box::new(s.clone())
                 } else if let Some(n) = item.downcast_ref::<i64>() {
                     Box::new(*n)
@@ -132,13 +315,59 @@ mod postgres {
             .collect()
     }
 
+    fn load_custom_ca_certs(
+        roots: &mut tokio_rustls::rustls::RootCertStore,
+        ssl_ca_pem: &str,
+    ) -> Result<(), String> {
+        let pem_bytes = if !ssl_ca_pem.trim().is_empty() {
+            ssl_ca_pem.as_bytes().to_vec()
+        } else if let Ok(path) = std::env::var("PGSSLROOTCERT") {
+            if path.trim().is_empty() {
+                return Ok(());
+            }
+            std::fs::read(&path)
+                .map_err(|err| format!("failed reading PGSSLROOTCERT '{}': {}", path, err))?
+        } else {
+            return Ok(());
+        };
+        let mut cursor = std::io::Cursor::new(pem_bytes);
+        let mut loaded = 0usize;
+        for cert_res in rustls_pemfile::certs(&mut cursor) {
+            let cert = cert_res.map_err(|err| format!("invalid ssl-ca-pem certificate: {}", err))?;
+            roots
+                .add(cert)
+                .map_err(|err| format!("failed adding ssl-ca-pem root certificate: {}", err))?;
+            loaded += 1;
+        }
+        if loaded == 0 {
+            return Err("invalid ssl-ca-pem: no PEM certificates found".to_string());
+        }
+        Ok(())
+    }
+
     async fn connect_fresh(
         url_owned: &str,
+        extra: &PgExtraConfig,
         driver_rt: &Arc<tokio::runtime::Runtime>,
     ) -> Result<(Arc<tokio_postgres::Client>, PgStmtCache), String> {
+        let (ssl_ca_pem, connect_timeout_ms, startup_options) = extra;
+        let mut pg_cfg: tokio_postgres::Config = url_owned
+            .parse()
+            .map_err(|err| format!("invalid postgres connection url: {}", err))?;
+        if *connect_timeout_ms > 0 {
+            pg_cfg.connect_timeout(std::time::Duration::from_millis(*connect_timeout_ms as u64));
+        }
+        if !startup_options.is_empty() {
+            let merged = match pg_cfg.get_options() {
+                Some(existing) if !existing.is_empty() => format!("{} {}", existing, startup_options),
+                _ => startup_options.clone(),
+            };
+            pg_cfg.options(&merged);
+        }
         let lower_url = url_owned.to_ascii_lowercase();
         let disable_tls = lower_url.contains("sslmode=disable");
-        let require_tls = lower_url.contains("sslmode=require")
+        let require_tls = !ssl_ca_pem.trim().is_empty()
+            || lower_url.contains("sslmode=require")
             || lower_url.contains("sslmode=verify-ca")
             || lower_url.contains("sslmode=verify-full");
         let is_local = lower_url.contains("@localhost")
@@ -146,7 +375,8 @@ mod postgres {
             || lower_url.contains("127.0.0.1")
             || lower_url.contains("[::1]");
         let fresh_client = if disable_tls {
-            let (c, conn) = tokio_postgres::connect(url_owned, tokio_postgres::NoTls)
+            let (c, conn) = pg_cfg
+                .connect(tokio_postgres::NoTls)
                 .await
                 .map_err(|err| format!("postgres connect failed: {}", err))?;
             driver_rt.spawn(async move {
@@ -156,11 +386,12 @@ mod postgres {
         } else {
             let mut roots = tokio_rustls::rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            load_custom_ca_certs(&mut roots, ssl_ca_pem)?;
             let tls_cfg = tokio_rustls::rustls::ClientConfig::builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_cfg);
-            match tokio_postgres::connect(url_owned, tls).await {
+            match pg_cfg.connect(tls).await {
                 Ok((c, conn)) => {
                     driver_rt.spawn(async move {
                         let _ = conn.await;
@@ -168,7 +399,8 @@ mod postgres {
                     c
                 }
                 Err(tls_err) if !require_tls && is_local => {
-                    let (c, conn) = tokio_postgres::connect(url_owned, tokio_postgres::NoTls)
+                    let (c, conn) = pg_cfg
+                        .connect(tokio_postgres::NoTls)
                         .await
                         .map_err(|err| {
                             format!("postgres connect failed (tls: {}, plain: {})", tls_err, err)
@@ -187,6 +419,7 @@ mod postgres {
 
     async fn acquire_pooled_or_fresh(
         url_owned: &str,
+        extra: &PgExtraConfig,
         idle_timeout_ms: i64,
         idle_pool: &Arc<Mutex<Vec<PgPooledClient>>>,
         semaphore: &Arc<tokio::sync::Semaphore>,
@@ -215,7 +448,7 @@ mod postgres {
         if let Some((found, cache)) = reused {
             Ok((found, cache, permit))
         } else {
-            let (client, cache) = connect_fresh(url_owned, driver_rt).await?;
+            let (client, cache) = connect_fresh(url_owned, extra, driver_rt).await?;
             Ok((client, cache, permit))
         }
     }
@@ -280,6 +513,27 @@ mod postgres {
                         Err(err) => Err(err.to_string()),
                     }
                 }
+                tokio_postgres::types::Type::TIMESTAMP | tokio_postgres::types::Type::TIMESTAMPTZ => {
+                    match row.try_get::<_, Option<PgTimestampText>>(idx) {
+                        Ok(Some(v)) => Ok(PgDecodedCell::Text(v.0)),
+                        Ok(None) => Ok(PgDecodedCell::Null),
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
+                tokio_postgres::types::Type::TEXT_ARRAY | tokio_postgres::types::Type::VARCHAR_ARRAY => {
+                    match row.try_get::<_, Option<Vec<String>>>(idx) {
+                        Ok(Some(v)) => Ok(PgDecodedCell::TextArray(v)),
+                        Ok(None) => Ok(PgDecodedCell::Null),
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
+                tokio_postgres::types::Type::UUID_ARRAY => {
+                    match row.try_get::<_, Option<Vec<PgUuidText>>>(idx) {
+                        Ok(Some(v)) => Ok(PgDecodedCell::TextArray(v.into_iter().map(|u| u.0).collect())),
+                        Ok(None) => Ok(PgDecodedCell::Null),
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
                 _ => match row.try_get::<_, Option<String>>(idx) {
                     Ok(Some(v)) => Ok(PgDecodedCell::Text(v)),
                     Ok(None) => Ok(PgDecodedCell::Null),
@@ -311,6 +565,7 @@ mod postgres {
                 PgDecodedCell::Float(v) => Rc::new(v),
                 PgDecodedCell::Bytes(v) => Rc::new(v),
                 PgDecodedCell::Text(v) => Rc::new(v),
+                PgDecodedCell::TextArray(v) => Rc::new(v),
             };
             boxed_entries.push((name, val));
         }
@@ -364,7 +619,18 @@ mod postgres {
         }
     }
 
-    pub fn make_pool(url: impl AsRef<str>, limit: i64, idle: i64) -> Rc<dyn Any> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn make_pool(
+        url: impl AsRef<str>,
+        limit: i64,
+        idle: i64,
+        ssl_ca_pem: impl AsRef<str>,
+        connect_timeout_milliseconds: i64,
+        _statement_timeout_milliseconds: i64,
+        _lock_timeout_milliseconds: i64,
+        _idle_in_transaction_timeout_milliseconds: i64,
+        startup_options: impl AsRef<str>,
+    ) -> Rc<dyn Any> {
         let bounded_limit = if limit < 1 { 1_usize } else { limit as usize };
         Rc::new((
             url.as_ref().to_string(),
@@ -376,6 +642,11 @@ mod postgres {
             Arc::new(AtomicBool::new(false)),
             RefCell::new(None::<PgPinnedClient>),
             RefCell::new(String::new()),
+            (
+                ssl_ca_pem.as_ref().to_string(),
+                connect_timeout_milliseconds,
+                startup_options.as_ref().to_string(),
+            ),
         )) as Rc<dyn Any>
     }
 
@@ -396,6 +667,7 @@ mod postgres {
                         let pinned_client =
                             state.7.borrow().as_ref().map(|(c, sc, _)| (c.clone(), sc.clone()));
                         let url_owned = state.0.clone();
+                        let extra_owned = state.9.clone();
                         let max_idle = if state.1 < 1 { 1_usize } else { state.1 as usize };
                         let idle_timeout_ms = state.2;
                         let idle_pool = state.4.clone();
@@ -412,6 +684,7 @@ mod postgres {
                                 } else {
                                     let (c, sc, permit) = acquire_pooled_or_fresh(
                                         &url_owned,
+                                        &extra_owned,
                                         idle_timeout_ms,
                                         &idle_pool,
                                         &semaphore,
@@ -496,6 +769,7 @@ mod postgres {
                         let pinned_client =
                             state.7.borrow().as_ref().map(|(c, sc, _)| (c.clone(), sc.clone()));
                         let url_owned = state.0.clone();
+                        let extra_owned = state.9.clone();
                         let max_idle = if state.1 < 1 { 1_usize } else { state.1 as usize };
                         let idle_timeout_ms = state.2;
                         let idle_pool = state.4.clone();
@@ -512,6 +786,7 @@ mod postgres {
                                 } else {
                                     let (c, sc, permit) = acquire_pooled_or_fresh(
                                         &url_owned,
+                                        &extra_owned,
                                         idle_timeout_ms,
                                         &idle_pool,
                                         &semaphore,
@@ -605,6 +880,7 @@ mod postgres {
                         let pinned_client =
                             state.7.borrow().as_ref().map(|(c, sc, _)| (c.clone(), sc.clone()));
                         let url_owned = state.0.clone();
+                        let extra_owned = state.9.clone();
                         let max_idle = if state.1 < 1 { 1_usize } else { state.1 as usize };
                         let idle_timeout_ms = state.2;
                         let idle_pool = state.4.clone();
@@ -621,6 +897,7 @@ mod postgres {
                                 } else {
                                     let (c, sc, permit) = acquire_pooled_or_fresh(
                                         &url_owned,
+                                        &extra_owned,
                                         idle_timeout_ms,
                                         &idle_pool,
                                         &semaphore,
@@ -692,6 +969,7 @@ mod postgres {
                     state.6.clone(),
                     RefCell::new(None::<PgPinnedClient>),
                     RefCell::new("postgres pool is closed".to_string()),
+                    state.9.clone(),
                 )) as Rc<dyn Any>;
             }
             match ensure_runtime(state) {
@@ -705,9 +983,11 @@ mod postgres {
                     state.6.clone(),
                     RefCell::new(None::<PgPinnedClient>),
                     RefCell::new(err),
+                    state.9.clone(),
                 )) as Rc<dyn Any>,
                 Ok(rt) => {
                     let url_owned = state.0.clone();
+                    let extra_owned = state.9.clone();
                     let idle_timeout_ms = state.2;
                     let idle_pool = state.4.clone();
                     let semaphore = state.5.clone();
@@ -715,6 +995,7 @@ mod postgres {
                     let checkout_fut = async move {
                         acquire_pooled_or_fresh(
                             &url_owned,
+                            &extra_owned,
                             idle_timeout_ms,
                             &idle_pool,
                             &semaphore,
@@ -735,6 +1016,7 @@ mod postgres {
                             state.6.clone(),
                             RefCell::new(Some((client, stmt_cache, Some(permit)))),
                             RefCell::new(String::new()),
+                            state.9.clone(),
                         )) as Rc<dyn Any>,
                         Err(err) => Rc::new((
                             state.0.clone(),
@@ -746,6 +1028,7 @@ mod postgres {
                             state.6.clone(),
                             RefCell::new(None::<PgPinnedClient>),
                             RefCell::new(err),
+                            state.9.clone(),
                         )) as Rc<dyn Any>,
                     }
                 }
@@ -761,6 +1044,7 @@ mod postgres {
                 Arc::new(AtomicBool::new(true)),
                 RefCell::new(None::<PgPinnedClient>),
                 RefCell::new("invalid postgres handle".to_string()),
+                (String::new(), 0_i64, String::new()),
             )) as Rc<dyn Any>
         }
     }

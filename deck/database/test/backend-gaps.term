@@ -1,0 +1,308 @@
+# Unit tests for `@tree/database` production backend features:
+# PostgreSQL TLS CA / timeouts / typed OID parameters and
+# Redis/Valkey URL parsing, AUTH/SELECT handshake, and full
+# RESP2 framing.
+
+load @term/base/file/blocking
+  find exists, name file-exists
+  find read, name read-file
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find unwrap-or
+
+load @term/base/text
+  find contains
+
+load @term/base/text-builder
+  find make-text-builder
+
+load @tree/database/postgres
+  find connect-postgres-configuration
+  find format-postgres-startup-options
+  find make-postgres-configuration
+  find postgres-configuration
+
+load @tree/database/value
+  find decode-host-sql-param
+  find encode-postgres-param
+  find encode-sqlite-param
+  find sql-jsonb
+  find sql-param
+  find sql-row
+  find sql-text-array
+  find sql-timestamp
+  find sql-uuid
+  find sql-uuid-array
+
+load @tree/database/redis/base
+  find build-redis-url
+  find decode-resp2-reply
+  find encode-redis-handshake-auth
+  find encode-redis-handshake-select
+  find encode-resp-command
+  find parse-redis-url
+  find redis-auth
+  find redis-connection
+  find redis-select
+
+task read-deck-file
+  take relative-path, like text
+  take workspace-path, like text
+  like text
+
+  case file-exists(relative-path)
+    back read-file(relative-path)
+
+  back read-file(workspace-path)
+
+test 'postgres: configuration supports ssl-ca-pem, timeouts, and startup options with defaults'
+  firm defaults, make-postgres-configuration('postgres://localhost:5432/app')
+
+  want is-equal(defaults.maximum-connections, 10)
+  want is-equal(defaults.idle-timeout-milliseconds, 30000)
+  want is-equal(defaults.ssl-ca-pem, '')
+  want is-equal(defaults.connect-timeout-milliseconds, 0)
+  want is-equal(defaults.statement-timeout-milliseconds, 0)
+  want is-equal(defaults.lock-timeout-milliseconds, 0)
+  want is-equal(defaults.idle-in-transaction-timeout-milliseconds, 0)
+
+  firm configured
+    make postgres-configuration
+      bind url, 'postgres://db.internal:25060/cluesurf?sslmode=verify-full'
+      bind maximum-connections, 24
+      bind idle-timeout-milliseconds, 60000
+      bind ssl-ca-pem, '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----'
+      bind connect-timeout-milliseconds, 5000
+      bind statement-timeout-milliseconds, 15000
+      bind lock-timeout-milliseconds, 3000
+      bind idle-in-transaction-timeout-milliseconds, 20000
+
+  firm options
+    format-postgres-startup-options
+      bind statement-timeout-milliseconds, configured.statement-timeout-milliseconds
+      bind lock-timeout-milliseconds, configured.lock-timeout-milliseconds
+      bind idle-in-transaction-timeout-milliseconds, configured.idle-in-transaction-timeout-milliseconds
+
+  want
+    is-equal
+      options
+      '-c statement_timeout=15000 -c lock_timeout=3000 -c idle_in_transaction_session_timeout=20000'
+  want is-equal(format-postgres-startup-options(0, 0, 0), '')
+
+  firm pool, connect-postgres-configuration(configured)
+
+  want is-equal(pool.pool-state(), 'unopened')
+  pool.close(wait true)
+  want is-equal(pool.pool-state(), 'closed')
+
+  flex rejected-negative, false
+
+  fork
+    mark unsafe
+    firm bad-cfg
+      make postgres-configuration
+        bind url, 'postgres://localhost:5432/app'
+        bind statement-timeout-milliseconds, -1
+
+    connect-postgres-configuration(bad-cfg)
+
+  halt take
+    take problem
+    read problem
+    save rejected-negative, true
+
+  want rejected-negative
+
+test 'postgres: typed uuid, jsonb, timestamp, text-array, and uuid-array parameters encode and decode'
+  firm id-text, '550e8400-e29b-41d4-a716-446655440000'
+  firm json-text, '\{"kind":"page","count":3\}'
+  firm ts-text, '2026-12-21T20:30:00Z'
+
+  flex tags, like list, like text
+    make list
+
+  tags.push('alpha')
+  tags.push('beta')
+
+  flex ids, like list, like text
+    make list
+
+  ids.push(id-text)
+  ids.push('550e8400-e29b-41d4-a716-446655440001')
+
+  firm boxed-uuid, encode-postgres-param(sql-uuid(id-text))
+  firm boxed-jsonb, encode-postgres-param(sql-jsonb(json-text))
+  firm boxed-ts, encode-postgres-param(sql-timestamp(ts-text))
+  firm boxed-tags, encode-postgres-param(sql-text-array(tags))
+  firm boxed-ids, encode-postgres-param(sql-uuid-array(ids))
+
+  firm sqlite-tags, encode-sqlite-param(sql-text-array(tags))
+
+  flex fields
+    like hash
+      like text
+      like sql-param
+    make hash
+
+  fields.set('id', decode-host-sql-param(boxed-uuid))
+  fields.set('payload', decode-host-sql-param(boxed-jsonb))
+  fields.set('created_at', decode-host-sql-param(boxed-ts))
+  fields.set('tags', decode-host-sql-param(boxed-tags))
+  fields.set('ids', decode-host-sql-param(boxed-ids))
+  fields.set('sqlite_tags', decode-host-sql-param(sqlite-tags))
+
+  firm row, make sql-row, bind fields, fields
+
+  want is-equal(unwrap-or(row.get-text('id'), ''), id-text)
+  want is-equal(unwrap-or(row.get-text('payload'), ''), json-text)
+  want is-equal(unwrap-or(row.get-text('created_at'), ''), ts-text)
+  want is-equal(unwrap-or(row.get-text('sqlite_tags'), ''), '["alpha","beta"]')
+
+  flex got-tags, like list, like text
+    make list
+
+  sift row.get-text-array('tags')
+    case some
+      take items
+      save got-tags, items
+    case none
+      code 0
+
+  want is-equal(got-tags.length, 2)
+  want is-equal(got-tags.get(0), 'alpha')
+  want is-equal(got-tags.get(1), 'beta')
+
+  flex got-ids, like list, like text
+    make list
+
+  sift row.get-text-array('ids')
+    case some
+      take items
+      save got-ids, items
+    case none
+      code 0
+
+  want is-equal(got-ids.length, 2)
+  want is-equal(got-ids.get(0), id-text)
+
+test 'postgres: Node and Rust runtime shims enforce TLS CA, timeouts, INT8 OID 20, and error guards'
+  firm node-pg
+    read-deck-file
+      bind relative-path, 'code/native/node/runtime/postgres.ts'
+      bind workspace-path, 'deck/database/code/native/node/runtime/postgres.ts'
+
+  want contains(node-pg, 'setTypeParser(20')
+  want contains(node-pg, 'PGSSLROOTCERT')
+  want contains(node-pg, 'rejectUnauthorized: true')
+  want contains(node-pg, 'connectionTimeoutMillis')
+  want contains(node-pg, 'statement_timeout')
+  want contains(node-pg, 'lock_timeout')
+  want contains(node-pg, 'idle_in_transaction_session_timeout')
+  want contains(node-pg, 'created.on?.(\'error\'')
+  want contains(node-pg, 'client.on?.(\'error\'')
+
+  firm rust-pg
+    read-deck-file
+      bind relative-path, 'code/native/rust/runtime/postgres.rs'
+      bind workspace-path, 'deck/database/code/native/rust/runtime/postgres.rs'
+
+  want contains(rust-pg, 'rustls_pemfile::certs')
+  want contains(rust-pg, 'PGSSLROOTCERT')
+  want contains(rust-pg, 'pg_cfg.connect_timeout')
+  want contains(rust-pg, 'pg_cfg.options')
+  want contains(rust-pg, 'PgUuidParam')
+  want contains(rust-pg, 'PgJsonbParam')
+  want contains(rust-pg, 'PgTimestampParam')
+  want contains(rust-pg, 'PgUuidArrayParam')
+  want contains(rust-pg, 'PgTimestampText')
+  want not(contains(rust-pg, '.expect('))
+
+test 'redis: URL parsing, AUTH/SELECT handshake encoding, and complete RESP2 frame decoding'
+  firm parsed, parse-redis-url('rediss://worker:secret-token@valkey.internal:25061/3')
+
+  want parsed.use-tls
+  want is-equal(parsed.host, 'valkey.internal')
+  want is-equal(parsed.port, 25061)
+  want is-equal(parsed.username, 'worker')
+  want is-equal(parsed.password, 'secret-token')
+  want is-equal(parsed.database-index, 3)
+  want is-equal(build-redis-url(parsed), 'rediss://worker:secret-token@valkey.internal:25061/3')
+
+  firm crlf, '\r\n'
+  firm auth-acl, encode-redis-handshake-auth(parsed)
+  want
+    is-equal
+      auth-acl
+      '*3{crlf}$4{crlf}AUTH{crlf}$6{crlf}worker{crlf}$12{crlf}secret-token{crlf}'
+
+  firm select-db, encode-redis-handshake-select(parsed)
+  want is-equal(select-db, '*2{crlf}$6{crlf}SELECT{crlf}$1{crlf}3{crlf}')
+
+  firm pass-only, parse-redis-url('redis://:onlypass@127.0.0.1:6379/0')
+  want not(pass-only.use-tls)
+  want is-equal(pass-only.username, '')
+  want is-equal(pass-only.password, 'onlypass')
+  want is-equal(encode-redis-handshake-auth(pass-only), '*2{crlf}$4{crlf}AUTH{crlf}$8{crlf}onlypass{crlf}')
+  want is-equal(encode-redis-handshake-select(pass-only), '')
+
+  firm pong, decode-resp2-reply('+PONG{crlf}')
+  want pong.ok
+  want is-equal(pong.value, 'PONG')
+
+  firm err-reply, decode-resp2-reply('-NOAUTH Authentication required.{crlf}')
+  want not(err-reply.ok)
+  want is-equal(err-reply.error-message, 'NOAUTH Authentication required.')
+
+  firm int-reply, decode-resp2-reply(':128{crlf}')
+  want int-reply.ok
+  want is-equal(int-reply.value, '128')
+
+  firm null-bulk, decode-resp2-reply('$-1{crlf}')
+  want null-bulk.ok
+  want is-equal(null-bulk.value, '')
+
+  firm array-raw, '*3{crlf}$3{crlf}foo{crlf}$-1{crlf}:7{crlf}'
+  firm array-reply, decode-resp2-reply(array-raw)
+  want array-reply.ok
+  want is-equal(array-reply.value, '["foo",null,"7"]')
+
+  firm nested-raw, '*2{crlf}*2{crlf}$1{crlf}a{crlf}$1{crlf}b{crlf}+OK{crlf}'
+  firm nested-reply, decode-resp2-reply(nested-raw)
+  want nested-reply.ok
+  want is-equal(nested-reply.value, '[["a","b"],"OK"]')
+
+  # Large >5,000-byte bulk string (regression guard against 4096-byte truncation).
+  firm big-builder, make-text-builder()
+  flex count, 0
+
+  walk case, is-below(count, 500)
+    big-builder.append('0123456789')
+    save count, add(count, 1)
+
+  firm big-text, big-builder.finish()
+  firm big-reply, decode-resp2-reply('$5000{crlf}{big-text}{crlf}')
+  want big-reply.ok
+  want is-equal(big-reply.value, big-text)
+
+  firm rust-redis
+    read-deck-file
+      bind relative-path, 'code/redis/native/rust/runtime/redis-wire.rs'
+      bind workspace-path, 'deck/database/code/redis/native/rust/runtime/redis-wire.rs'
+  want contains(rust-redis, 'tokio_rustls::TlsConnector')
+  want contains(rust-redis, 'BufReader')
+  want contains(rust-redis, 'read_resp2_frame')
+  want not(contains(rust-redis, '[0u8; 4096]'))
+
+  firm node-redis
+    read-deck-file
+      bind relative-path, 'code/redis/native/node/runtime/redis-wire.ts'
+      bind workspace-path, 'deck/database/code/redis/native/node/runtime/redis-wire.ts'
+  want contains(node-redis, 'parseResp2Frame')
+  want contains(node-redis, 'authWire')
+  want contains(node-redis, 'selectWire')

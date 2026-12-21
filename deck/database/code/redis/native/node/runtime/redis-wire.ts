@@ -18,8 +18,9 @@ function acquireRedisSocket(
   port: number,
   useTls: boolean,
   db = 0,
+  authKey = '',
 ): RedisPooledSocket {
-  const key = `${useTls ? 'tls' : 'tcp'}://${host}:${port}/${db}`
+  const key = `${useTls ? 'tls' : 'tcp'}://${host}:${port}/${db}#${authKey}`
   const bucket = redisWirePool.get(key)
   while (bucket && bucket.length > 0) {
     const entry = bucket.pop()!
@@ -103,29 +104,73 @@ function releaseRedisSocket(entry: RedisPooledSocket): void {
   bucket.push(entry)
 }
 
-function findCrlfInChunks(
-  chunks: Buffer[],
-  searchFromByte: number,
-  prevEndedWithCr: boolean,
-): { offset: number; endedWithCr: boolean } {
-  const lastChunk = chunks[chunks.length - 1]!
-  const baseOffset = searchFromByte
-  if (prevEndedWithCr && lastChunk.length > 0 && lastChunk[0] === 0x0a) {
-    return { offset: baseOffset - 1, endedWithCr: false }
+type Resp2Frame =
+  | { kind: 'simple' | 'int' | 'bulk'; value: string }
+  | { kind: 'error'; value: string }
+  | { kind: 'null' }
+  | { kind: 'array'; items: unknown[] }
+
+function findCrlf(buf: Buffer, start: number): number {
+  for (let i = start; i + 1 < buf.length; i++) {
+    if (buf[i] === 0x0d && buf[i + 1] === 0x0a) return i
   }
-  for (let i = 0; i < lastChunk.length - 1; i++) {
-    if (lastChunk[i] === 0x0d && lastChunk[i + 1] === 0x0a) {
-      return { offset: baseOffset + i, endedWithCr: false }
-    }
-  }
-  const endedWithCr =
-    lastChunk.length > 0 && lastChunk[lastChunk.length - 1] === 0x0d
-  return { offset: -1, endedWithCr }
+  return -1
 }
 
-function sendOnPooledSocket(
+function parseResp2Frame(
+  buf: Buffer,
+  offset: number,
+): { frame: Resp2Frame; next: number } | null {
+  const crlf = findCrlf(buf, offset)
+  if (crlf < 0) return null
+  const prefix = buf[offset]
+  const header = buf.subarray(offset + 1, crlf).toString('utf8')
+  const after = crlf + 2
+  if (prefix === 0x2b) return { frame: { kind: 'simple', value: header }, next: after }
+  if (prefix === 0x3a) return { frame: { kind: 'int', value: header }, next: after }
+  if (prefix === 0x2d) return { frame: { kind: 'error', value: header }, next: after }
+  if (prefix === 0x24) {
+    const len = parseInt(header, 10)
+    if (Number.isNaN(len) || len < 0) return { frame: { kind: 'null' }, next: after }
+    const end = after + len + 2
+    if (buf.length < end) return null
+    return { frame: { kind: 'bulk', value: buf.subarray(after, after + len).toString('utf8') }, next: end }
+  }
+  if (prefix === 0x2a) {
+    const count = parseInt(header, 10)
+    if (Number.isNaN(count) || count < 0) return { frame: { kind: 'null' }, next: after }
+    const items: unknown[] = []
+    let cursor = after
+    for (let i = 0; i < count; i++) {
+      const parsed = parseResp2Frame(buf, cursor)
+      if (!parsed) return null
+      cursor = parsed.next
+      if (parsed.frame.kind === 'null') items.push(null)
+      else if (parsed.frame.kind === 'array') items.push(parsed.frame.items)
+      else if (parsed.frame.kind === 'error') items.push({ error: parsed.frame.value })
+      else items.push(parsed.frame.value)
+    }
+    return { frame: { kind: 'array', items }, next: cursor }
+  }
+  return { frame: { kind: 'simple', value: buf.subarray(offset, crlf).toString('utf8') }, next: after }
+}
+
+function encodeResp2ReplyJson(frame: Resp2Frame): { ok: boolean; json: string } {
+  if (frame.kind === 'error') {
+    return { ok: false, json: JSON.stringify({ ok: false, error: frame.value }) }
+  }
+  if (frame.kind === 'null') {
+    return { ok: true, json: JSON.stringify({ ok: true, value: '' }) }
+  }
+  if (frame.kind === 'array') {
+    return { ok: true, json: JSON.stringify({ ok: true, value: JSON.stringify(frame.items) }) }
+  }
+  return { ok: true, json: JSON.stringify({ ok: true, value: frame.value }) }
+}
+
+function sendFramesOnSocket(
   entry: RedisPooledSocket,
-  wirePayload: string,
+  framesToSend: string[],
   timeoutMs: number,
 ): Promise<{ ok: boolean; reply?: string; retryable?: boolean }> {
   const fail = (error: string) => JSON.stringify({ ok: false, error })
@@ -134,13 +179,8 @@ function sendOnPooledSocket(
   return new Promise((resolve) => {
     let settled = false
     let receivedAnyBytes = false
-    const chunks: Buffer[] = []
-    let totalBytes = 0
-    let headerEnd = -1
-    let endedWithCr = false
-    let prefixByte = 0
-    let headerLine = ''
-    let bulkLength = -2
+    let buffered: Buffer = Buffer.alloc(0)
+    let stepIndex = 0
 
     const cleanup = () => {
       socket.removeListener('connect', onConnect)
@@ -164,116 +204,59 @@ function sendOnPooledSocket(
       settled = true
       cleanup()
       entry.broken = true
-      if (!socket.destroyed) {
-        socket.destroy()
-      }
+      if (!socket.destroyed) socket.destroy()
       resolve({ ok: false, reply: fail(error), retryable: allowRetry })
     }
 
-    const assembleBuffer = (): Buffer =>
-      chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes)
-
-    const tryCompleteFrame = (): string | null => {
-      if (headerEnd < 0) return null
-      if (prefixByte === 0x2b || prefixByte === 0x3a) {
-        return JSON.stringify({ ok: true, value: headerLine })
-      }
-      if (prefixByte === 0x2d) {
-        return fail(headerLine)
-      }
-      if (prefixByte === 0x24) {
-        if (bulkLength < 0) {
-          return JSON.stringify({ ok: true, value: '' })
-        }
-        const payloadStart = headerEnd + 2
-        const frameEnd = payloadStart + bulkLength + 2
-        if (totalBytes < frameEnd) return null
-        const full = assembleBuffer()
-        return JSON.stringify({
-          ok: true,
-          value: full
-            .subarray(payloadStart, payloadStart + bulkLength)
-            .toString('utf8'),
-        })
-      }
-      const full = assembleBuffer()
-      return JSON.stringify({ ok: true, value: full.toString('utf8') })
+    const writeCurrent = () => {
+      socket.write(framesToSend[stepIndex]!, 'utf8')
     }
 
     const onConnect = () => {
       entry.connected = true
-      socket.write(wirePayload, 'utf8')
+      writeCurrent()
     }
 
     const onData = (chunk: Buffer) => {
       receivedAnyBytes = true
-      const prevTotal = totalBytes
-      chunks.push(chunk)
-      totalBytes += chunk.length
-      if (headerEnd < 0) {
-        const found = findCrlfInChunks(chunks, prevTotal, endedWithCr)
-        endedWithCr = found.endedWithCr
-        if (found.offset >= 0) {
-          headerEnd = found.offset
-          const headerBuf =
-            chunks.length === 1
-              ? chunks[0]!.subarray(0, headerEnd)
-              : Buffer.concat(chunks, totalBytes).subarray(0, headerEnd)
-          prefixByte = headerBuf.length > 0 ? headerBuf[0]! : 0
-          headerLine =
-            headerBuf.length > 1
-              ? headerBuf.subarray(1).toString('utf8')
-              : ''
-          if (prefixByte === 0x24) {
-            bulkLength = parseInt(headerLine, 10)
-            if (Number.isNaN(bulkLength)) bulkLength = -1
+      buffered = buffered.length === 0 ? chunk : Buffer.concat([buffered, chunk])
+      while (!settled) {
+        const parsed = parseResp2Frame(buffered, 0)
+        if (!parsed) return
+        buffered = parsed.next < buffered.length ? buffered.subarray(parsed.next) : Buffer.alloc(0)
+        const encoded = encodeResp2ReplyJson(parsed.frame)
+        if (stepIndex + 1 < framesToSend.length) {
+          if (!encoded.ok) {
+            finishFail(parsed.frame.kind === 'error' ? parsed.frame.value : 'redis handshake error', false)
+            return
           }
+          stepIndex += 1
+          writeCurrent()
+        } else {
+          finishOk(encoded.json)
+          return
         }
       }
-      const parsed = tryCompleteFrame()
-      if (parsed !== null) {
-        finishOk(parsed)
-      }
     }
 
-    const onTimeout = () => {
-      finishFail('redis socket timeout', false)
-    }
-
-    const onError = (err: Error) => {
-      finishFail(
-        err.message || 'redis socket error',
-        wasReused && !receivedAnyBytes,
-      )
-    }
-
+    const onTimeout = () => finishFail('redis socket timeout', false)
+    const onError = (err: Error) => finishFail(err.message || 'redis socket error', wasReused && !receivedAnyBytes)
     const onEnd = () => {
       if (!settled) {
-        const parsed = tryCompleteFrame()
-        if (parsed !== null) {
+        const parsed = parseResp2Frame(buffered, 0)
+        if (parsed && stepIndex + 1 >= framesToSend.length) {
           settled = true
           cleanup()
           entry.broken = true
-          if (!socket.destroyed) {
-            socket.destroy()
-          }
-          resolve({ ok: true, reply: parsed })
+          if (!socket.destroyed) socket.destroy()
+          resolve({ ok: true, reply: encodeResp2ReplyJson(parsed.frame).json })
           return
         }
-        finishFail(
-          'redis connection closed before reply',
-          wasReused && !receivedAnyBytes,
-        )
+        finishFail('redis connection closed before reply', wasReused && !receivedAnyBytes)
       }
     }
-
     const onClose = () => {
-      if (!settled) {
-        finishFail(
-          'redis connection closed before reply',
-          wasReused && !receivedAnyBytes,
-        )
-      }
+      if (!settled) finishFail('redis connection closed before reply', wasReused && !receivedAnyBytes)
     }
 
     socket.removeAllListeners('error')
@@ -285,7 +268,7 @@ function sendOnPooledSocket(
     socket.on('close', onClose)
 
     if (entry.connected) {
-      socket.write(wirePayload, 'utf8')
+      writeCurrent()
     } else {
       socket.once('connect', onConnect)
     }
@@ -300,14 +283,26 @@ const redisWire = {
     wirePayload: string,
     timeoutMs: number,
     db = 0,
+    authWire = '',
+    selectWire = '',
   ): Promise<string> {
-    const first = acquireRedisSocket(host, port, useTls, db)
-    const outcome = await sendOnPooledSocket(first, wirePayload, timeoutMs)
-    if (outcome.ok || !outcome.retryable) {
-      return outcome.reply!
+    const buildFrames = (reused: boolean): string[] => {
+      if (reused) return [wirePayload]
+      const frames: string[] = []
+      if (authWire) frames.push(authWire)
+      if (selectWire) frames.push(selectWire)
+      else if (db > 0) {
+        const dbStr = String(db)
+        frames.push(`*2\r\n$6\r\nSELECT\r\n$${dbStr.length}\r\n${dbStr}\r\n`)
+      }
+      frames.push(wirePayload)
+      return frames
     }
-    const fresh = acquireRedisSocket(host, port, useTls, db)
-    const retry = await sendOnPooledSocket(fresh, wirePayload, timeoutMs)
+    const first = acquireRedisSocket(host, port, useTls, db, authWire)
+    const outcome = await sendFramesOnSocket(first, buildFrames(first.connected), timeoutMs)
+    if (outcome.ok || !outcome.retryable) return outcome.reply!
+    const fresh = acquireRedisSocket(host, port, useTls, db, authWire)
+    const retry = await sendFramesOnSocket(fresh, buildFrames(fresh.connected), timeoutMs)
     return retry.reply!
   },
 }
