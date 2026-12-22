@@ -1,0 +1,267 @@
+# Comprehensive Khronos Slang grammar test suite covering
+# declarative mine/mint validation, modules, imports, Vulkan/HLSL
+# attributes, generic resources, structs with semantics, functions,
+# control flow, full expression precedence, method calls,
+# parse -> lace -> parse round-trip idempotency, and malformed
+# syntax rejection.
+
+load @term/base/boolean
+  find not
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file-text
+
+load @term/base/text
+  find contains
+
+load @term/grammar/mint
+  find parse-mint-module
+  find validate-mint-module
+
+load ../../code/text/slang/base
+  find make-slang-grammar
+  find parse-slang
+  find parse-slang-strict
+  find render-slang
+  find slang-grammar-engine
+
+task resolve-slang-path, mark private
+  take file-name, like text
+  like text
+
+  firm local-path, 'code/text/slang/{file-name}'
+
+  fork test, path-exists(local-path)
+    hold back local-path
+
+  back 'deck/grammar/code/text/slang/{file-name}'
+
+test 'slang declarative mine and mint modules validate with zero left recursion'
+  firm grammar-source, read-file-text(resolve-slang-path('mine.term'))
+  firm shape-source, read-file-text(resolve-slang-path('mint.term'))
+
+  want hold, contains(grammar-source, 'mine translation-unit')
+  want hold, contains(shape-source, 'mint translation-unit')
+  want hold, is-equal(slang-grammar-engine().left-recursive-rules.length, 0)
+
+  firm parsed, parse-mint-module(shape-source)
+
+  want hold, parsed.is-okay()
+
+  sift parsed.value
+    case some
+      take value, name module
+      want hold, is-equal(validate-mint-module(module).length, 0)
+    case none
+      want hold, false
+
+test 'slang parses and round-trips vertex and fragment shaders with attributes and semantics'
+  firm source
+    text
+      module pbr_shading;
+      import math_common;
+
+      // Uniform and sampled texture resources
+      [[vk::binding(0, 0)]]
+      ConstantBuffer<FrameUniform> frame;
+
+      [[vk::binding(1, 0)]]
+      Texture2D<float4> albedoTexture;
+
+      [[vk::binding(2, 0)]]
+      SamplerState linearSampler;
+
+      public struct FrameUniform \{
+        float4x4 viewProjection;
+        float4 cameraPosition;
+      \};
+
+      struct VertexInput \{
+        float3 position : POSITION;
+        float3 normal : NORMAL;
+        float2 uv : TEXCOORD0;
+      \};
+
+      struct VertexOutput \{
+        float4 position : SV_Position;
+        float3 worldNormal : NORMAL;
+        float2 uv : TEXCOORD0;
+      \};
+
+      [shader("vertex")]
+      VertexOutput vertexMain(VertexInput input) \{
+        VertexOutput output;
+        output.position = mul(frame.viewProjection, float4(input.position, 1.0));
+        output.worldNormal = input.normal;
+        output.uv = input.uv;
+        return output;
+      \}
+
+      [shader("fragment")]
+      float4 fragmentMain(VertexOutput input) : SV_Target \{
+        float4 baseColor = albedoTexture.Sample(linearSampler, input.uv);
+        if (baseColor.a < 0.01) \{
+          discard;
+        \}
+        return baseColor;
+      \}
+
+  firm document, parse-slang(source)
+
+  want hold, document.ok
+  want hold, is-equal(document.problems.length, 0)
+
+  sift document.unit
+    case some
+      take value, name unit
+      want hold, is-equal(unit.declarations.length, 10)
+
+      firm rendered, render-slang(unit)
+      firm reparsed, parse-slang(rendered)
+
+      want hold, reparsed.ok
+      want hold, contains(rendered, 'module pbr_shading;')
+      want hold, contains(rendered, 'import math_common;')
+      want hold, contains(rendered, '[[vk::binding(0, 0)]] ConstantBuffer<FrameUniform> frame;')
+      want hold, contains(rendered, 'Texture2D<float4> albedoTexture;')
+      want hold, contains(rendered, 'float3 position : POSITION;')
+      want hold, contains(rendered, 'float4 position : SV_Position;')
+      want hold, contains(rendered, '[shader("vertex")]')
+      want hold, contains(rendered, '[shader("fragment")]')
+      want hold, contains(rendered, 'albedoTexture.Sample(linearSampler, input.uv)')
+
+      sift reparsed.unit
+        case some
+          take value, name second-unit
+          want hold, is-equal(render-slang(second-unit), rendered)
+        case none
+          want hold, false
+    case none
+      want hold, false
+
+test 'slang parses compute shaders with numthreads, format, control flow, and full expressions'
+  firm source
+    text
+      /* Compute kernel exercising attributes, arrays, loops, and operators */
+      [format("rgba16f")]
+      [[vk::binding(0, 1)]]
+      RWTexture2D<float4> outputImage;
+
+      groupshared float sharedTile[64];
+
+      static float computeWeight(float x, uint mask) \{
+        bool active = (x + 1.0 * 2.0 > 0.5) && !(mask == 0u) || ((mask & 0xFFu) != 0u);
+        float initValues[2] = \{ 0.25f, 0.75f \};
+        float sum = initValues[0] + initValues[1];
+        for (int i = 0; i < 4; i++) \{
+          if (i == 2) \{
+            continue;
+          \} else \{
+            sum += float(i) * 0.5;
+          \}
+        \}
+        int steps = 0;
+        while (steps < 2) \{
+          steps++;
+          if (steps > 1) \{
+            break;
+          \}
+        \}
+        return active ? sum : 0.0;
+      \}
+
+      [shader("compute")]
+      [numthreads(8, 8, 1)]
+      void computeMain(uint3 dispatchId : SV_DispatchThreadID) \{
+        uint idx = (dispatchId.x << 1) | (dispatchId.y & 1u);
+        sharedTile[idx & 63u] = computeWeight(float(idx), 0x0Fu);
+        float value = sharedTile[idx & 63u];
+        outputImage.Store(dispatchId.xy, float4(value, value, value, 1.0));
+        return;
+      \}
+
+  firm strict, parse-slang-strict(source)
+
+  sift strict
+    case okay
+      take value, name unit
+      want hold, is-equal(unit.declarations.length, 4)
+
+      firm rendered, render-slang(unit)
+      firm reparsed, parse-slang(rendered)
+
+      want hold, reparsed.ok
+      want hold, contains(rendered, '[format("rgba16f")] [[vk::binding(0, 1)]] RWTexture2D<float4> outputImage;')
+      want hold, contains(rendered, 'groupshared float sharedTile[64];')
+      want hold, contains(rendered, '[shader("compute")]')
+      want hold, contains(rendered, '[numthreads(8, 8, 1)]')
+      want hold, contains(rendered, 'uint3 dispatchId : SV_DispatchThreadID')
+      want hold, contains(rendered, 'outputImage.Store(dispatchId.xy, float4(value, value, value, 1.0));')
+
+      sift reparsed.unit
+        case some
+          take value, name second-unit
+          want hold, is-equal(render-slang(second-unit), rendered)
+        case none
+          want hold, false
+    case error
+      want hold, false
+
+  firm grammar, make-slang-grammar()
+  firm outcome, grammar.parse(source)
+
+  want hold, outcome.is-okay()
+
+test 'slang handles edge-case for loops, boolean-prefixed identifiers, and prototypes'
+  firm source
+    text
+      float helper(in float trueValue, out float falseFlag);
+
+      void loops() \{
+        int k = 0;
+        for (; k < 3; ) \{
+          k++;
+        \}
+        for (; ; k++) \{
+          break;
+        \}
+        return;
+      \}
+
+  firm document, parse-slang(source)
+
+  want hold, document.ok
+
+  sift document.unit
+    case some
+      take value, name unit
+      want hold, is-equal(unit.declarations.length, 2)
+
+      firm rendered, render-slang(unit)
+
+      want hold, contains(rendered, 'float helper(in float trueValue, out float falseFlag);')
+      want hold, contains(rendered, 'for (; k < 3; )')
+      want hold, contains(rendered, 'for (; ; k++)')
+
+      firm reparsed, parse-slang(rendered)
+      want hold, reparsed.ok
+
+      sift reparsed.unit
+        case some
+          take value, name second-unit
+          want hold, is-equal(render-slang(second-unit), rendered)
+        case none
+          want hold, false
+    case none
+      want hold, false
+
+test 'slang rejects malformed declarations, unclosed blocks, missing semicolons, and broken attributes'
+  want hold, not(parse-slang('void main() \{ float x = 1.0 \}').ok)
+  want hold, not(parse-slang('void main() \{ float x = 1.0;').ok)
+  want hold, not(parse-slang('struct Broken \{ float3 pos : POSITION;').ok)
+  want hold, not(parse-slang('[[vk::binding(0, 0)] ConstantBuffer<Frame> f;').ok)
+  want hold, not(parse-slang('[shader("vertex"] void main() \{ return; \}').ok)
+  want hold, not(parse-slang('[shader(] void main() \{ return; \}').ok)
+  want hold, not(parse-slang('module missing_semi').ok)
+  want hold, not(parse-slang('void f() \{ float x = 1.0 + ; \}').ok)
