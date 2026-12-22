@@ -1,0 +1,276 @@
+# Pure-Term OpenPBR surface BRDF module: GGX + height-correlated Smith G,
+# Fdez-Aguera multi-scattering energy compensation, Burley diffuse,
+# Toksvig screen-space normal-derivative roughness AA, botanical chlorophyll
+# subsurface translucency, and Split-Sum HDRI IBL evaluation.
+mark stable
+
+load @term/base/list
+  find list
+  find push
+
+load @term/base/maybe
+  find maybe
+
+load @tree/grammar/text/slang/form
+  find slang-declaration
+  find slang-expression
+  find slang-parameter
+  find slang-statement
+  find slang-struct-field
+  find slang-unit
+
+load ./ast
+  find add-e
+  find bin
+  find call-1
+  find call-2
+  find call-3
+  find decl-fn
+  find decl-import
+  find decl-module
+  find decl-struct
+  find div-e
+  find field-pub
+  find grp
+  find id
+  find lit-float
+  find lit-raw-float
+  find make-unit
+  find mcall-3
+  find mem
+  find mul-e
+  find param-plain
+  find stmt-add-assign
+  find stmt-if
+  find stmt-ret
+  find stmt-var
+  find sub-e
+  find ty
+  find ty-gen
+  find un
+
+task make-openpbr-shader-unit
+  like slang-unit
+
+  flex decls, make list
+
+  push(decls, decl-module('openpbr'))
+  push(decls, decl-import('common'))
+
+  # SurfaceSample
+  flex surf-fields, make list
+
+  push(surf-fields, field-pub('float3', 'albedo'))
+  push(surf-fields, field-pub('float3', 'normal'))
+  push(surf-fields, field-pub('float3', 'geometricNormal'))
+  push(surf-fields, field-pub('float', 'metallic'))
+  push(surf-fields, field-pub('float', 'roughness'))
+  push(surf-fields, field-pub('float', 'occlusion'))
+  push(surf-fields, field-pub('float', 'translucency'))
+  push(decls, decl-struct(true, 'SurfaceSample', surf-fields))
+
+  # filterRoughnessWithNormalDerivatives (Toksvig / Kaplanyan specular AA)
+  flex tok-params, make list
+
+  push(tok-params, param-plain(ty('float'), 'roughness'))
+  push(tok-params, param-plain(ty('float3'), 'worldNormal'))
+
+  flex tok-body, make list
+
+  push(tok-body, stmt-var('float3', 'dndu', call-1('ddx', id('worldNormal'))))
+  push(tok-body, stmt-var('float3', 'dndv', call-1('ddy', id('worldNormal'))))
+  push
+    tok-body
+    stmt-var
+      'float'
+      'variance'
+      mul-e(lit-float(0.25), grp(add-e(call-2('dot', id('dndu'), id('dndu')), call-2('dot', id('dndv'), id('dndv')))))
+  push(tok-body, stmt-var('float', 'kernelRoughness2', call-2('min', mul-e(lit-float(2.0), id('variance')), lit-float(0.18))))
+  push(tok-body, stmt-var('float', 'alpha', mul-e(id('roughness'), id('roughness'))))
+  push(tok-body, stmt-var('float', 'filteredAlpha', call-1('saturate', add-e(id('alpha'), id('kernelRoughness2')))))
+  push(tok-body, stmt-ret(call-3('clamp', call-1('sqrt', id('filteredAlpha')), lit-raw-float('0.045'), lit-float(0.99))))
+  push(decls, decl-fn(make list, true, ty('float'), 'filterRoughnessWithNormalDerivatives', tok-params, make none, tok-body))
+
+  # distributionGgx
+  flex ggx-params, make list
+
+  push(ggx-params, param-plain(ty('float'), 'ndoth'))
+  push(ggx-params, param-plain(ty('float'), 'alpha'))
+
+  flex ggx-body, make list
+
+  push(ggx-body, stmt-var('float', 'a2', mul-e(id('alpha'), id('alpha'))))
+  push(ggx-body, stmt-var('float', 'denom', add-e(mul-e(mul-e(id('ndoth'), id('ndoth')), grp(sub-e(id('a2'), lit-float(1.0)))), lit-float(1.0))))
+  push(ggx-body, stmt-ret(div-e(id('a2'), call-2('max', mul-e(mul-e(id('PI'), id('denom')), id('denom')), lit-raw-float('1e-6')))))
+  push(decls, decl-fn(make list, false, ty('float'), 'distributionGgx', ggx-params, make none, ggx-body))
+
+  # geometrySmithCorrelated
+  flex geom-params, make list
+
+  push(geom-params, param-plain(ty('float'), 'ndotv'))
+  push(geom-params, param-plain(ty('float'), 'ndotl'))
+  push(geom-params, param-plain(ty('float'), 'alpha'))
+
+  flex geom-body, make list
+
+  push(geom-body, stmt-var('float', 'a2', mul-e(id('alpha'), id('alpha'))))
+  push
+    geom-body
+    stmt-var
+      'float'
+      'lambdaV'
+      mul-e(id('ndotl'), call-1('sqrt', add-e(mul-e(mul-e(id('ndotv'), id('ndotv')), grp(sub-e(lit-float(1.0), id('a2')))), id('a2'))))
+  push
+    geom-body
+    stmt-var
+      'float'
+      'lambdaL'
+      mul-e(id('ndotv'), call-1('sqrt', add-e(mul-e(mul-e(id('ndotl'), id('ndotl')), grp(sub-e(lit-float(1.0), id('a2')))), id('a2'))))
+  push(geom-body, stmt-ret(div-e(lit-float(0.5), call-2('max', add-e(id('lambdaV'), id('lambdaL')), lit-raw-float('1e-6')))))
+  push(decls, decl-fn(make list, false, ty('float'), 'geometrySmithCorrelated', geom-params, make none, geom-body))
+
+  # fresnelSchlick
+  flex fres-params, make list
+
+  push(fres-params, param-plain(ty('float'), 'cosTheta'))
+  push(fres-params, param-plain(ty('float3'), 'f0'))
+
+  flex fres-body, make list
+
+  push(fres-body, stmt-var('float', 'factor', call-2('pow', call-1('saturate', sub-e(lit-float(1.0), id('cosTheta'))), lit-float(5.0))))
+  push(fres-body, stmt-ret(add-e(id('f0'), mul-e(grp(sub-e(lit-float(1.0), id('f0'))), id('factor')))))
+  push(decls, decl-fn(make list, false, ty('float3'), 'fresnelSchlick', fres-params, make none, fres-body))
+
+  # evaluateDirectOpenPbr
+  flex direct-params, make list
+
+  push(direct-params, param-plain(ty('SurfaceSample'), 'surface'))
+  push(direct-params, param-plain(ty('float3'), 'viewDir'))
+  push(direct-params, param-plain(ty('float3'), 'lightDir'))
+  push(direct-params, param-plain(ty('float3'), 'lightRadiance'))
+  push(direct-params, param-plain(ty('float'), 'shadowVisibility'))
+
+  flex direct-body, make list
+
+  push(direct-body, stmt-var('float3', 'n', mem(id('surface'), 'normal')))
+  push(direct-body, stmt-var('float', 'ndotv', call-2('max', call-2('dot', id('n'), id('viewDir')), lit-raw-float('1e-4'))))
+  push(direct-body, stmt-var('float', 'ndotl', call-1('saturate', call-2('dot', id('n'), id('lightDir')))))
+  push(direct-body, stmt-var('float3', 'f0', call-3('lerp', call-1('float3', lit-float(0.04)), mem(id('surface'), 'albedo'), mem(id('surface'), 'metallic'))))
+  push(direct-body, stmt-var('float', 'alpha', call-2('max', mul-e(mem(id('surface'), 'roughness'), mem(id('surface'), 'roughness')), lit-raw-float('0.002'))))
+  push(direct-body, stmt-var('float3', 'directResult', call-1('float3', lit-float(0.0))))
+
+  flex lit-branch, make list
+
+  push(lit-branch, stmt-var('float3', 'halfVec', call-1('normalize', add-e(id('viewDir'), id('lightDir')))))
+  push(lit-branch, stmt-var('float', 'ndoth', call-1('saturate', call-2('dot', id('n'), id('halfVec')))))
+  push(lit-branch, stmt-var('float', 'vdoth', call-1('saturate', call-2('dot', id('viewDir'), id('halfVec')))))
+  push(lit-branch, stmt-var('float', 'd', call-2('distributionGgx', id('ndoth'), id('alpha'))))
+  push(lit-branch, stmt-var('float', 'vis', call-3('geometrySmithCorrelated', id('ndotv'), id('ndotl'), id('alpha'))))
+  push(lit-branch, stmt-var('float3', 'f', call-2('fresnelSchlick', id('vdoth'), id('f0'))))
+  push(lit-branch, stmt-var('float3', 'specular', mul-e(mul-e(id('d'), id('vis')), id('f'))))
+  push(lit-branch, stmt-var('float', 'fd90', add-e(lit-float(0.5), mul-e(mul-e(lit-float(2.0), mem(id('surface'), 'roughness')), mul-e(id('vdoth'), id('vdoth'))))))
+  push(lit-branch, stmt-var('float', 'lightScatter', add-e(lit-float(1.0), mul-e(grp(sub-e(id('fd90'), lit-float(1.0))), call-2('pow', sub-e(lit-float(1.0), id('ndotl')), lit-float(5.0))))))
+  push(lit-branch, stmt-var('float', 'viewScatter', add-e(lit-float(1.0), mul-e(grp(sub-e(id('fd90'), lit-float(1.0))), call-2('pow', sub-e(lit-float(1.0), id('ndotv')), lit-float(5.0))))))
+  push(lit-branch, stmt-var('float3', 'kD', mul-e(grp(sub-e(call-1('float3', lit-float(1.0)), id('f'))), grp(sub-e(lit-float(1.0), mem(id('surface'), 'metallic'))))))
+  push(lit-branch, stmt-var('float3', 'diffuse', mul-e(mul-e(mul-e(mul-e(id('kD'), mem(id('surface'), 'albedo')), id('INV_PI')), id('lightScatter')), id('viewScatter'))))
+  push(lit-branch, stmt-add-assign(id('directResult'), mul-e(mul-e(mul-e(grp(add-e(id('diffuse'), id('specular'))), id('lightRadiance')), id('ndotl')), id('shadowVisibility'))))
+  push(direct-body, stmt-if(bin('&&', bin('>', id('ndotl'), lit-float(0.0)), bin('>', id('shadowVisibility'), lit-raw-float('0.001'))), lit-branch))
+
+  # Botanical subsurface leaf translucency
+  flex trans-branch, make list
+
+  push(trans-branch, stmt-var('float', 'backDot', call-1('saturate', call-2('dot', id('viewDir'), add-e(un('-', id('lightDir')), mul-e(id('n'), lit-float(0.35)))))))
+  push(trans-branch, stmt-var('float', 'forwardPhase', add-e(mul-e(call-2('pow', id('backDot'), lit-float(3.0)), lit-float(0.85)), lit-float(0.22))))
+  push(trans-branch, stmt-var('float', 'wrapLight', call-1('saturate', div-e(grp(add-e(call-2('dot', un('-', id('n')), id('lightDir')), lit-float(0.45))), lit-float(1.45)))))
+  push(trans-branch, stmt-var('float3', 'chlorophyllTint', mul-e(mem(id('surface'), 'albedo'), call-3('float3', lit-float(1.35), lit-float(1.28), lit-float(0.55)))))
+  push(trans-branch, stmt-var('float', 'transmitVis', call-3('lerp', lit-float(0.35), lit-float(1.0), id('shadowVisibility'))))
+  push
+    trans-branch
+    stmt-add-assign
+      id('directResult')
+      mul-e
+        mul-e
+          mul-e
+            mul-e
+              mul-e(mul-e(id('chlorophyllTint'), id('lightRadiance')), mem(id('surface'), 'translucency'))
+              id('forwardPhase')
+            id('wrapLight')
+          id('transmitVis')
+        lit-float(0.65)
+  push(direct-body, stmt-if(bin('>', mem(id('surface'), 'translucency'), lit-float(0.01)), trans-branch))
+  push(direct-body, stmt-ret(id('directResult')))
+  push(decls, decl-fn(make list, true, ty('float3'), 'evaluateDirectOpenPbr', direct-params, make none, direct-body))
+
+  # evaluateIblOpenPbr
+  flex ibl-params, make list
+
+  push(ibl-params, param-plain(ty('SurfaceSample'), 'surface'))
+  push(ibl-params, param-plain(ty('float3'), 'viewDir'))
+  push(ibl-params, param-plain(ty-gen('Texture2D', 'float4'), 'tIrradiance'))
+  push(ibl-params, param-plain(ty-gen('Texture2D', 'float4'), 'tPrefilter'))
+  push(ibl-params, param-plain(ty-gen('Texture2D', 'float4'), 'tBrdfLut'))
+  push(ibl-params, param-plain(ty('SamplerState'), 'sEnv'))
+  push(ibl-params, param-plain(ty('SamplerState'), 'sClamp'))
+  push(ibl-params, param-plain(ty('float'), 'iblIntensity'))
+  push(ibl-params, param-plain(ty('float'), 'maxMipLevel'))
+
+  flex ibl-body, make list
+
+  push(ibl-body, stmt-var('float3', 'n', mem(id('surface'), 'normal')))
+  push(ibl-body, stmt-var('float', 'ndotv', call-2('max', call-2('dot', id('n'), id('viewDir')), lit-raw-float('1e-4'))))
+  push(ibl-body, stmt-var('float3', 'reflectDir', call-2('reflect', un('-', id('viewDir')), id('n'))))
+  push(ibl-body, stmt-var('float3', 'f0', call-3('lerp', call-1('float3', lit-float(0.04)), mem(id('surface'), 'albedo'), mem(id('surface'), 'metallic'))))
+  push(ibl-body, stmt-var('float2', 'brdf', mem(mcall-3(id('tBrdfLut'), 'SampleLevel', id('sClamp'), call-2('float2', id('ndotv'), mem(id('surface'), 'roughness')), lit-float(0.0)), 'rg')))
+  push(ibl-body, stmt-var('float3', 'fssEss', add-e(mul-e(id('f0'), mem(id('brdf'), 'x')), mem(id('brdf'), 'y'))))
+  push(ibl-body, stmt-var('float', 'ess', add-e(mem(id('brdf'), 'x'), mem(id('brdf'), 'y'))))
+  push(ibl-body, stmt-var('float', 'ems', call-2('max', sub-e(lit-float(1.0), id('ess')), lit-float(0.0))))
+  push(ibl-body, stmt-var('float3', 'fAvg', add-e(id('f0'), div-e(grp(sub-e(lit-float(1.0), id('f0'))), lit-float(21.0)))))
+  push(ibl-body, stmt-var('float3', 'fmsEms', div-e(mul-e(mul-e(id('ems'), id('fssEss')), id('fAvg')), call-2('max', sub-e(call-1('float3', lit-float(1.0)), mul-e(id('fAvg'), id('ems'))), call-1('float3', lit-raw-float('1e-4'))))))
+  push(ibl-body, stmt-var('float3', 'irradiance', mem(mcall-3(id('tIrradiance'), 'SampleLevel', id('sEnv'), call-1('directionToEquirectUv', id('n')), lit-float(0.0)), 'rgb')))
+  push(ibl-body, stmt-var('float', 'mipLevel', call-3('clamp', mul-e(mem(id('surface'), 'roughness'), id('maxMipLevel')), lit-float(0.0), id('maxMipLevel'))))
+  push(ibl-body, stmt-var('float3', 'prefilteredColor', mem(mcall-3(id('tPrefilter'), 'SampleLevel', id('sEnv'), call-1('directionToEquirectUv', id('reflectDir')), id('mipLevel')), 'rgb')))
+  push(ibl-body, stmt-var('float3', 'kD', mul-e(grp(sub-e(lit-float(1.0), mem(id('surface'), 'metallic'))), call-2('max', sub-e(call-1('float3', lit-float(1.0)), grp(add-e(id('fssEss'), id('fmsEms')))), call-1('float3', lit-float(0.0))))))
+  push(ibl-body, stmt-var('float3', 'diffuseIbl', mul-e(mul-e(id('kD'), mem(id('surface'), 'albedo')), id('irradiance'))))
+  push(ibl-body, stmt-var('float3', 'specularIbl', mul-e(id('prefilteredColor'), grp(add-e(id('fssEss'), id('fmsEms'))))))
+  push
+    ibl-body
+    stmt-var
+      'float'
+      'specOcclusion'
+      call-1
+        'saturate'
+        add-e
+          sub-e
+            call-2
+              'pow'
+              add-e(id('ndotv'), mem(id('surface'), 'occlusion'))
+              call-1('exp2', sub-e(mul-e(lit-float(-16.0), mem(id('surface'), 'roughness')), lit-float(1.0)))
+            lit-float(1.0)
+          mem(id('surface'), 'occlusion')
+  push(ibl-body, stmt-var('float3', 'foliageAmbient', call-1('float3', lit-float(0.0))))
+
+  flex fol-amb-branch, make list
+
+  push(fol-amb-branch, stmt-var('float3', 'backIrradiance', mem(mcall-3(id('tIrradiance'), 'SampleLevel', id('sEnv'), call-1('directionToEquirectUv', un('-', id('n'))), lit-float(0.0)), 'rgb')))
+  push
+    fol-amb-branch
+    stmt-add-assign
+      id('foliageAmbient')
+      mul-e
+        mul-e
+          mul-e(mul-e(mem(id('surface'), 'albedo'), call-3('float3', lit-float(1.15), lit-float(1.12), lit-float(0.72))), id('backIrradiance'))
+          mem(id('surface'), 'translucency')
+        lit-float(0.28)
+  push(ibl-body, stmt-if(bin('>', mem(id('surface'), 'translucency'), lit-float(0.01)), fol-amb-branch))
+  push
+    ibl-body
+    stmt-ret
+      mul-e
+        grp
+          add-e
+            add-e(mul-e(id('diffuseIbl'), mem(id('surface'), 'occlusion')), mul-e(id('specularIbl'), id('specOcclusion')))
+            id('foliageAmbient')
+        id('iblIntensity')
+  push(decls, decl-fn(make list, true, ty('float3'), 'evaluateIblOpenPbr', ibl-params, make none, ibl-body))
+
+  back make-unit(decls)
