@@ -681,20 +681,22 @@ impl Renderer3d {
         let view_proj = camera.view_projection(aspect);
         let inv_view_proj = view_proj.inverse();
 
-        let focus_near = camera.position + camera.forward() * 5.0;
-        let light_vp_0 = build_directional_light_matrix(focus_near, ibl.sun_direction, 9.5);
-        let light_vp_1 = build_directional_light_matrix(Vec3::new(0.0, 1.0, -1.5), ibl.sun_direction, 26.0);
+        let focus_near = camera.position + camera.forward() * 5.5;
+        let light_vp_0 = build_directional_light_matrix(focus_near, ibl.sun_direction, 11.5);
+        let light_vp_1 = build_directional_light_matrix(Vec3::new(0.0, 2.0, -8.0), ibl.sun_direction, 38.0);
 
+        // Crisp high-altitude Cascade alpine afternoon Rayleigh atmospheric haze
+        let alpine_fog = Vec3::new(0.54, 0.70, 0.90).lerp(ibl.fog_color, 0.20);
         let frame_uniform = FrameUniform {
             view_projection: view_proj.to_cols_array_2d(),
             inverse_view_projection: inv_view_proj.to_cols_array_2d(),
             light_view_projection_0: light_vp_0.to_cols_array_2d(),
             light_view_projection_1: light_vp_1.to_cols_array_2d(),
             camera_position: [camera.position.x, camera.position.y, camera.position.z, time_seconds],
-            sun_direction: [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z, 5.85],
-            sun_color: [ibl.sun_color.x, ibl.sun_color.y, ibl.sun_color.z, 0.58],
-            fog_color: [ibl.fog_color.x, ibl.fog_color.y, ibl.fog_color.z, 0.005],
-            render_params: [1.12, 11.0, 0.00045, (PREFILTER_MIP_COUNT - 1) as f32],
+            sun_direction: [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z, 6.45],
+            sun_color: [ibl.sun_color.x, ibl.sun_color.y, ibl.sun_color.z, 0.60],
+            fog_color: [alpine_fog.x, alpine_fog.y, alpine_fog.z, 0.00058],
+            render_params: [1.08, 13.0, 0.00045, (PREFILTER_MIP_COUNT - 1) as f32],
             viewport_size: [
                 targets.width as f32,
                 targets.height as f32,
@@ -838,7 +840,7 @@ impl Renderer3d {
             shadow_pass.set_bind_group(2, &self.cascade_bind_groups[cascade_index], &[]);
 
             for batch in &scene.batches {
-                if cascade_index == 1 && batch.asset_index >= 3 {
+                if cascade_index == 1 && batch.asset_index >= 9 {
                     continue;
                 }
                 let asset = &scene.assets[batch.asset_index];
@@ -891,7 +893,7 @@ impl Renderer3d {
 
             main_pass.set_bind_group(0, &frame_bg, &[]);
 
-            // Ground terrain (opaque)
+            // Ground terrain (opaque displaced pine-needle floor)
             main_pass.set_pipeline(&self.scene_opaque_pipeline);
             main_pass.set_bind_group(1, &scene.terrain_material.bind_group, &[]);
             main_pass.set_vertex_buffer(0, scene.terrain_primitive.vertex_buffer.slice(..));
@@ -901,6 +903,26 @@ impl Renderer3d {
                 wgpu::IndexFormat::Uint32,
             );
             main_pass.draw_indexed(0..scene.terrain_primitive.index_count, 0, 0..1);
+
+            // Real USGS 3DEP Mount Shasta + Shastina volcano massif (4,312m summit)
+            main_pass.set_bind_group(1, &scene.massif_material.bind_group, &[]);
+            main_pass.set_vertex_buffer(0, scene.massif_primitive.vertex_buffer.slice(..));
+            main_pass.set_vertex_buffer(1, scene.terrain_instance_buffer.slice(..));
+            main_pass.set_index_buffer(
+                scene.massif_primitive.index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            main_pass.draw_indexed(0..scene.massif_primitive.index_count, 0, 0..1);
+
+            // Glistening Mount Shasta snowmelt creek water surface
+            main_pass.set_bind_group(1, &scene.creek_material.bind_group, &[]);
+            main_pass.set_vertex_buffer(0, scene.creek_primitive.vertex_buffer.slice(..));
+            main_pass.set_vertex_buffer(1, scene.terrain_instance_buffer.slice(..));
+            main_pass.set_index_buffer(
+                scene.creek_primitive.index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            main_pass.draw_indexed(0..scene.creek_primitive.index_count, 0, 0..1);
 
             // Opaque scanned assets first (trunks, branches, stumps, mossy boulders)
             for batch in &scene.batches {

@@ -6,6 +6,7 @@ mod render_graph;
 mod renderer_2d;
 mod renderer_3d;
 mod scene;
+mod shasta_dem;
 mod video;
 
 use anyhow::{Context, Result};
@@ -37,6 +38,9 @@ struct CliOptions {
     hud_enabled: bool,
     polyhaven_root: PathBuf,
     terrain_pbr_directory: PathBuf,
+    shasta_dem_path: PathBuf,
+    dark_rock_directory: PathBuf,
+    snow_directory: PathBuf,
     crowmark_font_path: PathBuf,
 }
 
@@ -47,11 +51,20 @@ fn parse_cli_options() -> CliOptions {
         width: 1600,
         height: 900,
         frames_per_second: 60,
-        seconds: 5.0,
+        seconds: 20.0,
         hud_enabled: true,
         polyhaven_root: PathBuf::from("/Users/lancepollard/base/land/asset/polyhaven"),
         terrain_pbr_directory: PathBuf::from(
-            "/Volumes/Data/datasets/polyhaven-shasta-natural-2k/forest_leaves_04",
+            "/Volumes/Data/datasets/polyhaven-shasta-natural-2k/forest_ground_04",
+        ),
+        shasta_dem_path: PathBuf::from(
+            "/Users/lancepollard/base/crew/cluesurf/deck/term/deck/tree/case/shasta/code/shasta-dem.term",
+        ),
+        dark_rock_directory: PathBuf::from(
+            "/Volumes/Data/datasets/polyhaven-shasta-natural-2k/dark_rock",
+        ),
+        snow_directory: PathBuf::from(
+            "/Volumes/Data/datasets/polyhaven-nature-textures/snow_02",
         ),
         crowmark_font_path: PathBuf::from(
             "/Users/lancepollard/base/crew/cluesurf/mesh/base/site/public/CrowMark.otf",
@@ -225,7 +238,7 @@ impl InteractiveApp {
         let hdri_path = self
             .options
             .polyhaven_root
-            .join("hdris/epping_forest_01_2k.hdr");
+            .join("hdris/drakensberg_solitary_mountain_puresky_2k.hdr");
         let ibl = build_ibl_from_hdri(&device, &queue, &hdri_path)?;
         let scene = WoodlandScene::load(
             &device,
@@ -234,9 +247,12 @@ impl InteractiveApp {
             &defaults,
             &self.options.polyhaven_root,
             &self.options.terrain_pbr_directory,
+            &self.options.shasta_dem_path,
+            &self.options.dark_rock_directory,
+            &self.options.snow_directory,
         )?;
 
-        self.window = Some(window);
+        self.window = Some(window.clone());
         self.surface = Some(surface);
         self.surface_config = Some(surface_config);
         self.device = Some(device);
@@ -246,6 +262,11 @@ impl InteractiveApp {
         self.renderer_2d = Some(renderer_2d);
         self.ibl = Some(ibl);
         self.scene = Some(scene);
+        println!(
+            "Native Metal window ready: {}x{} ({:?})",
+            size.width, size.height, format
+        );
+        window.request_redraw();
         Ok(())
     }
 }
@@ -255,13 +276,21 @@ impl ApplicationHandler for InteractiveApp {
         if self.window.is_none() {
             let attrs = Window::default_attributes()
                 .with_title("ClueSurf Unified Graphics Engine (Term -> Slang -> wgpu + Vello)")
-                .with_inner_size(LogicalSize::new(1440.0, 900.0));
+                .with_inner_size(LogicalSize::new(1280.0, 720.0));
             let window = Arc::new(
                 event_loop
                     .create_window(attrs)
                     .expect("Create native Metal window"),
             );
             self.init_gpu(window).expect("Initialize GPU engine");
+        } else if let Some(ref window) = self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(ref window) = self.window {
+            window.request_redraw();
         }
     }
 
@@ -358,6 +387,13 @@ impl ApplicationHandler for InteractiveApp {
                     let frame = match surface.get_current_texture() {
                         wgpu::CurrentSurfaceTexture::Success(tex)
                         | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                        wgpu::CurrentSurfaceTexture::Outdated
+                        | wgpu::CurrentSurfaceTexture::Lost => {
+                            if let Some(cfg) = self.surface_config.as_ref() {
+                                surface.configure(device, cfg);
+                            }
+                            return;
+                        }
                         _ => return,
                     };
                     let view = frame
@@ -418,7 +454,9 @@ fn main() -> Result<()> {
         let renderer_3d = Renderer3d::new(&device, wgpu::TextureFormat::Rgba8Unorm);
         let mut renderer_2d = VelloOverlayRenderer::new(&device, &options.crowmark_font_path)?;
         let defaults = DefaultTextures::new(&device, &queue);
-        let hdri_path = options.polyhaven_root.join("hdris/epping_forest_01_2k.hdr");
+        let hdri_path = options
+            .polyhaven_root
+            .join("hdris/drakensberg_solitary_mountain_puresky_2k.hdr");
         let ibl = build_ibl_from_hdri(&device, &queue, &hdri_path)?;
         let scene = WoodlandScene::load(
             &device,
@@ -427,6 +465,9 @@ fn main() -> Result<()> {
             &defaults,
             &options.polyhaven_root,
             &options.terrain_pbr_directory,
+            &options.shasta_dem_path,
+            &options.dark_rock_directory,
+            &options.snow_directory,
         )?;
 
         if let Some(ref audit_dir) = options.audit_directory {

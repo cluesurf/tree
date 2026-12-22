@@ -485,6 +485,7 @@ pub fn load_gltf_asset(
     material_bgl: &wgpu::BindGroupLayout,
     defaults: &DefaultTextures,
     path: &Path,
+    mesh_filter: Option<&[usize]>,
 ) -> Result<LoadedGltfAsset> {
     let (document, buffers, images) =
         gltf::import(path).with_context(|| format!("Importing glTF {}", path.display()))?;
@@ -507,7 +508,10 @@ pub fn load_gltf_asset(
             || lower_name.contains("fern")
             || lower_name.contains("shrub")
             || lower_name.contains("foliage")
-            || lower_name.contains("grass");
+            || lower_name.contains("grass")
+            || lower_name.contains("twig")
+            || lower_name.contains("needle")
+            || lower_name.contains("moss");
 
         let is_alpha_masked = match material.alpha_mode() {
             gltf::material::AlphaMode::Mask => true,
@@ -727,7 +731,12 @@ pub fn load_gltf_asset(
     let mut mesh_primitive_ranges = Vec::new();
     let mut mesh_min_y = Vec::new();
 
-    for mesh in document.meshes() {
+    for (mesh_index, mesh) in document.meshes().enumerate() {
+        if let Some(allowed) = mesh_filter {
+            if !allowed.contains(&mesh_index) {
+                continue;
+            }
+        }
         let start_index = primitives.len();
         let mut overall_min_y = f32::INFINITY;
 
@@ -820,17 +829,35 @@ pub fn load_gltf_asset(
     })
 }
 
-/// Smooth rolling woodland terrain elevation function (used for exact object grounding and floor mesh).
-pub fn woodland_terrain_height(x: f32, z: f32) -> f32 {
-    let dist = (x * x + z * z).sqrt();
-    let gentle_undulation =
-        (x * 0.14).sin() * (z * 0.12).cos() * 0.24 + ((x * 0.31 + z * 0.23).sin()) * 0.08;
-    let outer = (dist - 9.0).max(0.0);
-    let hillside_bowl = (outer * outer * 0.0032).min(1.25);
-    gentle_undulation + hillside_bowl
+/// Centerline X coordinate of the snowmelt mountain creek meandering through the Mount Shasta glade
+/// and curving naturally behind the forested right bend past z = -18m so it never ends in bare ground.
+pub fn shasta_creek_center_x(z: f32) -> f32 {
+    let bend = (-18.0 - z).max(0.0);
+    4.5 + 1.85 * (z * 0.07 + 0.35).sin() + 0.72 * (z * 0.15 - 0.5).sin() + bend * bend * 0.018
 }
 
-/// Builds a high-resolution real-PBR displaced woodland floor using Poly Haven `forest_leaves_04` maps.
+/// Smooth Mount Shasta lower-montane terrain elevation with carved glacial snowmelt creek and gentle forested valley.
+pub fn woodland_terrain_height(x: f32, z: f32) -> f32 {
+    let gentle_undulation =
+        (x * 0.09).sin() * (z * 0.08).cos() * 0.24 + ((x * 0.21 + z * 0.17).sin()) * 0.08;
+
+    // Gentle valley flanks rising softly beneath the conifer treeline (never bare towering mud berms)
+    let lateral = (x.abs() - 24.0).max(0.0);
+    let valley_flanks = (lateral * lateral * 0.0014).min(4.2);
+
+    // Carve crisp natural snowmelt creek channel
+    let creek_x = shasta_creek_center_x(z);
+    let dist_to_creek = (x - creek_x).abs();
+    let half_width = 1.48f32;
+    let t = (dist_to_creek / half_width).clamp(0.0, 1.0);
+    let smooth_bank = t * t * (3.0 - 2.0 * t);
+    let creek_active = if z > -58.0 && z < 60.0 { 1.0 } else { 0.0 };
+    let creek_carve = (1.0 - smooth_bank) * 0.58 * creek_active;
+
+    gentle_undulation + valley_flanks - creek_carve
+}
+
+/// Builds a high-resolution real-PBR displaced Mount Shasta pine-needle forest floor (`forest_ground_04`).
 pub fn build_woodland_terrain(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -838,12 +865,17 @@ pub fn build_woodland_terrain(
     defaults: &DefaultTextures,
     pbr_directory: &Path,
 ) -> Result<(GpuMeshPrimitive, GpuMaterial)> {
-    let grid_res = 160u32;
-    let half_extent = 34.0f32;
-    let uv_repeat = 26.0f32;
+    let grid_res = 200u32;
+    let half_extent = 135.0f32;
+    let uv_repeat = 58.0f32;
 
-    // Optional real micro-displacement map from Poly Haven `forest_leaves_04_disp_2k.png`
-    let disp_path = pbr_directory.join("forest_leaves_04_disp_2k.png");
+    // Real micro-displacement map from NAS `forest_ground_04` or `forest_leaves_04`
+    let stem = if pbr_directory.join("forest_ground_04_diff_2k.jpg").exists() {
+        "forest_ground_04"
+    } else {
+        "forest_leaves_04"
+    };
+    let disp_path = pbr_directory.join(format!("{stem}_disp_2k.png"));
     let disp_img = image::open(&disp_path).ok().map(|i| i.to_luma8());
 
     let mut vertices = Vec::with_capacity(((grid_res + 1) * (grid_res + 1)) as usize);
@@ -861,7 +893,7 @@ pub fn build_woodland_terrain(
                 let px = ((du * (disp.width() as f32)) as u32).min(disp.width() - 1);
                 let py = ((dv * (disp.height() as f32)) as u32).min(disp.height() - 1);
                 let sample = (disp.get_pixel(px, py)[0] as f32) / 255.0;
-                y += (sample - 0.5) * 0.065;
+                y += (sample - 0.5) * 0.06;
             }
 
             let eps = 0.25;
@@ -907,10 +939,10 @@ pub fn build_woodland_terrain(
     });
     queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(&indices));
 
-    let diff_path = pbr_directory.join("forest_leaves_04_diff_2k.jpg");
-    let nor_path = pbr_directory.join("forest_leaves_04_nor_gl_2k.jpg");
-    let rough_path = pbr_directory.join("forest_leaves_04_rough_2k.jpg");
-    let ao_path = pbr_directory.join("forest_leaves_04_ao_2k.jpg");
+    let diff_path = pbr_directory.join(format!("{stem}_diff_2k.jpg"));
+    let nor_path = pbr_directory.join(format!("{stem}_nor_gl_2k.jpg"));
+    let rough_path = pbr_directory.join(format!("{stem}_rough_2k.jpg"));
+    let ao_path = pbr_directory.join(format!("{stem}_ao_2k.jpg"));
 
     let mut owned_textures = Vec::new();
     let diff_tex = load_image_texture(device, queue, &diff_path, true, false).ok();
@@ -945,8 +977,8 @@ pub fn build_woodland_terrain(
     }
 
     let uniform = MaterialUniform {
-        base_color_factor: [0.92, 0.90, 0.86, 1.0],
-        pbr_factors: [0.0, 0.92, 1.15, 0.95],
+        base_color_factor: [0.58, 0.56, 0.50, 1.0],
+        pbr_factors: [0.0, 0.94, 1.25, 0.98],
         foliage_params: [0.0, 0.0, 0.0, 0.0],
         emissive_factor: [0.0, 0.0, 0.0, 1.0],
     };
@@ -1016,4 +1048,164 @@ pub fn build_woodland_terrain(
     };
 
     Ok((primitive, material))
+}
+
+/// Builds a reflective crystal-clear Mount Shasta snowmelt creek water surface ribbon following `shasta_creek_center_x`.
+pub fn build_shasta_creek_water(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    material_bgl: &wgpu::BindGroupLayout,
+    defaults: &DefaultTextures,
+) -> (GpuMeshPrimitive, GpuMaterial) {
+    let seg_z = 160u32;
+    let seg_x = 8u32;
+    let z_min = -54.0f32;
+    let z_max = 52.0f32;
+    let half_w = 1.24f32;
+
+    let mut vertices = Vec::with_capacity(((seg_z + 1) * (seg_x + 1)) as usize);
+    for iz in 0..=seg_z {
+        let vz = (iz as f32) / (seg_z as f32);
+        let z = z_min + (z_max - z_min) * vz;
+        let cx = shasta_creek_center_x(z);
+        // Water surface sits cleanly ~0.35m below surrounding bank level so it never floats on dirt
+        let bank_y = 0.5
+            * (woodland_terrain_height(cx - 2.0, z) + woodland_terrain_height(cx + 2.0, z));
+        let water_y = bank_y - 0.35;
+
+        for ix in 0..=seg_x {
+            let ux = (ix as f32) / (seg_x as f32);
+            let x = cx + (ux * 2.0 - 1.0) * half_w;
+            vertices.push(Vertex {
+                position: [x, water_y, z],
+                normal: [0.0, 1.0, 0.0],
+                tangent: [1.0, 0.0, 0.0, 1.0],
+                uv: [ux * 1.4, vz * 24.0],
+            });
+        }
+    }
+
+    let mut indices = Vec::with_capacity((seg_z * seg_x * 6) as usize);
+    let stride = seg_x + 1;
+    for iz in 0..seg_z {
+        for ix in 0..seg_x {
+            let i0 = iz * stride + ix;
+            let i1 = i0 + 1;
+            let i2 = i0 + stride;
+            let i3 = i2 + 1;
+            indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+        }
+    }
+
+    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("creek.water.vertices"),
+        size: (vertices.len() * std::mem::size_of::<Vertex>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+
+    let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("creek.water.indices"),
+        size: (indices.len() * std::mem::size_of::<u32>()) as u64,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(&indices));
+
+    // Seamless 256x256 micro-ripple tangent normal map for crisp mountain stream reflections
+    let n_size = 256u32;
+    let mut ripple_rgba = vec![0u8; (n_size * n_size * 4) as usize];
+    for py in 0..n_size {
+        let v = (py as f32) / (n_size as f32) * std::f32::consts::TAU;
+        for px in 0..n_size {
+            let u = (px as f32) / (n_size as f32) * std::f32::consts::TAU;
+            let dx = (u * 3.0 + v * 2.0).cos() * 0.14
+                + (u * 7.0 - v * 5.0).cos() * 0.09
+                + (u * 13.0 + v * 9.0).sin() * 0.05;
+            let dy = (v * 4.0 - u * 2.0).cos() * 0.12
+                + (v * 9.0 + u * 6.0).sin() * 0.08
+                + (v * 15.0 - u * 11.0).cos() * 0.04;
+            let n = Vec3::new(-dx, -dy, 1.0).normalize();
+            let dst = ((py * n_size + px) * 4) as usize;
+            ripple_rgba[dst] = ((n.x * 0.5 + 0.5) * 255.0) as u8;
+            ripple_rgba[dst + 1] = ((n.y * 0.5 + 0.5) * 255.0) as u8;
+            ripple_rgba[dst + 2] = ((n.z * 0.5 + 0.5) * 255.0) as u8;
+            ripple_rgba[dst + 3] = 255;
+        }
+    }
+    let ripple_tex = upload_rgba8_mipmapped(
+        device,
+        queue,
+        "creek.water.ripple_normal",
+        n_size,
+        n_size,
+        &ripple_rgba,
+        false,
+        true,
+    );
+    let ripple_view = ripple_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let uniform = MaterialUniform {
+        base_color_factor: [0.014, 0.032, 0.034, 1.0],
+        pbr_factors: [0.0, 0.09, 1.2, 1.0],
+        foliage_params: [0.0, 0.0, 0.0, 0.0],
+        emissive_factor: [0.0, 0.0, 0.0, 1.0],
+    };
+    let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("creek.water.uniform"),
+        size: std::mem::size_of::<MaterialUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("creek.water.bg"),
+        layout: material_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&defaults.white_srgb_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&ripple_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&defaults.white_linear_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&defaults.white_linear_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::Sampler(&defaults.material_sampler),
+            },
+        ],
+    });
+
+    let primitive = GpuMeshPrimitive {
+        vertex_buffer,
+        index_buffer,
+        index_count: indices.len() as u32,
+        material_index: 0,
+        min_bounds: Vec3::new(-4.0, -2.0, z_min),
+        max_bounds: Vec3::new(12.0, 4.0, z_max),
+    };
+    let material = GpuMaterial {
+        name: "shasta_snowmelt_creek_water".to_string(),
+        bind_group,
+        is_alpha_masked: false,
+        double_sided: false,
+        _textures: vec![ripple_tex],
+        _uniform_buffer: uniform_buffer,
+    };
+    (primitive, material)
 }

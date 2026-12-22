@@ -11,40 +11,40 @@ pub struct CameraPreset {
 pub fn woodland_presets() -> Vec<CameraPreset> {
     vec![
         CameraPreset {
-            name: "Woodland Clearing",
-            position: Vec3::new(0.35, 1.52, 5.35),
-            target: Vec3::new(0.0, 1.02, -1.2),
-            fov_degrees: 44.0,
+            name: "Mount Shasta Vista",
+            position: Vec3::new(-0.85, 2.15, 9.2),
+            target: Vec3::new(3.2, 14.5, -110.0),
+            fov_degrees: 46.0,
         },
         CameraPreset {
-            name: "Mossy Stump and Ferns",
-            position: Vec3::new(-1.62, 0.96, 1.92),
-            target: Vec3::new(0.05, 0.36, -0.02),
-            fov_degrees: 42.0,
-        },
-        CameraPreset {
-            name: "Sunlit Canopy Backlit",
-            position: Vec3::new(1.35, 1.28, 2.35),
-            target: Vec3::new(-1.45, 3.35, -2.55),
+            name: "Alpine Aerial Overview",
+            position: Vec3::new(-4.5, 11.8, 22.5),
+            target: Vec3::new(7.0, 19.5, -135.0),
             fov_degrees: 48.0,
         },
         CameraPreset {
+            name: "Snowmelt Creek and Log",
+            position: Vec3::new(2.15, 1.38, 4.45),
+            target: Vec3::new(4.15, 0.35, -3.5),
+            fov_degrees: 44.0,
+        },
+        CameraPreset {
+            name: "Pine and Fern Glade",
+            position: Vec3::new(-2.15, 1.15, 2.65),
+            target: Vec3::new(-0.15, 0.42, -0.15),
+            fov_degrees: 42.0,
+        },
+        CameraPreset {
             name: "Botanical Macro",
-            position: Vec3::new(-0.94, 0.64, 1.08),
-            target: Vec3::new(-0.08, 0.30, 0.08),
-            fov_degrees: 36.0,
+            position: Vec3::new(-1.12, 0.56, 1.14),
+            target: Vec3::new(-0.28, 0.34, 0.32),
+            fov_degrees: 35.0,
         },
         CameraPreset {
-            name: "Mossy Boulders Trail",
-            position: Vec3::new(3.15, 1.24, 3.35),
-            target: Vec3::new(-0.25, 0.72, -0.35),
-            fov_degrees: 45.0,
-        },
-        CameraPreset {
-            name: "Woodland Overview",
-            position: Vec3::new(5.6, 3.5, 7.1),
-            target: Vec3::new(0.0, 1.05, -0.8),
-            fov_degrees: 46.0,
+            name: "Cascade Conifer Canopy",
+            position: Vec3::new(-2.4, 1.4, 3.2),
+            target: Vec3::new(-5.8, 12.5, -8.5),
+            fov_degrees: 50.0,
         },
     ]
 }
@@ -74,8 +74,8 @@ impl InteractiveCamera {
             yaw: 0.0,
             pitch: 0.0,
             fov_degrees: preset.fov_degrees,
-            near: 0.05,
-            far: 220.0,
+            near: 0.03,
+            far: 2600.0,
             active_preset_name: preset.name.to_string(),
             move_forward: false,
             move_backward: false,
@@ -180,25 +180,104 @@ impl InteractiveCamera {
         self.projection_matrix(aspect) * self.view_matrix()
     }
 
-    /// Smooth cinematic orbit and glide trajectory for deterministic video recording.
+    /// Continuous 20-second multiscale-to-macro Mount Shasta spline flight:
+    /// Cascade aerial vista (4,312m summit) -> towering conifers & snowmelt creek ->
+    /// sunlit fern/bunchgrass clearing -> 35 cm botanical macro (pine needles, moss, stump, flowers).
     pub fn evaluate_cinema_path(t_normalized: f32) -> Self {
         let t = t_normalized.clamp(0.0, 1.0);
-        // Smooth S-curve easing along unobstructed sunlit clearing arc
-        let ease = t * t * (3.0 - 2.0 * t);
-        let angle = -0.42 + ease * 0.96;
-        let radius = 5.15 - (ease * std::f32::consts::PI).sin() * 1.65;
-        let elevation = 1.52 - (ease * std::f32::consts::PI).sin() * 0.36;
-        let position = Vec3::new(angle.sin() * radius, elevation, angle.cos() * radius + 0.15);
-        let target = Vec3::new(
-            -0.15 + ease * 0.28,
-            0.78 + (ease * std::f32::consts::PI).sin() * 0.25,
-            -0.35,
-        );
+
+        struct Keyframe {
+            t: f32,
+            pos: Vec3,
+            target: Vec3,
+            fov: f32,
+        }
+
+        let keys = [
+            Keyframe {
+                t: 0.00,
+                pos: Vec3::new(-4.5, 11.8, 22.5),
+                target: Vec3::new(7.5, 19.5, -135.0),
+                fov: 48.0,
+            },
+            Keyframe {
+                t: 0.24,
+                pos: Vec3::new(0.8, 5.4, 13.5),
+                target: Vec3::new(4.2, 10.5, -80.0),
+                fov: 46.0,
+            },
+            Keyframe {
+                t: 0.50,
+                pos: Vec3::new(2.35, 2.15, 6.4),
+                target: Vec3::new(2.2, 1.15, -8.0),
+                fov: 44.0,
+            },
+            Keyframe {
+                t: 0.74,
+                pos: Vec3::new(-1.85, 1.25, 2.75),
+                target: Vec3::new(-0.18, 0.45, 0.05),
+                fov: 41.0,
+            },
+            Keyframe {
+                t: 0.90,
+                pos: Vec3::new(-1.18, 0.62, 1.24),
+                target: Vec3::new(-0.28, 0.36, 0.34),
+                fov: 36.0,
+            },
+            Keyframe {
+                t: 1.00,
+                pos: Vec3::new(-0.96, 0.48, 0.96),
+                target: Vec3::new(-0.34, 0.35, 0.42),
+                fov: 33.0,
+            },
+        ];
+
+        let mut seg = 0usize;
+        while seg + 1 < keys.len() - 1 && t > keys[seg + 1].t {
+            seg += 1;
+        }
+        let k0 = &keys[seg.saturating_sub(1)];
+        let k1 = &keys[seg];
+        let k2 = &keys[(seg + 1).min(keys.len() - 1)];
+        let k3 = &keys[(seg + 2).min(keys.len() - 1)];
+
+        let span = (k2.t - k1.t).max(1e-4);
+        let u = ((t - k1.t) / span).clamp(0.0, 1.0);
+        let u2 = u * u;
+        let u3 = u2 * u;
+
+        let catmull = |p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3| -> Vec3 {
+            0.5 * ((2.0 * p1)
+                + (-p0 + p2) * u
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
+        };
+        let catmull_f = |p0: f32, p1: f32, p2: f32, p3: f32| -> f32 {
+            0.5 * ((2.0 * p1)
+                + (-p0 + p2) * u
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
+        };
+
+        let position = catmull(k0.pos, k1.pos, k2.pos, k3.pos);
+        let target = catmull(k0.target, k1.target, k2.target, k3.target);
+        let fov_degrees = catmull_f(k0.fov, k1.fov, k2.fov, k3.fov).clamp(30.0, 52.0);
+
+        let stage_name = if t < 0.25 {
+            "Mount Shasta Aerial Vista"
+        } else if t < 0.52 {
+            "Cascade Conifer Valley"
+        } else if t < 0.78 {
+            "Snowmelt Creek and Glade"
+        } else {
+            "Botanical Macro Study"
+        };
+
         let preset = CameraPreset {
-            name: "Cinema Glide",
+            name: stage_name,
             position,
             target,
-            fov_degrees: 44.0,
+            fov_degrees,
         };
         Self::from_preset(&preset)
     }
