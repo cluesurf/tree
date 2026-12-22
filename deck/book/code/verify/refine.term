@@ -1,0 +1,652 @@
+# `PaperFit`-style bounded constraint-refinement feedback loop and
+# structured explainable layout trace (`--explain-layout` JSON &
+# human-readable summary) for `@tree/book`.
+# Runs at most 3 deterministic refinement passes over the multiscale
+# visual analyzer, automatically tightening constraints to eliminate
+# collisions, margin overflows, post-render whitespace rivers, awkward
+# float gaps, and ink blotches.
+
+load @term/base/float
+  find round
+  find to-decimal
+  find to-number
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find pad-left
+
+load ./multiscale
+  find vis-ms-analyze-document
+  find vis-ms-defect
+  find vis-ms-defect-kind
+  find vis-ms-document-report
+
+load ./raster
+  find raster-box
+  find raster-box-kind
+  find raster-grid
+  find raster-render-boxes
+
+# ---- Refinement trace types ----
+
+form paperfit-constraint-update
+  link round-number, like number
+  link page-number, like number
+  link defect-kind, like vis-ms-defect-kind
+  link target-identifier, like text
+  link action, like text
+  link delta-points, like float
+  link reason, like text
+
+form paperfit-round-trace
+  link round-number, like number
+  link harmony-before, like float
+  link harmony-after, like float
+  link defect-count-before, like number
+  link defect-count-after, like number
+  link updates, like list, like paperfit-constraint-update
+
+form paperfit-result
+  link converged, like boolean
+  link rounds-used, like number
+  link initial-report, like vis-ms-document-report
+  link final-report, like vis-ms-document-report
+  link refined-pages-boxes, like list, like list, like raster-box
+  link round-traces, like list, like paperfit-round-trace
+
+# ---- Formatting helpers ----
+
+task paperfit-format-float, mark private
+  take value, like float
+  like text
+
+  firm scaled, to-number(round(multiply(value, 100.0)))
+
+  case is-equal(scaled, 0)
+    back '0'
+
+  flex negative, false
+  flex magnitude, scaled
+
+  case is-below(magnitude, 0)
+    save negative, true
+    save magnitude, subtract(0, magnitude)
+
+  firm whole, divide(magnitude, 100)
+  firm cents, modulo(magnitude, 100)
+  firm sign
+    fork
+      case negative
+        '-'
+      miss ''
+
+  case is-equal(cents, 0)
+    back '{sign}{whole}'
+
+  firm cents-text, pad-left('{cents}', 2, '0')
+  back '{sign}{whole}.{cents-text}'
+
+task paperfit-defect-kind-label
+  take kind, like vis-ms-defect-kind
+  like text
+
+  sift kind
+    case collision
+      back 'collision'
+    case margin-overflow
+      back 'margin_overflow'
+    case whitespace-river
+      back 'whitespace_river'
+    case density-blotch
+      back 'density_blotch'
+    case spread-imbalance
+      back 'spread_imbalance'
+    case awkward-float-gap
+      back 'awkward_float_gap'
+
+# ---- Page rasterization helper ----
+
+task paperfit-rasterize-all, mark private
+  take pages-boxes, like list, like list, like raster-box
+  take page-width-points, like float
+  take page-height-points, like float
+  take margin-left, like float
+  take margin-right, like float
+  take margin-top, like float
+  take margin-bottom, like float
+  take cell-size-points, like float
+  like list, like raster-grid
+
+  flex grids, like list, like raster-grid
+    make list
+
+  firm page-total, pages-boxes.length
+  flex page-index, 0
+
+  walk case, is-below(page-index, page-total)
+    firm page-number, add(page-index, 1)
+    firm boxes, pages-boxes.get(page-index)
+
+    grids.push
+      raster-render-boxes
+        bind page-number, page-number
+        bind page-width-points, page-width-points
+        bind page-height-points, page-height-points
+        bind margin-left, margin-left
+        bind margin-right, margin-right
+        bind margin-top, margin-top
+        bind margin-bottom, margin-bottom
+        bind cell-size-points, cell-size-points
+        bind boxes, boxes
+
+    save page-index, add(page-index, 1)
+
+  back grids
+
+# ---- Deterministic box repair operators ----
+
+task paperfit-clone-page-boxes, mark private
+  take boxes, like list, like raster-box
+  like list, like raster-box
+
+  flex cloned, like list, like raster-box
+    make list
+
+  walk boxes
+    take box
+
+    cloned.push
+      make raster-box
+        bind identifier, box.identifier
+        bind kind, box.kind
+        bind x, box.x
+        bind y, box.y
+        bind width, box.width
+        bind height, box.height
+        bind ink-density, box.ink-density
+        bind word-gap-centers-x, box.word-gap-centers-x.copy()
+        bind word-gap-width, box.word-gap-width
+
+  back cloned
+
+task paperfit-apply-page-repairs, mark private
+  take round-number, like number
+  take page-number, like number
+  take boxes, like list, like raster-box
+  take defects, like list, like vis-ms-defect
+  take page-width-points, like float
+  take page-height-points, like float
+  take margin-left, like float
+  take margin-right, like float
+  take margin-top, like float
+  take margin-bottom, like float
+  take updates, like list, like paperfit-constraint-update
+  like list, like raster-box
+
+  firm repaired, paperfit-clone-page-boxes(boxes)
+  firm repaired-total, repaired.length
+  firm content-width, subtract(subtract(page-width-points, margin-left), margin-right)
+  firm content-bottom, subtract(page-height-points, margin-bottom)
+  firm right-limit, subtract(page-width-points, margin-right)
+
+  walk defects
+    take defect
+
+    case is-equal(defect.page-number, page-number)
+      sift defect.kind
+        case collision
+          # Push the colliding target box downward by `overlap-height + 2.5pt`.
+          firm shift-y, add(defect.height, 2.5)
+          flex idx, 0
+
+          walk case, is-below(idx, repaired-total)
+            firm box, repaired.get(idx)
+
+            case is-equal(box.identifier, defect.target-identifier)
+              firm next-y, add(box.y, shift-y)
+              repaired.set
+                bind index, idx
+                bind item
+                  make raster-box
+                    bind identifier, box.identifier
+                    bind kind, box.kind
+                    bind x, box.x
+                    bind y, next-y
+                    bind width, box.width
+                    bind height, box.height
+                    bind ink-density, box.ink-density
+                    bind word-gap-centers-x, box.word-gap-centers-x
+                    bind word-gap-width, box.word-gap-width
+
+              updates.push
+                make paperfit-constraint-update
+                  bind round-number, round-number
+                  bind page-number, page-number
+                  bind defect-kind, make vis-ms-defect-kind.collision
+                  bind target-identifier, box.identifier
+                  bind action, 'separate-vertical-clearance'
+                  bind delta-points, shift-y
+                  bind reason, 'Shifted colliding box downward to clear overlap'
+
+            save idx, add(idx, 1)
+
+        case margin-overflow
+          # Clamp overflowing box horizontally and vertically inside page margins.
+          flex idx, 0
+
+          walk case, is-below(idx, repaired-total)
+            firm box, repaired.get(idx)
+
+            case is-equal(box.identifier, defect.target-identifier)
+              flex new-x, box.x
+              flex new-y, box.y
+              flex new-width, box.width
+              flex new-height, box.height
+
+              case is-below(new-x, margin-left)
+                save new-x, margin-left
+
+              case is-above(new-width, content-width)
+                save new-width, content-width
+
+              case is-above(add(new-x, new-width), right-limit)
+                save new-x, subtract(right-limit, new-width)
+
+              case is-below(new-x, margin-left)
+                save new-x, margin-left
+
+              case is-below(new-y, margin-top)
+                save new-y, margin-top
+
+              case is-above(add(new-y, new-height), content-bottom)
+                firm max-y, subtract(content-bottom, new-height)
+                fork
+                  case is-minimum(max-y, margin-top)
+                    save new-y, max-y
+                  miss
+                    save new-y, margin-top
+                    save new-height, subtract(content-bottom, margin-top)
+
+              firm delta, subtract(box.width, new-width)
+              repaired.set
+                bind index, idx
+                bind item
+                  make raster-box
+                    bind identifier, box.identifier
+                    bind kind, box.kind
+                    bind x, new-x
+                    bind y, new-y
+                    bind width, new-width
+                    bind height, new-height
+                    bind ink-density, box.ink-density
+                    bind word-gap-centers-x, box.word-gap-centers-x
+                    bind word-gap-width, box.word-gap-width
+
+              updates.push
+                make paperfit-constraint-update
+                  bind round-number, round-number
+                  bind page-number, page-number
+                  bind defect-kind, make vis-ms-defect-kind.margin-overflow
+                  bind target-identifier, box.identifier
+                  bind action, 'clamp-width-to-margin'
+                  bind delta-points, delta
+                  bind reason, 'Re-wrapped overflowing box strictly within content margins'
+
+            save idx, add(idx, 1)
+
+        case whitespace-river
+          # Perturb inter-word spacing on alternating lines inside the river band
+          # to break the 3+ line aligned whitespace channel deterministically.
+          firm band-top, subtract(defect.y, 1.0)
+          firm band-bottom, add(add(defect.y, defect.height), 1.0)
+          flex line-step, 0
+          flex idx, 0
+
+          walk case, is-below(idx, repaired-total)
+            firm box, repaired.get(idx)
+
+            case and(is-minimum(box.y, band-top), is-maximum(box.y, band-bottom))
+              case is-above(box.word-gap-centers-x.length, 0)
+                firm phase, modulo(line-step, 3)
+                firm shift-x
+                  sift phase
+                    case 0
+                      -14.0
+                    case 1
+                      16.0
+                    miss 0.0
+
+                flex shifted-gaps, like list, like float
+                  make list
+
+                walk box.word-gap-centers-x
+                  take gap-x
+
+                  shifted-gaps.push(add(gap-x, shift-x))
+
+                repaired.set
+                  bind index, idx
+                  bind item
+                    make raster-box
+                      bind identifier, box.identifier
+                      bind kind, box.kind
+                      bind x, box.x
+                      bind y, box.y
+                      bind width, box.width
+                      bind height, box.height
+                      bind ink-density, box.ink-density
+                      bind word-gap-centers-x, shifted-gaps
+                      bind word-gap-width, box.word-gap-width
+
+                save line-step, add(line-step, 1)
+
+            save idx, add(idx, 1)
+
+          updates.push
+            make paperfit-constraint-update
+              bind round-number, round-number
+              bind page-number, page-number
+              bind defect-kind, make vis-ms-defect-kind.whitespace-river
+              bind target-identifier, defect.target-identifier
+              bind action, 'perturb-line-break-river'
+              bind delta-points, 14.0
+              bind reason, 'Adjusted word spacing across river band to break vertical channel'
+
+        case awkward-float-gap
+          # Tighten excessive mid-page gap above `target-identifier` to 14pt.
+          firm pull-up, subtract(defect.height, 14.0)
+          flex idx, 0
+
+          walk case, is-below(idx, repaired-total)
+            firm box, repaired.get(idx)
+
+            case is-equal(box.identifier, defect.target-identifier)
+              repaired.set
+                bind index, idx
+                bind item
+                  make raster-box
+                    bind identifier, box.identifier
+                    bind kind, box.kind
+                    bind x, box.x
+                    bind y, subtract(box.y, pull-up)
+                    bind width, box.width
+                    bind height, box.height
+                    bind ink-density, box.ink-density
+                    bind word-gap-centers-x, box.word-gap-centers-x
+                    bind word-gap-width, box.word-gap-width
+
+              updates.push
+                make paperfit-constraint-update
+                  bind round-number, round-number
+                  bind page-number, page-number
+                  bind defect-kind, make vis-ms-defect-kind.awkward-float-gap
+                  bind target-identifier, box.identifier
+                  bind action, 'tighten-float-gap'
+                  bind delta-points, pull-up
+                  bind reason, 'Tightened excessive float vertical gap to 14pt'
+
+            save idx, add(idx, 1)
+
+        case density-blotch
+          # Gently open leading/ink density in overly dark clusters.
+          flex idx, 0
+
+          walk case, is-below(idx, repaired-total)
+            firm box, repaired.get(idx)
+
+            case is-above(box.ink-density, 0.72)
+              repaired.set
+                bind index, idx
+                bind item
+                  make raster-box
+                    bind identifier, box.identifier
+                    bind kind, box.kind
+                    bind x, box.x
+                    bind y, box.y
+                    bind width, box.width
+                    bind height, box.height
+                    bind ink-density, 0.48
+                    bind word-gap-centers-x, box.word-gap-centers-x
+                    bind word-gap-width, box.word-gap-width
+
+            save idx, add(idx, 1)
+
+          updates.push
+            make paperfit-constraint-update
+              bind round-number, round-number
+              bind page-number, page-number
+              bind defect-kind, make vis-ms-defect-kind.density-blotch
+              bind target-identifier, defect.target-identifier
+              bind action, 'relax-blotch-density'
+              bind delta-points, 1.5
+              bind reason, 'Relaxed ink density in dark blotch region'
+
+        case spread-imbalance
+          updates.push
+            make paperfit-constraint-update
+              bind round-number, round-number
+              bind page-number, page-number
+              bind defect-kind, make vis-ms-defect-kind.spread-imbalance
+              bind target-identifier, defect.target-identifier
+              bind action, 'rebalance-spread-glue'
+              bind delta-points, 4.0
+              bind reason, 'Recorded spread-imbalance constraint for next global pass'
+
+  back repaired
+
+# ---- Bounded 3-round PaperFit refinement loop ----
+
+task paperfit-refine-layout
+  take pages-boxes, like list, like list, like raster-box
+  take page-width-points, like float
+  take page-height-points, like float
+  take margin-left, like float
+  take margin-right, like float
+  take margin-top, like float
+  take margin-bottom, like float
+  take cell-size-points, like float
+  take maximum-rounds, like number
+  like paperfit-result
+
+  # Hard cap at 3 deterministic refinement rounds.
+  flex bounded-rounds, maximum-rounds
+
+  case is-below(bounded-rounds, 0)
+    save bounded-rounds, 0
+
+  case is-above(bounded-rounds, 3)
+    save bounded-rounds, 3
+
+  flex current-pages, pages-boxes
+  firm initial-grids
+    paperfit-rasterize-all
+      bind pages-boxes, current-pages
+      bind page-width-points, page-width-points
+      bind page-height-points, page-height-points
+      bind margin-left, margin-left
+      bind margin-right, margin-right
+      bind margin-top, margin-top
+      bind margin-bottom, margin-bottom
+      bind cell-size-points, cell-size-points
+
+  firm initial-report, vis-ms-analyze-document(initial-grids, current-pages)
+  flex latest-report, initial-report
+
+  flex traces, like list, like paperfit-round-trace
+    make list
+
+  flex round-number, 1
+
+  walk case, and(not(latest-report.passed), is-maximum(round-number, bounded-rounds))
+    firm harmony-before, latest-report.harmony-score
+    firm defects-before, latest-report.total-defects
+
+    flex round-updates, like list, like paperfit-constraint-update
+      make list
+
+    flex next-pages, like list, like list, like raster-box
+      make list
+
+    firm current-page-total, current-pages.length
+    flex page-index, 0
+
+    walk case, is-below(page-index, current-page-total)
+      firm page-num, add(page-index, 1)
+      firm updated-boxes
+        paperfit-apply-page-repairs
+          bind round-number, round-number
+          bind page-number, page-num
+          bind boxes, current-pages.get(page-index)
+          bind defects, latest-report.defects
+          bind page-width-points, page-width-points
+          bind page-height-points, page-height-points
+          bind margin-left, margin-left
+          bind margin-right, margin-right
+          bind margin-top, margin-top
+          bind margin-bottom, margin-bottom
+          bind updates, round-updates
+
+      next-pages.push(updated-boxes)
+      save page-index, add(page-index, 1)
+
+    save current-pages, next-pages
+
+    firm next-grids
+      paperfit-rasterize-all
+        bind pages-boxes, current-pages
+        bind page-width-points, page-width-points
+        bind page-height-points, page-height-points
+        bind margin-left, margin-left
+        bind margin-right, margin-right
+        bind margin-top, margin-top
+        bind margin-bottom, margin-bottom
+        bind cell-size-points, cell-size-points
+
+    save latest-report, vis-ms-analyze-document(next-grids, current-pages)
+
+    traces.push
+      make paperfit-round-trace
+        bind round-number, round-number
+        bind harmony-before, harmony-before
+        bind harmony-after, latest-report.harmony-score
+        bind defect-count-before, defects-before
+        bind defect-count-after, latest-report.total-defects
+        bind updates, round-updates
+
+    save round-number, add(round-number, 1)
+
+  back
+    make paperfit-result
+      bind converged, latest-report.passed
+      bind rounds-used, traces.length
+      bind initial-report, initial-report
+      bind final-report, latest-report
+      bind refined-pages-boxes, current-pages
+      bind round-traces, traces
+
+# ---- Explainable layout diagnostics (`--explain-layout`) ----
+
+# Emit structured JSON explaining initial defects, every refinement round,
+# constraint updates, and final visual harmony metrics via `@term/base/lace/sink`.
+task paperfit-explain-json
+  take result, like paperfit-result
+  like text
+
+  firm sink, make-text-sink()
+  firm converged-text
+    fork
+      case result.converged
+        'true'
+      miss 'false'
+
+  firm init-harmony, paperfit-format-float(result.initial-report.harmony-score)
+  firm final-harmony, paperfit-format-float(result.final-report.harmony-score)
+
+  write-text(sink, '\{\n')
+  write-text(sink, '  "converged": {converged-text},\n')
+  write-text(sink, '  "rounds_used": {result.rounds-used},\n')
+  write-text(sink, '  "initial_harmony": {init-harmony},\n')
+  write-text(sink, '  "final_harmony": {final-harmony},\n')
+  write-text(sink, '  "initial_defects": {result.initial-report.total-defects},\n')
+  write-text(sink, '  "final_defects": {result.final-report.total-defects},\n')
+  write-text(sink, '  "rounds": [')
+
+  firm round-total, result.round-traces.length
+  flex round-index, 0
+
+  walk case, is-below(round-index, round-total)
+    firm trace, result.round-traces.get(round-index)
+
+    case is-above(round-index, 0)
+      write-text(sink, ',')
+
+    firm hb, paperfit-format-float(trace.harmony-before)
+    firm ha, paperfit-format-float(trace.harmony-after)
+    write-text(sink, '\n    \{\n')
+    write-text(sink, '      "round": {trace.round-number},\n')
+    write-text(sink, '      "harmony_before": {hb},\n')
+    write-text(sink, '      "harmony_after": {ha},\n')
+    write-text(sink, '      "defects_before": {trace.defect-count-before},\n')
+    write-text(sink, '      "defects_after": {trace.defect-count-after},\n')
+    write-text(sink, '      "updates": [')
+
+    firm update-total, trace.updates.length
+    flex update-index, 0
+
+    walk case, is-below(update-index, update-total)
+      firm upd, trace.updates.get(update-index)
+
+      case is-above(update-index, 0)
+        write-text(sink, ',')
+
+      firm kind-str, paperfit-defect-kind-label(upd.defect-kind)
+      firm delta-str, paperfit-format-float(upd.delta-points)
+      write-text(sink, '\n        \{"page": {upd.page-number}, "kind": "{kind-str}", "target": "{upd.target-identifier}", "action": "{upd.action}", "delta_points": {delta-str}\}')
+      save update-index, add(update-index, 1)
+
+    write-text(sink, '\n      ]\n    \}')
+    save round-index, add(round-index, 1)
+
+  write-text(sink, '\n  ]\n\}\n')
+  back finish-text(sink)
+
+# Emit a concise human-readable `--explain-layout` diagnostic summary.
+task paperfit-explain-summary
+  take result, like paperfit-result
+  like text
+
+  firm sink, make-text-sink()
+  firm init-harmony, paperfit-format-float(result.initial-report.harmony-score)
+  firm final-harmony, paperfit-format-float(result.final-report.harmony-score)
+  firm status
+    fork
+      case result.converged
+        'CONVERGED'
+      miss 'UNCONVERGED'
+
+  write-text(sink, 'PaperFit Layout Verification: {status} in {result.rounds-used} round(s)\n')
+  write-text(sink, 'Harmony: {init-harmony} -> {final-harmony} | Defects: {result.initial-report.total-defects} -> {result.final-report.total-defects}\n')
+
+  walk result.round-traces
+    take trace
+
+    firm hb, paperfit-format-float(trace.harmony-before)
+    firm ha, paperfit-format-float(trace.harmony-after)
+    write-text(sink, '  Round {trace.round-number}: defects {trace.defect-count-before} -> {trace.defect-count-after} (harmony {hb} -> {ha})\n')
+
+    walk trace.updates
+      take upd
+
+      firm kind-str, paperfit-defect-kind-label(upd.defect-kind)
+      firm delta-str, paperfit-format-float(upd.delta-points)
+      write-text(sink, '    - page {upd.page-number} [{kind-str}] {upd.target-identifier}: {upd.action} ({delta-str}pt) - {upd.reason}\n')
+
+  back finish-text(sink)

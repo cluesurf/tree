@@ -1,0 +1,560 @@
+# Skyline and horizontal/vertical ink-contour geometric clearance engine.
+#
+# Extracts piecewise-constant top, bottom, left, and right ink contours
+# from laid-out OpenType MATH boxes and packs nested scripts, tensor
+# indices, integrals, radicals, and stacked fractions tightly while
+# guaranteeing minimum optical clearance.
+
+load @term/base/list
+  find list
+
+load ./ot-math
+  find ot-math-box
+  find ot-math-placed-glyph
+
+# ---- Skyline contour forms ----
+
+form skyline-rectangle
+  link x0, like float
+  link x1, like float
+  link y-bottom, like float
+  link y-top, like float
+
+form skyline-segment
+  link start, like float
+  link end, like float
+  link level, like float
+
+form skyline-contour
+  link segments, like list, like skyline-segment
+  link bounds-minimum, like float
+  link bounds-maximum, like float
+
+form skyline-box-contours
+  link top, like skyline-contour
+  link bottom, like skyline-contour
+  link left, like skyline-contour
+  link right, like skyline-contour
+  link width, like float
+  link ascent, like float
+  link descent, like float
+
+form skyline-pack-result
+  link shift, like float
+  link bounding-box-shift, like float
+  link clearance-saved, like float
+  link minimum-gap, like float
+
+# ---- Numeric and sorting helpers ----
+
+task sky-max, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  fork
+    case is-above(left, right)
+      back left
+    miss
+      back right
+
+task sky-min, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  fork
+    case is-below(left, right)
+      back left
+    miss
+      back right
+
+task sky-abs, mark private
+  take value, like float
+  like float
+
+  fork
+    case is-below(value, 0.0)
+      back subtract(0.0, value)
+    miss
+      back value
+
+# Insertion sort and deduplication of coordinate breakpoints.
+task sort-unique-coords, mark private
+  take values, like list, like float
+  like list, like float
+
+  flex sorted, like list, like float
+    make list
+
+  walk values
+    take value
+
+    sorted.push(value)
+
+  flex i, 1
+
+  walk case, is-below(i, sorted.length)
+    firm key, sorted.get(i)
+    flex j, subtract(i, 1)
+    flex step, 0
+
+    walk case, is-below(step, i)
+      case is-below(j, 0)
+        halt
+
+      firm current, sorted.get(j)
+
+      case is-maximum(current, key)
+        halt
+
+      sorted.set(add(j, 1), current)
+      save j, subtract(j, 1)
+      save step, add(step, 1)
+
+    sorted.set(add(j, 1), key)
+    save i, add(i, 1)
+
+  flex unique, like list, like float
+    make list
+
+  walk sorted
+    take value
+
+    fork
+      case is-equal(unique.length, 0)
+        unique.push(value)
+      miss
+        firm prev, unique.get(subtract(unique.length, 1))
+        case is-above(subtract(value, prev), 0.0001)
+          unique.push(value)
+
+  back unique
+
+# Merge adjacent skyline segments that touch and share the same level.
+task compact-contour, mark private
+  take segments, like list, like skyline-segment
+  take bounds-minimum, like float
+  take bounds-maximum, like float
+  like skyline-contour
+
+  flex merged, like list, like skyline-segment
+    make list
+
+  walk segments
+    take segment
+
+    fork
+      case is-equal(merged.length, 0)
+        merged.push(segment)
+      miss
+        firm last-idx, subtract(merged.length, 1)
+        firm prev, merged.get(last-idx)
+        firm touches, is-below(sky-abs(subtract(prev.end, segment.start)), 0.0005)
+        firm same-level, is-below(sky-abs(subtract(prev.level, segment.level)), 0.0005)
+
+        fork
+          case and(touches, same-level)
+            merged.set
+              bind index, last-idx
+              bind item
+                make skyline-segment
+                  bind start, prev.start
+                  bind end, segment.end
+                  bind level, prev.level
+          miss
+            merged.push(segment)
+
+  back
+    make skyline-contour
+      bind segments, merged
+      bind bounds-minimum, bounds-minimum
+      bind bounds-maximum, bounds-maximum
+
+# ---- Contour extraction from rectangles and OpenType MATH boxes ----
+
+task skyline-from-rectangles
+  take rectangles, like list, like skyline-rectangle
+  like skyline-box-contours
+
+  case is-equal(rectangles.length, 0)
+    firm empty-seg, like list, like skyline-segment
+      make list
+    firm empty-c
+      make skyline-contour
+        bind segments, empty-seg
+        bind bounds-minimum, 0.0
+        bind bounds-maximum, 0.0
+
+    back
+      make skyline-box-contours
+        bind top, empty-c
+        bind bottom, empty-c
+        bind left, empty-c
+        bind right, empty-c
+        bind width, 0.0
+        bind ascent, 0.0
+        bind descent, 0.0
+
+  flex xs, like list, like float
+    make list
+  flex ys, like list, like float
+    make list
+  flex max-x, 0.0
+  flex max-y, 0.0
+  flex min-y, 0.0
+
+  walk rectangles
+    take rect
+
+    xs.push(rect.x0)
+    xs.push(rect.x1)
+    ys.push(rect.y-bottom)
+    ys.push(rect.y-top)
+    save max-x, sky-max(max-x, rect.x1)
+    save max-y, sky-max(max-y, rect.y-top)
+    save min-y, sky-min(min-y, rect.y-bottom)
+
+  firm unique-x, sort-unique-coords(xs)
+  firm unique-y, sort-unique-coords(ys)
+
+  # Top and bottom skylines along x intervals.
+  flex top-segs, like list, like skyline-segment
+    make list
+  flex bottom-segs, like list, like skyline-segment
+    make list
+  flex xi, 0
+
+  walk case, is-below(add(xi, 1), unique-x.length)
+    firm x-start, unique-x.get(xi)
+    firm x-end, unique-x.get(add(xi, 1))
+    firm x-mid, divide(add(x-start, x-end), 2.0)
+
+    flex covered, false
+    flex best-top, -100000.0
+    flex best-bottom, 100000.0
+
+    walk rectangles
+      take rect
+
+      case and(is-maximum(rect.x0, x-mid), is-minimum(rect.x1, x-mid))
+        save covered, true
+        save best-top, sky-max(best-top, rect.y-top)
+        save best-bottom, sky-min(best-bottom, rect.y-bottom)
+
+    case covered
+      top-segs.push
+        make skyline-segment
+          bind start, x-start
+          bind end, x-end
+          bind level, best-top
+      bottom-segs.push
+        make skyline-segment
+          bind start, x-start
+          bind end, x-end
+          bind level, best-bottom
+
+    save xi, add(xi, 1)
+
+  # Left and right skylines along y intervals.
+  flex left-segs, like list, like skyline-segment
+    make list
+  flex right-segs, like list, like skyline-segment
+    make list
+  flex yi, 0
+
+  walk case, is-below(add(yi, 1), unique-y.length)
+    firm y-start, unique-y.get(yi)
+    firm y-end, unique-y.get(add(yi, 1))
+    firm y-mid, divide(add(y-start, y-end), 2.0)
+
+    flex covered, false
+    flex best-left, 100000.0
+    flex best-right, -100000.0
+
+    walk rectangles
+      take rect
+
+      case and(is-maximum(rect.y-bottom, y-mid), is-minimum(rect.y-top, y-mid))
+        save covered, true
+        save best-left, sky-min(best-left, rect.x0)
+        save best-right, sky-max(best-right, rect.x1)
+
+    case covered
+      left-segs.push
+        make skyline-segment
+          bind start, y-start
+          bind end, y-end
+          bind level, best-left
+      right-segs.push
+        make skyline-segment
+          bind start, y-start
+          bind end, y-end
+          bind level, best-right
+
+    save yi, add(yi, 1)
+
+  firm x-min-bound, unique-x.get(0)
+  firm x-max-bound, unique-x.get(subtract(unique-x.length, 1))
+  firm y-min-bound, unique-y.get(0)
+  firm y-max-bound, unique-y.get(subtract(unique-y.length, 1))
+
+  back
+    make skyline-box-contours
+      bind top, compact-contour(top-segs, x-min-bound, x-max-bound)
+      bind bottom, compact-contour(bottom-segs, x-min-bound, x-max-bound)
+      bind left, compact-contour(left-segs, y-min-bound, y-max-bound)
+      bind right, compact-contour(right-segs, y-min-bound, y-max-bound)
+      bind width, max-x
+      bind ascent, max-y
+      bind descent, sky-max(0.0, subtract(0.0, min-y))
+
+task skyline-make-rectangle
+  take x0, like float
+  take x1, like float
+  take y-bottom, like float
+  take y-top, like float
+  like skyline-box-contours
+
+  flex rectangles, like list, like skyline-rectangle
+    make list
+
+  rectangles.push
+    make skyline-rectangle
+      bind x0, x0
+      bind x1, x1
+      bind y-bottom, y-bottom
+      bind y-top, y-top
+
+  back skyline-from-rectangles(rectangles)
+
+task skyline-from-box
+  take box, like ot-math-box
+  like skyline-box-contours
+
+  flex rectangles, like list, like skyline-rectangle
+    make list
+
+  walk box.items
+    take item
+
+    case is-above(item.width, 0.0)
+      rectangles.push
+        make skyline-rectangle
+          bind x0, item.x
+          bind x1, add(item.x, item.width)
+          bind y-bottom, subtract(item.y, item.descent)
+          bind y-top, add(item.y, item.ascent)
+
+  back skyline-from-rectangles(rectangles)
+
+# ---- Clearance measurement and skyline packing ----
+
+task skyline-minimum-vertical-gap
+  take lower-top, like skyline-contour
+  take upper-bottom, like skyline-contour
+  take shift-y, like float
+  like float
+
+  flex smallest, 100000.0
+  flex found-overlap, false
+
+  walk lower-top.segments
+    take s1
+
+    walk upper-bottom.segments
+      take s2
+
+      firm overlap-start, sky-max(s1.start, s2.start)
+      firm overlap-end, sky-min(s1.end, s2.end)
+
+      case is-above(overlap-end, add(overlap-start, 0.0001))
+        save found-overlap, true
+        firm gap, subtract(add(s2.level, shift-y), s1.level)
+        save smallest, sky-min(smallest, gap)
+
+  fork
+    case found-overlap
+      back smallest
+    miss
+      back shift-y
+
+task skyline-minimum-horizontal-gap
+  take left-right, like skyline-contour
+  take right-left, like skyline-contour
+  take shift-x, like float
+  like float
+
+  flex smallest, 100000.0
+  flex found-overlap, false
+
+  walk left-right.segments
+    take s1
+
+    walk right-left.segments
+      take s2
+
+      firm overlap-start, sky-max(s1.start, s2.start)
+      firm overlap-end, sky-min(s1.end, s2.end)
+
+      case is-above(overlap-end, add(overlap-start, 0.0001))
+        save found-overlap, true
+        firm gap, subtract(add(s2.level, shift-x), s1.level)
+        save smallest, sky-min(smallest, gap)
+
+  fork
+    case found-overlap
+      back smallest
+    miss
+      back shift-x
+
+# Pack an upper contour tightly above a lower contour with guaranteed
+# minimum optical clearance.
+task skyline-pack-above
+  take lower-top, like skyline-contour
+  take upper-bottom, like skyline-contour
+  take minimum-clearance, like float
+  take lower-ascent, like float
+  take upper-descent, like float
+  like skyline-pack-result
+
+  flex required-shift, -100000.0
+  flex found-overlap, false
+
+  walk lower-top.segments
+    take s1
+
+    walk upper-bottom.segments
+      take s2
+
+      firm overlap-start, sky-max(s1.start, s2.start)
+      firm overlap-end, sky-min(s1.end, s2.end)
+
+      case is-above(overlap-end, add(overlap-start, 0.0001))
+        save found-overlap, true
+        firm needed, add(subtract(s1.level, s2.level), minimum-clearance)
+        save required-shift, sky-max(required-shift, needed)
+
+  firm shift
+    fork
+      case found-overlap
+        required-shift
+      miss
+        minimum-clearance
+
+  firm bbox-shift, add(add(lower-ascent, upper-descent), minimum-clearance)
+  firm saved, sky-max(0.0, subtract(bbox-shift, shift))
+  firm verified-gap, skyline-minimum-vertical-gap(lower-top, upper-bottom, shift)
+
+  back
+    make skyline-pack-result
+      bind shift, shift
+      bind bounding-box-shift, bbox-shift
+      bind clearance-saved, saved
+      bind minimum-gap, verified-gap
+
+# Pack a right contour tightly to the right of a left contour with
+# guaranteed minimum optical clearance (e.g. tucking tensor subscripts
+# beneath an overhanging superscript or slanted integral/V/T).
+task skyline-pack-right
+  take left-right, like skyline-contour
+  take right-left, like skyline-contour
+  take minimum-clearance, like float
+  take left-width, like float
+  like skyline-pack-result
+
+  flex required-shift, -100000.0
+  flex found-overlap, false
+
+  walk left-right.segments
+    take s1
+
+    walk right-left.segments
+      take s2
+
+      firm overlap-start, sky-max(s1.start, s2.start)
+      firm overlap-end, sky-min(s1.end, s2.end)
+
+      case is-above(overlap-end, add(overlap-start, 0.0001))
+        save found-overlap, true
+        firm needed, add(subtract(s1.level, s2.level), minimum-clearance)
+        save required-shift, sky-max(required-shift, needed)
+
+  firm shift
+    fork
+      case found-overlap
+        sky-max(0.0, required-shift)
+      miss
+        minimum-clearance
+
+  firm bbox-shift, add(left-width, minimum-clearance)
+  firm saved, sky-max(0.0, subtract(bbox-shift, shift))
+  firm verified-gap, skyline-minimum-horizontal-gap(left-right, right-left, shift)
+
+  back
+    make skyline-pack-result
+      bind shift, shift
+      bind bounding-box-shift, bbox-shift
+      bind clearance-saved, saved
+      bind minimum-gap, verified-gap
+
+# Shift a skyline contour horizontally along its interval axis by `delta`.
+task skyline-translate-contour, mark private
+  take contour, like skyline-contour
+  take delta, like float
+  like skyline-contour
+
+  flex shifted, like list, like skyline-segment
+    make list
+
+  walk contour.segments
+    take seg
+
+    shifted.push
+      make skyline-segment
+        bind start, add(seg.start, delta)
+        bind end, add(seg.end, delta)
+        bind level, seg.level
+
+  back
+    make skyline-contour
+      bind segments, shifted
+      bind bounds-minimum, add(contour.bounds-minimum, delta)
+      bind bounds-maximum, add(contour.bounds-maximum, delta)
+
+# Pack stacked numerator and denominator around a fraction bar using
+# skyline contours, returning combined vertical shift and savings.
+task skyline-pack-stacked-fraction
+  take numerator-box, like ot-math-box
+  take denominator-box, like ot-math-box
+  take rule-thickness, like float
+  take minimum-clearance, like float
+  like skyline-pack-result
+
+  firm body-w, sky-max(numerator-box.width, denominator-box.width)
+  firm num-dx, divide(subtract(body-w, numerator-box.width), 2.0)
+  firm den-dx, divide(subtract(body-w, denominator-box.width), 2.0)
+
+  firm num-sky, skyline-from-box(numerator-box)
+  firm den-sky, skyline-from-box(denominator-box)
+  firm num-bottom, skyline-translate-contour(num-sky.bottom, num-dx)
+  firm den-top, skyline-translate-contour(den-sky.top, den-dx)
+
+  firm total-clearance, add(rule-thickness, multiply(minimum-clearance, 2.0))
+
+  back skyline-pack-above(den-top, num-bottom, total-clearance, denominator-box.ascent, numerator-box.descent)
+
+# Pack a subscript tightly against the right contour of a base+superscript
+# assembly (for tensor indices, slanted bases, and integrals).
+task skyline-pack-script-right
+  take base-box, like ot-math-box
+  take script-box, like ot-math-box
+  take script-y-offset, like float
+  take minimum-clearance, like float
+  like skyline-pack-result
+
+  firm base-sky, skyline-from-box(base-box)
+  firm script-sky, skyline-from-box(script-box)
+  firm shifted-left, skyline-translate-contour(script-sky.left, script-y-offset)
+
+  back skyline-pack-right(base-sky.right, shifted-left, minimum-clearance, base-box.width)

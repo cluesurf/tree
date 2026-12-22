@@ -1,0 +1,621 @@
+# Content-addressed binary cache and incremental page-boundary
+# convergence planner for `@tree/book`.
+# Serializes cached paragraph frontiers, math layouts, table widths,
+# and page checkpoints through `@term/base/lace/bytes` with 4-byte
+# magic `'BOOK'` (from `term-list-4.csv`), FIPS 180-4 SHA-256 content
+# keys, and a trailing 32-byte SHA-256 integrity checksum. Supports
+# `live` (<16 ms), `quality`, and `maximum` speed modes.
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find decode-utf8-lossy
+  find equals, name bytes-equals
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-hex, name bytes-to-hex
+
+load @term/base/cryptography/digest
+  find hash-algorithm
+  find hash-sync
+
+load @term/base/float
+  find absolute
+  find round
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u16-be
+  find write-u32-be
+  find write-u8
+  find write-utf8
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+# ---- Speed modes and cache data structures ----
+
+form book-cache-speed-mode
+  case live
+  case quality
+  case maximum
+
+form book-cache-mode-budget
+  link mode, like book-cache-speed-mode
+  link target-frame-milliseconds, like number
+  link beam-width, like number
+  link enable-global-pagination, like boolean
+  link enable-multiscale-verify, like boolean
+  link maximum-refine-rounds, like number
+
+form book-cache-entry-kind
+  case paragraph-frontier
+  case math-layout
+  case table-widths
+  case page-checkpoint
+
+form book-cache-entry
+  link key-hex, like text
+  link kind, like book-cache-entry-kind
+  link version, like number
+  link payload-text, like text
+  link numeric-metrics, like list, like float
+
+form book-cache-page-checkpoint
+  link page-number, like number
+  link content-digest-hex, like text
+  link start-component-index, like number
+  link end-component-index, like number
+  link end-y-points, like float
+  link page-cost, like float
+
+form book-cache-store, mark shared
+  link entries
+    like hash
+      like text
+      like book-cache-entry
+  link ordered-keys, like list, like text
+  link checkpoints, like list, like book-cache-page-checkpoint
+  link hit-count, like number
+  link miss-count, like number
+
+form book-cache-decode-result
+  link ok, like boolean
+  link error-message, like text
+  link store, like book-cache-store
+
+form book-cache-incremental-plan
+  link edited-component-index, like number
+  link reused-prefix-pages, like number
+  link recomputed-pages, like list, like number
+  link reused-suffix-pages, like number
+  link converged-at-page, like number
+  link short-circuited, like boolean
+
+# ---- Speed mode budgets ----
+
+task book-cache-budget-for-mode
+  take mode, like book-cache-speed-mode
+  like book-cache-mode-budget
+
+  sift mode
+    case live
+      back
+        make book-cache-mode-budget
+          bind mode, make book-cache-speed-mode.live
+          bind target-frame-milliseconds, 16
+          bind beam-width, 1
+          bind enable-global-pagination, false
+          bind enable-multiscale-verify, false
+          bind maximum-refine-rounds, 0
+    case quality
+      back
+        make book-cache-mode-budget
+          bind mode, make book-cache-speed-mode.quality
+          bind target-frame-milliseconds, 500
+          bind beam-width, 6
+          bind enable-global-pagination, true
+          bind enable-multiscale-verify, false
+          bind maximum-refine-rounds, 1
+    case maximum
+      back
+        make book-cache-mode-budget
+          bind mode, make book-cache-speed-mode.maximum
+          bind target-frame-milliseconds, 10000
+          bind beam-width, 16
+          bind enable-global-pagination, true
+          bind enable-multiscale-verify, true
+          bind maximum-refine-rounds, 3
+
+# ---- Content-addressed SHA-256 keys ----
+
+# Compute a 64-character lowercase SHA-256 hex digest over `namespace` and
+# `content` for collision-free content-addressed cache lookups.
+task book-cache-content-key
+  take namespace, like text
+  take content, like text
+  like text
+
+  firm raw, bytes-from-text('{namespace}\n{content}')
+  firm digest, hash-sync(raw, make hash-algorithm.sha-256)
+  back bytes-to-hex(digest)
+
+# ---- Store construction and operations ----
+
+task book-cache-make-store
+  like book-cache-store
+
+  flex entries
+    like hash
+      like text
+      like book-cache-entry
+    make hash
+
+  flex ordered-keys, like list, like text
+    make list
+
+  flex checkpoints, like list, like book-cache-page-checkpoint
+    make list
+
+  back
+    make book-cache-store
+      bind entries, entries
+      bind ordered-keys, ordered-keys
+      bind checkpoints, checkpoints
+      bind hit-count, 0
+      bind miss-count, 0
+
+task book-cache-put
+  take store, like book-cache-store
+  take entry, like book-cache-entry
+  like void
+
+  case not(store.entries.has(entry.key-hex))
+    store.ordered-keys.push(entry.key-hex)
+
+  store.entries.set(entry.key-hex, entry)
+
+task book-cache-empty-entry, mark private
+  like book-cache-entry
+
+  back
+    make book-cache-entry
+      bind key-hex, ''
+      bind kind, make book-cache-entry-kind.paragraph-frontier
+      bind version, 0
+      bind payload-text, ''
+      bind numeric-metrics, make list
+
+task book-cache-get
+  take store, like book-cache-store
+  take key-hex, like text
+  like maybe, head book-cache-entry
+
+  fork
+    case store.entries.has(key-hex)
+      save store.hit-count, add(store.hit-count, 1)
+      firm entry, store.entries.get-or(key-hex, book-cache-empty-entry())
+      back make some, bind value, entry
+    miss
+      save store.miss-count, add(store.miss-count, 1)
+      back make none
+
+task book-cache-set-checkpoints
+  take store, like book-cache-store
+  take checkpoints, like list, like book-cache-page-checkpoint
+  like void
+
+  save store.checkpoints, checkpoints
+
+# ---- Binary wire codec (`'BOOK'` magic + SHA-256 integrity footer) ----
+
+task book-cache-kind-to-tag, mark private
+  take kind, like book-cache-entry-kind
+  like number
+
+  sift kind
+    case paragraph-frontier
+      back 1
+    case math-layout
+      back 2
+    case table-widths
+      back 3
+    case page-checkpoint
+      back 4
+
+task book-cache-tag-to-kind, mark private
+  take tag, like number
+  like book-cache-entry-kind
+
+  sift tag
+    case 1
+      back make book-cache-entry-kind.paragraph-frontier
+    case 2
+      back make book-cache-entry-kind.math-layout
+    case 3
+      back make book-cache-entry-kind.table-widths
+    miss back make book-cache-entry-kind.page-checkpoint
+
+# Encode a float as a zigzag unsigned 32-bit fixed-point integer (`scale = 10000`).
+task book-cache-encode-fixed, mark private
+  take value, like float
+  like number
+
+  firm scaled, to-number(round(multiply(value, 10000.0)))
+
+  fork
+    case is-minimum(scaled, 0)
+      back multiply(scaled, 2)
+    miss
+      back subtract(multiply(subtract(0, scaled), 2), 1)
+
+task book-cache-decode-fixed, mark private
+  take encoded, like number
+  like float
+
+  firm is-negative, is-equal(bitwise-and(encoded, 1), 1)
+  firm magnitude, unsigned-shift-right(encoded, 1)
+
+  fork
+    case is-negative
+      back divide(to-decimal(subtract(0, add(magnitude, 1))), 10000.0)
+    miss
+      back divide(to-decimal(magnitude), 10000.0)
+
+task book-cache-read-u16-be, mark private
+  take raw, like bytes
+  take offset, like number
+  like number
+
+  firm b0, byte-at-or(raw, offset, 0)
+  firm b1, byte-at-or(raw, add(offset, 1), 0)
+  back bitwise-or(shift-left(b0, 8), b1)
+
+task book-cache-read-u32-be, mark private
+  take raw, like bytes
+  take offset, like number
+  like number
+
+  firm b0, byte-at-or(raw, offset, 0)
+  firm b1, byte-at-or(raw, add(offset, 1), 0)
+  firm b2, byte-at-or(raw, add(offset, 2), 0)
+  firm b3, byte-at-or(raw, add(offset, 3), 0)
+  firm hi, bitwise-or(shift-left(b0, 24), shift-left(b1, 16))
+  firm lo, bitwise-or(shift-left(b2, 8), b3)
+  back bitwise-or(hi, lo)
+
+# Serialize `store` into deterministic `'BOOK'` binary bytes with a
+# trailing 32-byte SHA-256 integrity checksum.
+task book-cache-encode-bytes
+  take store, like book-cache-store
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  # 4-byte magic `'BOOK'` (`0x42, 0x4F, 0x4F, 0x4B`).
+  write-utf8(sink, 'BOOK')
+  # Format version = 1.
+  write-u16-be(sink, 1)
+  # Number of entries.
+  write-u32-be(sink, store.ordered-keys.length)
+
+  walk store.ordered-keys
+    take key
+
+    fork
+      case store.entries.has(key)
+        firm entry, store.entries.get-or(key, book-cache-empty-entry())
+        write-u8(sink, book-cache-kind-to-tag(entry.kind))
+        write-u32-be(sink, entry.version)
+
+        firm key-bytes, bytes-from-text(entry.key-hex)
+        write-u16-be(sink, bytes-length(key-bytes))
+        write-bytes(sink, key-bytes)
+
+        firm payload-bytes, bytes-from-text(entry.payload-text)
+        write-u32-be(sink, bytes-length(payload-bytes))
+        write-bytes(sink, payload-bytes)
+
+        write-u16-be(sink, entry.numeric-metrics.length)
+
+        walk entry.numeric-metrics
+          take metric
+
+          write-u32-be(sink, book-cache-encode-fixed(metric))
+      miss
+        write-u8(sink, 1)
+        write-u32-be(sink, 0)
+        write-u16-be(sink, 0)
+        write-u32-be(sink, 0)
+        write-u16-be(sink, 0)
+
+  # Page-boundary convergence checkpoints.
+  write-u32-be(sink, store.checkpoints.length)
+
+  walk store.checkpoints
+    take checkpoint
+
+    write-u32-be(sink, checkpoint.page-number)
+    firm digest-bytes, bytes-from-text(checkpoint.content-digest-hex)
+    write-u16-be(sink, bytes-length(digest-bytes))
+    write-bytes(sink, digest-bytes)
+    write-u32-be(sink, checkpoint.start-component-index)
+    write-u32-be(sink, checkpoint.end-component-index)
+    write-u32-be(sink, book-cache-encode-fixed(checkpoint.end-y-points))
+    write-u32-be(sink, book-cache-encode-fixed(checkpoint.page-cost))
+
+  # Append 32-byte SHA-256 integrity checksum over body bytes.
+  firm body-bytes, finish-bytes(sink)
+  firm checksum, hash-sync(body-bytes, make hash-algorithm.sha-256)
+  firm final-sink, make-byte-sink()
+  write-bytes(final-sink, body-bytes)
+  write-bytes(final-sink, checksum)
+  back finish-bytes(final-sink)
+
+# Decode and fail-closed verify `'BOOK'` binary cache bytes.
+task book-cache-decode-bytes
+  take raw, like bytes
+  like book-cache-decode-result
+
+  firm total, bytes-length(raw)
+  firm empty-store, book-cache-make-store()
+
+  # Minimum frame: 4 magic + 2 version + 4 entry-count + 4 checkpoint-count + 32 sha256 = 46 bytes.
+  case is-below(total, 46)
+    back
+      make book-cache-decode-result
+        bind ok, false
+        bind error-message, 'Cache buffer shorter than minimum BOOK frame header and checksum'
+        bind store, empty-store
+
+  # Verify 4-byte `'BOOK'` magic (`66, 79, 79, 75`).
+  firm magic-ok
+    and
+      and(is-equal(byte-at-or(raw, 0, 0), 66), is-equal(byte-at-or(raw, 1, 0), 79))
+      and(is-equal(byte-at-or(raw, 2, 0), 79), is-equal(byte-at-or(raw, 3, 0), 75))
+
+  case not(magic-ok)
+    back
+      make book-cache-decode-result
+        bind ok, false
+        bind error-message, 'Invalid cache magic header (expected BOOK)'
+        bind store, empty-store
+
+  # Verify trailing 32-byte SHA-256 integrity checksum.
+  firm body-end, subtract(total, 32)
+  firm body-slice, bytes-slice(raw, 0, body-end)
+  firm expected-checksum, bytes-slice(raw, body-end, total)
+  firm actual-checksum, hash-sync(body-slice, make hash-algorithm.sha-256)
+
+  case not(bytes-equals(expected-checksum, actual-checksum))
+    back
+      make book-cache-decode-result
+        bind ok, false
+        bind error-message, 'Cache SHA-256 integrity checksum mismatch'
+        bind store, empty-store
+
+  firm format-version, book-cache-read-u16-be(raw, 4)
+
+  case is-unequal(format-version, 1)
+    back
+      make book-cache-decode-result
+        bind ok, false
+        bind error-message, 'Unsupported BOOK cache version {format-version}'
+        bind store, empty-store
+
+  firm entry-count, book-cache-read-u32-be(raw, 6)
+  flex cursor, 10
+  firm store, book-cache-make-store()
+
+  flex entry-index, 0
+
+  walk case, is-below(entry-index, entry-count)
+    case is-above(add(cursor, 7), body-end)
+      back
+        make book-cache-decode-result
+          bind ok, false
+          bind error-message, 'Truncated cache entry header'
+          bind store, empty-store
+
+    firm kind-tag, byte-at-or(raw, cursor, 1)
+    firm entry-version, book-cache-read-u32-be(raw, add(cursor, 1))
+    firm key-len, book-cache-read-u16-be(raw, add(cursor, 5))
+    save cursor, add(cursor, 7)
+
+    case is-above(add(cursor, add(key-len, 4)), body-end)
+      back
+        make book-cache-decode-result
+          bind ok, false
+          bind error-message, 'Truncated cache key field'
+          bind store, empty-store
+
+    firm key-hex, decode-utf8-lossy(bytes-slice(raw, cursor, add(cursor, key-len)))
+    save cursor, add(cursor, key-len)
+
+    firm payload-len, book-cache-read-u32-be(raw, cursor)
+    save cursor, add(cursor, 4)
+
+    case is-above(add(cursor, add(payload-len, 2)), body-end)
+      back
+        make book-cache-decode-result
+          bind ok, false
+          bind error-message, 'Truncated cache payload field'
+          bind store, empty-store
+
+    firm payload-text, decode-utf8-lossy(bytes-slice(raw, cursor, add(cursor, payload-len)))
+    save cursor, add(cursor, payload-len)
+
+    firm metric-count, book-cache-read-u16-be(raw, cursor)
+    save cursor, add(cursor, 2)
+
+    case is-above(add(cursor, multiply(metric-count, 4)), body-end)
+      back
+        make book-cache-decode-result
+          bind ok, false
+          bind error-message, 'Truncated cache metric vector'
+          bind store, empty-store
+
+    flex metrics, like list, like float
+      make list
+
+    flex metric-index, 0
+
+    walk case, is-below(metric-index, metric-count)
+      firm encoded-metric, book-cache-read-u32-be(raw, cursor)
+      metrics.push(book-cache-decode-fixed(encoded-metric))
+      save cursor, add(cursor, 4)
+      save metric-index, add(metric-index, 1)
+
+    book-cache-put
+      bind store, store
+      bind entry
+        make book-cache-entry
+          bind key-hex, key-hex
+          bind kind, book-cache-tag-to-kind(kind-tag)
+          bind version, entry-version
+          bind payload-text, payload-text
+          bind numeric-metrics, metrics
+
+    save entry-index, add(entry-index, 1)
+
+  case is-above(add(cursor, 4), body-end)
+    back
+      make book-cache-decode-result
+        bind ok, false
+        bind error-message, 'Truncated checkpoint count'
+        bind store, empty-store
+
+  firm checkpoint-count, book-cache-read-u32-be(raw, cursor)
+  save cursor, add(cursor, 4)
+
+  flex checkpoints, like list, like book-cache-page-checkpoint
+    make list
+
+  flex cp-index, 0
+
+  walk case, is-below(cp-index, checkpoint-count)
+    case is-above(add(cursor, 6), body-end)
+      back
+        make book-cache-decode-result
+          bind ok, false
+          bind error-message, 'Truncated page checkpoint header'
+          bind store, empty-store
+
+    firm page-number, book-cache-read-u32-be(raw, cursor)
+    firm digest-len, book-cache-read-u16-be(raw, add(cursor, 4))
+    save cursor, add(cursor, 6)
+
+    case is-above(add(cursor, add(digest-len, 16)), body-end)
+      back
+        make book-cache-decode-result
+          bind ok, false
+          bind error-message, 'Truncated page checkpoint body'
+          bind store, empty-store
+
+    firm digest-hex, decode-utf8-lossy(bytes-slice(raw, cursor, add(cursor, digest-len)))
+    save cursor, add(cursor, digest-len)
+
+    firm start-comp, book-cache-read-u32-be(raw, cursor)
+    firm end-comp, book-cache-read-u32-be(raw, add(cursor, 4))
+    firm end-y, book-cache-decode-fixed(book-cache-read-u32-be(raw, add(cursor, 8)))
+    firm page-cost, book-cache-decode-fixed(book-cache-read-u32-be(raw, add(cursor, 12)))
+    save cursor, add(cursor, 16)
+
+    checkpoints.push
+      make book-cache-page-checkpoint
+        bind page-number, page-number
+        bind content-digest-hex, digest-hex
+        bind start-component-index, start-comp
+        bind end-component-index, end-comp
+        bind end-y-points, end-y
+        bind page-cost, page-cost
+
+    save cp-index, add(cp-index, 1)
+
+  book-cache-set-checkpoints(store, checkpoints)
+
+  back
+    make book-cache-decode-result
+      bind ok, true
+      bind error-message, ''
+      bind store, store
+
+# ---- Incremental page-boundary convergence planner ----
+
+# Given `previous-checkpoints` and `candidate-checkpoints` produced after
+# editing `edited-component-index`, reuse all untouched prefix pages,
+# recompute from the edited page forward, and short-circuit immediately
+# on the first page whose ending component boundary and vertical fill
+# converge to the prior checkpoint (reusing every subsequent suffix page).
+task book-cache-plan-incremental-reflow
+  take previous-checkpoints, like list, like book-cache-page-checkpoint
+  take candidate-checkpoints, like list, like book-cache-page-checkpoint
+  take edited-component-index, like number
+  like book-cache-incremental-plan
+
+  firm total-prev, previous-checkpoints.length
+  firm total-cand, candidate-checkpoints.length
+
+  # 1. Reuse every prefix page ending strictly before `edited-component-index`.
+  flex first-dirty-index, 0
+
+  walk case, is-below(first-dirty-index, total-prev)
+    firm prev-cp, previous-checkpoints.get(first-dirty-index)
+
+    case is-minimum(prev-cp.end-component-index, edited-component-index)
+      halt
+
+    save first-dirty-index, add(first-dirty-index, 1)
+
+  flex recomputed-pages, like list, like number
+    make list
+
+  flex converged-at-page, -1
+  flex short-circuited, false
+  flex reused-suffix, 0
+
+  # 2. Walk forward from `first-dirty-index` until a page boundary converges.
+  flex cursor, first-dirty-index
+
+  walk case, is-below(cursor, total-cand)
+    firm cand-cp, candidate-checkpoints.get(cursor)
+    recomputed-pages.push(cand-cp.page-number)
+
+    case is-below(cursor, total-prev)
+      firm prev-cp, previous-checkpoints.get(cursor)
+      firm same-boundary, is-equal(cand-cp.end-component-index, prev-cp.end-component-index)
+      firm same-y, is-maximum(absolute(subtract(cand-cp.end-y-points, prev-cp.end-y-points)), 0.05)
+
+      case and(same-boundary, same-y)
+        save converged-at-page, cand-cp.page-number
+        save short-circuited, true
+        save reused-suffix, subtract(subtract(total-cand, cursor), 1)
+        halt
+
+    save cursor, add(cursor, 1)
+
+  back
+    make book-cache-incremental-plan
+      bind edited-component-index, edited-component-index
+      bind reused-prefix-pages, first-dirty-index
+      bind recomputed-pages, recomputed-pages
+      bind reused-suffix-pages, reused-suffix
+      bind converged-at-page, converged-at-page
+      bind short-circuited, short-circuited

@@ -1,0 +1,1202 @@
+# Generalized Knuth-Plass Break DAG and K-shortest-paths Pareto
+# frontier paragraph composer for `@tree/book`: supports
+# break-dependent widths (first-line indent, optical margin protrusion,
+# hyphenation widths), combines all 9 perceptual cost terms (`spacing`,
+# `tracking`, `glyph-variation`, `hyphen`, `rivers`, `density`,
+# `continuity`, `ending`, `semantics`), and extracts Pareto-optimal
+# layouts across line counts `(L-1, L, L+1)` for global pagination.
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find ends-with
+  find rune-count
+  find split
+
+load ../font/contour
+  find contour-first-code-point
+  find contour-font-cache
+  find contour-last-code-point
+  find contour-lookup-glyph
+  find contour-make-cache
+
+load ../font/sfnt
+  find sfnt-advance-points
+  find sfnt-font
+  find sfnt-measure-text
+
+load ../font/variable
+  find varfont-adjacent-width-penalty
+  find varfont-budget
+  find varfont-default-budget
+  find varfont-line-fit
+  find varfont-match-optical-size
+  find varfont-solve-line-fit
+
+load ./ending
+  find ending-assessment
+  find ending-evaluate-last-line
+
+load ./homogeneity
+  find para-evaluate-homogeneity
+  find para-homogeneity-report
+  find para-line-density-cost
+  find para-step-continuity-cost
+
+load ./rivers
+  find river-analysis
+  find river-analyze-paragraph
+  find river-gap-interval
+  find river-line-gaps
+  find river-make-interval
+  find river-step-penalty
+  find river-triple-penalty
+
+load ./semantics
+  find sem-classify-sequence
+  find sem-tie-decision
+
+# ---- Public paragraph composer forms ----
+
+form para-word
+  link content, like text
+  link width, like float
+  link ink-width, like float
+  link glyph-count, like number
+  link first-code-point, like number
+  link last-code-point, like number
+  link hyphen-break-width, like float
+  link attached-to-previous, like boolean
+  link is-hyphen-fragment, like boolean
+
+form para-weights
+  link spacing, like float
+  link tracking, like float
+  link glyph-variation, like float
+  link hyphen, like float
+  link rivers, like float
+  link density, like float
+  link continuity, like float
+  link ending, like float
+  link semantics, like float
+
+form para-configuration
+  link font, like sfnt-font
+  link font-size, like float
+  link measure-points, like float
+  link first-line-indent-points, like float
+  link budget, like varfont-budget
+  link weights, like para-weights
+  link target-ink-density, like float
+  link justify, like boolean
+
+form para-cost-breakdown
+  link spacing, like float
+  link tracking, like float
+  link glyph-variation, like float
+  link hyphen, like float
+  link rivers, like float
+  link density, like float
+  link continuity, like float
+  link ending, like float
+  link semantics, like float
+  link total, like float
+
+form para-composed-line
+  link line-index, like number
+  link start-word, like number
+  link end-word, like number
+  link words, like list, like text
+  link plain-text, like text
+  link measure-points, like float
+  link natural-width-points, like float
+  link word-space-points, like float
+  link word-space-ratio, like float
+  link tracking-em, like float
+  link width-axis-percent, like float
+  link optical-size-points, like float
+  link left-protrusion-points, like float
+  link right-protrusion-points, like float
+  link ink-ratio, like float
+  link gaps, like list, like river-gap-interval
+  link is-last-line, like boolean
+  link overflowed, like boolean
+  link line-cost, like float
+
+form para-candidate-layout
+  link line-count, like number
+  link lines, like list, like para-composed-line
+  link cost, like para-cost-breakdown
+  link homogeneity, like para-homogeneity-report
+  link rivers, like river-analysis
+  link ending, like ending-assessment
+  link overflow-count, like number
+
+form para-frontier
+  link best-layout, like para-candidate-layout
+  link candidates, like list, like para-candidate-layout
+
+# ---- Internal Break DAG state ----
+
+form para-dag-state, mark hide
+  link parent-index, like number
+  link start-word, like number
+  link end-word, like number
+  link line-count, like number
+  link line, like para-composed-line
+  link cost, like para-cost-breakdown
+  link ended-with-hyphen, like boolean
+
+# ---- Defaults & tokenization ----
+
+task para-default-weights
+  like para-weights
+
+  back
+    make para-weights
+      bind spacing, 38.0
+      bind tracking, 18.0
+      bind glyph-variation, 14.0
+      bind hyphen, 24.0
+      bind rivers, 55.0
+      bind density, 22.0
+      bind continuity, 95.0
+      bind ending, 1.0
+      bind semantics, 1.0
+
+task para-default-configuration
+  take font, like sfnt-font
+  take font-size, like float
+  take measure-points, like float
+  like para-configuration
+
+  back
+    make para-configuration
+      bind font, font
+      bind font-size, font-size
+      bind measure-points, measure-points
+      bind first-line-indent-points, 0.0
+      bind budget, varfont-default-budget()
+      bind weights, para-default-weights()
+      bind target-ink-density, 0.78
+      bind justify, true
+
+task para-zero-cost, mark private
+  like para-cost-breakdown
+
+  back
+    make para-cost-breakdown
+      bind spacing, 0.0
+      bind tracking, 0.0
+      bind glyph-variation, 0.0
+      bind hyphen, 0.0
+      bind rivers, 0.0
+      bind density, 0.0
+      bind continuity, 0.0
+      bind ending, 0.0
+      bind semantics, 0.0
+      bind total, 0.0
+
+task para-add-costs, mark private
+  take left, like para-cost-breakdown
+  take right, like para-cost-breakdown
+  like para-cost-breakdown
+
+  firm spacing, add(left.spacing, right.spacing)
+  firm tracking, add(left.tracking, right.tracking)
+  firm glyph-variation, add(left.glyph-variation, right.glyph-variation)
+  firm hyphen, add(left.hyphen, right.hyphen)
+  firm rivers, add(left.rivers, right.rivers)
+  firm density, add(left.density, right.density)
+  firm continuity, add(left.continuity, right.continuity)
+  firm ending, add(left.ending, right.ending)
+  firm semantics, add(left.semantics, right.semantics)
+  firm total, add(left.total, right.total)
+
+  back
+    make para-cost-breakdown
+      bind spacing, spacing
+      bind tracking, tracking
+      bind glyph-variation, glyph-variation
+      bind hyphen, hyphen
+      bind rivers, rivers
+      bind density, density
+      bind continuity, continuity
+      bind ending, ending
+      bind semantics, semantics
+      bind total, total
+
+# Tokenize plain prose into measured `para-word` values with ink widths,
+# boundary code points, and break-dependent hyphenation metadata.
+task para-tokenize-text
+  take content, like text
+  take font, like sfnt-font
+  take font-size, like float
+  like list, like para-word
+
+  firm raw-parts, split(content, ' ')
+  firm raw-count, raw-parts.length
+  firm hyphen-width, sfnt-advance-points(font, 45, font-size)
+
+  flex words, like list, like para-word
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, raw-count)
+    firm piece, raw-parts.get(index)
+
+    case is-unequal(piece, '')
+      firm measured, sfnt-measure-text(font, piece, font-size)
+      firm glyphs, rune-count(piece)
+      firm first-code, contour-first-code-point(piece)
+      firm last-code, contour-last-code-point(piece)
+      firm has-trailing-hyphen, ends-with(piece, '-')
+      firm extra-hyphen
+        fork
+          case has-trailing-hyphen
+            0.0
+          miss hyphen-width
+
+      words.push
+        make para-word
+          bind content, piece
+          bind width, measured
+          bind ink-width, multiply(measured, 0.88)
+          bind glyph-count, glyphs
+          bind first-code-point, first-code
+          bind last-code-point, last-code
+          bind hyphen-break-width, extra-hyphen
+          bind attached-to-previous, false
+          bind is-hyphen-fragment, false
+
+    save index, add(index, 1)
+
+  back words
+
+# ---- Single-line composition & gap geometry ----
+
+task para-build-line-gaps, mark private
+  take words, like list, like para-word
+  take start-word, like number
+  take end-word, like number
+  take start-x, like float
+  take word-space-points, like float
+  take width-scale, like float
+  take tracking-points, like float
+  like list, like river-gap-interval
+
+  flex gaps, like list, like river-gap-interval
+    make list
+
+  firm span, subtract(end-word, start-word)
+
+  case is-below(span, 2)
+    back gaps
+
+  flex cursor-x, start-x
+  flex step, 0
+
+  walk case, is-below(step, span)
+    firm word-index, add(start-word, step)
+    firm word, words.get(word-index)
+    firm word-advance
+      add
+        multiply(word.width, width-scale)
+        multiply(to-decimal(word.glyph-count), tracking-points)
+
+    case is-above(step, 0)
+      case not(word.attached-to-previous)
+        firm gap-end, add(cursor-x, word-space-points)
+        gaps.push(river-make-interval(cursor-x, gap-end))
+        save cursor-x, gap-end
+
+    save cursor-x, add(cursor-x, word-advance)
+    save step, add(step, 1)
+
+  back gaps
+
+task para-compose-single-line, mark private
+  take words, like list, like para-word
+  take start-word, like number
+  take end-word, like number
+  take line-index, like number
+  take is-last-line, like boolean
+  take configuration, like para-configuration
+  take cache, like contour-font-cache
+  take nominal-space, like float
+  take previous-width-percent, like float
+  like para-composed-line
+
+  firm line-indent
+    fork
+      case is-equal(line-index, 0)
+        configuration.first-line-indent-points
+      miss 0.0
+
+  firm available-measure, subtract(configuration.measure-points, line-indent)
+  firm span, subtract(end-word, start-word)
+
+  flex word-width-sum, 0.0
+  flex ink-width-sum, 0.0
+  flex glyph-sum, 0
+  flex gap-count, 0
+  flex word-texts, like list, like text
+    make list
+
+  firm plain-sink, make-text-sink()
+  flex step, 0
+
+  walk case, is-below(step, span)
+    firm word-index, add(start-word, step)
+    firm word, words.get(word-index)
+
+    case is-above(step, 0)
+      case not(word.attached-to-previous)
+        save gap-count, add(gap-count, 1)
+        write-text(plain-sink, ' ')
+
+    write-text(plain-sink, word.content)
+    word-texts.push(word.content)
+    save word-width-sum, add(word-width-sum, word.width)
+    save ink-width-sum, add(ink-width-sum, word.ink-width)
+    save glyph-sum, add(glyph-sum, word.glyph-count)
+    save step, add(step, 1)
+
+  firm first-word, words.get(start-word)
+  firm last-word, words.get(subtract(end-word, 1))
+
+  # Break-dependent hyphen width when ending on a soft hyphen fragment.
+  flex trailing-hyphen-width, 0.0
+  flex effective-last-code, last-word.last-code-point
+
+  case and(last-word.is-hyphen-fragment, not(is-last-line))
+    save trailing-hyphen-width, last-word.hyphen-break-width
+    save effective-last-code, 45
+    write-text(plain-sink, '-')
+
+  firm effective-word-width, add(word-width-sum, trailing-hyphen-width)
+  firm natural-space-total, multiply(to-decimal(gap-count), nominal-space)
+  firm natural-total, add(effective-word-width, natural-space-total)
+  firm optical-size, varfont-match-optical-size(configuration.font, configuration.font-size)
+
+  # Justified non-final lines use the multi-axis variable-font solver;
+  # final lines (or ragged lines) keep natural nominal spacing.
+  flex space-points, nominal-space
+  flex space-ratio, 1.0
+  flex tracking-em, 0.0
+  flex width-axis-percent, 100.0
+  flex left-hang, 0.0
+  flex right-hang, 0.0
+  flex overflowed, is-above(natural-total, available-measure)
+  flex fit-energy, 0.0
+
+  fork
+    case and(configuration.justify, not(is-last-line), is-above(gap-count, 0))
+      firm fit
+        varfont-solve-line-fit
+          bind font, configuration.font
+          bind cache, cache
+          bind budget, configuration.budget
+          bind natural-word-width, effective-word-width
+          bind natural-space-total, natural-space-total
+          bind gap-count, gap-count
+          bind glyph-count, glyph-sum
+          bind font-size, configuration.font-size
+          bind measure-points, available-measure
+          bind first-code-point, first-word.first-code-point
+          bind last-code-point, effective-last-code
+          bind previous-width-percent, previous-width-percent
+
+      save space-points, fit.word-space-points
+      save space-ratio, fit.word-space-ratio
+      save tracking-em, fit.tracking-em
+      save width-axis-percent, fit.width-axis-percent
+      save left-hang, fit.left-protrusion-points
+      save right-hang, fit.right-protrusion-points
+      save fit-energy, fit.distortion-energy
+      save overflowed, is-below(fit.word-space-ratio, 0.55)
+    miss
+      case configuration.budget.protrusion-enabled
+        firm first-box, contour-lookup-glyph(cache, first-word.first-code-point)
+        save left-hang, multiply(first-box.left-protrusion-em, configuration.font-size)
+
+  firm width-scale, divide(width-axis-percent, 100.0)
+  firm tracking-points, multiply(tracking-em, configuration.font-size)
+  firm start-x, subtract(line-indent, left-hang)
+  firm gaps
+    para-build-line-gaps
+      bind words, words
+      bind start-word, start-word
+      bind end-word, end-word
+      bind start-x, start-x
+      bind word-space-points, space-points
+      bind width-scale, width-scale
+      bind tracking-points, tracking-points
+
+  firm safe-measure
+    fork
+      case is-above(available-measure, 0.0001)
+        available-measure
+      miss 1.0
+
+  firm ink-ratio, divide(ink-width-sum, safe-measure)
+
+  back
+    make para-composed-line
+      bind line-index, line-index
+      bind start-word, start-word
+      bind end-word, end-word
+      bind words, word-texts
+      bind plain-text, finish-text(plain-sink)
+      bind measure-points, available-measure
+      bind natural-width-points, natural-total
+      bind word-space-points, space-points
+      bind word-space-ratio, space-ratio
+      bind tracking-em, tracking-em
+      bind width-axis-percent, width-axis-percent
+      bind optical-size-points, optical-size
+      bind left-protrusion-points, left-hang
+      bind right-protrusion-points, right-hang
+      bind ink-ratio, ink-ratio
+      bind gaps, gaps
+      bind is-last-line, is-last-line
+      bind overflowed, overflowed
+      bind line-cost, fit-energy
+
+# Compute the exact 9-term perceptual cost breakdown for one line transition.
+task para-transition-cost, mark private
+  take line, like para-composed-line
+  take words, like list, like para-word
+  take boundaries, like list, like sem-tie-decision
+  take configuration, like para-configuration
+  take nominal-space, like float
+  take has-previous, like boolean
+  take previous-space, like float
+  take previous-width-percent, like float
+  take previous-ended-hyphen, like boolean
+  take previous-gaps, like list, like river-gap-interval
+  take older-gaps, like list, like river-gap-interval
+  like para-cost-breakdown
+
+  firm weights, configuration.weights
+
+  # 1. Spacing deviation cost (with heavy overflow penalty if cramped).
+  firm space-dev, subtract(line.word-space-ratio, 1.0)
+  flex spacing-cost, multiply(weights.spacing, multiply(space-dev, space-dev))
+
+  case line.is-last-line
+    save spacing-cost, 0.0
+
+  case line.overflowed
+    save spacing-cost, add(spacing-cost, 25000.0)
+
+  case and(not(line.is-last-line), is-below(line.word-space-ratio, 0.72))
+    firm tight-excess, subtract(0.72, line.word-space-ratio)
+    save spacing-cost, add(spacing-cost, multiply(4000.0, multiply(tight-excess, tight-excess)))
+
+  case and(not(line.is-last-line), is-above(line.word-space-ratio, 1.55))
+    firm loose-excess, subtract(line.word-space-ratio, 1.55)
+    save spacing-cost, add(spacing-cost, multiply(1400.0, multiply(loose-excess, loose-excess)))
+
+  # 2. Tracking cost.
+  firm track-norm
+    fork
+      case is-above(configuration.budget.tracking-limit-em, 0.000001)
+        divide(line.tracking-em, configuration.budget.tracking-limit-em)
+      miss 0.0
+
+  firm tracking-cost, multiply(weights.tracking, multiply(track-norm, track-norm))
+
+  # 3. Variable-font glyph-width deviation cost.
+  firm width-norm
+    fork
+      case is-above(configuration.budget.width-axis-limit-percent, 0.000001)
+        divide(subtract(line.width-axis-percent, 100.0), configuration.budget.width-axis-limit-percent)
+      miss 0.0
+
+  firm glyph-var-cost, multiply(weights.glyph-variation, multiply(width-norm, width-norm))
+
+  # 4. Hyphenation cost (doubled for consecutive hyphenated lines).
+  firm last-word, words.get(subtract(line.end-word, 1))
+  firm is-hyphen-break, and(not(line.is-last-line), or(last-word.is-hyphen-fragment, ends-with(last-word.content, '-')))
+  flex hyphen-cost, 0.0
+
+  case is-hyphen-break
+    save hyphen-cost, weights.hyphen
+    case previous-ended-hyphen
+      save hyphen-cost, multiply(weights.hyphen, 3.0)
+
+  # 5. Stewart 2026 whitespace river cost (2-line + superlinear 3-line triple).
+  flex river-cost, 0.0
+
+  case has-previous
+    firm pair-river, river-step-penalty(previous-gaps, line.gaps, nominal-space)
+    firm triple-river, river-triple-penalty(older-gaps, previous-gaps, line.gaps, nominal-space)
+    save river-cost, multiply(weights.rivers, add(pair-river, triple-river))
+
+  # 6. Ink-density evenness cost (non-final lines).
+  firm density-cost
+    fork
+      case line.is-last-line
+        0.0
+      miss multiply(weights.density, para-line-density-cost(line.ink-ratio, configuration.target-ink-density))
+
+  # 7. Verna 2025 continuous spacing continuity + adjacent `wdth` jump cost.
+  flex continuity-cost, 0.0
+
+  case and(has-previous, not(line.is-last-line))
+    firm step-cont, para-step-continuity-cost(previous-space, line.word-space-points, nominal-space)
+    firm width-jump, varfont-adjacent-width-penalty(previous-width-percent, line.width-axis-percent, configuration.budget)
+    save continuity-cost, add(multiply(weights.continuity, step-cont), width-jump)
+
+  # 8. Verna 2026 quantum-boundary last-line ending cost.
+  flex ending-cost, 0.0
+
+  case line.is-last-line
+    firm assessment, ending-evaluate-last-line(line.words, line.natural-width-points, line.measure-points)
+    save ending-cost, multiply(weights.ending, assessment.cost)
+
+  # 9. Semantic cohesion boundary cost at `end-word - 1 | end-word`.
+  flex semantic-cost, 0.0
+  firm boundary-index, subtract(line.end-word, 1)
+
+  case and(not(line.is-last-line), is-below(boundary-index, boundaries.length))
+    firm boundary, boundaries.get(boundary-index)
+    save semantic-cost, multiply(weights.semantics, boundary.penalty)
+
+  firm total
+    add
+      add(add(spacing-cost, tracking-cost), add(glyph-var-cost, hyphen-cost))
+      add(add(river-cost, density-cost), add(add(continuity-cost, ending-cost), semantic-cost))
+
+  back
+    make para-cost-breakdown
+      bind spacing, spacing-cost
+      bind tracking, tracking-cost
+      bind glyph-variation, glyph-var-cost
+      bind hyphen, hyphen-cost
+      bind rivers, river-cost
+      bind density, density-cost
+      bind continuity, continuity-cost
+      bind ending, ending-cost
+      bind semantics, semantic-cost
+      bind total, total
+
+# ---- Full layout assembly & scoring helper ----
+
+task para-finalize-candidate, mark private
+  take lines, like list, like para-composed-line
+  take cost, like para-cost-breakdown
+  take nominal-space, like float
+  like para-candidate-layout
+
+  firm count, lines.length
+
+  flex justified-spaces, like list, like float
+    make list
+
+  flex justified-densities, like list, like float
+    make list
+
+  flex line-gaps, like list, like river-line-gaps
+    make list
+
+  flex overflow-count, 0
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm line, lines.get(index)
+
+    case line.overflowed
+      save overflow-count, add(overflow-count, 1)
+
+    case not(line.is-last-line)
+      justified-spaces.push(line.word-space-points)
+      justified-densities.push(line.ink-ratio)
+
+    line-gaps.push
+      make river-line-gaps
+        bind line-index, line.line-index
+        bind intervals, line.gaps
+
+    save index, add(index, 1)
+
+  firm homogeneity, para-evaluate-homogeneity(justified-spaces, justified-densities, nominal-space)
+  firm rivers, river-analyze-paragraph(line-gaps, nominal-space)
+
+  flex ending
+    make ending-assessment
+      bind fill-ratio, 0.0
+      bind word-count, 0
+      bind is-orphan-word, false
+      bind is-isolated-citation, false
+      bind is-too-short, false
+      bind is-faux-full, false
+      bind cost, 0.0
+
+  case is-above(count, 0)
+    firm last-line, lines.get(subtract(count, 1))
+    save ending, ending-evaluate-last-line(last-line.words, last-line.natural-width-points, last-line.measure-points)
+
+  back
+    make para-candidate-layout
+      bind line-count, count
+      bind lines, lines
+      bind cost, cost
+      bind homogeneity, homogeneity
+      bind rivers, rivers
+      bind ending, ending
+      bind overflow-count, overflow-count
+
+# ---- Classic greedy first-fit baseline (for direct benchmarking) ----
+
+task para-break-greedy
+  take words, like list, like para-word
+  take configuration, like para-configuration
+  like para-candidate-layout
+
+  firm word-count, words.length
+  firm nominal-space, sfnt-advance-points(configuration.font, 32, configuration.font-size)
+  firm cache, contour-make-cache(configuration.font)
+
+  case is-equal(word-count, 0)
+    flex empty-lines, like list, like para-composed-line
+      make list
+    back para-finalize-candidate(empty-lines, para-zero-cost(), nominal-space)
+
+  flex word-texts, like list, like text
+    make list
+
+  flex text-index, 0
+
+  walk case, is-below(text-index, word-count)
+    word-texts.push(words.get(text-index).content)
+    save text-index, add(text-index, 1)
+
+  firm boundaries, sem-classify-sequence(word-texts)
+
+  flex lines, like list, like para-composed-line
+    make list
+
+  flex total-cost, para-zero-cost()
+  flex line-start, 0
+  flex line-index, 0
+  flex step-guard, 0
+
+  walk case, and(is-below(line-start, word-count), is-below(step-guard, word-count))
+    firm line-indent
+      fork
+        case is-equal(line-index, 0)
+          configuration.first-line-indent-points
+        miss 0.0
+
+    firm available, subtract(configuration.measure-points, line-indent)
+    flex line-end, add(line-start, 1)
+    flex accumulated, words.get(line-start).width
+    flex keep-packing, true
+    flex scan-steps, 0
+
+    walk case, is-below(scan-steps, word-count)
+      case and(keep-packing, is-below(line-end, word-count))
+        firm next-word, words.get(line-end)
+        firm extra-gap
+          fork
+            case next-word.attached-to-previous
+              0.0
+            miss nominal-space
+
+        firm next-total, add(accumulated, add(extra-gap, next-word.width))
+
+        fork
+          case is-maximum(next-total, available)
+            save accumulated, next-total
+            save line-end, add(line-end, 1)
+          miss
+            save keep-packing, false
+
+      save scan-steps, add(scan-steps, 1)
+
+    firm is-last, is-equal(line-end, word-count)
+    firm has-prev, is-above(lines.length, 0)
+    flex prev-space, nominal-space
+    flex prev-width, 100.0
+    flex prev-hyphen, false
+    flex prev-gaps, like list, like river-gap-interval
+      make list
+
+    flex older-gaps, like list, like river-gap-interval
+      make list
+
+    case has-prev
+      firm prev-line, lines.get(subtract(lines.length, 1))
+      save prev-space, prev-line.word-space-points
+      save prev-width, prev-line.width-axis-percent
+      save prev-gaps, prev-line.gaps
+
+    case is-minimum(lines.length, 2)
+      save older-gaps, lines.get(subtract(lines.length, 2)).gaps
+
+    firm line
+      para-compose-single-line
+        bind words, words
+        bind start-word, line-start
+        bind end-word, line-end
+        bind line-index, line-index
+        bind is-last-line, is-last
+        bind configuration, configuration
+        bind cache, cache
+        bind nominal-space, nominal-space
+        bind previous-width-percent, prev-width
+
+    firm step-cost
+      para-transition-cost
+        bind line, line
+        bind words, words
+        bind boundaries, boundaries
+        bind configuration, configuration
+        bind nominal-space, nominal-space
+        bind has-previous, has-prev
+        bind previous-space, prev-space
+        bind previous-width-percent, prev-width
+        bind previous-ended-hyphen, prev-hyphen
+        bind previous-gaps, prev-gaps
+        bind older-gaps, older-gaps
+
+    save total-cost, para-add-costs(total-cost, step-cost)
+    lines.push(line)
+    save line-start, line-end
+    save line-index, add(line-index, 1)
+    save step-guard, add(step-guard, 1)
+
+  back para-finalize-candidate(lines, total-cost, nominal-space)
+
+# ---- Beam-DP Break DAG & Pareto Frontier Extractor ----
+
+# Insert `state-index` into `bucket` keeping at most `per-line-cap`
+# lowest-cost states for each distinct `line-count` (promoting
+# predecessor diversity so 3-line river avoidance and continuity can
+# backtrack cleanly).
+task para-insert-beam-state, mark private
+  take bucket, like list, like number
+  take states, like list, like para-dag-state
+  take candidate-index, like number
+  take per-line-cap, like number
+  like list, like number
+
+  firm candidate, states.get(candidate-index)
+  firm bucket-count, bucket.length
+
+  # Check if an identical `(line-count, start-word)` already exists.
+  flex same-count, 0
+  flex worst-slot, -1
+  flex worst-cost, -1.0
+  flex index, 0
+
+  walk case, is-below(index, bucket-count)
+    firm existing-index, bucket.get(index)
+    firm existing, states.get(existing-index)
+
+    case is-equal(existing.line-count, candidate.line-count)
+      case is-equal(existing.start-word, candidate.start-word)
+        case is-below(candidate.cost.total, existing.cost.total)
+          bucket.set(index, candidate-index)
+        back bucket
+
+      save same-count, add(same-count, 1)
+      case is-above(existing.cost.total, worst-cost)
+        save worst-cost, existing.cost.total
+        save worst-slot, index
+
+    save index, add(index, 1)
+
+  fork
+    case is-below(same-count, per-line-cap)
+      bucket.push(candidate-index)
+    case and(is-minimum(worst-slot, 0), is-below(candidate.cost.total, worst-cost))
+      bucket.set(worst-slot, candidate-index)
+    miss
+
+  back bucket
+
+task para-reconstruct-layout, mark private
+  take states, like list, like para-dag-state
+  take terminal-index, like number
+  take nominal-space, like float
+  like para-candidate-layout
+
+  firm terminal, states.get(terminal-index)
+  firm total-lines, terminal.line-count
+
+  flex reversed-lines, like list, like para-composed-line
+    make list
+
+  flex cursor, terminal-index
+  flex step, 0
+
+  walk case, and(is-below(step, total-lines), is-minimum(cursor, 0))
+    firm node, states.get(cursor)
+    reversed-lines.push(node.line)
+    save cursor, node.parent-index
+    save step, add(step, 1)
+
+  flex ordered-lines, like list, like para-composed-line
+    make list
+
+  firm rev-count, reversed-lines.length
+  flex reverse-index, 0
+
+  walk case, is-below(reverse-index, rev-count)
+    firm source-slot, subtract(subtract(rev-count, 1), reverse-index)
+    ordered-lines.push(reversed-lines.get(source-slot))
+    save reverse-index, add(reverse-index, 1)
+
+  back para-finalize-candidate(ordered-lines, terminal.cost, nominal-space)
+
+# Generalized Knuth-Plass Break DAG with K-shortest-paths Pareto
+# frontier extraction returning the optimal layout AND Pareto-optimal
+# candidates across line counts `(L*-1, L*, L*+1)` for global pagination.
+task compose-paragraph-frontier
+  take words, like list, like para-word
+  take configuration, like para-configuration
+  like para-frontier
+
+  firm word-count, words.length
+  firm nominal-space, sfnt-advance-points(configuration.font, 32, configuration.font-size)
+  firm cache, contour-make-cache(configuration.font)
+
+  case is-equal(word-count, 0)
+    flex empty-lines, like list, like para-composed-line
+      make list
+    firm empty-layout, para-finalize-candidate(empty-lines, para-zero-cost(), nominal-space)
+    flex single-list, like list, like para-candidate-layout
+      make list
+    single-list.push(empty-layout)
+    back
+      make para-frontier
+        bind best-layout, empty-layout
+        bind candidates, single-list
+
+  # Precompute word text list and semantic boundary penalties once in O(N).
+  flex word-texts, like list, like text
+    make list
+
+  flex word-index, 0
+
+  walk case, is-below(word-index, word-count)
+    word-texts.push(words.get(word-index).content)
+    save word-index, add(word-index, 1)
+
+  firm boundaries, sem-classify-sequence(word-texts)
+
+  # Prefix sums of word widths so candidate line-width checks run in O(1).
+  flex prefix-width, like list, like float
+    make list
+
+  prefix-width.push(0.0)
+  flex prefix-index, 0
+
+  walk case, is-below(prefix-index, word-count)
+    firm prev-sum, prefix-width.get(prefix-index)
+    prefix-width.push(add(prev-sum, words.get(prefix-index).width))
+    save prefix-index, add(prefix-index, 1)
+
+  # Flat arena of DAG states + per-position active state buckets.
+  flex states, like list, like para-dag-state
+    make list
+
+  flex buckets, like list, like list, like number
+    make list
+
+  flex bucket-init, 0
+  firm total-positions, add(word-count, 1)
+
+  walk case, is-below(bucket-init, total-positions)
+    flex empty-bucket, like list, like number
+      make list
+    buckets.push(empty-bucket)
+    save bucket-init, add(bucket-init, 1)
+
+  # Sentinel root state at position 0 (line-count 0).
+  firm root-line
+    make para-composed-line
+      bind line-index, -1
+      bind start-word, 0
+      bind end-word, 0
+      bind words, make list
+      bind plain-text, ''
+      bind measure-points, configuration.measure-points
+      bind natural-width-points, 0.0
+      bind word-space-points, nominal-space
+      bind word-space-ratio, 1.0
+      bind tracking-em, 0.0
+      bind width-axis-percent, 100.0
+      bind optical-size-points, configuration.font-size
+      bind left-protrusion-points, 0.0
+      bind right-protrusion-points, 0.0
+      bind ink-ratio, configuration.target-ink-density
+      bind gaps, make list
+      bind is-last-line, false
+      bind overflowed, false
+      bind line-cost, 0.0
+
+  states.push
+    make para-dag-state
+      bind parent-index, -1
+      bind start-word, 0
+      bind end-word, 0
+      bind line-count, 0
+      bind line, root-line
+      bind cost, para-zero-cost()
+      bind ended-with-hyphen, false
+
+  buckets.get(0).push(0)
+
+  firm per-line-beam-cap, 3
+  firm max-words-per-line, 36
+  firm empty-gaps, make list
+
+  # Forward DAG relaxation across all word positions `1..word-count`.
+  flex end-word, 1
+
+  walk case, is-maximum(end-word, word-count)
+    firm is-last-line, is-equal(end-word, word-count)
+    flex target-bucket, buckets.get(end-word)
+
+    flex scanned, 0
+    flex start-word, subtract(end-word, 1)
+    flex stop-scan, false
+
+    walk case, and(is-below(scanned, max-words-per-line), is-minimum(start-word, 0), not(stop-scan))
+      firm raw-words-width, subtract(prefix-width.get(end-word), prefix-width.get(start-word))
+      firm span, subtract(end-word, start-word)
+      firm est-gaps, subtract(span, 1)
+      firm est-natural, add(raw-words-width, multiply(to-decimal(est-gaps), nominal-space))
+
+      # Feasibility envelope (tightest microtypography squeeze ~0.76x, loosest stretch ~1.85x).
+      firm is-single-word, is-equal(span, 1)
+      firm min-squeezed, add(multiply(raw-words-width, 0.96), multiply(to-decimal(est-gaps), multiply(nominal-space, 0.72)))
+      firm max-stretched, add(multiply(raw-words-width, 1.04), multiply(to-decimal(est-gaps), multiply(nominal-space, 2.35)))
+      firm feasible-tight, or(is-single-word, is-maximum(min-squeezed, multiply(configuration.measure-points, 1.06)))
+      firm feasible-loose, or(is-last-line, is-single-word, is-minimum(max-stretched, multiply(configuration.measure-points, 0.78)))
+
+      case and(feasible-tight, feasible-loose)
+        firm source-bucket, buckets.get(start-word)
+        firm source-count, source-bucket.length
+        flex source-slot, 0
+
+        walk case, is-below(source-slot, source-count)
+          firm parent-state-index, source-bucket.get(source-slot)
+          firm parent-state, states.get(parent-state-index)
+          firm has-prev, is-above(parent-state.line-count, 0)
+
+          firm prev-space, parent-state.line.word-space-points
+          firm prev-width, parent-state.line.width-axis-percent
+          firm prev-gaps, parent-state.line.gaps
+          firm older-gaps
+            fork
+              case is-minimum(parent-state.parent-index, 0)
+                states.get(parent-state.parent-index).line.gaps
+              miss empty-gaps
+
+          firm composed-line
+            para-compose-single-line
+              bind words, words
+              bind start-word, start-word
+              bind end-word, end-word
+              bind line-index, parent-state.line-count
+              bind is-last-line, is-last-line
+              bind configuration, configuration
+              bind cache, cache
+              bind nominal-space, nominal-space
+              bind previous-width-percent, prev-width
+
+          firm step-cost
+            para-transition-cost
+              bind line, composed-line
+              bind words, words
+              bind boundaries, boundaries
+              bind configuration, configuration
+              bind nominal-space, nominal-space
+              bind has-previous, has-prev
+              bind previous-space, prev-space
+              bind previous-width-percent, prev-width
+              bind previous-ended-hyphen, parent-state.ended-with-hyphen
+              bind previous-gaps, prev-gaps
+              bind older-gaps, older-gaps
+
+          firm total-cost, para-add-costs(parent-state.cost, step-cost)
+          firm end-token, words.get(subtract(end-word, 1))
+          firm ends-hyphen, and(not(is-last-line), or(end-token.is-hyphen-fragment, ends-with(end-token.content, '-')))
+
+          firm new-index, states.length
+          states.push
+            make para-dag-state
+              bind parent-index, parent-state-index
+              bind start-word, start-word
+              bind end-word, end-word
+              bind line-count, add(parent-state.line-count, 1)
+              bind line, composed-line
+              bind cost, total-cost
+              bind ended-with-hyphen, ends-hyphen
+
+          save target-bucket, para-insert-beam-state(target-bucket, states, new-index, per-line-beam-cap)
+          save source-slot, add(source-slot, 1)
+
+      # Stop scanning further left once natural width exceeds 1.35x measure.
+      case is-above(est-natural, multiply(configuration.measure-points, 1.35))
+        save stop-scan, true
+
+      save scanned, add(scanned, 1)
+      save start-word, subtract(start-word, 1)
+
+    # Safety fallback if target bucket stayed empty (e.g. extreme narrow measure).
+    case is-equal(target-bucket.length, 0)
+      firm fallback-start, subtract(end-word, 1)
+      firm source-bucket, buckets.get(fallback-start)
+
+      case is-above(source-bucket.length, 0)
+        firm parent-state-index, source-bucket.get(0)
+        firm parent-state, states.get(parent-state-index)
+        firm composed-line
+          para-compose-single-line
+            bind words, words
+            bind start-word, fallback-start
+            bind end-word, end-word
+            bind line-index, parent-state.line-count
+            bind is-last-line, is-last-line
+            bind configuration, configuration
+            bind cache, cache
+            bind nominal-space, nominal-space
+            bind previous-width-percent, parent-state.line.width-axis-percent
+
+        firm step-cost
+          para-transition-cost
+            bind line, composed-line
+            bind words, words
+            bind boundaries, boundaries
+            bind configuration, configuration
+            bind nominal-space, nominal-space
+            bind has-previous, is-above(parent-state.line-count, 0)
+            bind previous-space, parent-state.line.word-space-points
+            bind previous-width-percent, parent-state.line.width-axis-percent
+            bind previous-ended-hyphen, parent-state.ended-with-hyphen
+            bind previous-gaps, parent-state.line.gaps
+            bind older-gaps, empty-gaps
+
+        firm new-index, states.length
+        states.push
+          make para-dag-state
+            bind parent-index, parent-state-index
+            bind start-word, fallback-start
+            bind end-word, end-word
+            bind line-count, add(parent-state.line-count, 1)
+            bind line, composed-line
+            bind cost, para-add-costs(parent-state.cost, step-cost)
+            bind ended-with-hyphen, false
+
+        target-bucket.push(new-index)
+
+    buckets.set(end-word, target-bucket)
+    save end-word, add(end-word, 1)
+
+  # Extract best terminal state per distinct line count -> Pareto frontier.
+  firm final-bucket, buckets.get(word-count)
+  firm final-count, final-bucket.length
+
+  flex best-per-line-indices, like list, like number
+    make list
+
+  flex best-per-line-counts, like list, like number
+    make list
+
+  flex overall-best-state, -1
+  flex overall-best-cost, 1000000000000.0
+  flex slot, 0
+
+  walk case, is-below(slot, final-count)
+    firm state-index, final-bucket.get(slot)
+    firm node, states.get(state-index)
+
+    case is-below(node.cost.total, overall-best-cost)
+      save overall-best-cost, node.cost.total
+      save overall-best-state, state-index
+
+    # Merge into distinct-line-count table.
+    firm distinct-count, best-per-line-counts.length
+    flex found-slot, -1
+    flex search-index, 0
+
+    walk case, is-below(search-index, distinct-count)
+      case is-equal(best-per-line-counts.get(search-index), node.line-count)
+        save found-slot, search-index
+      save search-index, add(search-index, 1)
+
+    fork
+      case is-minimum(found-slot, 0)
+        firm prev-best-index, best-per-line-indices.get(found-slot)
+        case is-below(node.cost.total, states.get(prev-best-index).cost.total)
+          best-per-line-indices.set(found-slot, state-index)
+      miss
+        best-per-line-counts.push(node.line-count)
+        best-per-line-indices.push(state-index)
+
+    save slot, add(slot, 1)
+
+  # Sort distinct line counts ascending via selection order and focus around `(L*-1, L*, L*+1)`.
+  firm best-layout, para-reconstruct-layout(states, overall-best-state, nominal-space)
+  firm target-lines, best-layout.line-count
+
+  flex frontier-candidates, like list, like para-candidate-layout
+    make list
+
+  firm total-distinct, best-per-line-counts.length
+  flex desired-offset, -1
+
+  walk case, is-maximum(desired-offset, 1)
+    firm desired-lines, add(target-lines, desired-offset)
+    flex pick-index, 0
+
+    walk case, is-below(pick-index, total-distinct)
+      case is-equal(best-per-line-counts.get(pick-index), desired-lines)
+        firm chosen-state, best-per-line-indices.get(pick-index)
+        frontier-candidates.push(para-reconstruct-layout(states, chosen-state, nominal-space))
+      save pick-index, add(pick-index, 1)
+
+    save desired-offset, add(desired-offset, 1)
+
+  # Include any additional feasible line counts outside +-1 if fewer than 3 found.
+  case is-below(frontier-candidates.length, 3)
+    flex extra-index, 0
+
+    walk case, is-below(extra-index, total-distinct)
+      firm count-val, best-per-line-counts.get(extra-index)
+      firm outside-window, or(is-below(count-val, subtract(target-lines, 1)), is-above(count-val, add(target-lines, 1)))
+
+      case outside-window
+        frontier-candidates.push(para-reconstruct-layout(states, best-per-line-indices.get(extra-index), nominal-space))
+
+      save extra-index, add(extra-index, 1)
+
+  back
+    make para-frontier
+      bind best-layout, best-layout
+      bind candidates, frontier-candidates
+
+# Convenience entry point taking raw prose text directly.
+task para-compose-text-frontier
+  take content, like text
+  take configuration, like para-configuration
+  like para-frontier
+
+  firm words, para-tokenize-text(content, configuration.font, configuration.font-size)
+  back compose-paragraph-frontier(words, configuration)

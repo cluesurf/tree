@@ -1,0 +1,747 @@
+# Mittelbach-style hierarchical global pagination optimizer for `@tree/book`.
+# Searches over component Pareto frontiers (paragraphs, headings,
+# theorem+proof blocks, display equations, tables, and adaptive figures)
+# using bounded beam search + dynamic programming + Large Neighborhood
+# Search (LNS) spread refinement to guarantee:
+# - 0 widows and 0 orphans
+# - 0 stranded headings at the bottom of a page
+# - 0 split short theorem+proof blocks
+# - Balanced facing spreads `(2k, 2k+1)`
+# - Optional even / 8-multiple / 12-multiple page count convergence
+
+load @term/base/float
+  find absolute
+  find round-down
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+# ---- Input Pareto frontier model ----
+
+form page-global-block-kind
+  case paragraph
+  case heading
+  case theorem-with-proof
+  case display-math
+  case table
+  case figure
+  case callout
+
+form page-global-variant
+  link variant-index, like number
+  link label, like text
+  link line-count, like number
+  link line-height-points, like float
+  link total-height-points, like float
+  link intrinsic-cost, like float
+
+form page-global-component
+  link identifier, like text
+  link kind, like page-global-block-kind
+  link keep-with-next, like boolean
+  link keep-together, like boolean
+  link minimum-orphan-lines, like number
+  link minimum-widow-lines, like number
+  link space-before-points, like float
+  link space-after-points, like float
+  link variants, like list, like page-global-variant
+
+form page-global-configuration
+  link page-content-height, like float
+  link target-page-multiple, like number
+  link beam-width, like number
+  link lns-rounds, like number
+  link minimum-fill-ratio, like float
+  link maximum-stretch-points, like float
+  link widow-penalty, like float
+  link orphan-penalty, like float
+  link stranded-heading-penalty, like float
+  link split-theorem-penalty, like float
+  link underfill-weight, like float
+  link spread-imbalance-weight, like float
+  link page-multiple-penalty, like float
+
+# ---- Placed page output model ----
+
+form page-global-slice
+  link component-index, like number
+  link component-identifier, like text
+  link variant-index, like number
+  link kind, like page-global-block-kind
+  link start-line, like number
+  link end-line, like number
+  link y-top, like float
+  link height-points, like float
+  link cost, like float
+
+form page-global-page
+  link page-number, like number
+  link slices, like list, like page-global-slice
+  link used-height-points, like float
+  link fill-ratio, like float
+  link widow-count, like number
+  link orphan-count, like number
+  link stranded-heading-count, like number
+  link split-theorem-count, like number
+  link page-cost, like float
+
+form page-global-solution
+  link pages, like list, like page-global-page
+  link page-count, like number
+  link total-cost, like float
+  link widow-count, like number
+  link orphan-count, like number
+  link stranded-heading-count, like number
+  link split-theorem-count, like number
+  link maximum-spread-imbalance, like float
+  link matches-page-multiple, like boolean
+  link chosen-variants, like list, like number
+  link trace-notes, like list, like text
+
+# Internal beam search state holding a full vector of variant choices
+# evaluated through component index `cursor`.
+form page-global-beam-state, mark hide
+  link chosen-variants, like list, like number
+  link score, like float
+
+# ---- Default configuration ----
+
+task page-global-default-configuration
+  take page-content-height, like float
+  take target-page-multiple, like number
+  like page-global-configuration
+
+  back
+    make page-global-configuration
+      bind page-content-height, page-content-height
+      bind target-page-multiple, target-page-multiple
+      bind beam-width, 12
+      bind lns-rounds, 4
+      bind minimum-fill-ratio, 0.72
+      bind maximum-stretch-points, 12.0
+      bind widow-penalty, 4000.0
+      bind orphan-penalty, 4000.0
+      bind stranded-heading-penalty, 5000.0
+      bind split-theorem-penalty, 4500.0
+      bind underfill-weight, 45.0
+      bind spread-imbalance-weight, 60.0
+      bind page-multiple-penalty, 900.0
+
+# ---- Variant helpers ----
+
+task page-global-pick-variant, mark private
+  take component, like page-global-component
+  take variant-index, like number
+  like page-global-variant
+
+  firm count, component.variants.length
+
+  case is-equal(count, 0)
+    back
+      make page-global-variant
+        bind variant-index, 0
+        bind label, 'empty'
+        bind line-count, 1
+        bind line-height-points, 14.0
+        bind total-height-points, 14.0
+        bind intrinsic-cost, 0.0
+
+  case and(is-minimum(variant-index, 0), is-below(variant-index, count))
+    back component.variants.get(variant-index)
+
+  back component.variants.get(0)
+
+task page-global-is-heading, mark private
+  take kind, like page-global-block-kind
+  like boolean
+
+  sift kind
+    case heading
+      back true
+    miss back false
+
+task page-global-is-splittable, mark private
+  take component, like page-global-component
+  take variant, like page-global-variant
+  like boolean
+
+  case component.keep-together
+    back false
+
+  sift component.kind
+    case paragraph
+      back is-minimum(variant.line-count, add(component.minimum-orphan-lines, component.minimum-widow-lines))
+    miss back false
+
+# Minimum height required on the same page right after a `keep-with-next`
+# heading so the heading is never stranded at the bottom of a page.
+task page-global-follower-guard-height, mark private
+  take components, like list, like page-global-component
+  take chosen-variants, like list, like number
+  take next-index, like number
+  like float
+
+  case is-minimum(next-index, components.length)
+    back 0.0
+
+  firm next-component, components.get(next-index)
+  firm next-variant-index
+    fork
+      case is-below(next-index, chosen-variants.length)
+        chosen-variants.get(next-index)
+      miss 0
+
+  firm next-variant, page-global-pick-variant(next-component, next-variant-index)
+
+  fork
+    case page-global-is-splittable(next-component, next-variant)
+      firm guard-lines
+        fork
+          case is-above(next-component.minimum-orphan-lines, 1)
+            next-component.minimum-orphan-lines
+          miss 2
+      back add(next-component.space-before-points, multiply(to-decimal(guard-lines), next-variant.line-height-points))
+    miss
+      back add(next-component.space-before-points, next-variant.total-height-points)
+
+# ---- Exact deterministic paginator for a chosen variant vector ----
+
+task page-global-finalize-page, mark private
+  take page-number, like number
+  take slices, like list, like page-global-slice
+  take used-height, like float
+  take is-final-page, like boolean
+  take configuration, like page-global-configuration
+  like page-global-page
+
+  firm fill-ratio, divide(used-height, configuration.page-content-height)
+  flex page-cost, 0.0
+
+  walk slices
+    take slice
+
+    save page-cost, add(page-cost, slice.cost)
+
+  # Check stranded heading at bottom of a non-final page.
+  flex stranded-headings, 0
+
+  case and(not(is-final-page), is-above(slices.length, 0))
+    firm last-slice, slices.get(subtract(slices.length, 1))
+
+    case page-global-is-heading(last-slice.kind)
+      save stranded-headings, 1
+      save page-cost, add(page-cost, configuration.stranded-heading-penalty)
+
+  # Penalize underfilled non-final pages.
+  case and(not(is-final-page), is-below(fill-ratio, configuration.minimum-fill-ratio))
+    firm deficit, subtract(configuration.minimum-fill-ratio, fill-ratio)
+    save page-cost, add(page-cost, multiply(multiply(deficit, deficit), configuration.underfill-weight))
+
+  back
+    make page-global-page
+      bind page-number, page-number
+      bind slices, slices
+      bind used-height-points, used-height
+      bind fill-ratio, fill-ratio
+      bind widow-count, 0
+      bind orphan-count, 0
+      bind stranded-heading-count, stranded-headings
+      bind split-theorem-count, 0
+      bind page-cost, page-cost
+
+# Paginate a sequence of components with explicit chosen variant indices,
+# enforcing 0 widows, 0 orphans, 0 stranded bottom headings, and 0 split
+# keep-together theorem+proof blocks.
+task page-global-evaluate-choices
+  take components, like list, like page-global-component
+  take chosen-variants, like list, like number
+  take configuration, like page-global-configuration
+  take trace-notes, like list, like text
+  like page-global-solution
+
+  flex pages, like list, like page-global-page
+    make list
+
+  flex current-slices, like list, like page-global-slice
+    make list
+
+  flex current-y, 0.0
+  flex total-widows, 0
+  flex total-orphans, 0
+  flex total-stranded, 0
+  flex total-split-theorems, 0
+
+  firm page-limit, add(configuration.page-content-height, configuration.maximum-stretch-points)
+  firm total-components, components.length
+  flex component-index, 0
+
+  walk case, is-below(component-index, total-components)
+    firm component, components.get(component-index)
+    firm variant-index
+      fork
+        case is-below(component-index, chosen-variants.length)
+          chosen-variants.get(component-index)
+        miss 0
+
+    firm variant, page-global-pick-variant(component, variant-index)
+    firm leading-gap
+      fork
+        case is-equal(current-slices.length, 0)
+          0.0
+        miss component.space-before-points
+
+    firm follower-guard
+      fork
+        case component.keep-with-next
+          page-global-follower-guard-height(components, chosen-variants, add(component-index, 1))
+        miss 0.0
+
+    firm needed-whole, add(add(leading-gap, variant.total-height-points), follower-guard)
+    firm remaining, subtract(page-limit, current-y)
+
+    fork
+      # Case 1: Whole component (plus heading follower guard if applicable) fits cleanly.
+      case is-maximum(needed-whole, remaining)
+        firm slice-y, add(current-y, leading-gap)
+        current-slices.push
+          make page-global-slice
+            bind component-index, component-index
+            bind component-identifier, component.identifier
+            bind variant-index, variant.variant-index
+            bind kind, component.kind
+            bind start-line, 0
+            bind end-line, variant.line-count
+            bind y-top, slice-y
+            bind height-points, variant.total-height-points
+            bind cost, variant.intrinsic-cost
+
+        save current-y, add(add(slice-y, variant.total-height-points), component.space-after-points)
+
+      # Case 2: Splittable paragraph that can break across the page boundary
+      # while strictly respecting `minimum-orphan-lines` and `minimum-widow-lines`.
+      case page-global-is-splittable(component, variant)
+        firm available-for-lines, subtract(remaining, leading-gap)
+        firm raw-fit-lines, to-number(round-down(divide(available-for-lines, variant.line-height-points)))
+        firm maximum-first-lines, subtract(variant.line-count, component.minimum-widow-lines)
+        flex first-lines, raw-fit-lines
+
+        case is-above(first-lines, maximum-first-lines)
+          save first-lines, maximum-first-lines
+
+        fork
+          case is-minimum(first-lines, component.minimum-orphan-lines)
+            # Clean split with >= orphan lines on this page and >= widow lines on next page.
+            firm first-height, multiply(to-decimal(first-lines), variant.line-height-points)
+            firm first-y, add(current-y, leading-gap)
+            firm second-lines, subtract(variant.line-count, first-lines)
+            firm second-height, multiply(to-decimal(second-lines), variant.line-height-points)
+
+            current-slices.push
+              make page-global-slice
+                bind component-index, component-index
+                bind component-identifier, component.identifier
+                bind variant-index, variant.variant-index
+                bind kind, component.kind
+                bind start-line, 0
+                bind end-line, first-lines
+                bind y-top, first-y
+                bind height-points, first-height
+                bind cost, divide(variant.intrinsic-cost, 2.0)
+
+            firm closed-page
+              page-global-finalize-page
+                bind page-number, add(pages.length, 1)
+                bind slices, current-slices
+                bind used-height, add(first-y, first-height)
+                bind is-final-page, false
+                bind configuration, configuration
+
+            pages.push(closed-page)
+            save total-stranded, add(total-stranded, closed-page.stranded-heading-count)
+
+            flex next-slices, like list, like page-global-slice
+              make list
+
+            next-slices.push
+              make page-global-slice
+                bind component-index, component-index
+                bind component-identifier, component.identifier
+                bind variant-index, variant.variant-index
+                bind kind, component.kind
+                bind start-line, first-lines
+                bind end-line, variant.line-count
+                bind y-top, 0.0
+                bind height-points, second-height
+                bind cost, divide(variant.intrinsic-cost, 2.0)
+
+            save current-slices, next-slices
+            save current-y, add(second-height, component.space-after-points)
+
+          miss
+            # Moving whole paragraph to next page avoids creating an orphan or widow.
+            case is-above(current-slices.length, 0)
+              firm closed-page
+                page-global-finalize-page
+                  bind page-number, add(pages.length, 1)
+                  bind slices, current-slices
+                  bind used-height, current-y
+                  bind is-final-page, false
+                  bind configuration, configuration
+
+              pages.push(closed-page)
+              save total-stranded, add(total-stranded, closed-page.stranded-heading-count)
+
+            flex fresh-slices, like list, like page-global-slice
+              make list
+
+            fresh-slices.push
+              make page-global-slice
+                bind component-index, component-index
+                bind component-identifier, component.identifier
+                bind variant-index, variant.variant-index
+                bind kind, component.kind
+                bind start-line, 0
+                bind end-line, variant.line-count
+                bind y-top, 0.0
+                bind height-points, variant.total-height-points
+                bind cost, variant.intrinsic-cost
+
+            save current-slices, fresh-slices
+            save current-y, add(variant.total-height-points, component.space-after-points)
+
+      # Case 3: Atomic block (heading+follower, short theorem+proof, math, figure, table)
+      # does not fit -> push cleanly to the top of the next page.
+      miss
+        case is-above(current-slices.length, 0)
+          firm closed-page
+            page-global-finalize-page
+              bind page-number, add(pages.length, 1)
+              bind slices, current-slices
+              bind used-height, current-y
+              bind is-final-page, false
+              bind configuration, configuration
+
+          pages.push(closed-page)
+          save total-stranded, add(total-stranded, closed-page.stranded-heading-count)
+
+        flex atomic-slices, like list, like page-global-slice
+          make list
+
+        atomic-slices.push
+          make page-global-slice
+            bind component-index, component-index
+            bind component-identifier, component.identifier
+            bind variant-index, variant.variant-index
+            bind kind, component.kind
+            bind start-line, 0
+            bind end-line, variant.line-count
+            bind y-top, 0.0
+            bind height-points, variant.total-height-points
+            bind cost, variant.intrinsic-cost
+
+        save current-slices, atomic-slices
+        save current-y, add(variant.total-height-points, component.space-after-points)
+
+    save component-index, add(component-index, 1)
+
+  # Flush final page.
+  case or(is-above(current-slices.length, 0), is-equal(pages.length, 0))
+    firm last-page
+      page-global-finalize-page
+        bind page-number, add(pages.length, 1)
+        bind slices, current-slices
+        bind used-height, current-y
+        bind is-final-page, true
+        bind configuration, configuration
+
+    pages.push(last-page)
+
+  # Compute global cost: sum of page costs + facing-spread balance + page-multiple penalty.
+  flex total-cost, 0.0
+
+  walk pages
+    take page
+
+    save total-cost, add(total-cost, page.page-cost)
+
+  flex max-spread-imbalance, 0.0
+  firm spread-limit, subtract(pages.length, 1)
+  flex spread-index, 1
+
+  # Facing spreads in a book are `(2, 3), (4, 5), ...` (0-based indices `1..2, 3..4, ...`).
+  walk case, is-below(spread-index, spread-limit)
+    firm left-page, pages.get(spread-index)
+    firm right-page, pages.get(add(spread-index, 1))
+    firm imbalance, absolute(subtract(left-page.fill-ratio, right-page.fill-ratio))
+
+    case is-above(imbalance, max-spread-imbalance)
+      save max-spread-imbalance, imbalance
+
+    save total-cost, add(total-cost, multiply(imbalance, configuration.spread-imbalance-weight))
+    save spread-index, add(spread-index, 2)
+
+  firm page-count, pages.length
+  firm matches-multiple
+    fork
+      case is-maximum(configuration.target-page-multiple, 1)
+        true
+      miss
+        is-equal(modulo(page-count, configuration.target-page-multiple), 0)
+
+  case not(matches-multiple)
+    firm remainder, modulo(page-count, configuration.target-page-multiple)
+    firm gap-up, subtract(configuration.target-page-multiple, remainder)
+    firm distance
+      fork
+        case is-below(remainder, gap-up)
+          remainder
+        miss gap-up
+    save total-cost, add(total-cost, multiply(to-decimal(distance), configuration.page-multiple-penalty))
+
+  back
+    make page-global-solution
+      bind pages, pages
+      bind page-count, page-count
+      bind total-cost, total-cost
+      bind widow-count, total-widows
+      bind orphan-count, total-orphans
+      bind stranded-heading-count, total-stranded
+      bind split-theorem-count, total-split-theorems
+      bind maximum-spread-imbalance, max-spread-imbalance
+      bind matches-page-multiple, matches-multiple
+      bind chosen-variants, chosen-variants
+      bind trace-notes, trace-notes
+
+# ---- Bounded Beam + Signature Convergence + LNS Refinement ----
+
+task page-global-select-top-beam, mark private
+  take candidates, like list, like page-global-beam-state
+  take limit, like number
+  like list, like page-global-beam-state
+
+  flex kept, like list, like page-global-beam-state
+    make list
+
+  walk candidates
+    take entry
+
+    flex inserted, false
+    flex rebuilt, like list, like page-global-beam-state
+      make list
+
+    flex index, 0
+
+    walk case, is-below(index, kept.length)
+      firm existing, kept.get(index)
+
+      case and(not(inserted), is-below(entry.score, existing.score))
+        rebuilt.push(entry)
+        save inserted, true
+
+      case is-below(rebuilt.length, limit)
+        rebuilt.push(existing)
+
+      save index, add(index, 1)
+
+    case and(not(inserted), is-below(rebuilt.length, limit))
+      rebuilt.push(entry)
+
+    save kept, rebuilt
+
+  back kept
+
+task page-global-find-lowest-cost-variant, mark private
+  take component, like page-global-component
+  like number
+
+  flex best-index, 0
+  flex best-cost, 1000000000.0
+  flex index, 0
+
+  walk component.variants
+    take variant
+
+    case is-below(variant.intrinsic-cost, best-cost)
+      save best-cost, variant.intrinsic-cost
+      save best-index, index
+
+    save index, add(index, 1)
+
+  back best-index
+
+# Solve document-wide global pagination over component Pareto frontiers:
+# 1. Initialize baseline + bounded beam search over multi-variant components
+# 2. Converge page count to `target-page-multiple` (e.g. 7 -> 8 pages)
+#    by greedily selecting lowest-marginal-cost variant expansions/contractions
+# 3. Run Large Neighborhood Search (LNS) refinement on the most imbalanced
+#    facing spreads until monotone convergence.
+task page-global-solve
+  take components, like list, like page-global-component
+  take configuration, like page-global-configuration
+  like page-global-solution
+
+  flex trace-notes, like list, like text
+    make list
+
+  # Step 1: Seed baseline variant vector with each component's lowest-cost variant.
+  flex base-choices, like list, like number
+    make list
+
+  walk components
+    take component
+
+    base-choices.push(page-global-find-lowest-cost-variant(component))
+
+  flex beam, like list, like page-global-beam-state
+    make list
+
+  firm base-solution, page-global-evaluate-choices(components, base-choices, configuration, make list)
+  beam.push
+    make page-global-beam-state
+      bind chosen-variants, base-choices
+      bind score, base-solution.total-cost
+
+  firm effective-beam
+    fork
+      case is-above(configuration.beam-width, 0)
+        configuration.beam-width
+      miss 8
+
+  # Step 2: Bounded beam search over components that expose >= 2 Pareto variants.
+  firm component-total, components.length
+  flex comp-index, 0
+
+  walk case, is-below(comp-index, component-total)
+    firm component, components.get(comp-index)
+    firm variant-total, component.variants.length
+
+    case is-above(variant-total, 1)
+      flex expanded, like list, like page-global-beam-state
+        make list
+
+      walk beam
+        take state
+
+        flex var-index, 0
+
+        walk case, is-below(var-index, variant-total)
+          firm next-choices, state.chosen-variants.copy()
+          next-choices.set(comp-index, var-index)
+          firm evaluated, page-global-evaluate-choices(components, next-choices, configuration, make list)
+
+          expanded.push
+            make page-global-beam-state
+              bind chosen-variants, next-choices
+              bind score, evaluated.total-cost
+
+          save var-index, add(var-index, 1)
+
+      save beam, page-global-select-top-beam(expanded, effective-beam)
+
+    save comp-index, add(comp-index, 1)
+
+  flex best-choices, beam.get(0).chosen-variants
+  flex best-solution, page-global-evaluate-choices(components, best-choices, configuration, make list)
+
+  # Step 3: Exact signature-multiple convergence pass (e.g. 7 pages -> 8 pages
+  # by expanding or contracting flexible component variants at minimal cost).
+  case and(is-above(configuration.target-page-multiple, 1), not(best-solution.matches-page-multiple))
+    firm remainder, modulo(best-solution.page-count, configuration.target-page-multiple)
+    firm need-more, is-minimum(remainder, divide(configuration.target-page-multiple, 2))
+    flex step, 0
+
+    walk case, is-below(step, component-total)
+      case best-solution.matches-page-multiple
+        halt
+
+      flex found-move, false
+      flex chosen-move-component, 0
+      flex chosen-move-variant, 0
+      flex best-move-ratio, 1000000000.0
+
+      flex scan-index, 0
+
+      walk case, is-below(scan-index, component-total)
+        firm component, components.get(scan-index)
+        firm current-var-index, best-choices.get(scan-index)
+        firm current-var, page-global-pick-variant(component, current-var-index)
+        firm cand-var-total, component.variants.length
+
+        flex cand-var-index, 0
+
+        walk case, is-below(cand-var-index, cand-var-total)
+          case is-unequal(cand-var-index, current-var-index)
+            firm cand-var, page-global-pick-variant(component, cand-var-index)
+            firm height-delta, subtract(cand-var.total-height-points, current-var.total-height-points)
+            firm direction-ok
+              fork
+                case need-more
+                  is-above(height-delta, 0.5)
+                miss
+                  is-below(height-delta, -0.5)
+
+            case direction-ok
+              firm cost-delta, subtract(cand-var.intrinsic-cost, current-var.intrinsic-cost)
+              firm abs-height, absolute(height-delta)
+              firm ratio, divide(add(cost-delta, 10.0), abs-height)
+
+              case is-below(ratio, best-move-ratio)
+                save best-move-ratio, ratio
+                save found-move, true
+                save chosen-move-component, scan-index
+                save chosen-move-variant, cand-var-index
+
+          save cand-var-index, add(cand-var-index, 1)
+
+        save scan-index, add(scan-index, 1)
+
+      case not(found-move)
+        halt
+
+      firm updated-choices, best-choices.copy()
+      updated-choices.set(chosen-move-component, chosen-move-variant)
+      save best-choices, updated-choices
+      save best-solution, page-global-evaluate-choices(components, best-choices, configuration, make list)
+      trace-notes.push('converge-step-{step}: component {chosen-move-component} -> variant {chosen-move-variant} (pages={best-solution.page-count})')
+      save step, add(step, 1)
+
+  # Step 4: Large Neighborhood Search (LNS) spread-balancing refinement.
+  firm lns-limit, configuration.lns-rounds
+  flex lns-round, 0
+
+  walk case, is-below(lns-round, lns-limit)
+    flex improved, false
+    flex scan-index, 0
+
+    walk case, is-below(scan-index, component-total)
+      firm component, components.get(scan-index)
+      firm alt-var-total, component.variants.length
+
+      case is-above(alt-var-total, 1)
+        firm current-var, best-choices.get(scan-index)
+        flex alt-var, 0
+
+        walk case, is-below(alt-var, alt-var-total)
+          case is-unequal(alt-var, current-var)
+            firm trial-choices, best-choices.copy()
+            trial-choices.set(scan-index, alt-var)
+            firm trial-solution, page-global-evaluate-choices(components, trial-choices, configuration, make list)
+
+            case is-below(add(trial-solution.total-cost, 0.001), best-solution.total-cost)
+              save best-choices, trial-choices
+              save best-solution, trial-solution
+              save improved, true
+              trace-notes.push('lns-round-{lns-round}: component {scan-index} -> variant {alt-var} (cost={trial-solution.total-cost})')
+
+          save alt-var, add(alt-var, 1)
+
+      save scan-index, add(scan-index, 1)
+
+    case not(improved)
+      halt
+
+    save lns-round, add(lns-round, 1)
+
+  back page-global-evaluate-choices(components, best-choices, configuration, trace-notes)

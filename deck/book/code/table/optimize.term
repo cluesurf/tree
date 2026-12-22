@@ -1,0 +1,774 @@
+# Constrained automatic table dimensional optimizer for `@tree/book`.
+#
+# Builds per-cell piecewise width-to-height curves `h_ij = f_ij(w_j)` and
+# minimizes `sum_i max_j f_ij(w_j) + lambda * E_readability(w)` subject to
+# `sum_j w_j + (C - 1) * column-gap <= available-width` and
+# `w_j >= minimum-unbreakable-width_j` — banning naive shrink-to-fit.
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find split
+  find trim
+
+load ../layout
+  find measure-text-width
+
+# ---- Table optimization data forms ----
+
+form table-opt-cell
+  link content, like text
+  link column-span, like number
+  link is-numeric, like boolean
+  link is-header, like boolean
+
+form table-opt-row
+  link cells, like list, like table-opt-cell
+  link is-header, like boolean
+
+form table-opt-configuration
+  link available-width, like float
+  link font-size, like float
+  link line-height, like float
+  link cell-padding-x, like float
+  link cell-padding-y, like float
+  link column-gap, like float
+  link readability-lambda, like float
+  link allow-font-shrink, like boolean
+
+form table-opt-curve-point
+  link width, like float
+  link line-count, like number
+  link height, like float
+
+form table-opt-cell-curve
+  link minimum-unbreakable-width, like float
+  link natural-width, like float
+  link word-count, like number
+  link is-numeric, like boolean
+  link points, like list, like table-opt-curve-point
+
+form table-opt-solution
+  link column-widths, like list, like float
+  link row-heights, like list, like float
+  link total-width, like float
+  link total-height, like float
+  link readability-energy, like float
+  link objective-value, like float
+  link overflow-count, like number
+  link equal-width-height, like float
+  link height-saved, like float
+  link font-shrunk, like boolean
+
+# ---- Helpers and default configuration ----
+
+task table-opt-default-configuration
+  take available-width, like float
+  take font-size, like float
+  like table-opt-configuration
+
+  back
+    make table-opt-configuration
+      bind available-width, available-width
+      bind font-size, font-size
+      bind line-height, multiply(font-size, 1.35)
+      bind cell-padding-x, 6.0
+      bind cell-padding-y, 4.0
+      bind column-gap, 8.0
+      bind readability-lambda, 0.35
+      bind allow-font-shrink, false
+
+task table-opt-make-cell
+  take content, like text
+  take is-numeric, like boolean
+  take is-header, like boolean
+  like table-opt-cell
+
+  back
+    make table-opt-cell
+      bind content, content
+      bind column-span, 1
+      bind is-numeric, is-numeric
+      bind is-header, is-header
+
+task table-opt-make-row
+  take cells, like list, like table-opt-cell
+  take is-header, like boolean
+  like table-opt-row
+
+  back
+    make table-opt-row
+      bind cells, cells
+      bind is-header, is-header
+
+task opt-max, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  fork
+    case is-above(left, right)
+      back left
+    miss
+      back right
+
+task opt-min, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  fork
+    case is-below(left, right)
+      back left
+    miss
+      back right
+
+task split-words, mark private
+  take content, like text
+  like list, like text
+
+  firm trimmed, trim(content)
+  flex words, like list, like text
+    make list
+
+  case is-equal(trimmed, '')
+    back words
+
+  firm raw-parts, split(trimmed, ' ')
+
+  walk raw-parts
+    take part
+
+    firm clean, trim(part)
+
+    case is-unequal(clean, '')
+      words.push(clean)
+
+  back words
+
+# Count wrapped lines for a sequence of word widths inside `inner-width`.
+task count-wrapped-lines, mark private
+  take word-widths, like list, like float
+  take space-width, like float
+  take inner-width, like float
+  like number
+
+  case is-equal(word-widths.length, 0)
+    back 1
+
+  flex lines, 1
+  flex line-w, word-widths.get(0)
+  flex i, 1
+
+  walk case, is-below(i, word-widths.length)
+    firm w, word-widths.get(i)
+    firm next-w, add(add(line-w, space-width), w)
+
+    fork
+      case is-maximum(next-w, add(inner-width, 0.01))
+        save line-w, next-w
+      miss
+        save lines, add(lines, 1)
+        save line-w, w
+
+    save i, add(i, 1)
+
+  back lines
+
+task table-opt-cell-height
+  take content, like text
+  take column-width, like float
+  take font-size, like float
+  take line-height, like float
+  take padding-x, like float
+  take padding-y, like float
+  like float
+
+  firm words, split-words(content)
+
+  case is-equal(words.length, 0)
+    back add(line-height, multiply(padding-y, 2.0))
+
+  firm space-w, measure-text-width(' ', 'Times', font-size, false)
+  flex word-widths, like list, like float
+    make list
+
+  walk words
+    take word
+
+    word-widths.push(measure-text-width(word, 'Times', font-size, false))
+
+  firm inner-w, opt-max(1.0, subtract(column-width, multiply(padding-x, 2.0)))
+  firm line-count, count-wrapped-lines(word-widths, space-w, inner-w)
+
+  back add(multiply(to-decimal(line-count), line-height), multiply(padding-y, 2.0))
+
+# Build exact monotone piecewise width-to-height curve `h = f(w)` for a cell.
+task table-opt-build-curve
+  take content, like text
+  take is-numeric, like boolean
+  take is-header, like boolean
+  take font-size, like float
+  take line-height, like float
+  take padding-x, like float
+  take padding-y, like float
+  like table-opt-cell-curve
+
+  firm words, split-words(content)
+  firm pad-total, multiply(padding-x, 2.0)
+  firm base-h, add(line-height, multiply(padding-y, 2.0))
+
+  case is-equal(words.length, 0)
+    flex empty-pts, like list, like table-opt-curve-point
+      make list
+    empty-pts.push
+      make table-opt-curve-point
+        bind width, pad-total
+        bind line-count, 1
+        bind height, base-h
+
+    back
+      make table-opt-cell-curve
+        bind minimum-unbreakable-width, pad-total
+        bind natural-width, pad-total
+        bind word-count, 0
+        bind is-numeric, is-numeric
+        bind points, empty-pts
+
+  firm space-w, measure-text-width(' ', 'Times', font-size, is-header)
+  flex word-widths, like list, like float
+    make list
+  flex longest-word, 0.0
+  flex single-line-w, 0.0
+  flex wi, 0
+
+  walk case, is-below(wi, words.length)
+    firm w, measure-text-width(words.get(wi), 'Times', font-size, is-header)
+    word-widths.push(w)
+    save longest-word, opt-max(longest-word, w)
+    case is-above(wi, 0)
+      save single-line-w, add(single-line-w, space-w)
+    save single-line-w, add(single-line-w, w)
+    save wi, add(wi, 1)
+
+  # Numeric cells are unbreakable by default so numbers never split across lines.
+  firm min-inner
+    fork
+      case is-numeric
+        single-line-w
+      miss
+        longest-word
+
+  firm min-box-w, add(min-inner, pad-total)
+  firm nat-box-w, add(single-line-w, pad-total)
+
+  # Sample candidate inner widths from min-inner to single-line-w and
+  # refine exact line-drop breakpoints via binary search!
+  flex points, like list, like table-opt-curve-point
+    make list
+
+  firm max-lines, count-wrapped-lines(word-widths, space-w, min-inner)
+
+  points.push
+    make table-opt-curve-point
+      bind width, min-box-w
+      bind line-count, max-lines
+      bind height, add(multiply(to-decimal(max-lines), line-height), multiply(padding-y, 2.0))
+
+  # For each strictly smaller target line count `target = max-lines - 1` down to `1`,
+  # binary search the minimal inner width that achieves `<= target` lines.
+  flex target, subtract(max-lines, 1)
+  flex step, 0
+
+  walk case, is-below(step, max-lines)
+    case is-below(target, 1)
+      halt
+
+    flex lo, min-inner
+    flex hi, single-line-w
+    flex b-iter, 0
+
+    walk case, is-below(b-iter, 16)
+      firm mid, divide(add(lo, hi), 2.0)
+      firm mid-lines, count-wrapped-lines(word-widths, space-w, mid)
+
+      fork
+        case is-maximum(mid-lines, target)
+          save hi, mid
+        miss
+          save lo, mid
+
+      save b-iter, add(b-iter, 1)
+
+    firm actual-lines, count-wrapped-lines(word-widths, space-w, hi)
+    firm bp-w, add(hi, pad-total)
+    firm last-pt, points.get(subtract(points.length, 1))
+
+    case and(is-below(actual-lines, last-pt.line-count), is-above(bp-w, add(last-pt.width, 0.05)))
+      points.push
+        make table-opt-curve-point
+          bind width, bp-w
+          bind line-count, actual-lines
+          bind height, add(multiply(to-decimal(actual-lines), line-height), multiply(padding-y, 2.0))
+
+    save target, subtract(actual-lines, 1)
+    save step, add(step, 1)
+
+  back
+    make table-opt-cell-curve
+      bind minimum-unbreakable-width, min-box-w
+      bind natural-width, nat-box-w
+      bind word-count, words.length
+      bind is-numeric, is-numeric
+      bind points, points
+
+# Evaluate piecewise height curve `f(w)` at column width `w`.
+task table-opt-evaluate-curve
+  take curve, like table-opt-cell-curve
+  take column-width, like float
+  like float
+
+  case is-equal(curve.points.length, 0)
+    back 0.0
+
+  flex height, curve.points.get(0).height
+  flex i, 0
+
+  walk case, is-below(i, curve.points.length)
+    firm pt, curve.points.get(i)
+
+    case is-minimum(add(column-width, 0.01), pt.width)
+      save height, pt.height
+
+    save i, add(i, 1)
+
+  back height
+
+# ---- Full table objective evaluation ----
+
+form eval-result, mark hide
+  link row-heights, like list, like float
+  link total-height, like float
+  link readability-energy, like float
+  link objective, like float
+
+task evaluate-table-widths, mark private
+  take curves, like list, like table-opt-cell-curve
+  take row-count, like number
+  take column-count, like number
+  take widths, like list, like float
+  take col-prose, like list, like boolean
+  take col-nat, like list, like float
+  take configuration, like table-opt-configuration
+  like eval-result
+
+  flex row-heights, like list, like float
+    make list
+  flex total-h, 0.0
+  flex r, 0
+
+  walk case, is-below(r, row-count)
+    flex max-h, add(configuration.line-height, multiply(configuration.cell-padding-y, 2.0))
+    flex c, 0
+
+    walk case, is-below(c, column-count)
+      firm curve, curves.get(add(multiply(r, column-count), c))
+      firm h, table-opt-evaluate-curve(curve, widths.get(c))
+      save max-h, opt-max(max-h, h)
+      save c, add(c, 1)
+
+    row-heights.push(max-h)
+    save total-h, add(total-h, max-h)
+    save r, add(r, 1)
+
+  # Readability energy: penalize cramped prose columns (< ~18 chars)
+  # and wasted slack beyond a column's natural single-line width.
+  firm min-comfortable-prose, add(multiply(configuration.font-size, 9.5), multiply(configuration.cell-padding-x, 2.0))
+  flex energy, 0.0
+  flex ci, 0
+
+  walk case, is-below(ci, column-count)
+    firm w, widths.get(ci)
+    firm nat, col-nat.get(ci)
+
+    case and(col-prose.get(ci), is-above(nat, min-comfortable-prose), is-below(w, min-comfortable-prose))
+      firm deficit, subtract(min-comfortable-prose, w)
+      save energy, add(energy, multiply(deficit, 0.45))
+
+    case is-above(w, add(nat, 12.0))
+      firm excess, subtract(w, add(nat, 12.0))
+      save energy, add(energy, multiply(excess, 0.25))
+
+    save ci, add(ci, 1)
+
+  firm obj, add(total-h, multiply(configuration.readability-lambda, energy))
+
+  back
+    make eval-result
+      bind row-heights, row-heights
+      bind total-height, total-h
+      bind readability-energy, energy
+      bind objective, obj
+
+# Find the next height-reducing breakpoint above `current-width` across all
+# cells in column `col`. Returns `0.0` if no higher breakpoint exists.
+task next-column-breakpoint, mark private
+  take curves, like list, like table-opt-cell-curve
+  take row-count, like number
+  take column-count, like number
+  take col, like number
+  take current-width, like float
+  like float
+
+  flex best-bp, 1000000.0
+  flex found, false
+  flex r, 0
+
+  walk case, is-below(r, row-count)
+    firm curve, curves.get(add(multiply(r, column-count), col))
+
+    walk curve.points
+      take pt
+
+      case is-above(pt.width, add(current-width, 0.15))
+        save found, true
+        save best-bp, opt-min(best-bp, pt.width)
+
+    save r, add(r, 1)
+
+  fork
+    case found
+      back best-bp
+    miss
+      back 0.0
+
+# ---- Constrained non-linear column width solver ----
+
+task table-opt-solve
+  take rows, like list, like table-opt-row
+  take column-count, like number
+  take configuration, like table-opt-configuration
+  like table-opt-solution
+
+  firm row-count, rows.length
+
+  case or(is-maximum(row-count, 0), is-maximum(column-count, 0))
+    flex empty-w, like list, like float
+      make list
+    flex empty-h, like list, like float
+      make list
+
+    back
+      make table-opt-solution
+        bind column-widths, empty-w
+        bind row-heights, empty-h
+        bind total-width, 0.0
+        bind total-height, 0.0
+        bind readability-energy, 0.0
+        bind objective-value, 0.0
+        bind overflow-count, 0
+        bind equal-width-height, 0.0
+        bind height-saved, 0.0
+        bind font-shrunk, false
+
+  # Build per-cell piecewise curves and per-column lower/upper bounds.
+  flex curves, like list, like table-opt-cell-curve
+    make list
+  flex col-min, like list, like float
+    make list
+  flex col-nat, like list, like float
+    make list
+  flex col-prose, like list, like boolean
+    make list
+
+  flex c-init, 0
+
+  walk case, is-below(c-init, column-count)
+    col-min.push(multiply(configuration.cell-padding-x, 2.0))
+    col-nat.push(multiply(configuration.cell-padding-x, 2.0))
+    col-prose.push(false)
+    save c-init, add(c-init, 1)
+
+  flex r-idx, 0
+
+  walk case, is-below(r-idx, row-count)
+    firm row, rows.get(r-idx)
+    flex c-idx, 0
+
+    walk case, is-below(c-idx, column-count)
+      flex curve, table-opt-build-curve('', false, row.is-header, configuration.font-size, configuration.line-height, configuration.cell-padding-x, configuration.cell-padding-y)
+
+      case is-below(c-idx, row.cells.length)
+        firm cell, row.cells.get(c-idx)
+        save curve, table-opt-build-curve(cell.content, cell.is-numeric, or(row.is-header, cell.is-header), configuration.font-size, configuration.line-height, configuration.cell-padding-x, configuration.cell-padding-y)
+
+      curves.push(curve)
+
+      case is-above(curve.minimum-unbreakable-width, col-min.get(c-idx))
+        col-min.set(c-idx, curve.minimum-unbreakable-width)
+
+      case is-above(curve.natural-width, col-nat.get(c-idx))
+        col-nat.set(c-idx, curve.natural-width)
+
+      case and(not(curve.is-numeric), is-minimum(curve.word-count, 3))
+        col-prose.set(c-idx, true)
+
+      save c-idx, add(c-idx, 1)
+
+    save r-idx, add(r-idx, 1)
+
+  firm total-gaps, multiply(to-decimal(subtract(column-count, 1)), configuration.column-gap)
+  firm budget, opt-max(1.0, subtract(configuration.available-width, total-gaps))
+
+  # Compute baseline naive equal-width height for direct comparison.
+  flex equal-widths, like list, like float
+    make list
+  firm each-equal, divide(budget, to-decimal(column-count))
+  flex eq-i, 0
+
+  walk case, is-below(eq-i, column-count)
+    equal-widths.push(each-equal)
+    save eq-i, add(eq-i, 1)
+
+  firm equal-eval, evaluate-table-widths(curves, row-count, column-count, equal-widths, col-prose, col-nat, configuration)
+
+  flex sum-min, 0.0
+  flex sum-nat, 0.0
+  flex s-idx, 0
+
+  walk case, is-below(s-idx, column-count)
+    save sum-min, add(sum-min, col-min.get(s-idx))
+    save sum-nat, add(sum-nat, col-nat.get(s-idx))
+    save s-idx, add(s-idx, 1)
+
+  flex widths, like list, like float
+    make list
+
+  fork
+    # Case 1: All columns fit at natural single-line width!
+    case is-maximum(sum-nat, add(budget, 0.01))
+      flex ni, 0
+      walk case, is-below(ni, column-count)
+        widths.push(col-nat.get(ni))
+        save ni, add(ni, 1)
+
+    # Case 2: Infeasible unbreakable sum — scale proportionally to fit width
+    # without shrinking font; overflow audit will flag any clipped columns.
+    case is-above(sum-min, budget)
+      firm ratio, divide(budget, sum-min)
+      flex fi, 0
+      walk case, is-below(fi, column-count)
+        widths.push(multiply(col-min.get(fi), ratio))
+        save fi, add(fi, 1)
+
+    # Case 3: Constrained optimization over piecewise height curves!
+    miss
+      flex mi, 0
+      walk case, is-below(mi, column-count)
+        widths.push(col-min.get(mi))
+        save mi, add(mi, 1)
+
+      flex remaining, subtract(budget, sum-min)
+
+      # Phase A: Greedy steepest marginal objective drop over exact breakpoints
+      # (evaluating both single-column jumps and joint 2-column tie-breaker jumps).
+      flex alloc-step, 0
+
+      walk case, is-below(alloc-step, 96)
+        case is-maximum(remaining, 0.25)
+          halt
+
+        firm base-eval, evaluate-table-widths(curves, row-count, column-count, widths, col-prose, col-nat, configuration)
+        flex best-gain-ratio, 0.0001
+        flex best-col-a, -1
+        flex best-col-b, -1
+        flex best-delta-a, 0.0
+        flex best-delta-b, 0.0
+
+        # Evaluate single-column next breakpoints.
+        flex c1, 0
+
+        walk case, is-below(c1, column-count)
+          firm cur-w, widths.get(c1)
+          firm bp, next-column-breakpoint(curves, row-count, column-count, c1, cur-w)
+
+          case is-above(bp, cur-w)
+            firm dw, subtract(bp, cur-w)
+
+            case is-maximum(dw, add(remaining, 0.01))
+              widths.set(c1, bp)
+              firm trial, evaluate-table-widths(curves, row-count, column-count, widths, col-prose, col-nat, configuration)
+              widths.set(c1, cur-w)
+
+              firm gain, subtract(base-eval.objective, trial.objective)
+              firm ratio, divide(gain, opt-max(dw, 0.5))
+
+              case is-above(ratio, best-gain-ratio)
+                save best-gain-ratio, ratio
+                save best-col-a, c1
+                save best-col-b, -1
+                save best-delta-a, dw
+                save best-delta-b, 0.0
+
+          save c1, add(c1, 1)
+
+        # Evaluate joint 2-column breakpoints when two columns tie for a row's height.
+        case is-equal(best-col-a, -1)
+          flex p1, 0
+
+          walk case, is-below(p1, column-count)
+            firm w1, widths.get(p1)
+            firm bp1, next-column-breakpoint(curves, row-count, column-count, p1, w1)
+
+            case is-above(bp1, w1)
+              firm dw1, subtract(bp1, w1)
+              flex p2, add(p1, 1)
+
+              walk case, is-below(p2, column-count)
+                firm w2, widths.get(p2)
+                firm bp2, next-column-breakpoint(curves, row-count, column-count, p2, w2)
+
+                case is-above(bp2, w2)
+                  firm dw2, subtract(bp2, w2)
+                  firm dw-both, add(dw1, dw2)
+
+                  case is-maximum(dw-both, add(remaining, 0.01))
+                    widths.set(p1, bp1)
+                    widths.set(p2, bp2)
+                    firm trial, evaluate-table-widths(curves, row-count, column-count, widths, col-prose, col-nat, configuration)
+                    widths.set(p1, w1)
+                    widths.set(p2, w2)
+
+                    firm gain, subtract(base-eval.objective, trial.objective)
+                    firm ratio, divide(gain, opt-max(dw-both, 0.5))
+
+                    case is-above(ratio, best-gain-ratio)
+                      save best-gain-ratio, ratio
+                      save best-col-a, p1
+                      save best-col-b, p2
+                      save best-delta-a, dw1
+                      save best-delta-b, dw2
+
+                save p2, add(p2, 1)
+
+            save p1, add(p1, 1)
+
+        fork
+          case is-minimum(best-col-a, 0)
+            widths.set(best-col-a, add(widths.get(best-col-a), best-delta-a))
+            save remaining, subtract(remaining, best-delta-a)
+
+            case is-minimum(best-col-b, 0)
+              widths.set(best-col-b, add(widths.get(best-col-b), best-delta-b))
+              save remaining, subtract(remaining, best-delta-b)
+          miss
+            # No single/pair breakpoint reduces objective further: allocate remaining
+            # width proportionally to columns still below natural width.
+            flex total-deficit, 0.0
+            flex di, 0
+
+            walk case, is-below(di, column-count)
+              firm def, opt-max(0.0, subtract(col-nat.get(di), widths.get(di)))
+              save total-deficit, add(total-deficit, def)
+              save di, add(di, 1)
+
+            case is-above(total-deficit, 0.01)
+              firm share, opt-min(1.0, divide(remaining, total-deficit))
+              flex ai, 0
+
+              walk case, is-below(ai, column-count)
+                firm def, opt-max(0.0, subtract(col-nat.get(ai), widths.get(ai)))
+                firm add-w, multiply(def, share)
+                widths.set(ai, add(widths.get(ai), add-w))
+                save remaining, subtract(remaining, add-w)
+                save ai, add(ai, 1)
+
+            halt
+
+        save alloc-step, add(alloc-step, 1)
+
+      # Phase B: Deterministic coordinate-descent pairwise width exchange.
+      flex cd-round, 0
+
+      walk case, is-below(cd-round, 12)
+        flex improved, false
+        firm cur-eval, evaluate-table-widths(curves, row-count, column-count, widths, col-prose, col-nat, configuration)
+        flex best-obj, cur-eval.objective
+        flex donor-col, -1
+        flex recv-col, -1
+        flex transfer-w, 0.0
+
+        flex recv, 0
+
+        walk case, is-below(recv, column-count)
+          firm rw, widths.get(recv)
+          firm rbp, next-column-breakpoint(curves, row-count, column-count, recv, rw)
+
+          case is-above(rbp, rw)
+            firm need, subtract(rbp, rw)
+            flex donor, 0
+
+            walk case, is-below(donor, column-count)
+              case is-unequal(donor, recv)
+                firm dw, widths.get(donor)
+                firm spare, subtract(dw, col-min.get(donor))
+
+                case is-minimum(spare, need)
+                  widths.set(donor, subtract(dw, need))
+                  widths.set(recv, rbp)
+                  firm trial, evaluate-table-widths(curves, row-count, column-count, widths, col-prose, col-nat, configuration)
+                  widths.set(donor, dw)
+                  widths.set(recv, rw)
+
+                  case is-below(trial.objective, subtract(best-obj, 0.05))
+                    save best-obj, trial.objective
+                    save donor-col, donor
+                    save recv-col, recv
+                    save transfer-w, need
+                    save improved, true
+
+              save donor, add(donor, 1)
+
+          save recv, add(recv, 1)
+
+        case not(improved)
+          halt
+
+        widths.set(donor-col, subtract(widths.get(donor-col), transfer-w))
+        widths.set(recv-col, add(widths.get(recv-col), transfer-w))
+        save cd-round, add(cd-round, 1)
+
+  # Final verification: total width, overflow count, and savings vs equal-width.
+  firm final-eval, evaluate-table-widths(curves, row-count, column-count, widths, col-prose, col-nat, configuration)
+  flex used-w, total-gaps
+  flex overflows, 0
+  flex vi, 0
+
+  walk case, is-below(vi, column-count)
+    firm w, widths.get(vi)
+    save used-w, add(used-w, w)
+
+    case is-below(add(w, 0.05), col-min.get(vi))
+      save overflows, add(overflows, 1)
+
+    save vi, add(vi, 1)
+
+  case is-above(used-w, add(configuration.available-width, 0.1))
+    save overflows, add(overflows, 1)
+
+  back
+    make table-opt-solution
+      bind column-widths, widths
+      bind row-heights, final-eval.row-heights
+      bind total-width, used-w
+      bind total-height, final-eval.total-height
+      bind readability-energy, final-eval.readability-energy
+      bind objective-value, final-eval.objective
+      bind overflow-count, overflows
+      bind equal-width-height, equal-eval.total-height
+      bind height-saved, subtract(equal-eval.total-height, final-eval.total-height)
+      bind font-shrunk, false

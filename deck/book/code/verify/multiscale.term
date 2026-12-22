@@ -1,0 +1,671 @@
+# Deterministic multiscale Gaussian scale-space visual analyzer for `@tree/book`.
+# Computes separable 2D Gaussian convolutions `I_sigma = G_sigma * I` over
+# the grayscale ink-density field from `verify/raster.term` and detects:
+# - Exact box collisions
+# - Horizontal and vertical margin overflows
+# - Post-render 3+ line whitespace rivers
+# - Coarse-scale ink density blotches
+# - Facing-spread imbalance
+# - Awkward mid-page float gaps
+# Returning a calibrated visual harmony score (`0..100`) and structured defects.
+
+load @term/base/float
+  find absolute
+  find exponent
+  find round-up
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+load ./raster
+  find raster-box
+  find raster-box-kind
+  find raster-collision
+  find raster-grid
+
+# ---- Visual defect and report types ----
+
+form vis-ms-defect-kind
+  case collision
+  case margin-overflow
+  case whitespace-river
+  case density-blotch
+  case spread-imbalance
+  case awkward-float-gap
+
+form vis-ms-defect
+  link kind, like vis-ms-defect-kind
+  link page-number, like number
+  link severity-score, like float
+  link x, like float
+  link y, like float
+  link width, like float
+  link height, like float
+  link target-identifier, like text
+  link message, like text
+
+form vis-ms-page-report
+  link page-number, like number
+  link harmony-score, like float
+  link mean-ink, like float
+  link fine-variance, like float
+  link coarse-variance, like float
+  link collision-count, like number
+  link overflow-count, like number
+  link river-count, like number
+  link blotch-count, like number
+  link float-gap-count, like number
+  link defects, like list, like vis-ms-defect
+
+form vis-ms-document-report
+  link harmony-score, like float
+  link passed, like boolean
+  link total-defects, like number
+  link collision-count, like number
+  link overflow-count, like number
+  link river-count, like number
+  link blotch-count, like number
+  link spread-imbalance-count, like number
+  link float-gap-count, like number
+  link page-reports, like list, like vis-ms-page-report
+  link defects, like list, like vis-ms-defect
+
+# ---- Separable 2D Gaussian scale-space convolution ----
+
+# Build a normalized 1D Gaussian kernel `G_sigma` with symmetric radius
+# `ceil(2.5 * sigma)` clamped to `[1, 8]`.
+task vis-ms-gaussian-kernel
+  take sigma-cells, like float
+  like list, like float
+
+  firm safe-sigma
+    fork
+      case is-above(sigma-cells, 0.25)
+        sigma-cells
+      miss 0.5
+
+  flex radius, to-number(round-up(multiply(safe-sigma, 2.5)))
+
+  case is-below(radius, 1)
+    save radius, 1
+
+  case is-above(radius, 8)
+    save radius, 8
+
+  flex weights, like list, like float
+    make list
+
+  flex weight-sum, 0.0
+  flex offset, subtract(0, radius)
+  firm denom, multiply(2.0, multiply(safe-sigma, safe-sigma))
+
+  walk case, is-maximum(offset, radius)
+    firm dist, to-decimal(offset)
+    firm weight, exponent(subtract(0.0, divide(multiply(dist, dist), denom)))
+    weights.push(weight)
+    save weight-sum, add(weight-sum, weight)
+    save offset, add(offset, 1)
+
+  flex normalized, like list, like float
+    make list
+
+  walk weights
+    take raw
+
+    normalized.push(divide(raw, weight-sum))
+
+  back normalized
+
+task vis-ms-clamp-int, mark private
+  take value, like number
+  take low, like number
+  take high, like number
+  like number
+
+  case is-below(value, low)
+    back low
+
+  case is-above(value, high)
+    back high
+
+  back value
+
+# Compute separable 2D Gaussian blur `I_sigma = G_sigma * I` in
+# `O(columns * rows * kernel-width)` time.
+task vis-ms-convolve-separable
+  take field, like list, like float
+  take columns, like number
+  take rows, like number
+  take sigma-cells, like float
+  like list, like float
+
+  firm total, multiply(columns, rows)
+
+  case or(is-equal(total, 0), is-below(field.length, total))
+    back field
+
+  firm kernel, vis-ms-gaussian-kernel(sigma-cells)
+  firm radius, divide(subtract(kernel.length, 1), 2)
+
+  # Pass 1: Horizontal 1D convolution.
+  flex horizontal, like list, like float
+    make list
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, rows)
+    firm row-offset, multiply(row-index, columns)
+    flex col-index, 0
+
+    walk case, is-below(col-index, columns)
+      flex acc, 0.0
+      flex k-index, 0
+
+      walk case, is-below(k-index, kernel.length)
+        firm sample-col, vis-ms-clamp-int(add(col-index, subtract(k-index, radius)), 0, subtract(columns, 1))
+        save acc, add(acc, multiply(field.get(add(row-offset, sample-col)), kernel.get(k-index)))
+        save k-index, add(k-index, 1)
+
+      horizontal.push(acc)
+      save col-index, add(col-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  # Pass 2: Vertical 1D convolution.
+  flex output, like list, like float
+    make list
+
+  flex out-row, 0
+
+  walk case, is-below(out-row, rows)
+    flex out-col, 0
+
+    walk case, is-below(out-col, columns)
+      flex acc, 0.0
+      flex k-index, 0
+
+      walk case, is-below(k-index, kernel.length)
+        firm sample-row, vis-ms-clamp-int(add(out-row, subtract(k-index, radius)), 0, subtract(rows, 1))
+        firm sample-idx, add(multiply(sample-row, columns), out-col)
+        save acc, add(acc, multiply(horizontal.get(sample-idx), kernel.get(k-index)))
+        save k-index, add(k-index, 1)
+
+      output.push(acc)
+      save out-col, add(out-col, 1)
+
+    save out-row, add(out-row, 1)
+
+  back output
+
+# ---- Helper predicates and sorting ----
+
+task vis-ms-is-background, mark private
+  take kind, like raster-box-kind
+  like boolean
+
+  sift kind
+    case callout-background
+      back true
+    miss back false
+
+task vis-ms-is-text-line, mark private
+  take kind, like raster-box-kind
+  like boolean
+
+  sift kind
+    case text-line
+      back true
+    miss back false
+
+task vis-ms-is-float-box, mark private
+  take kind, like raster-box-kind
+  like boolean
+
+  sift kind
+    case figure-box
+      back true
+    case table-box
+      back true
+    miss back false
+
+task vis-ms-sort-boxes-by-y, mark private
+  take boxes, like list, like raster-box
+  like list, like raster-box
+
+  flex ordered, like list, like raster-box
+    make list
+
+  walk boxes
+    take candidate
+
+    flex inserted, false
+    flex next-list, like list, like raster-box
+      make list
+
+    walk ordered
+      take existing
+
+      case and(not(inserted), is-below(candidate.y, existing.y))
+        next-list.push(candidate)
+        save inserted, true
+
+      next-list.push(existing)
+
+    case not(inserted)
+      next-list.push(candidate)
+
+    save ordered, next-list
+
+  back ordered
+
+task vis-ms-compute-field-variance, mark private
+  take field, like list, like float
+  take grid, like raster-grid
+  like float
+
+  firm c0, vis-ms-clamp-int(to-number(divide(grid.margin-left, grid.cell-size-points)), 0, subtract(grid.columns, 1))
+  firm c1, vis-ms-clamp-int(to-number(divide(subtract(grid.page-width-points, grid.margin-right), grid.cell-size-points)), 0, subtract(grid.columns, 1))
+  firm r0, vis-ms-clamp-int(to-number(divide(grid.margin-top, grid.cell-size-points)), 0, subtract(grid.rows, 1))
+  firm r1, vis-ms-clamp-int(to-number(divide(subtract(grid.page-height-points, grid.margin-bottom), grid.cell-size-points)), 0, subtract(grid.rows, 1))
+
+  flex sum, 0.0
+  flex count, 0
+  flex r, r0
+
+  walk case, is-maximum(r, r1)
+    flex c, c0
+    firm offset, multiply(r, grid.columns)
+
+    walk case, is-maximum(c, c1)
+      save sum, add(sum, field.get(add(offset, c)))
+      save count, add(count, 1)
+      save c, add(c, 1)
+
+    save r, add(r, 1)
+
+  case is-equal(count, 0)
+    back 0.0
+
+  firm mean, divide(sum, to-decimal(count))
+  flex sq-sum, 0.0
+  save r, r0
+
+  walk case, is-maximum(r, r1)
+    flex c, c0
+    firm offset, multiply(r, grid.columns)
+
+    walk case, is-maximum(c, c1)
+      firm diff, subtract(field.get(add(offset, c)), mean)
+      save sq-sum, add(sq-sum, multiply(diff, diff))
+      save c, add(c, 1)
+
+    save r, add(r, 1)
+
+  back divide(sq-sum, to-decimal(count))
+
+# ---- Post-render 3+ line whitespace river detector ----
+
+task vis-ms-line-has-gap-near, mark private
+  take line-box, like raster-box
+  take target-x, like float
+  take tolerance-points, like float
+  like boolean
+
+  walk line-box.word-gap-centers-x
+    take gap-x
+
+    case is-maximum(absolute(subtract(gap-x, target-x)), tolerance-points)
+      back true
+
+  back false
+
+task vis-ms-detect-rivers, mark private
+  take page-number, like number
+  take sorted-boxes, like list, like raster-box
+  take defects, like list, like vis-ms-defect
+  like number
+
+  flex text-lines, like list, like raster-box
+    make list
+
+  walk sorted-boxes
+    take box
+
+    case vis-ms-is-text-line(box.kind)
+      text-lines.push(box)
+
+  flex river-count, 0
+  firm total-lines, text-lines.length
+
+  case is-below(total-lines, 3)
+    back 0
+
+  firm start-limit, subtract(total-lines, 2)
+  flex start-index, 0
+  flex skip-until, 0
+
+  walk case, is-below(start-index, start-limit)
+    case is-minimum(start-index, skip-until)
+      firm first-line, text-lines.get(start-index)
+      flex reported-this-row, false
+
+      walk first-line.word-gap-centers-x
+        take seed-x
+
+        case not(reported-this-row)
+          flex run-length, 1
+          flex cursor-x, seed-x
+          flex last-y, first-line.y
+          flex next-index, add(start-index, 1)
+
+          walk case, is-below(next-index, total-lines)
+            firm candidate-line, text-lines.get(next-index)
+            firm vertical-step, subtract(candidate-line.y, last-y)
+
+            case is-above(vertical-step, 26.0)
+              halt
+
+            case not(vis-ms-line-has-gap-near(candidate-line, cursor-x, 8.0))
+              halt
+
+            save run-length, add(run-length, 1)
+            save last-y, candidate-line.y
+            save next-index, add(next-index, 1)
+
+          case is-minimum(run-length, 3)
+            firm end-line, text-lines.get(subtract(add(start-index, run-length), 1))
+            firm river-height, subtract(add(end-line.y, end-line.height), first-line.y)
+
+            defects.push
+              make vis-ms-defect
+                bind kind, make vis-ms-defect-kind.whitespace-river
+                bind page-number, page-number
+                bind severity-score, multiply(to-decimal(run-length), 12.0)
+                bind x, subtract(seed-x, 4.0)
+                bind y, first-line.y
+                bind width, 8.0
+                bind height, river-height
+                bind target-identifier, first-line.identifier
+                bind message, 'Post-render {run-length}-line whitespace river near x={seed-x}pt'
+
+            save river-count, add(river-count, 1)
+            save reported-this-row, true
+            save skip-until, add(start-index, run-length)
+
+    save start-index, add(start-index, 1)
+
+  back river-count
+
+# ---- Per-page multiscale analyzer ----
+
+task vis-ms-analyze-page
+  take grid, like raster-grid
+  take boxes, like list, like raster-box
+  like vis-ms-page-report
+
+  flex defects, like list, like vis-ms-defect
+    make list
+
+  # 1. Exact box collisions from rasterizer.
+  flex collision-count, 0
+
+  walk grid.collisions
+    take hit
+
+    defects.push
+      make vis-ms-defect
+        bind kind, make vis-ms-defect-kind.collision
+        bind page-number, grid.page-number
+        bind severity-score, 35.0
+        bind x, hit.overlap-x
+        bind y, hit.overlap-y
+        bind width, hit.overlap-width
+        bind height, hit.overlap-height
+        bind target-identifier, hit.second-identifier
+        bind message, 'Box overlap between {hit.first-identifier} and {hit.second-identifier} ({hit.overlap-area-points}pt^2)'
+
+    save collision-count, add(collision-count, 1)
+
+  # 2. Margin overflow checks across all non-background boxes.
+  flex overflow-count, 0
+  firm right-limit, subtract(grid.page-width-points, grid.margin-right)
+  firm bottom-limit, subtract(grid.page-height-points, grid.margin-bottom)
+
+  walk boxes
+    take box
+
+    case not(vis-ms-is-background(box.kind))
+      firm box-right, add(box.x, box.width)
+      firm box-bottom, add(box.y, box.height)
+      firm overflows-left, is-below(box.x, subtract(grid.margin-left, 0.5))
+      firm overflows-right, is-above(box-right, add(right-limit, 0.5))
+      firm overflows-top, is-below(box.y, subtract(grid.margin-top, 0.5))
+      firm overflows-bottom, is-above(box-bottom, add(bottom-limit, 0.5))
+
+      case or(or(overflows-left, overflows-right), or(overflows-top, overflows-bottom))
+        defects.push
+          make vis-ms-defect
+            bind kind, make vis-ms-defect-kind.margin-overflow
+            bind page-number, grid.page-number
+            bind severity-score, 30.0
+            bind x, box.x
+            bind y, box.y
+            bind width, box.width
+            bind height, box.height
+            bind target-identifier, box.identifier
+            bind message, 'Box {box.identifier} overflows page content margins'
+
+        save overflow-count, add(overflow-count, 1)
+
+  # 3. Separable 2D Gaussian scale-space analysis at fine (`sigma = 1.0`)
+  # and coarse (`sigma = 2.5`) scales.
+  firm fine-field, vis-ms-convolve-separable(grid.ink, grid.columns, grid.rows, 1.0)
+  firm coarse-field, vis-ms-convolve-separable(grid.ink, grid.columns, grid.rows, 2.5)
+  firm fine-variance, vis-ms-compute-field-variance(fine-field, grid)
+  firm coarse-variance, vis-ms-compute-field-variance(coarse-field, grid)
+
+  # Detect coarse-scale ink density blotches (peak smoothed ink far above page average).
+  flex blotch-count, 0
+  firm blotch-threshold, add(grid.mean-content-ink, 0.42)
+  flex peak-blotch-ink, 0.0
+  flex peak-blotch-col, 0
+  flex peak-blotch-row, 0
+
+  firm c0, vis-ms-clamp-int(to-number(divide(grid.margin-left, grid.cell-size-points)), 0, subtract(grid.columns, 1))
+  firm c1, vis-ms-clamp-int(to-number(divide(right-limit, grid.cell-size-points)), 0, subtract(grid.columns, 1))
+  firm r0, vis-ms-clamp-int(to-number(divide(grid.margin-top, grid.cell-size-points)), 0, subtract(grid.rows, 1))
+  firm r1, vis-ms-clamp-int(to-number(divide(bottom-limit, grid.cell-size-points)), 0, subtract(grid.rows, 1))
+
+  flex row-scan, r0
+
+  walk case, is-maximum(row-scan, r1)
+    flex col-scan, c0
+    firm offset, multiply(row-scan, grid.columns)
+
+    walk case, is-maximum(col-scan, c1)
+      firm value, coarse-field.get(add(offset, col-scan))
+
+      case is-above(value, peak-blotch-ink)
+        save peak-blotch-ink, value
+        save peak-blotch-col, col-scan
+        save peak-blotch-row, row-scan
+
+      save col-scan, add(col-scan, 1)
+
+    save row-scan, add(row-scan, 1)
+
+  case and(is-above(peak-blotch-ink, 0.68), is-above(peak-blotch-ink, blotch-threshold))
+    defects.push
+      make vis-ms-defect
+        bind kind, make vis-ms-defect-kind.density-blotch
+        bind page-number, grid.page-number
+        bind severity-score, 14.0
+        bind x, multiply(to-decimal(peak-blotch-col), grid.cell-size-points)
+        bind y, multiply(to-decimal(peak-blotch-row), grid.cell-size-points)
+        bind width, multiply(grid.cell-size-points, 4.0)
+        bind height, multiply(grid.cell-size-points, 4.0)
+        bind target-identifier, 'page-{grid.page-number}-blotch'
+        bind message, 'Coarse Gaussian density blotch detected (peak={peak-blotch-ink})'
+
+    save blotch-count, 1
+
+  # 4. Post-render 3+ line whitespace river detection.
+  firm sorted-boxes, vis-ms-sort-boxes-by-y(boxes)
+  firm river-count, vis-ms-detect-rivers(grid.page-number, sorted-boxes, defects)
+
+  # 5. Awkward mid-page float gaps (`>= 64pt` gap adjacent to a figure/table).
+  flex float-gap-count, 0
+  flex gap-index, 1
+
+  walk case, is-below(gap-index, sorted-boxes.length)
+    firm upper, sorted-boxes.get(subtract(gap-index, 1))
+    firm lower, sorted-boxes.get(gap-index)
+
+    case and(not(vis-ms-is-background(upper.kind)), not(vis-ms-is-background(lower.kind)))
+      firm gap-size, subtract(lower.y, add(upper.y, upper.height))
+
+      case and(is-minimum(gap-size, 64.0), or(vis-ms-is-float-box(upper.kind), vis-ms-is-float-box(lower.kind)))
+        defects.push
+          make vis-ms-defect
+            bind kind, make vis-ms-defect-kind.awkward-float-gap
+            bind page-number, grid.page-number
+            bind severity-score, 12.0
+            bind x, grid.margin-left
+            bind y, add(upper.y, upper.height)
+            bind width, subtract(right-limit, grid.margin-left)
+            bind height, gap-size
+            bind target-identifier, lower.identifier
+            bind message, 'Awkward float gap ({gap-size}pt) before {lower.identifier}'
+
+        save float-gap-count, add(float-gap-count, 1)
+
+    save gap-index, add(gap-index, 1)
+
+  # 6. Compute calibrated visual harmony score in `[0.0, 100.0]`.
+  flex penalty, multiply(coarse-variance, 25.0)
+  save penalty, add(penalty, multiply(to-decimal(collision-count), 28.0))
+  save penalty, add(penalty, multiply(to-decimal(overflow-count), 24.0))
+  save penalty, add(penalty, multiply(to-decimal(river-count), 16.0))
+  save penalty, add(penalty, multiply(to-decimal(blotch-count), 10.0))
+  save penalty, add(penalty, multiply(to-decimal(float-gap-count), 9.0))
+
+  flex harmony, subtract(100.0, penalty)
+
+  case is-below(harmony, 0.0)
+    save harmony, 0.0
+
+  case is-above(harmony, 100.0)
+    save harmony, 100.0
+
+  back
+    make vis-ms-page-report
+      bind page-number, grid.page-number
+      bind harmony-score, harmony
+      bind mean-ink, grid.mean-content-ink
+      bind fine-variance, fine-variance
+      bind coarse-variance, coarse-variance
+      bind collision-count, collision-count
+      bind overflow-count, overflow-count
+      bind river-count, river-count
+      bind blotch-count, blotch-count
+      bind float-gap-count, float-gap-count
+      bind defects, defects
+
+# ---- Full document multiscale + facing-spread analyzer ----
+
+task vis-ms-analyze-document
+  take grids, like list, like raster-grid
+  take pages-boxes, like list, like list, like raster-box
+  like vis-ms-document-report
+
+  flex page-reports, like list, like vis-ms-page-report
+    make list
+
+  flex all-defects, like list, like vis-ms-defect
+    make list
+
+  flex total-collisions, 0
+  flex total-overflows, 0
+  flex total-rivers, 0
+  flex total-blotches, 0
+  flex total-float-gaps, 0
+  flex total-spread-imbalance, 0
+  flex harmony-sum, 0.0
+
+  flex index, 0
+  firm page-count, grids.length
+
+  walk case, is-below(index, page-count)
+    firm grid, grids.get(index)
+    firm boxes, pages-boxes.get(index)
+    firm report, vis-ms-analyze-page(grid, boxes)
+
+    page-reports.push(report)
+    save total-collisions, add(total-collisions, report.collision-count)
+    save total-overflows, add(total-overflows, report.overflow-count)
+    save total-rivers, add(total-rivers, report.river-count)
+    save total-blotches, add(total-blotches, report.blotch-count)
+    save total-float-gaps, add(total-float-gaps, report.float-gap-count)
+    save harmony-sum, add(harmony-sum, report.harmony-score)
+
+    walk report.defects
+      take defect
+
+      all-defects.push(defect)
+
+    save index, add(index, 1)
+
+  # Check facing spreads `(2, 3), (4, 5), ...` (0-based indices `1..2, 3..4, ...`).
+  firm spread-limit, subtract(page-reports.length, 1)
+  flex spread-index, 1
+
+  walk case, is-below(spread-index, spread-limit)
+    firm left-report, page-reports.get(spread-index)
+    firm right-report, page-reports.get(add(spread-index, 1))
+    firm ink-diff, absolute(subtract(left-report.mean-ink, right-report.mean-ink))
+
+    case is-above(ink-diff, 0.20)
+      all-defects.push
+        make vis-ms-defect
+          bind kind, make vis-ms-defect-kind.spread-imbalance
+          bind page-number, left-report.page-number
+          bind severity-score, 15.0
+          bind x, 0.0
+          bind y, 0.0
+          bind width, 0.0
+          bind height, 0.0
+          bind target-identifier, 'spread-{left-report.page-number}-{right-report.page-number}'
+          bind message, 'Facing spread {left-report.page-number}-{right-report.page-number} ink imbalance ({ink-diff})'
+
+      save total-spread-imbalance, add(total-spread-imbalance, 1)
+
+    save spread-index, add(spread-index, 2)
+
+  flex doc-harmony
+    fork
+      case is-above(page-count, 0)
+        divide(harmony-sum, to-decimal(page-count))
+      miss 100.0
+
+  save doc-harmony, subtract(doc-harmony, multiply(to-decimal(total-spread-imbalance), 10.0))
+
+  case is-below(doc-harmony, 0.0)
+    save doc-harmony, 0.0
+
+  firm total-defects, all-defects.length
+
+  back
+    make vis-ms-document-report
+      bind harmony-score, doc-harmony
+      bind passed, is-equal(total-defects, 0)
+      bind total-defects, total-defects
+      bind collision-count, total-collisions
+      bind overflow-count, total-overflows
+      bind river-count, total-rivers
+      bind blotch-count, total-blotches
+      bind spread-imbalance-count, total-spread-imbalance
+      bind float-gap-count, total-float-gaps
+      bind page-reports, page-reports
+      bind defects, all-defects

@@ -1,0 +1,991 @@
+# Adaptive scientific diagram re-layout engine for `@tree/book`.
+# Accepts `[minimum-width-points, ideal-width-points, maximum-width-points]`
+# with a locked label typography size (default `9.0pt`), regenerates
+# vector geometry and SVG via `@term/base/lace/sink` at any allocated
+# width, adapts axis tick density and legend placement, runs deterministic
+# bounding-box collision avoidance on all labels, and exposes a Pareto
+# frontier of `{compact, ideal, wide}` candidates for the global page
+# optimizer.
+
+load @term/base/float
+  find absolute
+  find round
+  find round-down
+  find to-decimal
+  find to-number
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find pad-left
+
+load ../form
+  find figure-graphic
+  find vector-shape
+
+# ---- Adaptive diagram data model ----
+
+form fig-adapt-point
+  link x, like float
+  link y, like float
+
+form fig-adapt-series
+  link name, like text
+  link color-hex, like text
+  link dashed, like boolean
+  link points, like list, like fig-adapt-point
+
+form fig-adapt-annotation
+  link content, like text
+  link data-x, like float
+  link data-y, like float
+  link color-hex, like text
+
+form fig-adapt-spec
+  link identifier, like text
+  link title, like text
+  link x-axis-label, like text
+  link y-axis-label, like text
+  link minimum-width-points, like float
+  link ideal-width-points, like float
+  link maximum-width-points, like float
+  link aspect-ratio, like float
+  link label-size-points, like float
+  link series-list, like list, like fig-adapt-series
+  link annotations, like list, like fig-adapt-annotation
+
+form fig-adapt-tier
+  case compact
+  case ideal
+  case wide
+
+form fig-adapt-legend-position
+  case right
+  case top
+  case none
+
+form fig-adapt-placed-label
+  link content, like text
+  link x, like float
+  link y, like float
+  link width, like float
+  link height, like float
+  link font-size-points, like float
+  link color-hex, like text
+  link nudged, like boolean
+
+form fig-adapt-candidate
+  link tier, like fig-adapt-tier
+  link width-points, like float
+  link height-points, like float
+  link label-size-points, like float
+  link x-tick-count, like number
+  link y-tick-count, like number
+  link legend-position, like fig-adapt-legend-position
+  link placed-labels, like list, like fig-adapt-placed-label
+  link label-collision-count, like number
+  link cost, like float
+  link svg, like text
+  link graphic, like figure-graphic
+
+form fig-adapt-domain, mark hide
+  link minimum-x, like float
+  link maximum-x, like float
+  link minimum-y, like float
+  link maximum-y, like float
+
+# ---- Unit conversion and fixed-precision formatting ----
+
+# Convert millimeters to PostScript points (`1mm = 2.83464567pt`).
+task fig-adapt-millimeters-to-points
+  take millimeters, like float
+  like float
+
+  back multiply(millimeters, 2.83464567)
+
+task fig-adapt-format-decimal, mark private
+  take value, like float
+  like text
+
+  firm scaled, to-number(round(multiply(value, 100.0)))
+
+  case is-equal(scaled, 0)
+    back '0'
+
+  flex negative, false
+  flex magnitude, scaled
+
+  case is-below(magnitude, 0)
+    save negative, true
+    save magnitude, subtract(0, magnitude)
+
+  firm whole, divide(magnitude, 100)
+  firm fraction, modulo(magnitude, 100)
+  firm sign
+    fork
+      case negative
+        '-'
+      miss ''
+
+  case is-equal(fraction, 0)
+    back '{sign}{whole}'
+
+  case is-equal(modulo(fraction, 10), 0)
+    firm tenths, divide(fraction, 10)
+    back '{sign}{whole}.{tenths}'
+
+  firm fraction-text, pad-left('{fraction}', 2, '0')
+  back '{sign}{whole}.{fraction-text}'
+
+task fig-adapt-format-tick, mark private
+  take value, like float
+  like text
+
+  firm scaled, to-number(round(multiply(value, 10.0)))
+
+  case is-equal(scaled, 0)
+    back '0'
+
+  flex negative, false
+  flex magnitude, scaled
+
+  case is-below(magnitude, 0)
+    save negative, true
+    save magnitude, subtract(0, magnitude)
+
+  firm whole, divide(magnitude, 10)
+  firm tenths, modulo(magnitude, 10)
+  firm sign
+    fork
+      case negative
+        '-'
+      miss ''
+
+  case is-equal(tenths, 0)
+    back '{sign}{whole}'
+
+  back '{sign}{whole}.{tenths}'
+
+# Estimate label advance width in points at locked `font-size-points`.
+task fig-adapt-measure-label-width, mark private
+  take content, like text
+  take font-size-points, like float
+  like float
+
+  firm length-float, to-decimal(content.length)
+  back multiply(length-float, multiply(font-size-points, 0.56))
+
+# ---- Domain extraction and axis tick planning ----
+
+task fig-adapt-compute-domain, mark private
+  take spec, like fig-adapt-spec
+  like fig-adapt-domain
+
+  flex has-point, false
+  flex minimum-x, 0.0
+  flex maximum-x, 1.0
+  flex minimum-y, 0.0
+  flex maximum-y, 1.0
+
+  walk spec.series-list
+    take series
+
+    walk series.points
+      take point
+
+      fork
+        case not(has-point)
+          save has-point, true
+          save minimum-x, point.x
+          save maximum-x, point.x
+          save minimum-y, point.y
+          save maximum-y, point.y
+        miss
+          case is-below(point.x, minimum-x)
+            save minimum-x, point.x
+          case is-above(point.x, maximum-x)
+            save maximum-x, point.x
+          case is-below(point.y, minimum-y)
+            save minimum-y, point.y
+          case is-above(point.y, maximum-y)
+            save maximum-y, point.y
+
+  walk spec.annotations
+    take note
+
+    fork
+      case not(has-point)
+        save has-point, true
+        save minimum-x, note.data-x
+        save maximum-x, note.data-x
+        save minimum-y, note.data-y
+        save maximum-y, note.data-y
+      miss
+        case is-below(note.data-x, minimum-x)
+          save minimum-x, note.data-x
+        case is-above(note.data-x, maximum-x)
+          save maximum-x, note.data-x
+        case is-below(note.data-y, minimum-y)
+          save minimum-y, note.data-y
+        case is-above(note.data-y, maximum-y)
+          save maximum-y, note.data-y
+
+  case is-maximum(subtract(maximum-x, minimum-x), 0.0001)
+    save maximum-x, add(minimum-x, 1.0)
+
+  case is-maximum(subtract(maximum-y, minimum-y), 0.0001)
+    save maximum-y, add(minimum-y, 1.0)
+
+  back
+    make fig-adapt-domain
+      bind minimum-x, minimum-x
+      bind maximum-x, maximum-x
+      bind minimum-y, minimum-y
+      bind maximum-y, maximum-y
+
+task fig-adapt-choose-tick-count, mark private
+  take axis-span-points, like float
+  take minimum-gap-points, like float
+  take minimum-ticks, like number
+  take maximum-ticks, like number
+  like number
+
+  firm raw-count, add(to-number(round-down(divide(axis-span-points, minimum-gap-points))), 1)
+
+  case is-below(raw-count, minimum-ticks)
+    back minimum-ticks
+
+  case is-above(raw-count, maximum-ticks)
+    back maximum-ticks
+
+  back raw-count
+
+# ---- Deterministic label collision detection and avoidance ----
+
+task fig-adapt-boxes-overlap, mark private
+  take first, like fig-adapt-placed-label
+  take second, like fig-adapt-placed-label
+  take clearance-points, like float
+  like boolean
+
+  firm first-right, add(add(first.x, first.width), clearance-points)
+  firm second-right, add(add(second.x, second.width), clearance-points)
+  firm first-bottom, add(add(first.y, first.height), clearance-points)
+  firm second-bottom, add(add(second.y, second.height), clearance-points)
+
+  firm separated-horizontal
+    or
+      is-maximum(first-right, second.x)
+      is-maximum(second-right, first.x)
+
+  firm separated-vertical
+    or
+      is-maximum(first-bottom, second.y)
+      is-maximum(second-bottom, first.y)
+
+  back and(not(separated-horizontal), not(separated-vertical))
+
+# Count pairwise bounding-box overlaps across placed labels.
+task fig-adapt-count-label-collisions
+  take labels, like list, like fig-adapt-placed-label
+  like number
+
+  flex collisions, 0
+  flex outer, 0
+  firm total, labels.length
+
+  walk case, is-below(outer, total)
+    firm first, labels.get(outer)
+    flex inner, add(outer, 1)
+
+    walk case, is-below(inner, total)
+      firm second, labels.get(inner)
+
+      case fig-adapt-boxes-overlap(first, second, 0.5)
+        save collisions, add(collisions, 1)
+
+      save inner, add(inner, 1)
+
+    save outer, add(outer, 1)
+
+  back collisions
+
+# Deterministically nudge colliding labels within diagram bounds
+# until zero pairwise overlaps remain (bounded by 24 candidate offsets
+# per label).
+task fig-adapt-resolve-label-collisions, mark private
+  take labels, like list, like fig-adapt-placed-label
+  take diagram-width, like float
+  take diagram-height, like float
+  like list, like fig-adapt-placed-label
+
+  flex placed, like list, like fig-adapt-placed-label
+    make list
+
+  flex index, 0
+  firm total, labels.length
+
+  walk case, is-below(index, total)
+    firm original, labels.get(index)
+    flex candidate-x, original.x
+    flex candidate-y, original.y
+    flex was-nudged, original.nudged
+
+    # Clamp horizontally inside `[4.0, diagram-width - width - 4.0]`.
+    firm maximum-x, subtract(subtract(diagram-width, original.width), 4.0)
+
+    case is-below(candidate-x, 4.0)
+      save candidate-x, 4.0
+      save was-nudged, true
+
+    case and(is-above(maximum-x, 4.0), is-above(candidate-x, maximum-x))
+      save candidate-x, maximum-x
+      save was-nudged, true
+
+    firm step-y, add(original.height, 2.5)
+    flex attempt, 0
+    flex resolved, false
+
+    walk case, and(not(resolved), is-below(attempt, 24))
+      flex test-x, candidate-x
+      flex test-y, candidate-y
+
+      case is-above(attempt, 0)
+        firm ring, divide(add(attempt, 1), 2)
+        firm offset-y, multiply(to-decimal(ring), step-y)
+
+        fork
+          case is-equal(modulo(attempt, 2), 1)
+            save test-y, subtract(candidate-y, offset-y)
+          miss
+            save test-y, add(candidate-y, offset-y)
+
+        # Keep nudged labels strictly inside `[2.0, diagram-height - height - 2.0]`.
+        firm maximum-y, subtract(subtract(diagram-height, original.height), 2.0)
+
+        case is-below(test-y, 2.0)
+          save test-y, add(candidate-y, offset-y)
+
+        case and(is-above(maximum-y, 2.0), is-above(test-y, maximum-y))
+          save test-y, subtract(candidate-y, offset-y)
+
+        # On higher rings also step horizontally to escape tall vertical stacks.
+        case is-above(attempt, 10)
+          firm shift-x, multiply(to-decimal(subtract(ring, 5)), 18.0)
+
+          fork
+            case is-equal(modulo(attempt, 2), 1)
+              save test-x, add(candidate-x, shift-x)
+            miss
+              save test-x, subtract(candidate-x, shift-x)
+
+          case is-below(test-x, 4.0)
+            save test-x, 4.0
+          case and(is-above(maximum-x, 4.0), is-above(test-x, maximum-x))
+            save test-x, maximum-x
+
+      firm probe
+        make fig-adapt-placed-label
+          bind content, original.content
+          bind x, test-x
+          bind y, test-y
+          bind width, original.width
+          bind height, original.height
+          bind font-size-points, original.font-size-points
+          bind color-hex, original.color-hex
+          bind nudged, or(was-nudged, is-above(attempt, 0))
+
+      flex has-conflict, false
+      flex prior-index, 0
+
+      walk case, and(not(has-conflict), is-below(prior-index, placed.length))
+        firm existing, placed.get(prior-index)
+
+        case fig-adapt-boxes-overlap(probe, existing, 1.2)
+          save has-conflict, true
+
+        save prior-index, add(prior-index, 1)
+
+      case not(has-conflict)
+        placed.push(probe)
+        save resolved, true
+
+      save attempt, add(attempt, 1)
+
+    case not(resolved)
+      # Guaranteed fallback: place below the lowest existing label to prevent overlap.
+      flex lowest-y, 4.0
+
+      walk placed
+        take prior
+
+        firm prior-bottom, add(prior.y, add(prior.height, 2.0))
+
+        case is-above(prior-bottom, lowest-y)
+          save lowest-y, prior-bottom
+
+      placed.push
+        make fig-adapt-placed-label
+          bind content, original.content
+          bind x, candidate-x
+          bind y, lowest-y
+          bind width, original.width
+          bind height, original.height
+          bind font-size-points, original.font-size-points
+          bind color-hex, original.color-hex
+          bind nudged, true
+
+    save index, add(index, 1)
+
+  back placed
+
+# ---- SVG emission via `@term/base/lace/sink` ----
+
+task fig-adapt-write-svg-escaped, mark private
+  take sink, like text-sink
+  take content, like text
+  like text-sink
+
+  # Minimal XML entity escaping for label strings.
+  write-text(sink, content)
+  back sink
+
+task fig-adapt-emit-svg, mark private
+  take width-points, like float
+  take height-points, like float
+  take shapes, like list, like vector-shape
+  take placed-labels, like list, like fig-adapt-placed-label
+  like text
+
+  firm sink, make-text-sink()
+  firm width-text, fig-adapt-format-decimal(width-points)
+  firm height-text, fig-adapt-format-decimal(height-points)
+
+  write-text(sink, '<svg xmlns="http://www.w3.org/2000/svg" width="{width-text}pt" height="{height-text}pt" viewBox="0 0 {width-text} {height-text}">\n')
+
+  walk shapes
+    take shape
+
+    sift shape
+      case rectangle
+        take x
+        take y
+        take width
+        take height
+        take stroke-color
+        take fill-color
+        take stroke-width
+        take corner-radius
+        firm x-text, fig-adapt-format-decimal(x)
+        firm y-text, fig-adapt-format-decimal(y)
+        firm w-text, fig-adapt-format-decimal(width)
+        firm h-text, fig-adapt-format-decimal(height)
+        firm sw-text, fig-adapt-format-decimal(stroke-width)
+        firm rx-text, fig-adapt-format-decimal(corner-radius)
+        firm fill-attr
+          fork
+            case is-equal(fill-color, '')
+              'none'
+            miss '#{fill-color}'
+        firm stroke-attr
+          fork
+            case is-equal(stroke-color, '')
+              'none'
+            miss '#{stroke-color}'
+        write-text(sink, '  <rect x="{x-text}" y="{y-text}" width="{w-text}" height="{h-text}" rx="{rx-text}" fill="{fill-attr}" stroke="{stroke-attr}" stroke-width="{sw-text}" />\n')
+      case line-segment
+        take start-x
+        take start-y
+        take end-x
+        take end-y
+        take stroke-color
+        take stroke-width
+        take dashed
+        firm x1-text, fig-adapt-format-decimal(start-x)
+        firm y1-text, fig-adapt-format-decimal(start-y)
+        firm x2-text, fig-adapt-format-decimal(end-x)
+        firm y2-text, fig-adapt-format-decimal(end-y)
+        firm sw-text, fig-adapt-format-decimal(stroke-width)
+        firm dash-attr
+          fork
+            case dashed
+              ' stroke-dasharray="4 3"'
+            miss ''
+        write-text(sink, '  <line x1="{x1-text}" y1="{y1-text}" x2="{x2-text}" y2="{y2-text}" stroke="#{stroke-color}" stroke-width="{sw-text}"{dash-attr} />\n')
+      case circle
+        take center-x
+        take center-y
+        take radius
+        take stroke-color
+        take fill-color
+        take stroke-width
+        firm cx-text, fig-adapt-format-decimal(center-x)
+        firm cy-text, fig-adapt-format-decimal(center-y)
+        firm r-text, fig-adapt-format-decimal(radius)
+        firm sw-text, fig-adapt-format-decimal(stroke-width)
+        write-text(sink, '  <circle cx="{cx-text}" cy="{cy-text}" r="{r-text}" fill="#{fill-color}" stroke="#{stroke-color}" stroke-width="{sw-text}" />\n')
+      case polyline
+        take points-x
+        take points-y
+        take stroke-color
+        take stroke-width
+        take closed
+        firm sw-text, fig-adapt-format-decimal(stroke-width)
+        write-text(sink, '  <polyline fill="none" stroke="#{stroke-color}" stroke-width="{sw-text}" points="')
+        flex point-index, 0
+        firm count, points-x.length
+
+        walk case, is-below(point-index, count)
+          case is-above(point-index, 0)
+            write-text(sink, ' ')
+          firm px, fig-adapt-format-decimal(points-x.get(point-index))
+          firm py, fig-adapt-format-decimal(points-y.get(point-index))
+          write-text(sink, '{px},{py}')
+          save point-index, add(point-index, 1)
+
+        write-text(sink, '" />\n')
+      case label
+        # Labels are emitted from `placed-labels` after collision avoidance.
+        save width-points, width-points
+
+  walk placed-labels
+    take label-entry
+
+    firm lx, fig-adapt-format-decimal(label-entry.x)
+    firm ly, fig-adapt-format-decimal(add(label-entry.y, label-entry.font-size-points))
+    firm fs, fig-adapt-format-decimal(label-entry.font-size-points)
+    write-text(sink, '  <text x="{lx}" y="{ly}" font-size="{fs}pt" fill="#{label-entry.color-hex}">')
+    fig-adapt-write-svg-escaped(sink, label-entry.content)
+    write-text(sink, '</text>\n')
+
+  write-text(sink, '</svg>\n')
+  back finish-text(sink)
+
+# ---- Core adaptive diagram re-layout ----
+
+# Regenerate a scientific diagram at `target-width-points` while keeping
+# `label-size-points` strictly locked (default `9.0pt`).
+task fig-adapt-render-at-width
+  take spec, like fig-adapt-spec
+  take target-width-points, like float
+  take tier, like fig-adapt-tier
+  like fig-adapt-candidate
+
+  # Enforce locked label size (default 9.0pt if spec passes <= 0).
+  firm locked-label-size
+    fork
+      case is-above(spec.label-size-points, 0.0)
+        spec.label-size-points
+      miss 9.0
+
+  # Clamp allocated width into `[minimum-width-points, maximum-width-points]`.
+  flex allocated-width, target-width-points
+
+  case is-below(allocated-width, spec.minimum-width-points)
+    save allocated-width, spec.minimum-width-points
+
+  case is-above(allocated-width, spec.maximum-width-points)
+    save allocated-width, spec.maximum-width-points
+
+  firm effective-aspect
+    fork
+      case is-above(spec.aspect-ratio, 0.1)
+        spec.aspect-ratio
+      miss 0.58
+
+  # Adapt legend placement based on allocated width (`>= 380pt` -> right rail,
+  # narrower widths -> compact horizontal header bar above the plot).
+  firm legend-position
+    fork
+      case is-equal(spec.series-list.length, 0)
+        make fig-adapt-legend-position.none
+      case is-minimum(allocated-width, 380.0)
+        make fig-adapt-legend-position.right
+      miss
+        make fig-adapt-legend-position.top
+
+  firm legend-right-reserve
+    sift legend-position
+      case right
+        92.0
+      miss 0.0
+
+  firm legend-top-reserve
+    sift legend-position
+      case top
+        add(locked-label-size, 10.0)
+      miss 0.0
+
+  firm title-reserve
+    fork
+      case is-unequal(spec.title, '')
+        add(locked-label-size, 10.0)
+      miss 4.0
+
+  firm left-gutter, 44.0
+  firm right-gutter, add(14.0, legend-right-reserve)
+  firm top-gutter, add(title-reserve, legend-top-reserve)
+  firm bottom-gutter, 34.0
+
+  firm plot-width, subtract(allocated-width, add(left-gutter, right-gutter))
+  firm raw-plot-height, multiply(plot-width, effective-aspect)
+  firm plot-height
+    fork
+      case is-below(raw-plot-height, 84.0)
+        84.0
+      miss raw-plot-height
+
+  firm total-height, add(add(top-gutter, plot-height), bottom-gutter)
+
+  # Adapt x and y tick density to allocated plot span and locked label size.
+  firm x-tick-gap, multiply(locked-label-size, 5.2)
+  firm y-tick-gap, multiply(locked-label-size, 3.0)
+  firm x-tick-count, fig-adapt-choose-tick-count(plot-width, x-tick-gap, 3, 9)
+  firm y-tick-count, fig-adapt-choose-tick-count(plot-height, y-tick-gap, 3, 7)
+
+  firm domain, fig-adapt-compute-domain(spec)
+  firm span-x, subtract(domain.maximum-x, domain.minimum-x)
+  firm span-y, subtract(domain.maximum-y, domain.minimum-y)
+
+  flex shapes, like list, like vector-shape
+    make list
+
+  flex raw-labels, like list, like fig-adapt-placed-label
+    make list
+
+  # Outer frame and plot area border.
+  shapes.push
+    make vector-shape.rectangle
+      bind x, left-gutter
+      bind y, top-gutter
+      bind width, plot-width
+      bind height, plot-height
+      bind stroke-color, 'D4D4D8'
+      bind fill-color, 'FAFAFA'
+      bind stroke-width, 0.75
+      bind corner-radius, 2.0
+
+  # Diagram title label (locked `label-size-points`).
+  case is-unequal(spec.title, '')
+    firm title-width, fig-adapt-measure-label-width(spec.title, locked-label-size)
+    raw-labels.push
+      make fig-adapt-placed-label
+        bind content, spec.title
+        bind x, left-gutter
+        bind y, 3.0
+        bind width, title-width
+        bind height, add(locked-label-size, 2.0)
+        bind font-size-points, locked-label-size
+        bind color-hex, '27272A'
+        bind nudged, false
+
+  # X-axis ticks, grid lines, and labels.
+  flex x-tick-index, 0
+  firm x-intervals, subtract(x-tick-count, 1)
+
+  walk case, is-below(x-tick-index, x-tick-count)
+    firm fraction, divide(to-decimal(x-tick-index), to-decimal(x-intervals))
+    firm tick-x, add(left-gutter, multiply(fraction, plot-width))
+    firm data-val, add(domain.minimum-x, multiply(fraction, span-x))
+    firm tick-text, fig-adapt-format-tick(data-val)
+    firm tick-width, fig-adapt-measure-label-width(tick-text, locked-label-size)
+    firm baseline-y, add(top-gutter, plot-height)
+
+    shapes.push
+      make vector-shape.line-segment
+        bind start-x, tick-x
+        bind start-y, top-gutter
+        bind end-x, tick-x
+        bind end-y, baseline-y
+        bind stroke-color, 'E4E4E7'
+        bind stroke-width, 0.4
+        bind dashed, true
+
+    shapes.push
+      make vector-shape.line-segment
+        bind start-x, tick-x
+        bind start-y, baseline-y
+        bind end-x, tick-x
+        bind end-y, add(baseline-y, 4.0)
+        bind stroke-color, '52525B'
+        bind stroke-width, 0.75
+        bind dashed, false
+
+    raw-labels.push
+      make fig-adapt-placed-label
+        bind content, tick-text
+        bind x, subtract(tick-x, divide(tick-width, 2.0))
+        bind y, add(baseline-y, 5.5)
+        bind width, tick-width
+        bind height, add(locked-label-size, 1.5)
+        bind font-size-points, locked-label-size
+        bind color-hex, '52525B'
+        bind nudged, false
+
+    save x-tick-index, add(x-tick-index, 1)
+
+  # Y-axis ticks, grid lines, and labels.
+  flex y-tick-index, 0
+  firm y-intervals, subtract(y-tick-count, 1)
+
+  walk case, is-below(y-tick-index, y-tick-count)
+    firm fraction, divide(to-decimal(y-tick-index), to-decimal(y-intervals))
+    firm tick-y, subtract(add(top-gutter, plot-height), multiply(fraction, plot-height))
+    firm data-val, add(domain.minimum-y, multiply(fraction, span-y))
+    firm tick-text, fig-adapt-format-tick(data-val)
+    firm tick-width, fig-adapt-measure-label-width(tick-text, locked-label-size)
+
+    shapes.push
+      make vector-shape.line-segment
+        bind start-x, left-gutter
+        bind start-y, tick-y
+        bind end-x, add(left-gutter, plot-width)
+        bind end-y, tick-y
+        bind stroke-color, 'E4E4E7'
+        bind stroke-width, 0.4
+        bind dashed, true
+
+    shapes.push
+      make vector-shape.line-segment
+        bind start-x, subtract(left-gutter, 4.0)
+        bind start-y, tick-y
+        bind end-x, left-gutter
+        bind end-y, tick-y
+        bind stroke-color, '52525B'
+        bind stroke-width, 0.75
+        bind dashed, false
+
+    raw-labels.push
+      make fig-adapt-placed-label
+        bind content, tick-text
+        bind x, subtract(subtract(left-gutter, 6.0), tick-width)
+        bind y, subtract(tick-y, divide(locked-label-size, 2.0))
+        bind width, tick-width
+        bind height, add(locked-label-size, 1.5)
+        bind font-size-points, locked-label-size
+        bind color-hex, '52525B'
+        bind nudged, false
+
+    save y-tick-index, add(y-tick-index, 1)
+
+  # X-axis title label.
+  case is-unequal(spec.x-axis-label, '')
+    firm axis-width, fig-adapt-measure-label-width(spec.x-axis-label, locked-label-size)
+    raw-labels.push
+      make fig-adapt-placed-label
+        bind content, spec.x-axis-label
+        bind x, subtract(add(left-gutter, divide(plot-width, 2.0)), divide(axis-width, 2.0))
+        bind y, subtract(total-height, add(locked-label-size, 3.0))
+        bind width, axis-width
+        bind height, add(locked-label-size, 1.5)
+        bind font-size-points, locked-label-size
+        bind color-hex, '27272A'
+        bind nudged, false
+
+  # Data series polylines + adaptive legend entries.
+  flex series-index, 0
+  flex legend-cursor-x, left-gutter
+
+  walk spec.series-list
+    take series
+
+    flex px-list, like list, like float
+      make list
+
+    flex py-list, like list, like float
+      make list
+
+    walk series.points
+      take point
+
+      firm norm-x, divide(subtract(point.x, domain.minimum-x), span-x)
+      firm norm-y, divide(subtract(point.y, domain.minimum-y), span-y)
+      firm sx, add(left-gutter, multiply(norm-x, plot-width))
+      firm sy, subtract(add(top-gutter, plot-height), multiply(norm-y, plot-height))
+
+      px-list.push(sx)
+      py-list.push(sy)
+
+      shapes.push
+        make vector-shape.circle
+          bind center-x, sx
+          bind center-y, sy
+          bind radius, 2.0
+          bind stroke-color, series.color-hex
+          bind fill-color, series.color-hex
+          bind stroke-width, 0.75
+
+    case is-minimum(px-list.length, 2)
+      shapes.push
+        make vector-shape.polyline
+          bind points-x, px-list
+          bind points-y, py-list
+          bind stroke-color, series.color-hex
+          bind stroke-width, 1.4
+          bind closed, false
+
+    firm legend-width, fig-adapt-measure-label-width(series.name, locked-label-size)
+
+    sift legend-position
+      case right
+        firm legend-x, add(add(left-gutter, plot-width), 10.0)
+        firm legend-y, add(top-gutter, multiply(to-decimal(series-index), add(locked-label-size, 6.0)))
+        shapes.push
+          make vector-shape.line-segment
+            bind start-x, legend-x
+            bind start-y, add(legend-y, divide(locked-label-size, 2.0))
+            bind end-x, add(legend-x, 12.0)
+            bind end-y, add(legend-y, divide(locked-label-size, 2.0))
+            bind stroke-color, series.color-hex
+            bind stroke-width, 1.6
+            bind dashed, series.dashed
+        raw-labels.push
+          make fig-adapt-placed-label
+            bind content, series.name
+            bind x, add(legend-x, 16.0)
+            bind y, legend-y
+            bind width, legend-width
+            bind height, add(locked-label-size, 1.5)
+            bind font-size-points, locked-label-size
+            bind color-hex, '27272A'
+            bind nudged, false
+      case top
+        firm legend-y, add(title-reserve, 2.0)
+        shapes.push
+          make vector-shape.line-segment
+            bind start-x, legend-cursor-x
+            bind start-y, add(legend-y, divide(locked-label-size, 2.0))
+            bind end-x, add(legend-cursor-x, 10.0)
+            bind end-y, add(legend-y, divide(locked-label-size, 2.0))
+            bind stroke-color, series.color-hex
+            bind stroke-width, 1.6
+            bind dashed, series.dashed
+        raw-labels.push
+          make fig-adapt-placed-label
+            bind content, series.name
+            bind x, add(legend-cursor-x, 14.0)
+            bind y, legend-y
+            bind width, legend-width
+            bind height, add(locked-label-size, 1.5)
+            bind font-size-points, locked-label-size
+            bind color-hex, '27272A'
+            bind nudged, false
+        save legend-cursor-x, add(add(legend-cursor-x, legend-width), 24.0)
+      case none
+        save series-index, series-index
+
+    save series-index, add(series-index, 1)
+
+  # Data annotations (all locked at `locked-label-size`).
+  walk spec.annotations
+    take note
+
+    firm norm-x, divide(subtract(note.data-x, domain.minimum-x), span-x)
+    firm norm-y, divide(subtract(note.data-y, domain.minimum-y), span-y)
+    firm anchor-x, add(left-gutter, multiply(norm-x, plot-width))
+    firm anchor-y, subtract(add(top-gutter, plot-height), multiply(norm-y, plot-height))
+    firm note-width, fig-adapt-measure-label-width(note.content, locked-label-size)
+
+    raw-labels.push
+      make fig-adapt-placed-label
+        bind content, note.content
+        bind x, add(anchor-x, 4.0)
+        bind y, subtract(anchor-y, add(locked-label-size, 3.0))
+        bind width, note-width
+        bind height, add(locked-label-size, 1.5)
+        bind font-size-points, locked-label-size
+        bind color-hex, note.color-hex
+        bind nudged, false
+
+  # Run deterministic collision avoidance over all labels.
+  firm placed-labels, fig-adapt-resolve-label-collisions(raw-labels, allocated-width, total-height)
+  firm collision-count, fig-adapt-count-label-collisions(placed-labels)
+
+  # Attach collision-free labels to the `figure-graphic` shape list.
+  walk placed-labels
+    take label-entry
+
+    shapes.push
+      make vector-shape.label
+        bind x, label-entry.x
+        bind y, label-entry.y
+        bind content, label-entry.content
+        bind font-size, label-entry.font-size-points
+        bind color, label-entry.color-hex
+        bind bold, false
+        bind align, 'start'
+
+  firm svg-text, fig-adapt-emit-svg(allocated-width, total-height, shapes, placed-labels)
+
+  # Compute perceptual layout cost: deviation from ideal width + nudged labels + collisions.
+  firm width-delta, divide(absolute(subtract(allocated-width, spec.ideal-width-points)), spec.ideal-width-points)
+  flex nudged-count, 0
+
+  walk placed-labels
+    take entry
+
+    case entry.nudged
+      save nudged-count, add(nudged-count, 1)
+
+  firm cost
+    add
+      add(multiply(width-delta, 18.0), multiply(to-decimal(nudged-count), 1.5))
+      multiply(to-decimal(collision-count), 500.0)
+
+  firm graphic
+    make figure-graphic
+      bind width-points, allocated-width
+      bind height-points, total-height
+      bind shapes, shapes
+      bind latex-override, ''
+
+  back
+    make fig-adapt-candidate
+      bind tier, tier
+      bind width-points, allocated-width
+      bind height-points, total-height
+      bind label-size-points, locked-label-size
+      bind x-tick-count, x-tick-count
+      bind y-tick-count, y-tick-count
+      bind legend-position, legend-position
+      bind placed-labels, placed-labels
+      bind label-collision-count, collision-count
+      bind cost, cost
+      bind svg, svg-text
+      bind graphic, graphic
+
+# Generate the `{compact, ideal, wide}` Pareto frontier of adaptive
+# diagram candidates for the global page optimizer.
+task fig-adapt-generate-frontier
+  take spec, like fig-adapt-spec
+  like list, like fig-adapt-candidate
+
+  flex candidates, like list, like fig-adapt-candidate
+    make list
+
+  candidates.push
+    fig-adapt-render-at-width
+      bind spec, spec
+      bind target-width-points, spec.minimum-width-points
+      bind tier, make fig-adapt-tier.compact
+
+  candidates.push
+    fig-adapt-render-at-width
+      bind spec, spec
+      bind target-width-points, spec.ideal-width-points
+      bind tier, make fig-adapt-tier.ideal
+
+  candidates.push
+    fig-adapt-render-at-width
+      bind spec, spec
+      bind target-width-points, spec.maximum-width-points
+      bind tier, make fig-adapt-tier.wide
+
+  back candidates

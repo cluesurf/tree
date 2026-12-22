@@ -1,0 +1,842 @@
+# Precedence-aware automatic multi-line equation breaker returning a
+# Pareto frontier of valid equation arrangements.
+#
+# Scores candidate break points by operator precedence, tree depth,
+# relation alignment, delimiter balance, continuation indentation,
+# equation-number collision avoidance, and line-width symmetry.
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/list
+  find list
+
+load ./ot-math
+  find ot-math-box
+  find ot-math-constants
+  find ot-math-layout-node
+  find ot-math-layout-nodes
+  find ot-math-style
+
+load ./tree
+  find math-tree-expression
+  find math-tree-node
+  find math-tree-nodes-to-latex
+
+# ---- Equation wrapping data forms ----
+
+form math-wrap-configuration
+  link available-width, like float
+  link equation-number-width, like float
+  link equation-number-gap, like float
+  link font-size, like float
+  link continuation-indent, like float
+  link line-gap, like float
+  link maximum-frontier-size, like number
+
+form math-wrap-break-candidate
+  link token-index, like number
+  link operator-symbol, like text
+  link precedence, like number
+  link tree-depth, like number
+  link is-relation, like boolean
+  link delimiter-imbalance, like number
+  link break-penalty, like float
+
+form math-wrap-line
+  link nodes, like list, like math-tree-node
+  link latex, like text
+  link indent, like float
+  link width, like float
+  link ascent, like float
+  link descent, like float
+  link aligned-to-relation, like boolean
+
+form math-wrap-arrangement
+  link lines, like list, like math-wrap-line
+  link line-count, like number
+  link maximum-line-width, like float
+  link total-height, like float
+  link overflow-points, like float
+  link equation-number-collides, like boolean
+  link break-cost, like float
+  link symmetry-cost, like float
+  link total-cost, like float
+
+form math-wrap-frontier
+  link best, like math-wrap-arrangement
+  link candidates, like list, like math-wrap-arrangement
+
+# Internal flattened atom carrying break-point scoring metadata.
+form wrap-atom, mark hide
+  link node, like math-tree-node
+  link tree-depth, like number
+  link delimiter-imbalance, like number
+  link can-break-before, like boolean
+  link is-relation, like boolean
+  link operator-symbol, like text
+  link precedence, like number
+  link break-penalty, like float
+  link width, like float
+  link ascent, like float
+  link descent, like float
+
+# ---- Default configuration and numeric helpers ----
+
+task math-wrap-default-configuration
+  take available-width, like float
+  take font-size, like float
+  take has-equation-number, like boolean
+  like math-wrap-configuration
+
+  firm eq-w
+    fork
+      case has-equation-number
+        multiply(font-size, 2.6)
+      miss
+        0.0
+  firm eq-gap
+    fork
+      case has-equation-number
+        multiply(font-size, 1.1)
+      miss
+        0.0
+
+  back
+    make math-wrap-configuration
+      bind available-width, available-width
+      bind equation-number-width, eq-w
+      bind equation-number-gap, eq-gap
+      bind font-size, font-size
+      bind continuation-indent, multiply(font-size, 2.0)
+      bind line-gap, multiply(font-size, 0.55)
+      bind maximum-frontier-size, 4
+
+task wrap-max, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  fork
+    case is-above(left, right)
+      back left
+    miss
+      back right
+
+task wrap-abs, mark private
+  take value, like float
+  like float
+
+  fork
+    case is-below(value, 0.0)
+      back subtract(0.0, value)
+    miss
+      back value
+
+# Compute raw break penalty from operator precedence, tree depth,
+# and delimiter balance.
+task compute-break-penalty, mark private
+  take precedence, like number
+  take tree-depth, like number
+  take is-relation, like boolean
+  take delimiter-imbalance, like number
+  like float
+
+  firm base-cost
+    fork
+      case is-maximum(precedence, 10)
+        1.5
+      case is-relation
+        3.0
+      case is-maximum(precedence, 30)
+        8.0
+      case is-maximum(precedence, 40)
+        24.0
+      miss
+        48.0
+
+  firm depth-cost, multiply(to-decimal(tree-depth), 34.0)
+  firm delim-cost, multiply(to-decimal(delimiter-imbalance), 18.0)
+
+  back add(add(base-cost, depth-cost), delim-cost)
+
+# Flatten top-level nodes into breakable atoms; keep compact groups atomic
+# and open only oversized groups (> 80% of available width) so long
+# parenthesized sums/products can wrap with depth & delimiter penalties.
+task flatten-wrap-atoms, mark private
+  take nodes, like list, like math-tree-node
+  take constants, like ot-math-constants
+  take configuration, like math-wrap-configuration
+  take depth, like number
+  take open-delims, like number
+  take out, like list, like wrap-atom
+  like list, like wrap-atom
+
+  firm display-style, make ot-math-style.display
+  firm expand-threshold, multiply(configuration.available-width, 0.80)
+
+  walk nodes
+    take node
+
+    firm box, ot-math-layout-node(node, constants, configuration.font-size, display-style)
+
+    sift node
+      case group
+        take left-delimiter
+        take right-delimiter
+        take children
+        fork
+          case and(is-above(box.width, expand-threshold), is-below(depth, 3), is-above(children.length, 1))
+            firm next-delims
+              fork
+                case is-unequal(left-delimiter, '')
+                  add(open-delims, 1)
+                miss
+                  open-delims
+
+            case is-unequal(left-delimiter, '')
+              firm left-node
+                make math-tree-node.symbol
+                  bind name, left-delimiter
+                  bind italic, false
+                  bind unicode, left-delimiter
+              firm left-box, ot-math-layout-node(left-node, constants, configuration.font-size, display-style)
+
+              out.push
+                make wrap-atom
+                  bind node, left-node
+                  bind tree-depth, depth
+                  bind delimiter-imbalance, open-delims
+                  bind can-break-before, false
+                  bind is-relation, false
+                  bind operator-symbol, ''
+                  bind precedence, 60
+                  bind break-penalty, 120.0
+                  bind width, left-box.width
+                  bind ascent, left-box.ascent
+                  bind descent, left-box.descent
+
+            flatten-wrap-atoms(children, constants, configuration, add(depth, 1), next-delims, out)
+
+            case is-unequal(right-delimiter, '')
+              firm right-node
+                make math-tree-node.symbol
+                  bind name, right-delimiter
+                  bind italic, false
+                  bind unicode, right-delimiter
+              firm right-box, ot-math-layout-node(right-node, constants, configuration.font-size, display-style)
+
+              out.push
+                make wrap-atom
+                  bind node, right-node
+                  bind tree-depth, depth
+                  bind delimiter-imbalance, open-delims
+                  bind can-break-before, false
+                  bind is-relation, false
+                  bind operator-symbol, ''
+                  bind precedence, 60
+                  bind break-penalty, 120.0
+                  bind width, right-box.width
+                  bind ascent, right-box.ascent
+                  bind descent, right-box.descent
+          miss
+            out.push
+              make wrap-atom
+                bind node, node
+                bind tree-depth, depth
+                bind delimiter-imbalance, open-delims
+                bind can-break-before, false
+                bind is-relation, false
+                bind operator-symbol, ''
+                bind precedence, 60
+                bind break-penalty, 90.0
+                bind width, box.width
+                bind ascent, box.ascent
+                bind descent, box.descent
+
+      case relation
+        take symbol
+        take precedence
+        out.push
+          make wrap-atom
+            bind node, node
+            bind tree-depth, depth
+            bind delimiter-imbalance, open-delims
+            bind can-break-before, true
+            bind is-relation, true
+            bind operator-symbol, symbol
+            bind precedence, precedence
+            bind break-penalty, compute-break-penalty(precedence, depth, true, open-delims)
+            bind width, box.width
+            bind ascent, box.ascent
+            bind descent, box.descent
+
+      case operator
+        take symbol
+        take precedence
+        take is-unary
+        out.push
+          make wrap-atom
+            bind node, node
+            bind tree-depth, depth
+            bind delimiter-imbalance, open-delims
+            bind can-break-before, not(is-unary)
+            bind is-relation, false
+            bind operator-symbol, symbol
+            bind precedence, precedence
+            bind break-penalty, compute-break-penalty(precedence, depth, false, open-delims)
+            bind width, box.width
+            bind ascent, box.ascent
+            bind descent, box.descent
+
+      miss
+        out.push
+          make wrap-atom
+            bind node, node
+            bind tree-depth, depth
+            bind delimiter-imbalance, open-delims
+            bind can-break-before, false
+            bind is-relation, false
+            bind operator-symbol, ''
+            bind precedence, 60
+            bind break-penalty, 85.0
+            bind width, box.width
+            bind ascent, box.ascent
+            bind descent, box.descent
+
+  back out
+
+# Score all candidate break points in a semantic math expression.
+task math-wrap-score-breaks
+  take expression, like math-tree-expression
+  take constants, like ot-math-constants
+  take configuration, like math-wrap-configuration
+  like list, like math-wrap-break-candidate
+
+  flex atoms, like list, like wrap-atom
+    make list
+
+  flatten-wrap-atoms(expression.nodes, constants, configuration, 0, 0, atoms)
+
+  flex candidates, like list, like math-wrap-break-candidate
+    make list
+  flex index, 1
+
+  walk case, is-below(index, atoms.length)
+    firm atom, atoms.get(index)
+
+    case atom.can-break-before
+      candidates.push
+        make math-wrap-break-candidate
+          bind token-index, index
+          bind operator-symbol, atom.operator-symbol
+          bind precedence, atom.precedence
+          bind tree-depth, atom.tree-depth
+          bind is-relation, atom.is-relation
+          bind delimiter-imbalance, atom.delimiter-imbalance
+          bind break-penalty, atom.break-penalty
+
+    save index, add(index, 1)
+
+  back candidates
+
+# Build a `math-wrap-line` from a slice `[start, end)` of `atoms`.
+task build-wrap-line, mark private
+  take atoms, like list, like wrap-atom
+  take start, like number
+  take end, like number
+  take indent, like float
+  take aligned-to-relation, like boolean
+  like math-wrap-line
+
+  flex nodes, like list, like math-tree-node
+    make list
+  flex width, 0.0
+  flex ascent, 0.0
+  flex descent, 0.0
+  flex index, start
+
+  walk case, is-below(index, end)
+    firm atom, atoms.get(index)
+    nodes.push(atom.node)
+    save width, add(width, atom.width)
+    save ascent, wrap-max(ascent, atom.ascent)
+    save descent, wrap-max(descent, atom.descent)
+    save index, add(index, 1)
+
+  back
+    make math-wrap-line
+      bind nodes, nodes
+      bind latex, math-tree-nodes-to-latex(nodes)
+      bind indent, indent
+      bind width, width
+      bind ascent, ascent
+      bind descent, descent
+      bind aligned-to-relation, aligned-to-relation
+
+# Determine continuation indentation anchored to the first top-level
+# relation if it leaves enough room, else `configuration.continuation-indent`.
+task find-relation-indent, mark private
+  take atoms, like list, like wrap-atom
+  take configuration, like math-wrap-configuration
+  like float
+
+  flex prefix-w, 0.0
+  flex index, 0
+
+  walk case, is-below(index, atoms.length)
+    firm atom, atoms.get(index)
+
+    case and(atom.is-relation, is-equal(atom.tree-depth, 0))
+      firm max-anchor, multiply(configuration.available-width, 0.42)
+      fork
+        case and(is-above(prefix-w, 0.0), is-maximum(prefix-w, max-anchor))
+          back prefix-w
+        miss
+          back configuration.continuation-indent
+
+    save prefix-w, add(prefix-w, atom.width)
+    save index, add(index, 1)
+
+  back configuration.continuation-indent
+
+task has-top-level-relation, mark private
+  take atoms, like list, like wrap-atom
+  like boolean
+
+  walk atoms
+    take atom
+
+    case and(atom.is-relation, is-equal(atom.tree-depth, 0))
+      back true
+
+  back false
+
+# Score a complete candidate arrangement given explicit split boundaries
+# `breaks` (ordered atom indices strictly inside `(0, N)`).
+task evaluate-arrangement, mark private
+  take atoms, like list, like wrap-atom
+  take breaks, like list, like number
+  take relation-indent, like float
+  take align-relation, like boolean
+  take configuration, like math-wrap-configuration
+  like math-wrap-arrangement
+
+  firm total-atoms, atoms.length
+  firm eq-reserve, add(configuration.equation-number-width, configuration.equation-number-gap)
+  firm last-line-limit, wrap-max(1.0, subtract(configuration.available-width, eq-reserve))
+
+  flex lines, like list, like math-wrap-line
+    make list
+  flex break-cost, 0.0
+  flex start, 0
+  flex b-idx, 0
+
+  walk case, is-below(b-idx, breaks.length)
+    firm cut, breaks.get(b-idx)
+    firm line-indent
+      fork
+        case is-equal(b-idx, 0)
+          0.0
+        miss
+          relation-indent
+    firm aligned, and(is-above(b-idx, 0), align-relation)
+
+    lines.push(build-wrap-line(atoms, start, cut, line-indent, aligned))
+    save break-cost, add(break-cost, atoms.get(cut).break-penalty)
+    save start, cut
+    save b-idx, add(b-idx, 1)
+
+  firm final-indent
+    fork
+      case is-equal(breaks.length, 0)
+        0.0
+      miss
+        relation-indent
+  firm final-aligned, and(is-above(breaks.length, 0), align-relation)
+  lines.push(build-wrap-line(atoms, start, total-atoms, final-indent, final-aligned))
+
+  # Compute total height, max width, overflow, equation-number collision,
+  # and line-width symmetry penalty.
+  flex max-line-w, 0.0
+  flex total-h, 0.0
+  flex total-overflow, 0.0
+  flex eq-collides, false
+  flex sum-w, 0.0
+  flex li, 0
+
+  walk case, is-below(li, lines.length)
+    firm line, lines.get(li)
+    firm occupied, add(line.indent, line.width)
+    firm is-last, is-equal(add(li, 1), lines.length)
+    firm limit
+      fork
+        case is-last
+          last-line-limit
+        miss
+          configuration.available-width
+
+    case is-above(occupied, max-line-w)
+      save max-line-w, occupied
+
+    case is-above(occupied, limit)
+      save total-overflow, add(total-overflow, subtract(occupied, limit))
+      case and(is-last, is-above(eq-reserve, 0.0))
+        save eq-collides, true
+
+    case is-above(li, 0)
+      save total-h, add(total-h, configuration.line-gap)
+
+    save total-h, add(total-h, add(line.ascent, line.descent))
+    save sum-w, add(sum-w, line.width)
+    save li, add(li, 1)
+
+  firm line-count, lines.length
+  firm mean-w
+    fork
+      case is-above(line-count, 0)
+        divide(sum-w, to-decimal(line-count))
+      miss
+        0.0
+
+  flex symmetry-cost, 0.0
+
+  case is-above(line-count, 1)
+    flex si, 0
+
+    walk case, is-below(si, line-count)
+      firm line, lines.get(si)
+      firm dev, wrap-abs(subtract(line.width, mean-w))
+      save symmetry-cost, add(symmetry-cost, multiply(dev, 0.14))
+
+      # Extra penalty for very short dangling final lines (< 25% of mean).
+      case and(is-equal(add(si, 1), line-count), is-below(line.width, multiply(mean-w, 0.28)))
+        save symmetry-cost, add(symmetry-cost, 18.0)
+
+      save si, add(si, 1)
+
+  firm line-count-cost, multiply(to-decimal(subtract(line-count, 1)), 6.0)
+  firm overflow-cost, multiply(total-overflow, 10000.0)
+  firm total-cost, add(add(add(break-cost, symmetry-cost), line-count-cost), overflow-cost)
+
+  back
+    make math-wrap-arrangement
+      bind lines, lines
+      bind line-count, line-count
+      bind maximum-line-width, max-line-w
+      bind total-height, total-h
+      bind overflow-points, total-overflow
+      bind equation-number-collides, eq-collides
+      bind break-cost, break-cost
+      bind symmetry-cost, symmetry-cost
+      bind total-cost, total-cost
+
+# Compute exact DP optimal arrangement for a fixed line count `target-lines`.
+task solve-for-line-count, mark private
+  take atoms, like list, like wrap-atom
+  take target-lines, like number
+  take relation-indent, like float
+  take align-relation, like boolean
+  take configuration, like math-wrap-configuration
+  like math-wrap-arrangement
+
+  firm n, atoms.length
+
+  case or(is-maximum(target-lines, 1), is-maximum(n, 1))
+    firm no-breaks, like list, like number
+      make list
+    back evaluate-arrangement(atoms, no-breaks, relation-indent, align-relation, configuration)
+
+  # Prefix width array of length `n + 1`.
+  flex prefix, like list, like float
+    make list
+
+  prefix.push(0.0)
+  flex pi, 0
+
+  walk case, is-below(pi, n)
+    save pi, pi
+    prefix.push(add(prefix.get(pi), atoms.get(pi).width))
+    save pi, add(pi, 1)
+
+  firm total-w, prefix.get(n)
+  firm ideal-w, divide(total-w, to-decimal(target-lines))
+  firm eq-reserve, add(configuration.equation-number-width, configuration.equation-number-gap)
+  firm last-limit, wrap-max(1.0, subtract(configuration.available-width, eq-reserve))
+  firm infinity, 1000000000.0
+
+  # DP tables flattened as `line * (n + 1) + pos` for `line = 0..target-lines`.
+  firm stride, add(n, 1)
+  firm table-size, multiply(add(target-lines, 1), stride)
+  flex dp-cost, like list, like float
+    make list
+  flex dp-prev, like list, like number
+    make list
+  flex init-i, 0
+
+  walk case, is-below(init-i, table-size)
+    dp-cost.push(infinity)
+    dp-prev.push(-1)
+    save init-i, add(init-i, 1)
+
+  dp-cost.set(0, 0.0)
+
+  flex line-num, 1
+
+  walk case, is-maximum(line-num, target-lines)
+    firm is-first, is-equal(line-num, 1)
+    firm is-last, is-equal(line-num, target-lines)
+    firm indent
+      fork
+        case is-first
+          0.0
+        miss
+          relation-indent
+    firm limit
+      fork
+        case is-last
+          last-limit
+        miss
+          configuration.available-width
+
+    firm prev-row, multiply(subtract(line-num, 1), stride)
+    firm curr-row, multiply(line-num, stride)
+
+    flex end-pos, line-num
+    firm end-max
+      fork
+        case is-last
+          n
+        miss
+          subtract(n, subtract(target-lines, line-num))
+    firm end-min
+      fork
+        case is-last
+          n
+        miss
+          line-num
+
+    save end-pos, end-min
+
+    walk case, is-maximum(end-pos, end-max)
+      flex best-val, infinity
+      flex best-prev, -1
+
+      firm start-min
+        fork
+          case is-first
+            0
+          miss
+            subtract(line-num, 1)
+      firm start-max
+        fork
+          case is-first
+            0
+          miss
+            subtract(end-pos, 1)
+
+      flex start-pos, start-min
+
+      walk case, is-maximum(start-pos, start-max)
+        firm prev-val, dp-cost.get(add(prev-row, start-pos))
+
+        case is-below(prev-val, infinity)
+          firm line-w, subtract(prefix.get(end-pos), prefix.get(start-pos))
+          firm occupied, add(indent, line-w)
+          firm overflow, wrap-max(0.0, subtract(occupied, limit))
+          firm b-pen
+            fork
+              case is-first
+                0.0
+              miss
+                atoms.get(start-pos).break-penalty
+          firm sym-pen, multiply(wrap-abs(subtract(line-w, ideal-w)), 0.14)
+          firm tail-pen
+            fork
+              case and(is-last, is-below(line-w, multiply(ideal-w, 0.28)))
+                18.0
+              miss
+                0.0
+          firm step-cost, add(add(add(b-pen, sym-pen), tail-pen), multiply(overflow, 10000.0))
+          firm cand, add(prev-val, step-cost)
+
+          case is-below(cand, best-val)
+            save best-val, cand
+            save best-prev, start-pos
+
+        save start-pos, add(start-pos, 1)
+
+      dp-cost.set(add(curr-row, end-pos), best-val)
+      dp-prev.set(add(curr-row, end-pos), best-prev)
+      save end-pos, add(end-pos, 1)
+
+    save line-num, add(line-num, 1)
+
+  # Reconstruct break indices backwards from `(target-lines, n)`.
+  flex rev-breaks, like list, like number
+    make list
+  flex cursor, n
+  flex back-line, target-lines
+  flex step, 0
+
+  walk case, is-below(step, target-lines)
+    case is-maximum(back-line, 1)
+      halt
+
+    firm prev-idx, dp-prev.get(add(multiply(back-line, stride), cursor))
+
+    case is-maximum(prev-idx, 0)
+      halt
+
+    rev-breaks.push(prev-idx)
+    save cursor, prev-idx
+    save back-line, subtract(back-line, 1)
+    save step, add(step, 1)
+
+  flex breaks, like list, like number
+    make list
+  flex r-idx, subtract(rev-breaks.length, 1)
+  flex r-step, 0
+
+  walk case, is-below(r-step, rev-breaks.length)
+    breaks.push(rev-breaks.get(r-idx))
+    save r-idx, subtract(r-idx, 1)
+    save r-step, add(r-step, 1)
+
+  back evaluate-arrangement(atoms, breaks, relation-indent, align-relation, configuration)
+
+# Check whether candidate `a` Pareto-dominates `b` across
+# `(overflow, line-count, total-cost)`.
+task arrangement-dominates, mark private
+  take a, like math-wrap-arrangement
+  take b, like math-wrap-arrangement
+  like boolean
+
+  firm le-overflow, is-maximum(a.overflow-points, add(b.overflow-points, 0.0001))
+  firm le-lines, is-maximum(a.line-count, b.line-count)
+  firm le-cost, is-maximum(a.total-cost, add(b.total-cost, 0.0001))
+  firm strictly-better
+    or
+      is-below(a.overflow-points, subtract(b.overflow-points, 0.0001))
+      is-below(a.line-count, b.line-count)
+      is-below(a.total-cost, subtract(b.total-cost, 0.0001))
+
+  back and(le-overflow, le-lines, le-cost, strictly-better)
+
+# Compute the Pareto frontier of valid multi-line equation arrangements.
+task math-wrap-equation
+  take expression, like math-tree-expression
+  take constants, like ot-math-constants
+  take configuration, like math-wrap-configuration
+  like math-wrap-frontier
+
+  flex atoms, like list, like wrap-atom
+    make list
+
+  flatten-wrap-atoms(expression.nodes, constants, configuration, 0, 0, atoms)
+
+  case is-equal(atoms.length, 0)
+    firm empty-lines, like list, like math-wrap-line
+      make list
+    firm empty-arr
+      make math-wrap-arrangement
+        bind lines, empty-lines
+        bind line-count, 0
+        bind maximum-line-width, 0.0
+        bind total-height, 0.0
+        bind overflow-points, 0.0
+        bind equation-number-collides, false
+        bind break-cost, 0.0
+        bind symmetry-cost, 0.0
+        bind total-cost, 0.0
+    flex empty-cands, like list, like math-wrap-arrangement
+      make list
+    empty-cands.push(empty-arr)
+
+    back
+      make math-wrap-frontier
+        bind best, empty-arr
+        bind candidates, empty-cands
+
+  firm rel-indent, find-relation-indent(atoms, configuration)
+  firm align-rel, has-top-level-relation(atoms)
+
+  flex max-k, 6
+
+  case is-below(atoms.length, max-k)
+    save max-k, atoms.length
+
+  flex all-arrangements, like list, like math-wrap-arrangement
+    make list
+  flex k, 1
+
+  walk case, is-maximum(k, max-k)
+    firm arr, solve-for-line-count(atoms, k, rel-indent, align-rel, configuration)
+    all-arrangements.push(arr)
+    save k, add(k, 1)
+
+  # Filter to non-dominated Pareto frontier.
+  flex frontier, like list, like math-wrap-arrangement
+    make list
+  flex i, 0
+
+  walk case, is-below(i, all-arrangements.length)
+    firm cand, all-arrangements.get(i)
+    flex dominated, false
+    flex j, 0
+
+    walk case, is-below(j, all-arrangements.length)
+      case is-unequal(i, j)
+        case arrangement-dominates(all-arrangements.get(j), cand)
+          save dominated, true
+      save j, add(j, 1)
+
+    case not(dominated)
+      frontier.push(cand)
+
+    save i, add(i, 1)
+
+  # Sort frontier by (overflow-points, total-cost, line-count).
+  flex si, 1
+
+  walk case, is-below(si, frontier.length)
+    firm key, frontier.get(si)
+    flex sj, subtract(si, 1)
+    flex s-step, 0
+
+    walk case, is-below(s-step, si)
+      case is-below(sj, 0)
+        halt
+
+      firm cur, frontier.get(sj)
+      firm cur-worse
+        or
+          is-above(cur.overflow-points, add(key.overflow-points, 0.0001))
+          and(is-maximum(wrap-abs(subtract(cur.overflow-points, key.overflow-points)), 0.0001), is-above(cur.total-cost, key.total-cost))
+
+      case not(cur-worse)
+        halt
+
+      frontier.set(add(sj, 1), cur)
+      save sj, subtract(sj, 1)
+      save s-step, add(s-step, 1)
+
+    frontier.set(add(sj, 1), key)
+    save si, add(si, 1)
+
+  # Truncate to `configuration.max-frontier-size` while keeping `best` at index 0.
+  flex trimmed, like list, like math-wrap-arrangement
+    make list
+  flex ti, 0
+
+  walk case, is-below(ti, frontier.length)
+    case is-minimum(ti, configuration.maximum-frontier-size)
+      halt
+
+    trimmed.push(frontier.get(ti))
+    save ti, add(ti, 1)
+
+  back
+    make math-wrap-frontier
+      bind best, trimmed.get(0)
+      bind candidates, trimmed

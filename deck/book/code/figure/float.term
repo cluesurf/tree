@@ -1,0 +1,325 @@
+# Constrained float placement optimizer for `@tree/book`.
+# Scores candidate `(page, slot)` placements by distance from first
+# reference, facing-spread proximity, top/bottom slot preference,
+# atomic caption cohesion, and strict per-page float density caps.
+
+load @term/base/float
+  find absolute
+  find to-decimal
+
+load @term/base/list
+  find list
+
+# ---- Float placement types ----
+
+form float-opt-slot-kind
+  case top
+  case bottom
+  case here
+  case full-page
+
+form float-opt-request
+  link identifier, like text
+  link reference-page, like number
+  link graphic-height-points, like float
+  link caption-height-points, like float
+  link caption-gap-points, like float
+  link preferred-slot, like float-opt-slot-kind
+  link allow-before-reference, like boolean
+  link priority, like number
+
+form float-opt-policy
+  link total-pages, like number
+  link page-content-height, like float
+  link maximum-floats-per-page, like number
+  link maximum-float-area-fraction, like float
+  link prefer-facing-spread, like boolean
+
+form float-opt-placement
+  link identifier, like text
+  link assigned-page, like number
+  link slot, like float-opt-slot-kind
+  link total-height-points, like float
+  link distance-from-reference, like number
+  link same-or-facing-spread, like boolean
+  link cost, like float
+
+form float-opt-plan
+  link placements, like list, like float-opt-placement
+  link total-cost, like float
+  link density-violations, like number
+  link maximum-reference-distance, like number
+
+# ---- Default policy and spread helpers ----
+
+task float-opt-default-policy
+  take total-pages, like number
+  take page-content-height, like float
+  like float-opt-policy
+
+  back
+    make float-opt-policy
+      bind total-pages, total-pages
+      bind page-content-height, page-content-height
+      bind maximum-floats-per-page, 2
+      bind maximum-float-area-fraction, 0.55
+      bind prefer-facing-spread, true
+
+# Two pages belong to the same facing spread in standard book
+# imposition when they are `(2k, 2k+1)` (verso left, recto right)
+# or identical.
+task float-opt-is-same-or-facing-spread
+  take reference-page, like number
+  take placed-page, like number
+  like boolean
+
+  case is-equal(reference-page, placed-page)
+    back true
+
+  # Even page `2k` faces odd page `2k + 1`.
+  case and(is-equal(modulo(reference-page, 2), 0), is-equal(placed-page, add(reference-page, 1)))
+    back true
+
+  case and(is-equal(modulo(placed-page, 2), 0), is-equal(reference-page, add(placed-page, 1)))
+    back true
+
+  back false
+
+task float-opt-atomic-height
+  take request, like float-opt-request
+  like float
+
+  firm gap
+    fork
+      case is-above(request.caption-gap-points, 0.0)
+        request.caption-gap-points
+      miss 6.0
+
+  back add(add(request.graphic-height-points, gap), request.caption-height-points)
+
+task float-opt-slot-code, mark private
+  take slot, like float-opt-slot-kind
+  like number
+
+  sift slot
+    case top
+      back 0
+    case bottom
+      back 1
+    case here
+      back 2
+    case full-page
+      back 3
+
+# Score a single `(page-number, slot)` candidate for `request` given
+# the current float count and float height already allocated on that page.
+task float-opt-score-candidate
+  take request, like float-opt-request
+  take page-number, like number
+  take slot, like float-opt-slot-kind
+  take current-page-floats, like number
+  take current-page-float-height, like float
+  take policy, like float-opt-policy
+  like float
+
+  firm total-height, float-opt-atomic-height(request)
+  firm max-height-allowed, multiply(policy.page-content-height, policy.maximum-float-area-fraction)
+  firm projected-height, add(current-page-float-height, total-height)
+
+  # 1. Distance from first reference (strongly discourage placing before reference).
+  firm signed-delta, subtract(page-number, request.reference-page)
+  firm abs-delta
+    fork
+      case is-below(signed-delta, 0)
+        subtract(0, signed-delta)
+      miss signed-delta
+
+  flex distance-cost, multiply(to-decimal(abs-delta), 18.0)
+
+  case is-below(signed-delta, 0)
+    fork
+      case request.allow-before-reference
+        save distance-cost, add(distance-cost, 14.0)
+      miss
+        save distance-cost, add(distance-cost, 450.0)
+
+  # Facing-spread bonus when reference and placed page are visible together.
+  case and(policy.prefer-facing-spread, float-opt-is-same-or-facing-spread(request.reference-page, page-number))
+    case is-unequal(page-number, request.reference-page)
+      save distance-cost, multiply(distance-cost, 0.35)
+
+  # 2. Top/bottom/here preference score (typographically top > bottom > here > full-page).
+  firm fallback-slot-cost
+    sift slot
+      case top
+        4.0
+      case bottom
+        7.0
+      case here
+        10.0
+      case full-page
+        24.0
+
+  firm slot-mismatch-cost
+    fork
+      case is-equal(float-opt-slot-code(slot), float-opt-slot-code(request.preferred-slot))
+        0.0
+      miss fallback-slot-cost
+
+  # 3. Caption cohesion penalty if caption is unusually tall relative to graphic.
+  firm caption-ratio, divide(request.caption-height-points, add(request.graphic-height-points, 1.0))
+  firm caption-penalty
+    fork
+      case is-above(caption-ratio, 0.45)
+        multiply(subtract(caption-ratio, 0.45), 25.0)
+      miss 0.0
+
+  # 4. Per-page density cap penalty (hard wall unless forced to full-page float).
+  flex density-cost, 0.0
+  firm is-full-page
+    sift slot
+      case full-page
+        true
+      miss false
+
+  case is-minimum(current-page-floats, policy.maximum-floats-per-page)
+    save density-cost, add(density-cost, 1200.0)
+
+  case and(not(is-full-page), is-above(projected-height, max-height-allowed))
+    firm excess, subtract(projected-height, max-height-allowed)
+    save density-cost, add(density-cost, add(800.0, multiply(excess, 4.0)))
+
+  # Gentle preference for spreading floats evenly across pages when tied.
+  firm load-balance-cost, multiply(to-decimal(current-page-floats), 6.5)
+
+  back add(add(add(distance-cost, slot-mismatch-cost), add(caption-penalty, density-cost)), load-balance-cost)
+
+# ---- Global float assignment solver ----
+
+task float-opt-available-slots, mark private
+  like list, like float-opt-slot-kind
+
+  flex slots, like list, like float-opt-slot-kind
+    make list
+
+  slots.push(make float-opt-slot-kind.top)
+  slots.push(make float-opt-slot-kind.bottom)
+  slots.push(make float-opt-slot-kind.here)
+  slots.push(make float-opt-slot-kind.full-page)
+  back slots
+
+# Assign all float requests deterministically across `1..total-pages`
+# enforcing density caps, reference proximity, and slot preferences.
+task float-opt-place-floats
+  take requests, like list, like float-opt-request
+  take policy, like float-opt-policy
+  like float-opt-plan
+
+  firm page-count
+    fork
+      case is-above(policy.total-pages, 0)
+        policy.total-pages
+      miss 1
+
+  # Track per-page float counts and cumulative heights (1-indexed via offset 0..page-count).
+  flex page-counts, like list, like number
+    make list
+
+  flex page-heights, like list, like float
+    make list
+
+  flex init-index, 0
+
+  walk case, is-maximum(init-index, page-count)
+    page-counts.push(0)
+    page-heights.push(0.0)
+    save init-index, add(init-index, 1)
+
+  firm slots, float-opt-available-slots()
+
+  flex placements, like list, like float-opt-placement
+    make list
+
+  flex total-cost, 0.0
+  flex density-violations, 0
+  flex max-distance, 0
+
+  walk requests
+    take request
+
+    firm total-height, float-opt-atomic-height(request)
+    flex best-page, 1
+    flex best-slot, make float-opt-slot-kind.top
+    flex best-cost, 1000000000.0
+
+    flex page-index, 1
+
+    walk case, is-maximum(page-index, page-count)
+      firm current-count, page-counts.get(page-index)
+      firm current-height, page-heights.get(page-index)
+
+      walk slots
+        take slot
+
+        firm score
+          float-opt-score-candidate
+            bind request, request
+            bind page-number, page-index
+            bind slot, slot
+            bind current-page-floats, current-count
+            bind current-page-float-height, current-height
+            bind policy, policy
+
+        case is-below(score, best-cost)
+          save best-cost, score
+          save best-page, page-index
+          save best-slot, slot
+
+      save page-index, add(page-index, 1)
+
+    firm prior-count, page-counts.get(best-page)
+    firm prior-height, page-heights.get(best-page)
+    firm next-count, add(prior-count, 1)
+    firm next-height, add(prior-height, total-height)
+
+    page-counts.set(best-page, next-count)
+    page-heights.set(best-page, next-height)
+
+    firm max-height-allowed, multiply(policy.page-content-height, policy.maximum-float-area-fraction)
+    firm is-full-page
+      sift best-slot
+        case full-page
+          true
+        miss false
+
+    case or(is-above(next-count, policy.maximum-floats-per-page), and(not(is-full-page), is-above(next-height, max-height-allowed)))
+      save density-violations, add(density-violations, 1)
+
+    firm signed-delta, subtract(best-page, request.reference-page)
+    firm distance
+      fork
+        case is-below(signed-delta, 0)
+          subtract(0, signed-delta)
+        miss signed-delta
+
+    case is-above(distance, max-distance)
+      save max-distance, distance
+
+    save total-cost, add(total-cost, best-cost)
+
+    placements.push
+      make float-opt-placement
+        bind identifier, request.identifier
+        bind assigned-page, best-page
+        bind slot, best-slot
+        bind total-height-points, total-height
+        bind distance-from-reference, distance
+        bind same-or-facing-spread, float-opt-is-same-or-facing-spread(request.reference-page, best-page)
+        bind cost, best-cost
+
+  back
+    make float-opt-plan
+      bind placements, placements
+      bind total-cost, total-cost
+      bind density-violations, density-violations
+      bind maximum-reference-distance, max-distance

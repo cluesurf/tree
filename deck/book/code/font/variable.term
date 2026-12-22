@@ -1,0 +1,443 @@
+# Multi-axis variable-font microtypography line-fitting solver
+# for `@tree/book`: distributes line-fit deficit across word
+# spacing (85%-120%), bounded letter-spacing tracking (+-0.005
+# em), native variable-font `wdth` (+-1.5%, strongly preferred
+# over mechanical glyph scaling), optical margin protrusion,
+# automatic `opsz` matching, and adjacent-line `wdth` continuity
+# penalties.
+
+load @term/base/float
+  find to-decimal
+
+load ./contour
+  find contour-font-cache
+  find contour-line-protrusion
+
+load ./sfnt
+  find sfnt-find-axis
+  find sfnt-font
+
+# ---- Variable-font budget and fit forms ----
+
+form varfont-budget
+  link word-space-minimum-ratio, like float
+  link word-space-maximum-ratio, like float
+  link tracking-limit-em, like float
+  link width-axis-limit-percent, like float
+  link mechanical-scale-limit-percent, like float
+  link protrusion-enabled, like boolean
+  link weight-spacing, like float
+  link weight-tracking, like float
+  link weight-variable-width, like float
+  link weight-mechanical-scale, like float
+  link weight-adjacent-width-jump, like float
+
+form varfont-line-fit
+  link word-space-ratio, like float
+  link word-space-points, like float
+  link tracking-em, like float
+  link width-axis-percent, like float
+  link mechanical-scale-percent, like float
+  link optical-size-points, like float
+  link left-protrusion-points, like float
+  link right-protrusion-points, like float
+  link residual-deficit-points, like float
+  link used-native-width-axis, like boolean
+  link distortion-energy, like float
+  link adjacent-jump-penalty, like float
+
+# Default calibrated microtypography distortion budget.
+task varfont-default-budget
+  like varfont-budget
+
+  back
+    make varfont-budget
+      bind word-space-minimum-ratio, 0.85
+      bind word-space-maximum-ratio, 1.20
+      bind tracking-limit-em, 0.005
+      bind width-axis-limit-percent, 1.5
+      bind mechanical-scale-limit-percent, 1.0
+      bind protrusion-enabled, true
+      bind weight-spacing, 1.0
+      bind weight-tracking, 35.0
+      bind weight-variable-width, 6.0
+      bind weight-mechanical-scale, 48.0
+      bind weight-adjacent-width-jump, 18.0
+
+task varfont-clamp, mark private
+  take value, like float
+  take lower, like float
+  take upper, like float
+  like float
+
+  case is-below(value, lower)
+    back lower
+  case is-above(value, upper)
+    back upper
+
+  back value
+
+# Automatically match variable-font `opsz` to rendered font
+# size.
+task varfont-match-optical-size
+  take font, like sfnt-font
+  take rendered-size-points, like float
+  like float
+
+  firm maybe-opsz, sfnt-find-axis(font, 'opsz')
+
+  sift maybe-opsz
+    case some
+      take value, name axis
+
+      back
+        varfont-clamp rendered-size-points
+          axis.minimum-value
+          axis.maximum-value
+
+    case none
+      back rendered-size-points
+
+# Penalize abrupt `wdth` jumps between consecutive lines.
+task varfont-adjacent-width-penalty
+  take previous-width-percent, like float
+  take current-width-percent, like float
+  take budget, like varfont-budget
+  like float
+
+  firm delta, subtract(current-width-percent, previous-width-percent)
+  firm normalized, divide(delta, 1.5)
+
+  back
+    multiply budget.weight-adjacent-width-jump
+      multiply(normalized, normalized)
+
+# Solve the constrained quadratic microtypography optimization
+# problem for a single justified line:
+#
+#   minimize   w_s * u_s^2 + w_t * u_t^2 + w_v * u_v^2 + w_m * u_m^2
+#              + w_adj * ((w_cur - w_prev) / 1.5)^2
+#   subject to c_s * u_s + c_t * u_t + c_v * u_v + c_m * u_m = deficit
+#              u_k in [lo_k, hi_k]
+#
+# where:
+#   u_s in [-0.15, +0.20]   word-space ratio shift (85%..120%)
+#   u_t in [-1.0,  +1.0]    normalized tracking shift (+-0.005 em)
+#   u_v in [-1.0,  +1.0]    native variable `wdth` shift (+-1.5%)
+#   u_m in [-1.0,  +1.0]    fallback mechanical scale (+-1.0%)
+task varfont-solve-line-fit
+  take font, like sfnt-font
+  take cache, like contour-font-cache
+  take budget, like varfont-budget
+  take natural-word-width, like float
+  take natural-space-total, like float
+  take gap-count, like number
+  take glyph-count, like number
+  take font-size, like float
+  take measure-points, like float
+  take first-code-point, like number
+  take last-code-point, like number
+  take previous-width-percent, like float
+  like varfont-line-fit
+
+  firm optical-size, varfont-match-optical-size(font, font-size)
+
+  flex left-hang, 0.0
+  flex right-hang, 0.0
+  flex effective-measure, measure-points
+
+  case budget.protrusion-enabled
+    firm margins
+      contour-line-protrusion cache
+        first-code-point
+        last-code-point
+        font-size
+        measure-points
+
+    save left-hang, margins.left-hang-points
+    save right-hang, margins.right-hang-points
+    save effective-measure, margins.effective-measure-points
+
+  firm natural-total, add(natural-word-width, natural-space-total)
+  firm deficit, subtract(effective-measure, natural-total)
+
+  # Check native variable-font `wdth` axis bounds.
+  firm maybe-wdth, sfnt-find-axis(font, 'wdth')
+
+  flex has-native-wdth, false
+  flex wdth-low-shift, 0.0
+  flex wdth-high-shift, 0.0
+
+  sift maybe-wdth
+    case some
+      take value, name axis
+
+      save has-native-wdth, true
+      firm axis-down, subtract(axis.default-value, axis.minimum-value)
+      firm axis-up, subtract(axis.maximum-value, axis.default-value)
+
+      save wdth-low-shift
+        fork
+          case is-below(axis-down, budget.width-axis-limit-percent)
+            axis-down
+          miss
+            budget.width-axis-limit-percent
+
+      save wdth-high-shift
+        fork
+          case is-below(axis-up, budget.width-axis-limit-percent)
+            axis-up
+          miss
+            budget.width-axis-limit-percent
+
+    case none
+
+  # Linear gains (points per unit normalized shift).
+  firm space-gain
+    fork
+      case is-above(gap-count, 0)
+        natural-space-total
+      miss
+        0.0
+
+  firm track-glyph-slots
+    fork
+      case is-above(glyph-count, 1)
+        to-decimal(subtract(glyph-count, 1))
+      miss
+        0.0
+
+  firm track-gain
+    multiply track-glyph-slots
+      multiply(budget.tracking-limit-em, font-size)
+
+  firm wdth-gain
+    fork
+      case has-native-wdth
+        multiply natural-word-width
+          divide(budget.width-axis-limit-percent, 100.0)
+      miss
+        0.0
+
+  firm mech-gain
+    fork
+      case has-native-wdth
+        0.0
+      miss
+        multiply natural-word-width
+          divide(budget.mechanical-scale-limit-percent, 100.0)
+
+  # Normalized box bounds.
+  firm s-min, subtract(budget.word-space-minimum-ratio, 1.0)
+  firm s-max, subtract(budget.word-space-maximum-ratio, 1.0)
+  firm t-min, -1.0
+  firm t-max, 1.0
+
+  firm v-min
+    fork
+      case
+        and
+          has-native-wdth
+          is-above(budget.width-axis-limit-percent, 0.0)
+
+        subtract(0.0, divide(wdth-low-shift, budget.width-axis-limit-percent))
+      miss
+        0.0
+
+  firm v-max
+    fork
+      case
+        and
+          has-native-wdth
+          is-above(budget.width-axis-limit-percent, 0.0)
+
+        divide(wdth-high-shift, budget.width-axis-limit-percent)
+      miss
+        0.0
+
+  firm m-min
+    fork
+      case has-native-wdth
+        0.0
+      miss
+        -1.0
+
+  firm m-max
+    fork
+      case has-native-wdth
+        0.0
+      miss
+        1.0
+
+  # Effective quadratic weights (including adjacent-line `wdth`
+  # anchor).
+  firm w-s, budget.weight-spacing
+  firm w-t, budget.weight-tracking
+  firm w-adj, budget.weight-adjacent-width-jump
+  firm w-v-total, add(budget.weight-variable-width, w-adj)
+  firm w-m, budget.weight-mechanical-scale
+
+  firm prev-v-norm
+    fork
+      case is-above(budget.width-axis-limit-percent, 0.0)
+        divide subtract(previous-width-percent, 100.0)
+          budget.width-axis-limit-percent
+      miss
+        0.0
+
+  # Unconstrained optimum for u_v with zero Lagrange multiplier
+  # pulls softly toward the previous line's `wdth`.
+  firm v-anchor
+    fork
+      case and(has-native-wdth, is-above(w-v-total, 0.0))
+        varfont-clamp divide(multiply(w-adj, prev-v-norm), w-v-total)
+          v-min
+          v-max
+      miss
+        0.0
+
+  # Active-set KKT projection solver (4 bounded deterministic
+  # iterations).
+  flex u-s, 0.0
+  flex u-t, 0.0
+  flex u-v, v-anchor
+  flex u-m, 0.0
+  flex s-free, is-above(space-gain, 0.0)
+  flex t-free, is-above(track-gain, 0.0)
+  flex v-free, is-above(wdth-gain, 0.0)
+  flex m-free, is-above(mech-gain, 0.0)
+  flex pass-index, 0
+
+  walk case, is-below(pass-index, 4)
+    firm covered
+      add add(multiply(space-gain, u-s), multiply(track-gain, u-t))
+        add(multiply(wdth-gain, u-v), multiply(mech-gain, u-m))
+
+    firm remaining, subtract(deficit, covered)
+    flex denom, 0.0
+
+    case s-free
+      save denom, add(denom, divide(multiply(space-gain, space-gain), w-s))
+
+    case t-free
+      save denom, add(denom, divide(multiply(track-gain, track-gain), w-t))
+
+    case v-free
+      save denom
+        add(denom, divide(multiply(wdth-gain, wdth-gain), w-v-total))
+
+    case m-free
+      save denom, add(denom, divide(multiply(mech-gain, mech-gain), w-m))
+
+    case is-above(denom, 0.0000001)
+      firm lambda, divide(remaining, denom)
+
+      case s-free
+        firm next-s, add(u-s, divide(multiply(lambda, space-gain), w-s))
+        firm clamped-s, varfont-clamp(next-s, s-min, s-max)
+        save u-s, clamped-s
+
+        case is-unequal(clamped-s, next-s)
+          save s-free, false
+
+      case t-free
+        firm next-t, add(u-t, divide(multiply(lambda, track-gain), w-t))
+        firm clamped-t, varfont-clamp(next-t, t-min, t-max)
+        save u-t, clamped-t
+
+        case is-unequal(clamped-t, next-t)
+          save t-free, false
+
+      case v-free
+        firm next-v, add(u-v, divide(multiply(lambda, wdth-gain), w-v-total))
+        firm clamped-v, varfont-clamp(next-v, v-min, v-max)
+        save u-v, clamped-v
+
+        case is-unequal(clamped-v, next-v)
+          save v-free, false
+
+      case m-free
+        firm next-m, add(u-m, divide(multiply(lambda, mech-gain), w-m))
+        firm clamped-m, varfont-clamp(next-m, m-min, m-max)
+        save u-m, clamped-m
+
+        case is-unequal(clamped-m, next-m)
+          save m-free, false
+
+    save pass-index, add(pass-index, 1)
+
+  # Residual deficit after bounded microtypography (absorbed by
+  # elastic word spaces if justified).
+  firm absorbed
+    add add(multiply(space-gain, u-s), multiply(track-gain, u-t))
+      add(multiply(wdth-gain, u-v), multiply(mech-gain, u-m))
+
+  firm residual, subtract(deficit, absorbed)
+
+  firm nominal-space
+    fork
+      case is-above(gap-count, 0)
+        divide(natural-space-total, to-decimal(gap-count))
+      miss
+        multiply(font-size, 0.25)
+
+  flex final-space-ratio, add(1.0, u-s)
+
+  case
+    and
+      is-above(gap-count, 0)
+      is-above(natural-space-total, 0.0)
+
+    save final-space-ratio
+      add(final-space-ratio, divide(residual, natural-space-total))
+
+  firm final-space-points, multiply(nominal-space, final-space-ratio)
+  firm tracking-em, multiply(u-t, budget.tracking-limit-em)
+
+  firm width-axis-percent
+    add(100.0, multiply(u-v, budget.width-axis-limit-percent))
+
+  firm mech-scale-percent
+    add(100.0, multiply(u-m, budget.mechanical-scale-limit-percent))
+
+  firm adj-penalty
+    varfont-adjacent-width-penalty previous-width-percent
+      width-axis-percent
+      budget
+
+  # Total distortion energy (cubic penalty on any out-of-budget
+  # residual).
+  firm s-dev, subtract(final-space-ratio, 1.0)
+  firm e-space, multiply(w-s, multiply(s-dev, s-dev))
+  firm e-track, multiply(w-t, multiply(u-t, u-t))
+  firm e-var, multiply(budget.weight-variable-width, multiply(u-v, u-v))
+  firm e-mech, multiply(w-m, multiply(u-m, u-m))
+
+  firm abs-residual
+    fork
+      case is-below(residual, 0.0)
+        subtract(0.0, residual)
+      miss
+        residual
+
+  firm norm-residual, divide(abs-residual, font-size)
+  firm e-residual, multiply(120.0, multiply(norm-residual, norm-residual))
+
+  firm total-energy
+    add add(e-space, e-track)
+      add(add(e-var, e-mech), add(e-residual, adj-penalty))
+
+  back
+    make varfont-line-fit
+      bind word-space-ratio, final-space-ratio
+      bind word-space-points, final-space-points
+      bind tracking-em, tracking-em
+      bind width-axis-percent, width-axis-percent
+      bind mechanical-scale-percent, mech-scale-percent
+      bind optical-size-points, optical-size
+      bind left-protrusion-points, left-hang
+      bind right-protrusion-points, right-hang
+      bind residual-deficit-points, residual
+      bind used-native-width-axis, has-native-wdth
+      bind distortion-energy, total-energy
+      bind adjacent-jump-penalty, adj-penalty

@@ -1,0 +1,511 @@
+# Whitespace-interval overlap and diagonal turn-penalty river
+# detector for `@tree/book` (Grace Stewart, Carleton 2026):
+# models every interword gap as a horizontal interval
+# `[start-x, end-x]`, links overlapping and near-diagonal
+# channels across 2, 3, 4+ consecutive lines with turn-angle
+# damping, and scores long/wide channels superlinearly both
+# incrementally during line breaking and across full composed
+# paragraphs.
+
+load @term/base/float
+  find absolute
+  find to-decimal
+
+load @term/base/list
+  find list
+
+# ---- Whitespace river forms ----
+
+form river-gap-interval
+  link start-x, like float
+  link end-x, like float
+  link center-x, like float
+  link width, like float
+
+form river-line-gaps
+  link line-index, like number
+  link intervals, like list, like river-gap-interval
+
+form river-channel
+  link start-line, like number
+  link end-line, like number
+  link span-lines, like number
+  link average-width, like float
+  link average-center-x, like float
+  link severity, like float
+
+form river-analysis
+  link two-line-count, like number
+  link three-plus-line-count, like number
+  link longest-span, like number
+  link total-cost, like float
+  link channels, like list, like river-channel
+
+# ---- Interval construction & pairwise link scoring ----
+
+task river-make-interval
+  take start-x, like float
+  take end-x, like float
+  like river-gap-interval
+
+  firm safe-end
+    fork
+      case is-above(end-x, start-x)
+        end-x
+      miss
+        start-x
+
+  firm width, subtract(safe-end, start-x)
+  firm center, add(start-x, multiply(width, 0.5))
+
+  back
+    make river-gap-interval
+      bind start-x, start-x
+      bind end-x, safe-end
+      bind center-x, center
+      bind width, width
+
+task river-minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task river-maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Score how strongly two interword gaps on consecutive lines
+# form a visual channel. Direct horizontal overlap yields a
+# strong link; near-diagonal proximity within 1.2x gap width
+# yields a weaker slope-attenuated link; distant gaps score 0.0.
+task river-gap-alignment-score
+  take upper, like river-gap-interval
+  take lower, like river-gap-interval
+  take nominal-space, like float
+  like float
+
+  firm scale
+    fork
+      case is-above(nominal-space, 0.0001)
+        nominal-space
+      miss
+        3.0
+
+  firm overlap-start, river-maximum-float(upper.start-x, lower.start-x)
+  firm overlap-end, river-minimum-float(upper.end-x, lower.end-x)
+  firm overlap, subtract(overlap-end, overlap-start)
+  firm effective-width, river-minimum-float(upper.width, lower.width)
+
+  firm width-factor
+    divide(river-maximum-float(effective-width, scale), scale)
+
+  # Direct vertical overlap: strongest channel contribution.
+  case is-above(overlap, 0.0)
+    firm overlap-ratio
+      divide(overlap, river-maximum-float(effective-width, 0.5))
+
+    firm clamped-ratio, river-minimum-float(overlap-ratio, 1.0)
+
+    back
+      multiply add(0.45, multiply(0.55, clamped-ratio))
+        multiply(width-factor, width-factor)
+
+  # Near-diagonal corridor without strict overlap.
+  firm center-distance, absolute(subtract(lower.center-x, upper.center-x))
+  firm max-width, river-maximum-float(upper.width, lower.width)
+
+  firm diagonal-limit
+    multiply(river-maximum-float(max-width, scale), 1.35)
+
+  case is-below(center-distance, diagonal-limit)
+    firm proximity, subtract(1.0, divide(center-distance, diagonal-limit))
+    back multiply(multiply(0.35, proximity), width-factor)
+
+  back 0.0
+
+# Turn-consistency factor for 3 consecutive gaps
+# `(older -> middle -> current)`. Straight vertical or smooth
+# diagonal rivers score higher (1.0) than sharp zigzags that
+# reverse horizontal drift (0.45).
+task river-turn-factor, mark private
+  take older, like river-gap-interval
+  take middle, like river-gap-interval
+  take current, like river-gap-interval
+  take nominal-space, like float
+  like float
+
+  firm slope-first, subtract(middle.center-x, older.center-x)
+  firm slope-second, subtract(current.center-x, middle.center-x)
+  firm turn-delta, absolute(subtract(slope-second, slope-first))
+
+  firm scale
+    fork
+      case is-above(nominal-space, 0.0001)
+        nominal-space
+      miss
+        3.0
+
+  firm normalized-turn, divide(turn-delta, multiply(scale, 2.0))
+
+  firm damping
+    divide(1.0, add(1.0, multiply(normalized-turn, normalized-turn)))
+
+  back river-maximum-float(damping, 0.45)
+
+# ---- Incremental penalties used inside the Break DAG ----
+
+# 2-line river penalty between `previous-gaps` and
+# `current-gaps`.
+task river-step-penalty
+  take previous-gaps, like list, like river-gap-interval
+  take current-gaps, like list, like river-gap-interval
+  take nominal-space, like float
+  like float
+
+  firm prev-count, previous-gaps.length
+  firm curr-count, current-gaps.length
+
+  case
+    or
+      is-equal(prev-count, 0)
+      is-equal(curr-count, 0)
+
+    back 0.0
+
+  flex total, 0.0
+  flex curr-index, 0
+
+  walk case, is-below(curr-index, curr-count)
+    firm lower, current-gaps.get(curr-index)
+    flex best-link, 0.0
+    flex prev-index, 0
+
+    walk case, is-below(prev-index, prev-count)
+      firm upper, previous-gaps.get(prev-index)
+      firm score, river-gap-alignment-score(upper, lower, nominal-space)
+
+      case is-above(score, best-link)
+        save best-link, score
+
+      save prev-index, add(prev-index, 1)
+
+    save total, add(total, best-link)
+    save curr-index, add(curr-index, 1)
+
+  back total
+
+# 3-line superlinear river penalty across
+# `(older-gaps, previous-gaps, current-gaps)`. Strongly deters
+# 3+ consecutive stacked or smoothly diagonal gaps right inside
+# the DAG.
+task river-triple-penalty
+  take older-gaps, like list, like river-gap-interval
+  take previous-gaps, like list, like river-gap-interval
+  take current-gaps, like list, like river-gap-interval
+  take nominal-space, like float
+  like float
+
+  firm older-count, older-gaps.length
+  firm prev-count, previous-gaps.length
+  firm curr-count, current-gaps.length
+
+  case
+    or
+      is-equal(older-count, 0)
+      is-equal(prev-count, 0)
+      is-equal(curr-count, 0)
+
+    back 0.0
+
+  flex total, 0.0
+  flex curr-index, 0
+
+  walk case, is-below(curr-index, curr-count)
+    firm lower, current-gaps.get(curr-index)
+    flex best-triple, 0.0
+    flex prev-index, 0
+
+    walk case, is-below(prev-index, prev-count)
+      firm middle, previous-gaps.get(prev-index)
+      firm link-two, river-gap-alignment-score(middle, lower, nominal-space)
+
+      case is-above(link-two, 0.15)
+        flex older-index, 0
+
+        walk case, is-below(older-index, older-count)
+          firm upper, older-gaps.get(older-index)
+          firm link-one, river-gap-alignment-score(upper, middle, nominal-space)
+
+          case is-above(link-one, 0.15)
+            firm turn, river-turn-factor(upper, middle, lower, nominal-space)
+
+            firm triple-score
+              multiply(multiply(6.5, turn), multiply(link-one, link-two))
+
+            case is-above(triple-score, best-triple)
+              save best-triple, triple-score
+
+          save older-index, add(older-index, 1)
+
+      save prev-index, add(prev-index, 1)
+
+    save total, add(total, best-triple)
+    save curr-index, add(curr-index, 1)
+
+  back total
+
+# ---- Full-paragraph channel tracker (DP over line intervals) ----
+
+form river-node-state, mark hide
+  link span-lines, like number
+  link start-line, like number
+  link width-sum, like float
+  link center-sum, like float
+  link previous-slope, like float
+  link severity, like float
+
+# Analyze every whitespace river across all lines of a composed
+# paragraph.
+task river-analyze-paragraph
+  take line-gaps, like list, like river-line-gaps
+  take nominal-space, like float
+  like river-analysis
+
+  firm line-count, line-gaps.length
+
+  case is-below(line-count, 2)
+    back
+      make river-analysis
+        bind two-line-count, 0
+        bind three-plus-line-count, 0
+        bind longest-span, 0
+        bind total-cost, 0.0
+        bind channels, make list
+
+  flex previous-states, like list, like river-node-state
+    make list
+
+  flex previous-intervals, like list, like river-gap-interval
+    make list
+
+  flex channels, like list, like river-channel
+    make list
+
+  flex two-line-count, 0
+  flex three-plus-count, 0
+  flex longest-span, 0
+  flex total-cost, 0.0
+
+  # Initialize line 0 states.
+  firm first-line, line-gaps.get(0)
+  firm first-count, first-line.intervals.length
+  flex init-index, 0
+
+  walk case, is-below(init-index, first-count)
+    firm gap, first-line.intervals.get(init-index)
+
+    previous-intervals.push(gap)
+
+    previous-states.push
+      make river-node-state
+        bind span-lines, 1
+        bind start-line, first-line.line-index
+        bind width-sum, gap.width
+        bind center-sum, gap.center-x
+        bind previous-slope, 0.0
+        bind severity, 0.0
+
+    save init-index, add(init-index, 1)
+
+  flex line-cursor, 1
+
+  walk case, is-below(line-cursor, line-count)
+    firm current-line, line-gaps.get(line-cursor)
+    firm curr-count, current-line.intervals.length
+    firm prev-count, previous-intervals.length
+
+    flex next-states, like list, like river-node-state
+      make list
+
+    flex used-previous, like list, like boolean
+      make list
+
+    flex mark-index, 0
+
+    walk case, is-below(mark-index, prev-count)
+      used-previous.push(false)
+
+      save mark-index, add(mark-index, 1)
+
+    flex curr-index, 0
+
+    walk case, is-below(curr-index, curr-count)
+      firm lower, current-line.intervals.get(curr-index)
+      flex best-parent, -1
+      flex best-score, 0.0
+      flex best-span, 1
+      flex prev-index, 0
+
+      walk case, is-below(prev-index, prev-count)
+        firm upper, previous-intervals.get(prev-index)
+        firm link-score, river-gap-alignment-score(upper, lower, nominal-space)
+
+        case is-above(link-score, 0.25)
+          firm parent-state, previous-states.get(prev-index)
+          firm slope, subtract(lower.center-x, upper.center-x)
+          flex turn-weight, 1.0
+
+          case is-minimum(parent-state.span-lines, 2)
+            firm turn-diff, absolute(subtract(slope, parent-state.previous-slope))
+
+            firm scale
+              fork
+                case is-above(nominal-space, 0.0001)
+                  nominal-space
+                miss
+                  3.0
+
+            firm norm-turn, divide(turn-diff, multiply(scale, 2.0))
+
+            save turn-weight
+              river-maximum-float
+                divide(1.0, add(1.0, multiply(norm-turn, norm-turn)))
+                0.45
+
+          firm candidate-span, add(parent-state.span-lines, 1)
+
+          firm candidate-score
+            multiply(link-score, multiply(turn-weight, to-decimal(candidate-span)))
+
+          case is-above(candidate-score, best-score)
+            save best-score, candidate-score
+            save best-parent, prev-index
+            save best-span, candidate-span
+
+        save prev-index, add(prev-index, 1)
+
+      fork
+        case is-minimum(best-parent, 0)
+          used-previous.set(best-parent, true)
+
+          firm parent-state, previous-states.get(best-parent)
+          firm parent-gap, previous-intervals.get(best-parent)
+          firm new-span, add(parent-state.span-lines, 1)
+          firm span-excess, to-decimal(subtract(new-span, 1))
+
+          firm step-severity
+            multiply(best-score, multiply(span-excess, span-excess))
+
+          next-states.push
+            make river-node-state
+              bind span-lines, new-span
+              bind start-line, parent-state.start-line
+              bind width-sum, add(parent-state.width-sum, lower.width)
+              bind center-sum, add(parent-state.center-sum, lower.center-x)
+              bind previous-slope, subtract(lower.center-x, parent-gap.center-x)
+              bind severity, add(parent-state.severity, step-severity)
+        miss
+          next-states.push
+            make river-node-state
+              bind span-lines, 1
+              bind start-line, current-line.line-index
+              bind width-sum, lower.width
+              bind center-sum, lower.center-x
+              bind previous-slope, 0.0
+              bind severity, 0.0
+
+      save curr-index, add(curr-index, 1)
+
+    # Flush channels that ended on the previous line.
+    flex flush-index, 0
+
+    walk case, is-below(flush-index, prev-count)
+      firm was-extended, used-previous.get(flush-index)
+      firm ended-state, previous-states.get(flush-index)
+
+      case
+        and
+          not(was-extended)
+          is-minimum(ended-state.span-lines, 2)
+
+        firm span, ended-state.span-lines
+        firm span-float, to-decimal(span)
+
+        case is-equal(span, 2)
+          save two-line-count, add(two-line-count, 1)
+
+        case is-minimum(span, 3)
+          save three-plus-count, add(three-plus-count, 1)
+
+        case is-above(span, longest-span)
+          save longest-span, span
+
+        save total-cost, add(total-cost, ended-state.severity)
+
+        channels.push
+          make river-channel
+            bind start-line, ended-state.start-line
+            bind end-line, subtract(current-line.line-index, 1)
+            bind span-lines, span
+            bind average-width, divide(ended-state.width-sum, span-float)
+            bind average-center-x, divide(ended-state.center-sum, span-float)
+            bind severity, ended-state.severity
+
+      save flush-index, add(flush-index, 1)
+
+    save previous-intervals, current-line.intervals
+    save previous-states, next-states
+    save line-cursor, add(line-cursor, 1)
+
+  # Flush channels still open on the final line.
+  firm final-count, previous-states.length
+  firm final-line-index, line-gaps.get(subtract(line-count, 1)).line-index
+  flex tail-index, 0
+
+  walk case, is-below(tail-index, final-count)
+    firm tail-state, previous-states.get(tail-index)
+
+    case is-minimum(tail-state.span-lines, 2)
+      firm span, tail-state.span-lines
+      firm span-float, to-decimal(span)
+
+      case is-equal(span, 2)
+        save two-line-count, add(two-line-count, 1)
+
+      case is-minimum(span, 3)
+        save three-plus-count, add(three-plus-count, 1)
+
+      case is-above(span, longest-span)
+        save longest-span, span
+
+      save total-cost, add(total-cost, tail-state.severity)
+
+      channels.push
+        make river-channel
+          bind start-line, tail-state.start-line
+          bind end-line, final-line-index
+          bind span-lines, span
+          bind average-width, divide(tail-state.width-sum, span-float)
+          bind average-center-x, divide(tail-state.center-sum, span-float)
+          bind severity, tail-state.severity
+
+    save tail-index, add(tail-index, 1)
+
+  back
+    make river-analysis
+      bind two-line-count, two-line-count
+      bind three-plus-line-count, three-plus-count
+      bind longest-span, longest-span
+      bind total-cost, total-cost
+      bind channels, channels

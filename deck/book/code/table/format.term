@@ -1,0 +1,675 @@
+# Scientific table formatting engine for `@tree/book`.
+#
+# Provides:
+# - Decimal-point column alignment
+# - Scientific notation and uncertainty alignment (`1.23e-4`, `3.14 x 10^-2`, `125.10 +- 0.14`)
+# - Automatic unit extraction into column headers (`Mass (GeV)`, `Latency [ms]`, or shared cell units)
+# - Hierarchical multi-level spanned headers with coverage validation
+# - Automatic multi-page table splitting with repeated headers and orphan-row guards
+
+load @term/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains
+  find ends-with
+  find index-of
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load ../layout
+  find measure-text-width
+
+load ./optimize
+  find table-opt-row
+
+# ---- Scientific table formatting data forms ----
+
+form table-fmt-numeric-parts
+  link is-numeric, like boolean
+  link sign, like text
+  link integer-part, like text
+  link has-decimal, like boolean
+  link fraction-part, like text
+  link uncertainty-part, like text
+  link exponent-part, like text
+  link raw, like text
+
+form table-fmt-aligned-cell
+  link row-index, like number
+  link parts, like table-fmt-numeric-parts
+  link left-pad, like float
+  link decimal-x, like float
+  link exponent-x, like float
+
+form table-fmt-decimal-column
+  link column-index, like number
+  link maximum-left-width, like float
+  link decimal-width, like float
+  link maximum-fraction-width, like float
+  link maximum-exponent-width, like float
+  link total-aligned-width, like float
+  link cells, like list, like table-fmt-aligned-cell
+
+form table-fmt-header-unit
+  link label, like text
+  link unit, like text
+  link extracted, like boolean
+
+form table-fmt-header-cell
+  link label, like text
+  link unit, like text
+  link column-start, like number
+  link column-span, like number
+  link row-span, like number
+
+form table-fmt-header-level
+  link cells, like list, like table-fmt-header-cell
+  link height, like float
+
+form table-fmt-header-band
+  link levels, like list, like table-fmt-header-level
+  link total-columns, like number
+  link total-height, like float
+  link is-valid, like boolean
+
+form table-fmt-page-slice
+  link page-index, like number
+  link continuation, like boolean
+  link caption-text, like text
+  link header-band, like table-fmt-header-band
+  link body-row-start, like number
+  link body-row-end, like number
+  link body-rows, like list, like table-opt-row
+  link slice-height, like float
+
+form table-fmt-split-plan
+  link slices, like list, like table-fmt-page-slice
+  link page-count, like number
+  link repeated-header-count, like number
+  link all-slices-fit, like boolean
+
+# ---- Helpers ----
+
+task fmt-max, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  fork
+    case is-above(left, right)
+      back left
+    miss
+      back right
+
+task is-digit-byte, mark private
+  take octet, like number
+  like boolean
+
+  back and(is-minimum(octet, 48), is-maximum(octet, 57))
+
+# ---- Numeric / scientific notation parser ----
+
+task table-fmt-parse-numeric
+  take raw, like text
+  like table-fmt-numeric-parts
+
+  firm trimmed, trim(raw)
+
+  case is-equal(trimmed, '')
+    back
+      make table-fmt-numeric-parts
+        bind is-numeric, false
+        bind sign, ''
+        bind integer-part, ''
+        bind has-decimal, false
+        bind fraction-part, ''
+        bind uncertainty-part, ''
+        bind exponent-part, ''
+        bind raw, raw
+
+  flex body-text, trimmed
+  flex uncertainty, ''
+  flex exponent, ''
+
+  # Extract explicit uncertainty (` ± `, ` +/- `, or `+-`).
+  firm pm-uni, index-of(body-text, '±')
+  firm pm-ascii, index-of(body-text, '+/-')
+  firm pm-tight, index-of(body-text, '+-')
+
+  fork
+    case is-minimum(pm-uni, 0)
+      save uncertainty, trim(substring(body-text, pm-uni))
+      save body-text, trim(substring(body-text, 0, pm-uni))
+    case is-minimum(pm-ascii, 0)
+      save uncertainty, trim(substring(body-text, pm-ascii))
+      save body-text, trim(substring(body-text, 0, pm-ascii))
+    case is-minimum(pm-tight, 0)
+      save uncertainty, trim(substring(body-text, pm-tight))
+      save body-text, trim(substring(body-text, 0, pm-tight))
+    miss
+      save uncertainty, ''
+
+  # Extract scientific notation exponent (`× 10^`, `x 10^`, `e`, `E`).
+  firm sci-uni, index-of(body-text, '× 10')
+  firm sci-ascii, index-of(body-text, 'x 10')
+  firm sci-e-lo, index-of(body-text, 'e')
+  firm sci-e-hi, index-of(body-text, 'E')
+
+  fork
+    case is-minimum(sci-uni, 0)
+      save exponent, trim(substring(body-text, sci-uni))
+      save body-text, trim(substring(body-text, 0, sci-uni))
+    case is-minimum(sci-ascii, 0)
+      save exponent, trim(substring(body-text, sci-ascii))
+      save body-text, trim(substring(body-text, 0, sci-ascii))
+    case is-above(sci-e-lo, 0)
+      save exponent, trim(substring(body-text, sci-e-lo))
+      save body-text, trim(substring(body-text, 0, sci-e-lo))
+    case is-above(sci-e-hi, 0)
+      save exponent, trim(substring(body-text, sci-e-hi))
+      save body-text, trim(substring(body-text, 0, sci-e-hi))
+    miss
+      save exponent, ''
+
+  # Extract leading sign (`-`, `+`, or Unicode minus `−`).
+  flex sign, ''
+  flex rest, body-text
+
+  fork
+    case starts-with(rest, '-')
+      save sign, '-'
+      save rest, trim(substring(rest, 1))
+    case starts-with(rest, '+')
+      save sign, '+'
+      save rest, trim(substring(rest, 1))
+    case starts-with(rest, '−')
+      save sign, '−'
+      save rest, trim(substring(rest, 1))
+    miss
+      save sign, ''
+
+  firm octets, bytes-from-text(rest)
+  firm total, bytes-length(octets)
+  firm int-sink, make-text-sink()
+  firm frac-sink, make-text-sink()
+  flex seen-dot, false
+  flex digit-count, 0
+  flex valid, true
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(octets, index, 0)
+
+    fork
+      case is-digit-byte(octet)
+        save digit-count, add(digit-count, 1)
+        fork
+          case seen-dot
+            write-text(frac-sink, rune-to-text(octet))
+          miss
+            write-text(int-sink, rune-to-text(octet))
+      case and(is-equal(octet, 46), not(seen-dot))
+        save seen-dot, true
+      case is-equal(octet, 44)
+        # Allow thousands separator commas in integer part.
+        case seen-dot
+          save valid, false
+      miss
+        save valid, false
+
+    save index, add(index, 1)
+
+  firm ok, and(valid, is-above(digit-count, 0))
+
+  fork
+    case ok
+      back
+        make table-fmt-numeric-parts
+          bind is-numeric, true
+          bind sign, sign
+          bind integer-part, finish-text(int-sink)
+          bind has-decimal, seen-dot
+          bind fraction-part, finish-text(frac-sink)
+          bind uncertainty-part, uncertainty
+          bind exponent-part, exponent
+          bind raw, raw
+    miss
+      back
+        make table-fmt-numeric-parts
+          bind is-numeric, false
+          bind sign, ''
+          bind integer-part, ''
+          bind has-decimal, false
+          bind fraction-part, ''
+          bind uncertainty-part, ''
+          bind exponent-part, ''
+          bind raw, raw
+
+# ---- Decimal-point and scientific notation column alignment ----
+
+task table-fmt-align-decimal-column
+  take column-index, like number
+  take values, like list, like text
+  take font-size, like float
+  like table-fmt-decimal-column
+
+  flex parsed-list, like list, like table-fmt-numeric-parts
+    make list
+  flex left-widths, like list, like float
+    make list
+
+  flex max-left, 0.0
+  flex max-frac, 0.0
+  flex max-exp, 0.0
+  flex any-decimal, false
+
+  walk values
+    take raw
+
+    firm parts, table-fmt-parse-numeric(raw)
+    parsed-list.push(parts)
+
+    fork
+      case parts.is-numeric
+        firm left-text, '{parts.sign}{parts.integer-part}'
+        firm left-w, measure-text-width(left-text, 'Times', font-size, false)
+        firm frac-w, measure-text-width(parts.fraction-part, 'Times', font-size, false)
+        firm tail-text
+          fork
+            case and(is-unequal(parts.uncertainty-part, ''), is-unequal(parts.exponent-part, ''))
+              ' {parts.uncertainty-part} {parts.exponent-part}'
+            case is-unequal(parts.uncertainty-part, '')
+              ' {parts.uncertainty-part}'
+            case is-unequal(parts.exponent-part, '')
+              ' {parts.exponent-part}'
+            miss
+              ''
+        firm exp-w, measure-text-width(tail-text, 'Times', font-size, false)
+
+        left-widths.push(left-w)
+        save max-left, fmt-max(max-left, left-w)
+        save max-frac, fmt-max(max-frac, frac-w)
+        save max-exp, fmt-max(max-exp, exp-w)
+        case parts.has-decimal
+          save any-decimal, true
+      miss
+        left-widths.push(0.0)
+
+  firm dot-w
+    fork
+      case any-decimal
+        measure-text-width('.', 'Times', font-size, false)
+      miss
+        0.0
+
+  firm common-decimal-x, max-left
+  firm common-exponent-x, add(add(max-left, dot-w), max-frac)
+  firm total-w, add(common-exponent-x, max-exp)
+
+  flex aligned-cells, like list, like table-fmt-aligned-cell
+    make list
+  flex ri, 0
+
+  walk case, is-below(ri, parsed-list.length)
+    firm parts, parsed-list.get(ri)
+    firm pad
+      fork
+        case parts.is-numeric
+          subtract(max-left, left-widths.get(ri))
+        miss
+          0.0
+
+    aligned-cells.push
+      make table-fmt-aligned-cell
+        bind row-index, ri
+        bind parts, parts
+        bind left-pad, pad
+        bind decimal-x, common-decimal-x
+        bind exponent-x, common-exponent-x
+
+    save ri, add(ri, 1)
+
+  back
+    make table-fmt-decimal-column
+      bind column-index, column-index
+      bind maximum-left-width, max-left
+      bind decimal-width, dot-w
+      bind maximum-fraction-width, max-frac
+      bind maximum-exponent-width, max-exp
+      bind total-aligned-width, total-w
+      bind cells, aligned-cells
+
+# ---- Unit extraction in column headers ----
+
+task trailing-unit-of-cell, mark private
+  take cell-text, like text
+  like text
+
+  firm trimmed, trim(cell-text)
+  firm parts, split(trimmed, ' ')
+
+  case is-below(parts.length, 2)
+    back ''
+
+  firm lead, table-fmt-parse-numeric(parts.get(0))
+
+  case not(lead.is-numeric)
+    back ''
+
+  back trim(parts.get(subtract(parts.length, 1)))
+
+task table-fmt-extract-header-unit
+  take header-text, like text
+  take sample-cells, like list, like text
+  like table-fmt-header-unit
+
+  firm trimmed, trim(header-text)
+  firm len, rune-count(trimmed)
+
+  # 1. Explicit parenthesized unit: `Mass (GeV)`
+  firm open-paren, index-of(trimmed, '(')
+
+  case and(is-above(open-paren, 0), ends-with(trimmed, ')'))
+    firm label, trim(substring(trimmed, 0, open-paren))
+    firm unit, trim(substring(trimmed, add(open-paren, 1), subtract(len, 1)))
+
+    case is-unequal(unit, '')
+      back
+        make table-fmt-header-unit
+          bind label, label
+          bind unit, unit
+          bind extracted, true
+
+  # 2. Explicit bracketed unit: `Latency [ms]`
+  firm open-bracket, index-of(trimmed, '[')
+
+  case and(is-above(open-bracket, 0), ends-with(trimmed, ']'))
+    firm label, trim(substring(trimmed, 0, open-bracket))
+    firm unit, trim(substring(trimmed, add(open-bracket, 1), subtract(len, 1)))
+
+    case is-unequal(unit, '')
+      back
+        make table-fmt-header-unit
+          bind label, label
+          bind unit, unit
+          bind extracted, true
+
+  # 3. Slash unit notation: `Energy / MeV`
+  firm slash-pos, index-of(trimmed, ' / ')
+
+  case is-above(slash-pos, 0)
+    firm label, trim(substring(trimmed, 0, slash-pos))
+    firm unit, trim(substring(trimmed, add(slash-pos, 3)))
+
+    case is-unequal(unit, '')
+      back
+        make table-fmt-header-unit
+          bind label, label
+          bind unit, unit
+          bind extracted, true
+
+  # 4. Infer common trailing unit repeated across every non-empty numeric cell.
+  flex candidate-unit, ''
+  flex matched-count, 0
+  flex all-match, true
+
+  walk sample-cells
+    take cell
+
+    firm clean, trim(cell)
+
+    case is-unequal(clean, '')
+      firm cell-unit, trailing-unit-of-cell(clean)
+
+      fork
+        case is-equal(cell-unit, '')
+          save all-match, false
+        case is-equal(candidate-unit, '')
+          save candidate-unit, cell-unit
+          save matched-count, add(matched-count, 1)
+        case is-equal(cell-unit, candidate-unit)
+          save matched-count, add(matched-count, 1)
+        miss
+          save all-match, false
+
+  case and(all-match, is-above(matched-count, 0), is-unequal(candidate-unit, ''))
+    back
+      make table-fmt-header-unit
+        bind label, trimmed
+        bind unit, candidate-unit
+        bind extracted, true
+
+  back
+    make table-fmt-header-unit
+      bind label, trimmed
+      bind unit, ''
+      bind extracted, false
+
+task table-fmt-strip-cell-unit
+  take cell-text, like text
+  take unit, like text
+  like text
+
+  firm trimmed, trim(cell-text)
+
+  case is-equal(unit, '')
+    back trimmed
+
+  firm suffix, ' {unit}'
+
+  case ends-with(trimmed, suffix)
+    firm total-len, rune-count(trimmed)
+    firm suffix-len, rune-count(suffix)
+    back trim(substring(trimmed, 0, subtract(total-len, suffix-len)))
+
+  back trimmed
+
+# ---- Hierarchical multi-level spanned headers ----
+
+task table-fmt-make-header-cell
+  take label, like text
+  take unit, like text
+  take column-start, like number
+  take column-span, like number
+  take row-span, like number
+  like table-fmt-header-cell
+
+  back
+    make table-fmt-header-cell
+      bind label, label
+      bind unit, unit
+      bind column-start, column-start
+      bind column-span, column-span
+      bind row-span, row-span
+
+task table-fmt-build-header-band
+  take levels, like list, like table-fmt-header-level
+  take total-columns, like number
+  like table-fmt-header-band
+
+  flex total-h, 0.0
+  flex valid, is-above(total-columns, 0)
+  firm level-count, levels.length
+
+  # Track column occupancy across levels (accounting for multi-row spans).
+  flex occupied, like list, like number
+    make list
+  flex init-c, 0
+
+  walk case, is-below(init-c, total-columns)
+    occupied.push(0)
+    save init-c, add(init-c, 1)
+
+  flex li, 0
+
+  walk case, is-below(li, level-count)
+    firm level, levels.get(li)
+    save total-h, add(total-h, level.height)
+
+    # Mark cells in this level.
+    walk level.cells
+      take cell
+
+      case or(is-below(cell.column-start, 0), is-maximum(cell.column-span, 0), is-maximum(cell.row-span, 0))
+        save valid, false
+
+      firm end-col, add(cell.column-start, cell.column-span)
+
+      case is-above(end-col, total-columns)
+        save valid, false
+
+      flex c, cell.column-start
+
+      walk case, is-below(c, end-col)
+        case is-below(c, total-columns)
+          case is-above(occupied.get(c), li)
+            save valid, false
+          occupied.set(c, add(li, cell.row-span))
+        save c, add(c, 1)
+
+    # Verify every column is covered at this level.
+    flex check-c, 0
+
+    walk case, is-below(check-c, total-columns)
+      case is-maximum(occupied.get(check-c), li)
+        save valid, false
+      save check-c, add(check-c, 1)
+
+    save li, add(li, 1)
+
+  back
+    make table-fmt-header-band
+      bind levels, levels
+      bind total-columns, total-columns
+      bind total-height, total-h
+      bind is-valid, valid
+
+# ---- Automatic multi-page table splitting with repeated headers ----
+
+task table-fmt-split-pages
+  take caption, like text
+  take header-band, like table-fmt-header-band
+  take body-rows, like list, like table-opt-row
+  take body-row-heights, like list, like float
+  take first-page-height, like float
+  take continuation-page-height, like float
+  take caption-height, like float
+  take minimum-orphan-rows, like number
+  like table-fmt-split-plan
+
+  firm total-rows, body-rows.length
+  flex slices, like list, like table-fmt-page-slice
+    make list
+  flex all-fit, true
+
+  case is-equal(total-rows, 0)
+    back
+      make table-fmt-split-plan
+        bind slices, slices
+        bind page-count, 0
+        bind repeated-header-count, 0
+        bind all-slices-fit, true
+
+  flex row-cursor, 0
+  flex page-idx, 0
+  flex guard, 0
+
+  walk case, is-below(guard, add(total-rows, 2))
+    case is-minimum(row-cursor, total-rows)
+      halt
+
+    firm is-cont, is-above(page-idx, 0)
+    firm page-limit
+      fork
+        case is-cont
+          continuation-page-height
+        miss
+          first-page-height
+    firm overhead, add(caption-height, header-band.total-height)
+    firm slice-caption
+      fork
+        case is-cont
+          '{caption} (continued)'
+        miss
+          caption
+
+    flex used-h, overhead
+    flex slice-rows, like list, like table-opt-row
+      make list
+    firm start-row, row-cursor
+
+    flex scan, row-cursor
+
+    walk case, is-below(scan, total-rows)
+      firm row-h, body-row-heights.get(scan)
+      firm next-h, add(used-h, row-h)
+
+      # Always take at least 1 row per page so progress is guaranteed.
+      case and(is-above(next-h, add(page-limit, 0.01)), is-above(slice-rows.length, 0))
+        halt
+
+      slice-rows.push(body-rows.get(scan))
+      save used-h, next-h
+      save scan, add(scan, 1)
+
+    # Anti-widow guard: if the remainder after this slice has fewer than
+    # `minimum-orphan-rows` rows AND this slice has enough rows to donate one
+    # while staying >= `minimum-orphan-rows`, push 1 row onto the next page so
+    # the final continuation page is never a lonely single-row widow.
+    firm remaining-after, subtract(total-rows, scan)
+
+    case and(is-above(remaining-after, 0), is-below(remaining-after, minimum-orphan-rows), is-above(slice-rows.length, minimum-orphan-rows))
+      firm donated-idx, subtract(scan, 1)
+      firm donated-h, body-row-heights.get(donated-idx)
+      slice-rows.pop()
+      save used-h, subtract(used-h, donated-h)
+      save scan, donated-idx
+
+    case is-above(used-h, add(page-limit, 0.01))
+      save all-fit, false
+
+    slices.push
+      make table-fmt-page-slice
+        bind page-index, page-idx
+        bind continuation, is-cont
+        bind caption-text, slice-caption
+        bind header-band, header-band
+        bind body-row-start, start-row
+        bind body-row-end, scan
+        bind body-rows, slice-rows
+        bind slice-height, used-h
+
+    save row-cursor, scan
+    save page-idx, add(page-idx, 1)
+    save guard, add(guard, 1)
+
+  firm repeated
+    fork
+      case is-above(slices.length, 1)
+        subtract(slices.length, 1)
+      miss
+        0
+
+  back
+    make table-fmt-split-plan
+      bind slices, slices
+      bind page-count, slices.length
+      bind repeated-header-count, repeated
+      bind all-slices-fit, all-fit
