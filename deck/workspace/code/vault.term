@@ -1,0 +1,1962 @@
+# Reusable local-first Markdown + YAML frontmatter + SQLite FTS5
+# Vault engine for BaseSurf and Term desktop applications.
+#
+# Stores every document as a portable human-readable `.md` file
+# inside a user-selected directory (iCloud / Dropbox / Syncthing
+# / Git friendly) with CWE-22 confined path safety, mirrored
+# into a local SQLite + FTS5 index for sub-millisecond full-text
+# search.
+mark stable
+
+load @term/base/bytes
+  find length, name bytes-length
+
+load @term/base/confined-directory
+  find confined-directory
+  find open-confined-directory
+  find read-confined-text
+  find resolve-confined-path
+  find write-confined-text
+
+load @term/base/cryptography/digest
+  find digest-sha256-bytes-text
+  find digest-sha256-text
+
+load @term/base/file/blocking
+  find exists, name file-exists
+  find read-bytes
+
+load @term/base/file/copy
+  find copy-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find format, name json-format
+  find from-text
+  find make-array
+  find make-object
+  find push-item
+  find set-field
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-line
+  find write-text
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/path
+  find directory, name path-directory
+  find join, name path-join
+
+load @term/base/text
+  find index-of
+  find lines
+  find lower
+  find replace-all
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load @tree/database/sqlite/base
+  find open-sqlite
+  find sqlite-db
+
+load @tree/database/value
+  find sql-number
+  find sql-param
+  find sql-row
+  find sql-text
+
+load @tree/database/sqlite/fts5
+  find delete-fts5-document
+  find ensure-fts5-table
+  find fts5-search-hit
+  find fts5-table-specification
+  find search-fts5-any-bm25
+  find search-fts5-bm25
+  find upsert-fts5-document
+
+# One frontmatter metadata key/value pair stored at the top of a
+# vault Markdown file.
+form vault-field
+  link key, like text
+  link value, like text
+
+# A single portable document inside a local-first vault.
+form vault-document
+  link relative-path, like text
+  link identifier, like text
+  link kind, like text
+  link title, like text
+  link fields, like list, like vault-field
+  link body, like text
+
+# Result of opening a local-first vault.
+form vault-open-result
+  link ok, like boolean
+  link vault, like maybe, like local-vault
+  link message, like text
+
+# Handle to an open local-first Markdown + SQLite/FTS5 vault
+# with monotonic session generation and commit sequence counters
+# (preventing stale async reads or cross-workspace writes).
+form local-vault, mark shared
+  link root-path, like text
+  link confined, like confined-directory
+  link database, like sqlite-db
+  link index-table, like text
+
+  link generation, like number
+    fall 1
+
+  link commit-sequence, like number
+    fall 0
+
+# Compare-and-swap write outcome preventing silent clobber when
+# an external editor or AI coding agent modifies a vault file on
+# disk.
+form vault-cas-result
+  link ok, like boolean
+  link conflict, like boolean
+  link content-hash, like text
+  link disk-hash, like text
+  link message, like text
+
+# Managed file classification for installed agent skill files
+# (`missing`, `current`, `stale`, `conflict`) so auto-updates
+# never overwrite user-edited files.
+form managed-file-status
+  case missing
+  case current
+  case stale
+  case conflict
+
+# Indexed entity row in the shared `vault_entities` table
+# accessible across every local application pointing at the same
+# central vault.
+form vault-entity-record
+  link identifier, like text
+  link kind, like text
+  link slug, like text
+  link title, like text
+  link relative-path, like text
+  link scope, like text
+  link is-private, like boolean
+  link content-hash, like text
+  link body-text, like text
+  link updated-at, like text
+
+# Typed directed relation connecting any two entities across
+# apps (e.g. `person --recruiter_for--> organization`,
+# `document --evidence_for--> story`).
+form vault-link-record
+  link source-id, like text
+  link relation, like text
+  link target-id, like text
+  link note, like text
+
+# Per-domain fail-closed access policy governing which entity
+# scopes an AI agent, MCP client, or secondary app may read.
+form vault-scope-policy
+  link allow-scopes, like list, like text
+  link deny-scopes, like list, like text
+  link include-private, like boolean
+
+# External folder mounted into `~/base/` for in-place indexing
+# without duplicating the user's existing files.
+form vault-source-record
+  link source-id, like text
+  link root-path, like text
+  link label, like text
+  link domain-scope, like text
+  link access-mode, like text
+  link is-private, like boolean
+  link updated-at, like text
+
+# Outcome of content-addressed copy-on-drop into `files/`.
+form vault-file-copy-result
+  link ok, like boolean
+  link deduplicated, like boolean
+  link relative-path, like text
+  link sha256, like text
+  link byte-size, like number
+  link message, like text
+
+# Read a single field value from a frontmatter field list, or
+# return `fallback` when absent.
+task read-field-or, mark private
+  take fields, like list, like vault-field
+  take target-key, like text
+  take fallback, like text
+  like text
+
+  walk fields
+    take field
+
+    case is-equal(trim(field.key), target-key)
+      back trim(field.value)
+
+  back fallback
+
+# Encode a list of frontmatter fields as a compact JSON object.
+task encode-fields-json, mark private
+  take fields, like list, like vault-field
+  like text
+
+  firm root, make-object()
+
+  walk fields
+    take field
+
+    set-field(root, trim(field.key), from-text(field.value))
+
+  back json-format(root)
+
+# Derive a default domain scope from a document's relative path
+# (first directory segment) or kind when frontmatter omits an
+# explicit `scope` field.
+task derive-document-scope, mark private
+  take document, like vault-document
+  like text
+
+  firm explicit, read-field-or(document.fields, 'scope', '')
+
+  case is-unequal(explicit, '')
+    back lower(explicit)
+
+  firm slash-at, index-of(document.relative-path, '/', 0)
+
+  case is-above(slash-at, 0)
+    back lower(substring(document.relative-path, 0, slash-at))
+
+  back lower(document.kind)
+
+# Return whether a document's frontmatter marks `private: true`.
+task document-is-private, mark private
+  take document, like vault-document
+  like boolean
+
+  back
+    is-equal lower(read-field-or(document.fields, 'private', 'false'))
+      'true'
+
+# Lossless `O(N)` frontmatter merge: preserves all existing keys
+# written by other applications verbatim in their original
+# order, updates any keys supplied in `updates`, and appends
+# newly added keys at the end.
+task merge-vault-fields
+  take existing, like list, like vault-field
+  take updates, like list, like vault-field
+  like list, like vault-field
+
+  flex update-map
+    like hash
+      like text
+      like text
+    make hash
+
+  walk updates
+    take item
+
+    update-map.set(trim(item.key), item.value)
+
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex merged, like list, like vault-field
+    make list
+
+  walk existing
+    take item
+
+    firm key, trim(item.key)
+
+    case update-map.has(key)
+      merged.push
+        make vault-field
+          bind key, key
+          bind value, update-map.get(key)
+
+      seen.set(key, true)
+
+    case not(update-map.has(key))
+      merged.push(item)
+      seen.set(key, true)
+
+  walk updates
+    take item
+
+    firm key, trim(item.key)
+
+    case not(seen.has(key))
+      merged.push
+        make vault-field
+          bind key, key
+          bind value, item.value
+
+      seen.set(key, true)
+
+  back merged
+
+# Decode one SQLite `vault_entities` row into a typed
+# `vault-entity-record`.
+task decode-entity-row, mark private
+  take row, like sql-row
+  like vault-entity-record
+
+  flex identifier, ''
+  flex kind, ''
+  flex slug, ''
+  flex title, ''
+  flex relative-path, ''
+  flex scope, ''
+  flex is-private, false
+  flex content-hash, ''
+  flex body-text, ''
+  flex updated-at, ''
+
+  sift row.get-text('entity_id')
+    case some
+      take val
+      save identifier, val
+    case none
+      save identifier, ''
+
+  sift row.get-text('kind')
+    case some
+      take val
+      save kind, val
+    case none
+      save kind, ''
+
+  sift row.get-text('slug')
+    case some
+      take val
+      save slug, val
+    case none
+      save slug, ''
+
+  sift row.get-text('title')
+    case some
+      take val
+      save title, val
+    case none
+      save title, ''
+
+  sift row.get-text('relative_path')
+    case some
+      take val
+      save relative-path, val
+    case none
+      save relative-path, ''
+
+  sift row.get-text('scope')
+    case some
+      take val
+      save scope, val
+    case none
+      save scope, ''
+
+  sift row.get-number('is_private')
+    case some
+      take val
+      save is-private, is-equal(val, 1)
+    case none
+      save is-private, false
+
+  sift row.get-text('content_hash')
+    case some
+      take val
+      save content-hash, val
+    case none
+      save content-hash, ''
+
+  sift row.get-text('body_text')
+    case some
+      take val
+      save body-text, val
+    case none
+      save body-text, ''
+
+  sift row.get-text('updated_at')
+    case some
+      take val
+      save updated-at, val
+    case none
+      save updated-at, ''
+
+  back
+    make vault-entity-record
+      bind identifier, identifier
+      bind kind, kind
+      bind slug, slug
+      bind title, title
+      bind relative-path, relative-path
+      bind scope, scope
+      bind is-private, is-private
+      bind content-hash, content-hash
+      bind body-text, body-text
+      bind updated-at, updated-at
+
+# Decode one SQLite `vault_links` row into a typed
+# `vault-link-record`.
+task decode-link-row, mark private
+  take row, like sql-row
+  like vault-link-record
+
+  flex source-id, ''
+  flex relation, ''
+  flex target-id, ''
+  flex note, ''
+
+  sift row.get-text('source_id')
+    case some
+      take val
+      save source-id, val
+    case none
+      save source-id, ''
+
+  sift row.get-text('relation')
+    case some
+      take val
+      save relation, val
+    case none
+      save relation, ''
+
+  sift row.get-text('target_id')
+    case some
+      take val
+      save target-id, val
+    case none
+      save target-id, ''
+
+  sift row.get-text('note')
+    case some
+      take val
+      save note, val
+    case none
+      save note, ''
+
+  back
+    make vault-link-record
+      bind source-id, source-id
+      bind relation, relation
+      bind target-id, target-id
+      bind note, note
+
+# Write one line of text followed by a newline into `sink`.
+task emit-line, mark private
+  take sink, like text-sink
+  take content, like text
+  like void
+
+  write-text(sink, content)
+  write-line(sink)
+
+# Serialize a `vault-document` to clean Markdown with YAML
+# frontmatter using `@term/base/lace/sink`.
+task format-vault-markdown
+  take document, like vault-document
+  like text
+
+  firm sink, make-text-sink()
+
+  emit-line(sink, '---')
+  emit-line(sink, 'id: {document.identifier}')
+  emit-line(sink, 'kind: {document.kind}')
+  emit-line(sink, 'title: {document.title}')
+
+  walk document.fields
+    take field
+
+    firm clean-value, replace-all(field.value, '\n', ' ')
+
+    emit-line(sink, '{field.key}: {clean-value}')
+
+  emit-line(sink, '---')
+  write-line(sink)
+  write-text(sink, document.body)
+
+  back finish-text(sink)
+
+# Parse a vault Markdown string with optional `---` YAML
+# frontmatter back into a typed `vault-document`.
+task parse-vault-markdown
+  take relative-path, like text
+  take raw-text, like text
+  like vault-document
+
+  firm all-lines, lines(raw-text)
+
+  flex identifier, relative-path
+  flex kind, 'note'
+  flex title, relative-path
+
+  flex fields, like list, like vault-field
+    make list
+
+  flex body-lines, like list, like text
+    make list
+
+  flex in-frontmatter, false
+  flex saw-frontmatter, false
+  flex index, 0
+  firm total, all-lines.length
+
+  walk case, is-below(index, total)
+    firm line, all-lines.get(index)
+    firm trimmed, trim(line)
+
+    fork
+      case and(is-equal(index, 0), is-equal(trimmed, '---'))
+        save in-frontmatter, true
+        save saw-frontmatter, true
+      case and(in-frontmatter, is-equal(trimmed, '---'))
+        save in-frontmatter, false
+      case in-frontmatter
+        firm colon-at, index-of(line, ':', 0)
+
+        case is-above(colon-at, 0)
+          firm key, trim(substring(line, 0, colon-at))
+          firm value, trim(substring(line, add(colon-at, 1), line.length))
+
+          fork
+            case is-equal(key, 'id')
+              save identifier, value
+            case is-equal(key, 'kind')
+              save kind, value
+            case is-equal(key, 'title')
+              save title, value
+            miss
+              fields.push
+                make vault-field
+                  bind key, key
+                  bind value, value
+      miss
+        firm skip-leading-blank
+          and
+            saw-frontmatter
+            is-equal(body-lines.length, 0)
+            is-equal(trimmed, '')
+
+        case not(skip-leading-blank)
+          body-lines.push(line)
+
+    save index, add(index, 1)
+
+  back
+    make vault-document
+      bind relative-path, relative-path
+      bind identifier, identifier
+      bind kind, kind
+      bind title, title
+      bind fields, fields
+      bind body, join(body-lines, '\n')
+
+# Open or initialize a local-first vault at `root-path`,
+# creating the directory, SQLite database file, and FTS5 index
+# table.
+task open-local-vault
+  take root-path, like text
+  take database-file-name, like text
+    fall '.vault-index.sqlite'
+  take index-table, like text
+    fall 'vault_search'
+  like vault-open-result
+
+  fork
+    mark unsafe
+    make-folder(root-path)
+
+  halt take
+    take problem
+
+    firm empty-vault, like maybe, like local-vault
+      make none
+
+    back
+      make vault-open-result
+        bind ok, false
+        bind vault, empty-vault
+        bind message, problem.note
+
+  firm confined-result, open-confined-directory(root-path)
+
+  case not(confined-result.ok)
+    firm empty-vault, like maybe, like local-vault
+      make none
+
+    back
+      make vault-open-result
+        bind ok, false
+        bind vault, empty-vault
+        bind message, confined-result.message
+
+  firm runtime-directory
+    path-join(confined-result.directory.root-path, '.base')
+
+  fork
+    mark unsafe
+    make-folder(runtime-directory)
+
+  halt take
+    take problem
+
+    read problem
+
+  # Self-ignoring runtime folder so git/cloud sync never
+  # corrupts SQLite WAL.
+  write-confined-text confined-result.directory, '.base/.gitignore', '*\n'
+
+  firm database-path
+    path-join(confined-result.directory.root-path, database-file-name)
+
+  firm database, open-sqlite(database-path)
+
+  # Harden SQLite connection with WAL journal mode and 5-second
+  # busy timeout.
+  flex pragma-empty, like list, like sql-param
+    make list
+
+  database.run('PRAGMA journal_mode=WAL', pragma-empty)
+  database.run('PRAGMA busy_timeout=5000', pragma-empty)
+  database.run('PRAGMA synchronous=NORMAL', pragma-empty)
+  database.run('PRAGMA foreign_keys=ON', pragma-empty)
+
+  # Universal entity graph, typed links, and namespaced per-app
+  # state tables shared cleanly by every local BaseSurf app.
+  database.run 'CREATE TABLE IF NOT EXISTS vault_entities (entity_id TEXT PRIMARY KEY, kind TEXT NOT NULL, slug TEXT NOT NULL, title TEXT NOT NULL, relative_path TEXT NOT NULL, scope TEXT NOT NULL, is_private INTEGER NOT NULL DEFAULT 0, content_hash TEXT NOT NULL, fields_json TEXT NOT NULL, body_text TEXT NOT NULL, updated_at TEXT NOT NULL)'
+    pragma-empty
+
+  database.run 'CREATE INDEX IF NOT EXISTS idx_vault_entities_kind ON vault_entities (kind)'
+    pragma-empty
+
+  database.run 'CREATE INDEX IF NOT EXISTS idx_vault_entities_scope ON vault_entities (scope)'
+    pragma-empty
+
+  database.run 'CREATE TABLE IF NOT EXISTS vault_links (source_id TEXT NOT NULL, relation TEXT NOT NULL, target_id TEXT NOT NULL, note TEXT NOT NULL DEFAULT \'\', PRIMARY KEY (source_id, relation, target_id))'
+    pragma-empty
+
+  database.run 'CREATE INDEX IF NOT EXISTS idx_vault_links_target ON vault_links (target_id, relation)'
+    pragma-empty
+
+  database.run 'CREATE TABLE IF NOT EXISTS vault_app_state (app_slug TEXT NOT NULL, state_key TEXT NOT NULL, state_value TEXT NOT NULL, PRIMARY KEY (app_slug, state_key))'
+    pragma-empty
+
+  database.run 'CREATE TABLE IF NOT EXISTS vault_sources (source_id TEXT PRIMARY KEY, root_path TEXT NOT NULL, label TEXT NOT NULL, domain_scope TEXT NOT NULL, access_mode TEXT NOT NULL, is_private INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)'
+    pragma-empty
+
+  flex columns, like list, like text
+    make list
+
+  columns.push('doc_id')
+  columns.push('doc_kind')
+  columns.push('doc_title')
+  columns.push('doc_body')
+
+  ensure-fts5-table
+    bind database, database
+    bind specification
+      make fts5-table-specification
+        bind table-name, index-table
+        bind columns, columns
+        bind tokenizer, 'unicode61'
+
+  firm vault-instance
+    make local-vault
+      bind root-path, confined-result.directory.root-path
+      bind confined, confined-result.directory
+      bind database, database
+      bind index-table, index-table
+      bind generation, 1
+      bind commit-sequence, 0
+
+  back
+    make vault-open-result
+      bind ok, true
+      bind vault, make some, bind value, vault-instance
+      bind message, 'opened'
+
+# Write a `vault-document` safely inside the confined vault
+# folder and upsert its full text into the SQLite FTS5 index.
+task write-vault-document
+  take vault, like local-vault
+  take document, like vault-document
+  like boolean
+
+  firm parent-relative, path-directory(document.relative-path)
+
+  firm needs-parent
+    and
+      is-unequal(parent-relative, '')
+      is-unequal(parent-relative, '.')
+
+  case needs-parent
+    firm safe-parent, replace-all(parent-relative, '\\', '/')
+
+    case not(starts-with(safe-parent, '/'))
+      case not(starts-with(safe-parent, '..'))
+        fork
+          mark unsafe
+          make-folder(path-join(vault.root-path, safe-parent))
+
+        halt take
+          take problem
+
+          read problem
+
+  firm markdown, format-vault-markdown(document)
+
+  firm write-result
+    write-confined-text(vault.confined, document.relative-path, markdown)
+
+  case not(write-result.ok)
+    back false
+
+  flex columns, like list, like text
+    make list
+
+  columns.push('doc_id')
+  columns.push('doc_kind')
+  columns.push('doc_title')
+  columns.push('doc_body')
+
+  flex values, like list, like text
+    make list
+
+  values.push(document.identifier)
+  values.push(document.kind)
+  values.push(document.title)
+  values.push(document.body)
+
+  upsert-fts5-document
+    bind database, vault.database
+    bind table-name, vault.index-table
+    bind identifier-column, 'doc_id'
+    bind document-identifier, document.identifier
+    bind columns, columns
+    bind values, values
+
+  firm entity-slug
+    read-field-or(document.fields, 'slug', document.identifier)
+
+  firm entity-scope, derive-document-scope(document)
+  firm entity-updated, read-field-or(document.fields, 'updated_at', '')
+  flex entity-private-int, 0
+
+  case document-is-private(document)
+    save entity-private-int, 1
+
+  firm content-digest, vault-content-hash(markdown)
+  firm fields-json, encode-fields-json(document.fields)
+
+  flex entity-params, like list, like sql-param
+    make list
+
+  entity-params.push(sql-text(document.identifier))
+  entity-params.push(sql-text(document.kind))
+  entity-params.push(sql-text(entity-slug))
+  entity-params.push(sql-text(document.title))
+  entity-params.push(sql-text(document.relative-path))
+  entity-params.push(sql-text(entity-scope))
+  entity-params.push(sql-number(entity-private-int))
+  entity-params.push(sql-text(content-digest))
+  entity-params.push(sql-text(fields-json))
+  entity-params.push(sql-text(document.body))
+  entity-params.push(sql-text(entity-updated))
+
+  vault.database.run 'INSERT OR REPLACE INTO vault_entities (entity_id, kind, slug, title, relative_path, scope, is_private, content_hash, fields_json, body_text, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    entity-params
+
+  save vault.commit-sequence, add(vault.commit-sequence, 1)
+  back true
+
+# Return the SHA-256 hex content digest of raw vault text.
+task vault-content-hash
+  take raw-text, like text
+  like text
+
+  back digest-sha256-text(raw-text)
+
+# Compare-and-swap write: verifies the current on-disk SHA-256
+# matches `expected-hash` (when non-empty) before writing so
+# concurrent external edits by coding agents never silently
+# overwrite each other.
+task write-vault-document-cas
+  take vault, like local-vault
+  take document, like vault-document
+  take expected-hash, like text
+  like vault-cas-result
+
+  firm existing
+    read-confined-text(vault.confined, document.relative-path)
+
+  flex current-disk-hash, ''
+
+  case existing.ok
+    save current-disk-hash, vault-content-hash(existing.content)
+
+  firm hash-mismatch
+    and
+      is-unequal(expected-hash, '')
+      is-unequal(current-disk-hash, '')
+      is-unequal(current-disk-hash, expected-hash)
+
+  case hash-mismatch
+    back
+      make vault-cas-result
+        bind ok, false
+        bind conflict, true
+        bind content-hash, ''
+        bind disk-hash, current-disk-hash
+        bind message, 'file changed on disk since last read'
+
+  firm wrote, write-vault-document(vault, document)
+
+  case not(wrote)
+    back
+      make vault-cas-result
+        bind ok, false
+        bind conflict, false
+        bind content-hash, ''
+        bind disk-hash, current-disk-hash
+        bind message, 'unable to write vault document'
+
+  firm next-hash, vault-content-hash(format-vault-markdown(document))
+
+  back
+    make vault-cas-result
+      bind ok, true
+      bind conflict, false
+      bind content-hash, next-hash
+      bind disk-hash, next-hash
+      bind message, 'saved'
+
+# Fail-closed privacy gate: re-reads a vault document live from
+# disk and returns true ONLY when it exists, parses cleanly, and
+# does NOT set `private: true` in frontmatter. Use before
+# sharing any document with external cloud LLM providers or MCP
+# clients.
+task is-document-cloud-safe
+  take vault, like local-vault
+  take relative-path, like text
+  like boolean
+
+  sift read-vault-document(vault, relative-path)
+    case none
+      back false
+
+    case some
+      take document
+
+      flex marked-private, false
+
+      walk document.fields
+        take field
+
+        firm is-private-flag
+          and
+            is-equal(trim(field.key), 'private')
+            is-equal(trim(field.value), 'true')
+
+        case is-private-flag
+          save marked-private, true
+
+      back not(marked-private)
+
+# Render a managed Markdown file carrying a self-validating
+# SHA-256 marker (`<!-- base-managed: sha256=... -->`) so future
+# refreshes distinguish untouched installs from user edits.
+task format-managed-markdown
+  take body, like text
+  like text
+
+  firm digest, digest-sha256-text(body)
+  firm sink, make-text-sink()
+
+  emit-line(sink, '<!-- base-managed: sha256={digest} -->')
+  write-text(sink, body)
+
+  back finish-text(sink)
+
+# Classify an on-disk managed file against desired
+# `expected-body` (`missing`, `current`, `stale`, or
+# `conflict`).
+task classify-managed-file
+  take disk-content, like maybe, like text
+  take expected-body, like text
+  like managed-file-status
+
+  sift disk-content
+    case none
+      back make managed-file-status.missing
+
+    case some
+      take raw
+
+      firm expected-full, format-managed-markdown(expected-body)
+
+      case is-equal(raw, expected-full)
+        back make managed-file-status.current
+
+      firm marker-prefix, '<!-- base-managed: sha256='
+
+      case not(starts-with(raw, marker-prefix))
+        back make managed-file-status.conflict
+
+      firm newline-at, index-of(raw, '\n', 0)
+
+      case is-below(newline-at, 0)
+        back make managed-file-status.conflict
+
+      firm header-line, substring(raw, 0, newline-at)
+      firm disk-body, substring(raw, add(newline-at, 1), raw.length)
+      firm actual-digest, digest-sha256-text(disk-body)
+      firm expected-header, '<!-- base-managed: sha256={actual-digest} -->'
+
+      case is-equal(header-line, expected-header)
+        back make managed-file-status.stale
+
+      back make managed-file-status.conflict
+
+# Read and parse a `vault-document` from inside the confined
+# vault.
+task read-vault-document
+  take vault, like local-vault
+  take relative-path, like text
+  like maybe, like vault-document
+
+  firm read-result, read-confined-text(vault.confined, relative-path)
+
+  case not(read-result.ok)
+    back make none
+
+  back
+    make some
+      bind value, parse-vault-markdown(relative-path, read-result.content)
+
+# Remove a document from the vault's FTS5 search index and
+# shared entity catalog.
+task unindex-vault-document
+  take vault, like local-vault
+  take document-identifier, like text
+  like void
+
+  delete-fts5-document
+    bind database, vault.database
+    bind table-name, vault.index-table
+    bind identifier-column, 'doc_id'
+    bind document-identifier, document-identifier
+
+  flex delete-params, like list, like sql-param
+    make list
+
+  delete-params.push(sql-text(document-identifier))
+
+  vault.database.run 'DELETE FROM vault_entities WHERE entity_id = ?'
+    delete-params
+
+# Lossless cross-app upsert: reads any existing Markdown file at
+# `document.relative-path`, preserves all unknown YAML
+# frontmatter keys written by other BaseSurf apps verbatim,
+# merges `document.fields`, and writes atomically via CAS.
+task upsert-vault-document-lossless
+  take vault, like local-vault
+  take document, like vault-document
+  take expected-hash, like text
+    fall ''
+  like vault-cas-result
+
+  flex merged-fields, document.fields
+
+  sift read-vault-document(vault, document.relative-path)
+    case none
+      save merged-fields, document.fields
+
+    case some
+      take existing-doc
+
+      save merged-fields
+        merge-vault-fields(existing-doc.fields, document.fields)
+
+  firm next-document
+    make vault-document
+      bind relative-path, document.relative-path
+      bind identifier, document.identifier
+      bind kind, document.kind
+      bind title, document.title
+      bind fields, merged-fields
+      bind body, document.body
+
+  back write-vault-document-cas(vault, next-document, expected-hash)
+
+# List shared indexed entities optionally filtered by `kind`
+# and/or `scope` (empty string matches all).
+task list-vault-entities
+  take vault, like local-vault
+  take filter-kind, like text
+    fall ''
+  take filter-scope, like text
+    fall ''
+  like list, like vault-entity-record
+
+  flex params, like list, like sql-param
+    make list
+
+  flex rows, like list, like sql-row
+    make list
+
+  fork
+    case
+      and
+        is-unequal(filter-kind, '')
+        is-unequal(filter-scope, '')
+
+      params.push(sql-text(filter-kind))
+      params.push(sql-text(lower(filter-scope)))
+
+      save rows
+        vault.database.query-all 'SELECT entity_id, kind, slug, title, relative_path, scope, is_private, content_hash, body_text, updated_at FROM vault_entities WHERE kind = ? AND scope = ? ORDER BY title ASC'
+          params
+    case is-unequal(filter-kind, '')
+      params.push(sql-text(filter-kind))
+
+      save rows
+        vault.database.query-all 'SELECT entity_id, kind, slug, title, relative_path, scope, is_private, content_hash, body_text, updated_at FROM vault_entities WHERE kind = ? ORDER BY title ASC'
+          params
+    case is-unequal(filter-scope, '')
+      params.push(sql-text(lower(filter-scope)))
+
+      save rows
+        vault.database.query-all 'SELECT entity_id, kind, slug, title, relative_path, scope, is_private, content_hash, body_text, updated_at FROM vault_entities WHERE scope = ? ORDER BY title ASC'
+          params
+    miss
+      save rows
+        vault.database.query-all 'SELECT entity_id, kind, slug, title, relative_path, scope, is_private, content_hash, body_text, updated_at FROM vault_entities ORDER BY kind ASC, title ASC'
+          params
+
+  flex entities, like list, like vault-entity-record
+    make list
+
+  walk rows
+    take row
+
+    entities.push(decode-entity-row(row))
+
+  back entities
+
+# Look up one indexed entity by `entity-identifier`.
+task find-vault-entity
+  take vault, like local-vault
+  take entity-identifier, like text
+  like maybe, like vault-entity-record
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(entity-identifier))
+
+  sift
+    vault.database.query-first 'SELECT entity_id, kind, slug, title, relative_path, scope, is_private, content_hash, body_text, updated_at FROM vault_entities WHERE entity_id = ?'
+      params
+    case none
+      back make none
+    case some
+      take row
+      back make some, bind value, decode-entity-row(row)
+
+# Upsert a typed directed relation between any two entities in
+# the shared vault graph.
+task upsert-vault-link
+  take vault, like local-vault
+  take link-record, like vault-link-record
+  like void
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(link-record.source-id))
+  params.push(sql-text(link-record.relation))
+  params.push(sql-text(link-record.target-id))
+  params.push(sql-text(link-record.note))
+
+  vault.database.run 'INSERT OR REPLACE INTO vault_links (source_id, relation, target_id, note) VALUES (?, ?, ?, ?)'
+    params
+
+# Remove one typed directed relation from the shared vault
+# graph.
+task delete-vault-link
+  take vault, like local-vault
+  take source-id, like text
+  take relation, like text
+  take target-id, like text
+  like void
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(source-id))
+  params.push(sql-text(relation))
+  params.push(sql-text(target-id))
+
+  vault.database.run 'DELETE FROM vault_links WHERE source_id = ? AND relation = ? AND target_id = ?'
+    params
+
+# List outgoing typed links from `source-id`.
+task list-outgoing-links
+  take vault, like local-vault
+  take source-id, like text
+  like list, like vault-link-record
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(source-id))
+
+  firm rows
+    vault.database.query-all 'SELECT source_id, relation, target_id, note FROM vault_links WHERE source_id = ? ORDER BY relation ASC, target_id ASC'
+      params
+
+  flex links, like list, like vault-link-record
+    make list
+
+  walk rows
+    take row
+
+    links.push(decode-link-row(row))
+
+  back links
+
+# List incoming typed links pointing to `target-id`.
+task list-incoming-links
+  take vault, like local-vault
+  take target-id, like text
+  like list, like vault-link-record
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(target-id))
+
+  firm rows
+    vault.database.query-all 'SELECT source_id, relation, target_id, note FROM vault_links WHERE target_id = ? ORDER BY relation ASC, source_id ASC'
+      params
+
+  flex links, like list, like vault-link-record
+    make list
+
+  walk rows
+    take row
+
+    links.push(decode-link-row(row))
+
+  back links
+
+# Persist one namespaced per-app setting inside
+# `vault_app_state` without clashing with other applications
+# sharing the vault.
+task set-vault-app-state
+  take vault, like local-vault
+  take app-slug, like text
+  take state-key, like text
+  take state-value, like text
+  like void
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(app-slug))
+  params.push(sql-text(state-key))
+  params.push(sql-text(state-value))
+
+  vault.database.run 'INSERT OR REPLACE INTO vault_app_state (app_slug, state_key, state_value) VALUES (?, ?, ?)'
+    params
+
+# Read one namespaced per-app setting from `vault_app_state`.
+task get-vault-app-state
+  take vault, like local-vault
+  take app-slug, like text
+  take state-key, like text
+  like maybe, like text
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(app-slug))
+  params.push(sql-text(state-key))
+
+  sift
+    vault.database.query-first 'SELECT state_value FROM vault_app_state WHERE app_slug = ? AND state_key = ?'
+      params
+    case none
+      back make none
+    case some
+      take row
+      back row.get-text('state_value')
+
+# Read SQLite's `PRAGMA data_version` counter so open desktop
+# apps detect commits written by another BaseSurf app or MCP
+# process against the same shared SQLite WAL file.
+task read-vault-data-version
+  take vault, like local-vault
+  like number
+
+  flex empty, like list, like sql-param
+    make list
+
+  sift vault.database.query-first('PRAGMA data_version', empty)
+    case none
+      back 0
+
+    case some
+      take row
+
+      sift row.get-number('data_version')
+        case some
+          take version
+          back version
+        case none
+          back 0
+
+# Build a fast O(1) lookup set from a list of lowercase scope
+# names.
+task build-scope-set, mark private
+  take scopes, like list, like text
+  like hash text, boolean
+
+  flex table
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk scopes
+    take item
+
+    firm clean, lower(trim(item))
+
+    case is-unequal(clean, '')
+      table.set(clean, true)
+
+  back table
+
+# Live-disk fail-closed scope and privacy ACL check. Re-reads
+# the Markdown file from disk, refuses `private: true` unless
+# `policy.include-private` is true, refuses any scope listed in
+# `policy.deny-scopes`, and when `policy.allow-scopes` is
+# non-empty requires the document's scope to appear in it.
+task is-document-allowed-for-policy
+  take vault, like local-vault
+  take relative-path, like text
+  take policy, like vault-scope-policy
+  like boolean
+
+  sift read-vault-document(vault, relative-path)
+    case none
+      back false
+
+    case some
+      take document
+
+      case
+        and
+          document-is-private(document)
+          not(policy.include-private)
+
+        back false
+
+      firm deny-set, build-scope-set(policy.deny-scopes)
+      firm primary-scope, derive-document-scope(document)
+
+      case deny-set.has(primary-scope)
+        back false
+
+      firm extra-scopes-raw, read-field-or(document.fields, 'scopes', '')
+      firm extra-parts, split(extra-scopes-raw, ',')
+
+      walk extra-parts
+        take piece
+
+        firm clean, lower(trim(piece))
+
+        case and(is-unequal(clean, ''), deny-set.has(clean))
+          back false
+
+      case is-equal(policy.allow-scopes.length, 0)
+        back true
+
+      firm allow-set, build-scope-set(policy.allow-scopes)
+
+      case allow-set.has(primary-scope)
+        back true
+
+      walk extra-parts
+        take piece
+
+        firm clean, lower(trim(piece))
+
+        case and(is-unequal(clean, ''), allow-set.has(clean))
+          back true
+
+      back false
+
+# Check whether a linked external source + live-disk file pass
+# `policy` with zero SQL queries (safe inside batch loops).
+task is-linked-file-allowed-for-policy, mark private
+  take source, like vault-source-record
+  take relative-in-source, like text
+  take policy, like vault-scope-policy
+  like boolean
+
+  case
+    and
+      source.is-private
+      not(policy.include-private)
+
+    back false
+
+  firm deny-set, build-scope-set(policy.deny-scopes)
+  firm scope-name, lower(trim(source.domain-scope))
+
+  case deny-set.has(scope-name)
+    back false
+
+  case is-above(policy.allow-scopes.length, 0)
+    firm allow-set, build-scope-set(policy.allow-scopes)
+
+    case not(allow-set.has(scope-name))
+      back false
+
+  firm opened, open-confined-directory(source.root-path)
+
+  case not(opened.ok)
+    back false
+
+  firm read-result
+    read-confined-text(opened.directory, relative-in-source)
+
+  case not(read-result.ok)
+    back false
+
+  firm parsed
+    parse-vault-markdown(relative-in-source, read-result.content)
+
+  case
+    and
+      document-is-private(parsed)
+      not(policy.include-private)
+
+    back false
+
+  back true
+
+# Decode one SQLite `vault_sources` row into a typed
+# `vault-source-record`.
+task decode-source-row, mark private
+  take row, like sql-row
+  like vault-source-record
+
+  flex source-id, ''
+  flex root-path, ''
+  flex label, ''
+  flex domain-scope, ''
+  flex access-mode, ''
+  flex is-private, false
+  flex updated-at, ''
+
+  sift row.get-text('source_id')
+    case some
+      take value
+      save source-id, value
+    case none
+      save source-id, ''
+
+  sift row.get-text('root_path')
+    case some
+      take value
+      save root-path, value
+    case none
+      save root-path, ''
+
+  sift row.get-text('label')
+    case some
+      take value
+      save label, value
+    case none
+      save label, ''
+
+  sift row.get-text('domain_scope')
+    case some
+      take value
+      save domain-scope, value
+    case none
+      save domain-scope, ''
+
+  sift row.get-text('access_mode')
+    case some
+      take value
+      save access-mode, value
+    case none
+      save access-mode, ''
+
+  sift row.get-number('is_private')
+    case some
+      take value
+      save is-private, is-equal(value, 1)
+    case none
+      save is-private, false
+
+  sift row.get-text('updated_at')
+    case some
+      take value
+      save updated-at, value
+    case none
+      save updated-at, ''
+
+  back
+    make vault-source-record
+      bind source-id, source-id
+      bind root-path, root-path
+      bind label, label
+      bind domain-scope, domain-scope
+      bind access-mode, access-mode
+      bind is-private, is-private
+      bind updated-at, updated-at
+
+# Register or update an external folder mounted into the central
+# vault for in-place indexing (no file duplication).
+task register-vault-source
+  take vault, like local-vault
+  take source, like vault-source-record
+  like boolean
+
+  firm opened, open-confined-directory(source.root-path)
+
+  case not(opened.ok)
+    back false
+
+  flex private-int, 0
+
+  case source.is-private
+    save private-int, 1
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(source.source-id))
+  params.push(sql-text(opened.directory.root-path))
+  params.push(sql-text(source.label))
+  params.push(sql-text(lower(trim(source.domain-scope))))
+  params.push(sql-text(source.access-mode))
+  params.push(sql-number(private-int))
+  params.push(sql-text(source.updated-at))
+
+  vault.database.run 'INSERT OR REPLACE INTO vault_sources (source_id, root_path, label, domain_scope, access_mode, is_private, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    params
+
+  save vault.commit-sequence, add(vault.commit-sequence, 1)
+  back true
+
+# List all mounted external folders registered in
+# `vault_sources`.
+task list-vault-sources
+  take vault, like local-vault
+  like list, like vault-source-record
+
+  flex empty, like list, like sql-param
+    make list
+
+  firm rows
+    vault.database.query-all 'SELECT source_id, root_path, label, domain_scope, access_mode, is_private, updated_at FROM vault_sources ORDER BY label ASC'
+      empty
+
+  flex output, like list, like vault-source-record
+    make list
+
+  walk rows
+    take row
+
+    output.push(decode-source-row(row))
+
+  back output
+
+# Unmount an external source folder from `vault_sources` (never
+# touches user files on disk).
+task remove-vault-source
+  take vault, like local-vault
+  take source-id, like text
+  like void
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(source-id))
+
+  vault.database.run 'DELETE FROM vault_sources WHERE source_id = ?'
+    params
+
+# Content-addressed copy-on-drop into
+# `files/<sha256-12>-<slug><ext>`. Deduplicates identical files
+# automatically by SHA-256 hash so users can drop files from
+# Desktop/Downloads without losing them later or storing
+# duplicate copies.
+task ingest-vault-file-copy
+  take vault, like local-vault
+  take source-file-path, like text
+  take target-slug, like text
+  take file-extension, like text
+  like vault-file-copy-result
+
+  fork
+    mark unsafe
+    firm raw-bytes, read-bytes(source-file-path)
+    firm byte-size, bytes-length(raw-bytes)
+    firm full-hash, digest-sha256-bytes-text(raw-bytes)
+    firm short-hash, substring(full-hash, 0, 12)
+    firm clean-slug, lower(trim(target-slug))
+    firm clean-extension, lower(trim(file-extension))
+    flex normalized-extension, clean-extension
+
+    case
+      and
+        is-unequal(clean-extension, '')
+        not(starts-with(clean-extension, '.'))
+
+      save normalized-extension, '.{clean-extension}'
+
+    firm relative-path
+      'files/{short-hash}-{clean-slug}{normalized-extension}'
+
+    make-folder(path-join(vault.root-path, 'files'))
+
+    firm resolved, resolve-confined-path(vault.confined, relative-path)
+
+    case not(resolved.ok)
+      back
+        make vault-file-copy-result
+          bind ok, false
+          bind deduplicated, false
+          bind relative-path, ''
+          bind sha256, ''
+          bind byte-size, 0
+          bind message, resolved.message
+
+    case file-exists(resolved.path)
+      back
+        make vault-file-copy-result
+          bind ok, true
+          bind deduplicated, true
+          bind relative-path, relative-path
+          bind sha256, full-hash
+          bind byte-size, byte-size
+          bind message, 'reused existing content-addressed file'
+
+    copy-path(source-file-path, resolved.path)
+
+    back
+      make vault-file-copy-result
+        bind ok, true
+        bind deduplicated, false
+        bind relative-path, relative-path
+        bind sha256, full-hash
+        bind byte-size, byte-size
+        bind message, 'copied file into managed content-addressed store'
+
+  halt take
+    take problem
+
+    back
+      make vault-file-copy-result
+        bind ok, false
+        bind deduplicated, false
+        bind relative-path, ''
+        bind sha256, ''
+        bind byte-size, 0
+        bind message, problem.note
+
+# Index one Markdown/text file living inside a mounted external
+# source folder in place (zero copy into `~/base/`). Stores a
+# `linked://<source_id>/<relative_path>` reference in
+# `vault_entities` and mirrors searchable text into FTS5.
+task index-linked-external-file
+  take vault, like local-vault
+  take source, like vault-source-record
+  take relative-in-source, like text
+  take entity-identifier, like text
+  take fallback-title, like text
+  take updated-at, like text
+  like boolean
+
+  firm opened, open-confined-directory(source.root-path)
+
+  case not(opened.ok)
+    back false
+
+  firm read-result
+    read-confined-text(opened.directory, relative-in-source)
+
+  case not(read-result.ok)
+    back false
+
+  firm parsed
+    parse-vault-markdown(relative-in-source, read-result.content)
+
+  flex final-title, parsed.title
+
+  case is-equal(trim(final-title), '')
+    save final-title, fallback-title
+
+  firm linked-uri, 'linked://{source.source-id}/{relative-in-source}'
+  firm digest, vault-content-hash(read-result.content)
+  flex private-int, 0
+
+  case
+    or
+      source.is-private
+      document-is-private(parsed)
+
+    save private-int, 1
+
+  flex columns, like list, like text
+    make list
+
+  columns.push('doc_id')
+  columns.push('doc_kind')
+  columns.push('doc_title')
+  columns.push('doc_body')
+
+  flex values, like list, like text
+    make list
+
+  values.push(entity-identifier)
+  values.push('linked_document')
+  values.push(final-title)
+  values.push(parsed.body)
+
+  upsert-fts5-document
+    bind database, vault.database
+    bind table-name, vault.index-table
+    bind identifier-column, 'doc_id'
+    bind document-identifier, entity-identifier
+    bind columns, columns
+    bind values, values
+
+  flex fields, like list, like vault-field
+    make list
+
+  fields.push
+    make vault-field
+      bind key, 'storage_mode'
+      bind value, 'linked_source'
+
+  fields.push
+    make vault-field
+      bind key, 'source_id'
+      bind value, source.source-id
+
+  fields.push
+    make vault-field
+      bind key, 'original_path'
+      bind value, path-join(opened.directory.root-path, relative-in-source)
+
+  firm fields-json, encode-fields-json(fields)
+
+  flex params, like list, like sql-param
+    make list
+
+  params.push(sql-text(entity-identifier))
+  params.push(sql-text('document'))
+  params.push(sql-text(relative-in-source))
+  params.push(sql-text(final-title))
+  params.push(sql-text(linked-uri))
+  params.push(sql-text(lower(trim(source.domain-scope))))
+  params.push(sql-number(private-int))
+  params.push(sql-text(digest))
+  params.push(sql-text(fields-json))
+  params.push(sql-text(parsed.body))
+  params.push(sql-text(updated-at))
+
+  vault.database.run 'INSERT OR REPLACE INTO vault_entities (entity_id, kind, slug, title, relative_path, scope, is_private, content_hash, fields_json, body_text, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    params
+
+  save vault.commit-sequence, add(vault.commit-sequence, 1)
+  back true
+
+# Read either an in-vault Markdown document OR a linked external
+# file (`linked://<source_id>/<relative_path>`) after enforcing
+# the live-disk fail-closed `vault-scope-policy`.
+task read-vault-entity-document-scoped
+  take vault, like local-vault
+  take relative-path, like text
+  take policy, like vault-scope-policy
+  like maybe, like vault-document
+
+  case starts-with(relative-path, 'linked://')
+    firm remainder, substring(relative-path, 9, relative-path.length)
+    firm slash-at, index-of(remainder, '/', 0)
+
+    case not(is-above(slash-at, 0))
+      back make none
+
+    firm source-id, substring(remainder, 0, slash-at)
+    firm sub-path, substring(remainder, add(slash-at, 1), remainder.length)
+    firm all-sources, list-vault-sources(vault)
+
+    walk all-sources
+      take source
+
+      case is-equal(source.source-id, source-id)
+        case not(is-linked-file-allowed-for-policy(source, sub-path, policy))
+          back make none
+
+        firm opened, open-confined-directory(source.root-path)
+
+        case not(opened.ok)
+          back make none
+
+        firm raw, read-confined-text(opened.directory, sub-path)
+
+        case not(raw.ok)
+          back make none
+
+        back
+          make some, bind value, parse-vault-markdown(relative-path, raw.content)
+
+    back make none
+
+  case not(is-document-allowed-for-policy(vault, relative-path, policy))
+    back make none
+
+  back read-vault-document(vault, relative-path)
+
+# Batch-list entities filtered by optional `kind` and `scope`
+# and enforced through live-disk `vault-scope-policy` across
+# both managed `~/base/` files and mounted external folders with
+# zero N+1 SQL queries (2 batch queries total).
+task list-vault-entities-scoped
+  take vault, like local-vault
+  take filter-kind, like text
+    fall ''
+  take filter-scope, like text
+    fall ''
+  take policy, like vault-scope-policy
+  like list, like vault-entity-record
+
+  firm candidates, list-vault-entities(vault, filter-kind, filter-scope)
+  firm all-sources, list-vault-sources(vault)
+
+  flex source-by-id
+    like hash
+      like text
+      like vault-source-record
+    make hash
+
+  walk all-sources
+    take source
+
+    source-by-id.set(source.source-id, source)
+
+  flex allowed, like list, like vault-entity-record
+    make list
+
+  walk candidates
+    take entity
+
+    case starts-with(entity.relative-path, 'linked://')
+      firm remainder
+        substring(entity.relative-path, 9, entity.relative-path.length)
+
+      firm slash-at, index-of(remainder, '/', 0)
+
+      case is-above(slash-at, 0)
+        firm source-id, substring(remainder, 0, slash-at)
+        firm sub-path, substring(remainder, add(slash-at, 1), remainder.length)
+
+        case source-by-id.has(source-id)
+          firm source, source-by-id.get(source-id)
+
+          case is-linked-file-allowed-for-policy(source, sub-path, policy)
+            allowed.push(entity)
+
+    case not(starts-with(entity.relative-path, 'linked://'))
+      case is-document-allowed-for-policy(vault, entity.relative-path, policy)
+        allowed.push(entity)
+
+  back allowed
+
+# Run BM25 FTS5 search filtered through live-disk
+# `vault-scope-policy` privacy and domain ACLs across BOTH
+# managed `~/base/` files AND mounted external folders with O(1)
+# SQL lookup (zero N+1 queries).
+task search-vault-scoped
+  take vault, like local-vault
+  take query, like text
+  take policy, like vault-scope-policy
+  take maximum-results, like number
+    fall 20
+  like list, like fts5-search-hit
+
+  firm candidate-limit, multiply(maximum-results, 3)
+  firm raw-hits, search-vault-documents(vault, query, candidate-limit)
+
+  flex empty-params, like list, like sql-param
+    make list
+
+  firm entity-rows
+    vault.database.query-all 'SELECT entity_id, relative_path FROM vault_entities'
+      empty-params
+
+  flex path-by-id
+    like hash
+      like text
+      like text
+    make hash
+
+  walk entity-rows
+    take row
+
+    sift row.get-text('entity_id')
+      case some
+        take entity-id
+
+        sift row.get-text('relative_path')
+          case some
+            take relative
+            path-by-id.set(entity-id, relative)
+          case none
+            read entity-id
+
+      case none
+        read row
+
+  firm all-sources, list-vault-sources(vault)
+
+  flex source-by-id
+    like hash
+      like text
+      like vault-source-record
+    make hash
+
+  walk all-sources
+    take source
+
+    source-by-id.set(source.source-id, source)
+
+  flex allowed, like list, like fts5-search-hit
+    make list
+
+  walk raw-hits
+    take hit
+
+    case is-below(allowed.length, maximum-results)
+      case path-by-id.has(hit.document-identifier)
+        firm relative-path, path-by-id.get(hit.document-identifier)
+
+        case starts-with(relative-path, 'linked://')
+          firm remainder, substring(relative-path, 9, relative-path.length)
+          firm slash-at, index-of(remainder, '/', 0)
+
+          case is-above(slash-at, 0)
+            firm source-id, substring(remainder, 0, slash-at)
+            firm sub-path, substring(remainder, add(slash-at, 1), remainder.length)
+
+            case source-by-id.has(source-id)
+              firm source, source-by-id.get(source-id)
+
+              case is-linked-file-allowed-for-policy(source, sub-path, policy)
+                allowed.push(hit)
+
+        case not(starts-with(relative-path, 'linked://'))
+          case is-document-allowed-for-policy(vault, relative-path, policy)
+            allowed.push(hit)
+
+  back allowed
+
+# Run BM25 full-text search across every indexed vault document.
+task search-vault-documents
+  take vault, like local-vault
+  take query, like text
+  take maximum-results, like number
+    fall 20
+  like list, like fts5-search-hit
+
+  back
+    search-fts5-bm25
+      bind database, vault.database
+      bind table-name, vault.index-table
+      bind identifier-column, 'doc_id'
+      bind title-column, 'doc_title'
+      bind snippet-column-index, 3
+      bind raw-query, query
+      bind maximum-results, maximum-results
+
+# Run natural-language BM25 full-text search (OR over
+# substantive keywords) for question-to-evidence recall.
+task search-vault-question
+  take vault, like local-vault
+  take question, like text
+  take maximum-results, like number
+    fall 12
+  like list, like fts5-search-hit
+
+  back
+    search-fts5-any-bm25
+      bind database, vault.database
+      bind table-name, vault.index-table
+      bind identifier-column, 'doc_id'
+      bind title-column, 'doc_title'
+      bind snippet-column-index, 3
+      bind raw-query, question
+      bind maximum-results, maximum-results
+
+# Export a list of vault documents into a portable JSON snapshot
+# so users retain 100% ownership and zero lock-in.
+task export-vault-snapshot-json
+  take vault-name, like text
+  take documents, like list, like vault-document
+  like text
+
+  firm root, make-object()
+
+  set-field(root, 'vault', from-text(vault-name))
+
+  firm items, make-array()
+
+  walk documents
+    take document
+
+    firm item, make-object()
+
+    set-field(item, 'path', from-text(document.relative-path))
+    set-field(item, 'id', from-text(document.identifier))
+    set-field(item, 'kind', from-text(document.kind))
+    set-field(item, 'title', from-text(document.title))
+    set-field(item, 'body', from-text(document.body))
+    push-item(items, item)
+
+  set-field(root, 'documents', items)
+  back json-format(root)
+
+# Close the underlying SQLite connection for `vault`.
+task close-local-vault
+  take vault, like local-vault
+  like void
+
+  vault.database.close()

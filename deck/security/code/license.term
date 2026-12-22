@@ -1,0 +1,851 @@
+# Offline-capable Ed25519 buy-once license key and
+# hardware-bound `BASE-2` device lease signer/verifier plus RFC
+# 7636 PKCE S256 helpers for local-first desktop applications.
+#
+# Formats:
+#
+# - Legacy static offline key: `BASE-1.<payload-base64url>.<signature-base64url>`
+# - Hardware-bound signed lease: `BASE-2.<payload-base64url>.<signature-base64url>`
+#
+# Uses `@term/base/cryptography/ed25519` (RFC 8032) and SHA-256
+# over canonical JSON payload bytes so installed native binaries
+# verify device-bound 30-day offline leases locally with
+# monotonic clock-rollback detection and zero user data ever
+# leaving the machine.
+mark stable
+
+load @term/base/bytes
+  find decode-utf8
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @term/base/cryptography/digest
+  find constant-time-equal
+  find digest-sha256-text
+  find sha256-sync
+
+load @term/base/encoding/base64
+  find encode-url, name base64-encode-url
+  find parse-url, name base64-parse-url
+
+load @term/base/cryptography/ed25519
+  find public-key-of-seed
+  find sign-with-seed
+  find verify-signature
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/json
+  find as-number
+  find as-text
+  find format, name json-format
+  find from-number
+  find from-text
+  find get-field
+  find is-null
+  find is-object
+  find is-text
+  find make-object
+  find parse, name json-parse
+  find set-field
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find lower
+  find split
+  find trim
+
+# Canonical license claim payload embedded inside a signed
+# buy-once license key.
+form license-payload
+  link license-identifier, like text
+  link product, like text
+  link edition, like text
+  link issued-at, like text
+  link buyer-hash, like text
+
+  link maximum-seats, like number
+    fall 1
+
+# Verification outcome for an offline license key check.
+form license-verification
+  link valid, like boolean
+  link payload, like maybe, like license-payload
+  link reason, like text
+
+# Decision result for free-tier vs unlocked-license feature
+# gates (for example, 1 active company free forever, unlimited
+# with a one-time license key).
+form license-allowance
+  link allowed, like boolean
+  link remaining-free, like number
+  link requires-upgrade, like boolean
+  link reason, like text
+
+# Serialize `payload` into canonical key-ordered JSON bytes.
+task encode-license-payload
+  take payload, like license-payload
+  like text
+
+  firm root, make-object()
+
+  set-field root
+    'license_identifier'
+    from-text(payload.license-identifier)
+
+  set-field(root, 'product', from-text(payload.product))
+  set-field(root, 'edition', from-text(payload.edition))
+  set-field(root, 'issued_at', from-text(payload.issued-at))
+  set-field(root, 'buyer_hash', from-text(payload.buyer-hash))
+
+  set-field root
+    'maximum_seats'
+    from-number(to-decimal(payload.maximum-seats))
+
+  back json-format(root)
+
+# Extract a required text field from a parsed JSON object.
+task read-payload-text, mark private
+  take source, like dynamic
+  take key, like text
+  like text
+
+  firm value, get-field(source, key)
+
+  case is-text(value)
+    back as-text(value)
+
+  back ''
+
+# Decode a canonical license payload JSON string.
+task decode-license-payload
+  take raw-json, like text
+  like maybe, like license-payload
+
+  flex parsed, make-object()
+  flex parse-failed, false
+
+  fork
+    mark unsafe
+    save parsed, json-parse(raw-json)
+
+  halt take
+    take problem
+
+    read problem
+
+    save parse-failed, true
+
+  case or(parse-failed, not(is-object(parsed)))
+    back make none
+
+  firm license-id, read-payload-text(parsed, 'license_identifier')
+  firm product, read-payload-text(parsed, 'product')
+  firm edition, read-payload-text(parsed, 'edition')
+  firm issued-at, read-payload-text(parsed, 'issued_at')
+  firm buyer-hash, read-payload-text(parsed, 'buyer_hash')
+
+  case
+    or
+      is-equal(license-id, '')
+      is-equal(product, '')
+
+    back make none
+
+  firm seats-value, get-field(parsed, 'maximum_seats')
+  flex seats, 1
+
+  case not(is-null(seats-value))
+    save seats, to-number(as-number(seats-value))
+
+  back
+    make some
+      bind value
+        make license-payload
+          bind license-identifier, license-id
+          bind product, product
+          bind edition, edition
+          bind issued-at, issued-at
+          bind buyer-hash, buyer-hash
+          bind maximum-seats, seats
+
+# Derive the 32-byte Ed25519 public key from a 32-byte signing
+# seed for embedding in released applications.
+task derive-license-public-key
+  take signing-seed, like bytes
+  like bytes
+
+  back public-key-of-seed(signing-seed)
+
+# Mint a signed offline license key (`BASE-1.<payload>.<sig>`)
+# using a 32-byte Ed25519 private seed.
+task issue-license-key
+  take signing-seed, like bytes
+  take payload, like license-payload
+  like text
+
+  firm payload-json, encode-license-payload(payload)
+  firm payload-bytes, bytes-from-text(payload-json)
+  firm signature-bytes, sign-with-seed(signing-seed, payload-bytes)
+
+  case is-unequal(bytes-length(signature-bytes), 64)
+    back ''
+
+  firm encoded-payload, base64-encode-url(payload-bytes)
+  firm encoded-signature, base64-encode-url(signature-bytes)
+
+  back 'BASE-1.{encoded-payload}.{encoded-signature}'
+
+# Helper to construct a rejected `license-verification`.
+task invalid-license, mark private
+  take reason, like text
+  like license-verification
+
+  firm missing, like maybe, like license-payload
+    make none
+
+  back
+    make license-verification
+      bind valid, false
+      bind payload, missing
+      bind reason, reason
+
+# Verify an offline Ed25519 license key for `expected-product`
+# and reject any identifier present in `revoked-identifiers`.
+task verify-license-key
+  take public-key, like bytes
+  take license-key, like text
+  take expected-product, like text
+  take revoked-identifiers, like list, like text
+  like license-verification
+
+  firm cleaned, trim(license-key)
+
+  case is-equal(cleaned, '')
+    back invalid-license('license key is empty')
+
+  firm parts, split(cleaned, '.')
+
+  case is-unequal(parts.length, 3)
+    back
+      invalid-license 'license key format must be BASE-1.<payload>.<signature>'
+  case is-unequal(parts.get(0), 'BASE-1')
+    back invalid-license('unsupported license key version prefix')
+
+  firm payload-result, base64-parse-url(parts.get(1))
+  firm signature-result, base64-parse-url(parts.get(2))
+
+  sift payload-result
+    case none
+      back invalid-license('license payload is not valid base64url')
+
+    case some
+      take payload-bytes
+
+      sift signature-result
+        case none
+          back invalid-license('license signature is not valid base64url')
+
+        case some
+          take signature-bytes
+
+          firm verified
+            verify-signature(public-key, payload-bytes, signature-bytes)
+
+          case not(verified)
+            back invalid-license('ed25519 license signature verification failed')
+
+          sift decode-utf8(payload-bytes)
+            case none
+              back invalid-license('license payload is not valid utf-8')
+
+            case some
+              take payload-text
+
+              sift decode-license-payload(payload-text)
+                case none
+                  back invalid-license('license payload json is malformed')
+
+                case some
+                  take decoded
+
+                  firm product-matches
+                    or
+                      is-equal(decoded.product, expected-product)
+                      is-equal(decoded.product, 'all-access')
+
+                  case not(product-matches)
+                    back
+                      invalid-license('license key is issued for a different product')
+                  case revoked-identifiers.contains(decoded.license-identifier)
+                    back invalid-license('license key has been revoked')
+
+                  back
+                    make license-verification
+                      bind valid, true
+                      bind payload, make some, bind value, decoded
+                      bind reason, 'verified'
+
+# Evaluate whether adding a new active record is allowed under
+# the local-first free tier (e.g., 1 active company free
+# forever) or unlocked permanently via a verified buy-once
+# license key.
+task evaluate-free-or-licensed-allowance
+  take active-count, like number
+  take free-limit, like number
+  take verification, like license-verification
+  like license-allowance
+
+  case verification.valid
+    back
+      make license-allowance
+        bind allowed, true
+        bind remaining-free, -1
+        bind requires-upgrade, false
+        bind reason, 'licensed unlimited access'
+
+  case is-below(active-count, free-limit)
+    firm remaining, subtract(free-limit, active-count)
+
+    back
+      make license-allowance
+        bind allowed, true
+        bind remaining-free, remaining
+        bind requires-upgrade, false
+        bind reason, 'within free allowance'
+
+  back
+    make license-allowance
+      bind allowed, false
+      bind remaining-free, 0
+      bind requires-upgrade, true
+      bind reason
+        'free allowance reached; remove an active item or unlock unlimited with a one-time license key'
+
+# ---- RFC 7636 PKCE S256 & Hardware-Bound `BASE-2` Device Leases ----
+
+# Canonical hardware-bound offline lease payload minted by
+# `base.surf` after OS-browser PKCE sign-in. Bound strictly to
+# one hashed hardware fingerprint and valid offline until
+# `expires-at-unix` (typically 30 days) with a silent background
+# refresh cue at `refresh-after-unix` (typically 7 days).
+form device-lease-payload
+  link license-identifier, like text
+  link product, like text
+  link edition, like text
+  link buyer-hash, like text
+  link device-hash, like text
+
+  link seat-number, like number
+    fall 1
+
+  link maximum-seats, like number
+    fall 3
+
+  link issued-at-unix, like number
+  link refresh-after-unix, like number
+  link expires-at-unix, like number
+
+# Detailed verification outcome for a `BASE-2` hardware-bound
+# offline device lease.
+form device-lease-verification
+  link valid, like boolean
+  link needs-refresh, like boolean
+  link device-mismatch, like boolean
+  link clock-tampered, like boolean
+  link expired, like boolean
+  link revoked, like boolean
+  link payload, like maybe, like device-lease-payload
+  link reason, like text
+
+# Compute an RFC 7636 PKCE S256 code challenge
+# (`base64url_no_pad(SHA-256(verifier))`). Rejects verifiers
+# outside the RFC 7636 length bounds (`43..128` characters) by
+# returning empty text.
+task compute-pkce-s256-challenge
+  take code-verifier, like text
+  like text
+
+  firm cleaned, trim(code-verifier)
+
+  case
+    or
+      is-below(cleaned.length, 43)
+      is-above(cleaned.length, 128)
+
+    back ''
+
+  firm digest, sha256-sync(bytes-from-text(cleaned))
+  back base64-encode-url(digest)
+
+# Verify an RFC 7636 PKCE S256 `code-verifier` against
+# `expected-challenge` in constant time.
+task verify-pkce-s256
+  take code-verifier, like text
+  take expected-challenge, like text
+  like boolean
+
+  firm cleaned-challenge, trim(expected-challenge)
+
+  case is-equal(cleaned-challenge, '')
+    back false
+
+  firm derived, compute-pkce-s256-challenge(code-verifier)
+
+  case is-equal(derived, '')
+    back false
+
+  back
+    constant-time-equal
+      bind left, bytes-from-text(derived)
+      bind right, bytes-from-text(cleaned-challenge)
+
+# Compute a domain-separated SHA-256 hardware device fingerprint
+# hash (`dev-sha256:<hex>`). Raw OS hardware UUIDs never leave
+# the user's machine; only this salted one-way digest is sent to
+# `base.surf` during activation.
+task compute-device-fingerprint-hash
+  take hardware-identifier, like text
+  take product, like text
+  take domain-salt, like text
+  like text
+
+  firm cleaned-hardware, trim(hardware-identifier)
+  firm normalized-product, lower(trim(product))
+  firm cleaned-salt, trim(domain-salt)
+
+  case
+    or
+      is-equal(cleaned-hardware, '')
+      is-equal(normalized-product, '')
+
+    back ''
+
+  firm digest
+    digest-sha256-text 'base-device-v2|{normalized-product}|{cleaned-salt}|{cleaned-hardware}'
+
+  back 'dev-sha256:{digest}'
+
+# Extract a numeric field from a parsed JSON object with a
+# fallback default.
+task read-payload-number, mark private
+  take source, like dynamic
+  take key, like text
+  take fallback, like number
+  like number
+
+  firm value, get-field(source, key)
+
+  case is-null(value)
+    back fallback
+
+  flex parsed, fallback
+
+  fork
+    mark unsafe
+    save parsed, to-number(as-number(value))
+
+  halt take
+    take problem
+
+    read problem
+
+    save parsed, fallback
+
+  back parsed
+
+# Serialize `device-lease-payload` into canonical key-ordered
+# JSON text for Ed25519 signing.
+task encode-device-lease-payload
+  take payload, like device-lease-payload
+  like text
+
+  firm root, make-object()
+
+  set-field root
+    'license_identifier'
+    from-text(payload.license-identifier)
+
+  set-field(root, 'product', from-text(payload.product))
+  set-field(root, 'edition', from-text(payload.edition))
+  set-field(root, 'buyer_hash', from-text(payload.buyer-hash))
+  set-field(root, 'device_hash', from-text(payload.device-hash))
+
+  set-field root
+    'seat_number'
+    from-number(to-decimal(payload.seat-number))
+
+  set-field root
+    'maximum_seats'
+    from-number(to-decimal(payload.maximum-seats))
+
+  set-field root
+    'issued_at_unix'
+    from-number(to-decimal(payload.issued-at-unix))
+
+  set-field root
+    'refresh_after_unix'
+    from-number(to-decimal(payload.refresh-after-unix))
+
+  set-field root
+    'expires_at_unix'
+    from-number(to-decimal(payload.expires-at-unix))
+
+  back json-format(root)
+
+# Decode a canonical `BASE-2` device lease payload JSON string.
+task decode-device-lease-payload
+  take raw-json, like text
+  like maybe, like device-lease-payload
+
+  flex parsed, make-object()
+  flex parse-failed, false
+
+  fork
+    mark unsafe
+    save parsed, json-parse(raw-json)
+
+  halt take
+    take problem
+
+    read problem
+
+    save parse-failed, true
+
+  case or(parse-failed, not(is-object(parsed)))
+    back make none
+
+  firm license-id, read-payload-text(parsed, 'license_identifier')
+  firm product, read-payload-text(parsed, 'product')
+  firm edition, read-payload-text(parsed, 'edition')
+  firm buyer-hash, read-payload-text(parsed, 'buyer_hash')
+  firm device-hash, read-payload-text(parsed, 'device_hash')
+  firm seat-number, read-payload-number(parsed, 'seat_number', 1)
+  firm maximum-seats, read-payload-number(parsed, 'maximum_seats', 3)
+  firm issued-at-unix, read-payload-number(parsed, 'issued_at_unix', 0)
+
+  firm refresh-after-unix
+    read-payload-number(parsed, 'refresh_after_unix', 0)
+
+  firm expires-at-unix, read-payload-number(parsed, 'expires_at_unix', 0)
+
+  case
+    or
+      is-equal(license-id, '')
+      is-equal(product, '')
+      is-equal(device-hash, '')
+      is-maximum(expires-at-unix, 0)
+
+    back make none
+
+  back
+    make some
+      bind value
+        make device-lease-payload
+          bind license-identifier, license-id
+          bind product, product
+          bind edition, edition
+          bind buyer-hash, buyer-hash
+          bind device-hash, device-hash
+          bind seat-number, seat-number
+          bind maximum-seats, maximum-seats
+          bind issued-at-unix, issued-at-unix
+          bind refresh-after-unix, refresh-after-unix
+          bind expires-at-unix, expires-at-unix
+
+# Mint a hardware-bound Ed25519 signed offline lease
+# (`BASE-2.<payload>.<signature>`) using a 32-byte signing seed.
+task issue-device-lease
+  take signing-seed, like bytes
+  take payload, like device-lease-payload
+  like text
+
+  firm payload-json, encode-device-lease-payload(payload)
+  firm payload-bytes, bytes-from-text(payload-json)
+  firm signature-bytes, sign-with-seed(signing-seed, payload-bytes)
+
+  case is-unequal(bytes-length(signature-bytes), 64)
+    back ''
+
+  firm encoded-payload, base64-encode-url(payload-bytes)
+  firm encoded-signature, base64-encode-url(signature-bytes)
+
+  back 'BASE-2.{encoded-payload}.{encoded-signature}'
+
+# Helper to construct a rejected `device-lease-verification`.
+task rejected-device-lease, mark private
+  take device-mismatch, like boolean
+  take clock-tampered, like boolean
+  take expired, like boolean
+  take revoked, like boolean
+  take reason, like text
+  like device-lease-verification
+
+  firm missing, like maybe, like device-lease-payload
+    make none
+
+  back
+    make device-lease-verification
+      bind valid, false
+      bind needs-refresh, false
+      bind device-mismatch, device-mismatch
+      bind clock-tampered, clock-tampered
+      bind expired, expired
+      bind revoked, revoked
+      bind payload, missing
+      bind reason, reason
+
+# Verify a hardware-bound Ed25519 `BASE-2` offline device lease
+# enforcing:
+#
+# 1. RFC 8032 Ed25519 signature validity
+# 2. Exact product match (`expected-product` or `all-access`)
+# 3. Revocation list check
+# 4. Constant-time hardware fingerprint match (`expected-device-hash`)
+# 5. Monotonic clock-rollback guard (`last-seen-unix-seconds` with 300s NTP skew)
+# 6. Pre-issue clock sanity and lease expiration check
+task verify-device-lease
+  take public-key, like bytes
+  take lease-token, like text
+  take expected-product, like text
+  take expected-device-hash, like text
+  take current-unix-seconds, like number
+  take last-seen-unix-seconds, like number
+  take revoked-identifiers, like list, like text
+  like device-lease-verification
+
+  firm cleaned, trim(lease-token)
+  firm cleaned-device, trim(expected-device-hash)
+
+  case is-equal(cleaned, '')
+    back
+      rejected-device-lease
+        bind device-mismatch, false
+        bind clock-tampered, false
+        bind expired, false
+        bind revoked, false
+        bind reason, 'device lease is empty'
+
+  case is-equal(cleaned-device, '')
+    back
+      rejected-device-lease
+        bind device-mismatch, true
+        bind clock-tampered, false
+        bind expired, false
+        bind revoked, false
+        bind reason, 'expected hardware device fingerprint is missing'
+
+  firm parts, split(cleaned, '.')
+
+  case is-unequal(parts.length, 3)
+    back
+      rejected-device-lease
+        bind device-mismatch, false
+        bind clock-tampered, false
+        bind expired, false
+        bind revoked, false
+        bind reason, 'device lease format must be BASE-2.<payload>.<signature>'
+
+  case is-unequal(parts.get(0), 'BASE-2')
+    back
+      rejected-device-lease
+        bind device-mismatch, false
+        bind clock-tampered, false
+        bind expired, false
+        bind revoked, false
+        bind reason, 'unsupported device lease version prefix'
+
+  firm payload-result, base64-parse-url(parts.get(1))
+  firm signature-result, base64-parse-url(parts.get(2))
+
+  sift payload-result
+    case none
+      back
+        rejected-device-lease
+          bind device-mismatch, false
+          bind clock-tampered, false
+          bind expired, false
+          bind revoked, false
+          bind reason, 'device lease payload is not valid base64url'
+
+    case some
+      take payload-bytes
+
+      sift signature-result
+        case none
+          back
+            rejected-device-lease
+              bind device-mismatch, false
+              bind clock-tampered, false
+              bind expired, false
+              bind revoked, false
+              bind reason, 'device lease signature is not valid base64url'
+
+        case some
+          take signature-bytes
+
+          firm verified
+            verify-signature(public-key, payload-bytes, signature-bytes)
+
+          case not(verified)
+            back
+              rejected-device-lease
+                bind device-mismatch, false
+                bind clock-tampered, false
+                bind expired, false
+                bind revoked, false
+                bind reason, 'ed25519 device lease signature verification failed'
+
+          sift decode-utf8(payload-bytes)
+            case none
+              back
+                rejected-device-lease
+                  bind device-mismatch, false
+                  bind clock-tampered, false
+                  bind expired, false
+                  bind revoked, false
+                  bind reason, 'device lease payload is not valid utf-8'
+
+            case some
+              take payload-text
+
+              sift decode-device-lease-payload(payload-text)
+                case none
+                  back
+                    rejected-device-lease
+                      bind device-mismatch, false
+                      bind clock-tampered, false
+                      bind expired, false
+                      bind revoked, false
+                      bind reason, 'device lease payload json is malformed'
+
+                case some
+                  take decoded
+
+                  firm product-matches
+                    or
+                      is-equal(decoded.product, expected-product)
+                      is-equal(decoded.product, 'all-access')
+
+                  case not(product-matches)
+                    back
+                      rejected-device-lease
+                        bind device-mismatch, false
+                        bind clock-tampered, false
+                        bind expired, false
+                        bind revoked, false
+                        bind reason, 'device lease is issued for a different product'
+
+                  case revoked-identifiers.contains(decoded.license-identifier)
+                    back
+                      rejected-device-lease
+                        bind device-mismatch, false
+                        bind clock-tampered, false
+                        bind expired, false
+                        bind revoked, true
+                        bind reason, 'device lease has been revoked'
+
+                  firm device-matches
+                    constant-time-equal
+                      bind left, bytes-from-text(decoded.device-hash)
+                      bind right, bytes-from-text(cleaned-device)
+
+                  case not(device-matches)
+                    back
+                      rejected-device-lease
+                        bind device-mismatch, true
+                        bind clock-tampered, false
+                        bind expired, false
+                        bind revoked, false
+                        bind reason
+                          'device lease is bound to a different hardware machine'
+
+                  case
+                    and
+                      is-above(last-seen-unix-seconds, 0)
+                      is-below(add(current-unix-seconds, 300), last-seen-unix-seconds)
+
+                    back
+                      rejected-device-lease
+                        bind device-mismatch, false
+                        bind clock-tampered, true
+                        bind expired, false
+                        bind revoked, false
+                        bind reason
+                          'system clock moved backward past last verified timestamp'
+
+                  case is-above(decoded.issued-at-unix, add(current-unix-seconds, 300))
+                    back
+                      rejected-device-lease
+                        bind device-mismatch, false
+                        bind clock-tampered, true
+                        bind expired, false
+                        bind revoked, false
+                        bind reason
+                          'system clock predates device lease issue timestamp'
+
+                  case is-above(current-unix-seconds, decoded.expires-at-unix)
+                    back
+                      rejected-device-lease
+                        bind device-mismatch, false
+                        bind clock-tampered, false
+                        bind expired, true
+                        bind revoked, false
+                        bind reason
+                          'offline device lease expired; sign in on base.surf to refresh'
+
+                  firm should-refresh
+                    is-above(current-unix-seconds, decoded.refresh-after-unix)
+
+                  back
+                    make device-lease-verification
+                      bind valid, true
+                      bind needs-refresh, should-refresh
+                      bind device-mismatch, false
+                      bind clock-tampered, false
+                      bind expired, false
+                      bind revoked, false
+                      bind payload, make some, bind value, decoded
+                      bind reason, 'verified'
+
+# Evaluate whether adding a new active record is allowed under
+# the free allowance or a verified `BASE-2` hardware-bound
+# offline device lease.
+task evaluate-free-or-lease-allowance
+  take active-count, like number
+  take free-limit, like number
+  take verification, like device-lease-verification
+  like license-allowance
+
+  case verification.valid
+    back
+      make license-allowance
+        bind allowed, true
+        bind remaining-free, -1
+        bind requires-upgrade, false
+        bind reason, 'hardware-bound license lease active'
+
+  case is-below(active-count, free-limit)
+    firm remaining, subtract(free-limit, active-count)
+
+    back
+      make license-allowance
+        bind allowed, true
+        bind remaining-free, remaining
+        bind requires-upgrade, false
+        bind reason, 'within free allowance'
+
+  back
+    make license-allowance
+      bind allowed, false
+      bind remaining-free, 0
+      bind requires-upgrade, true
+      bind reason
+        'free allowance reached; sign in with base.surf to activate this device'
