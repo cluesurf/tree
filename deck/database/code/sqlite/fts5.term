@@ -1,0 +1,508 @@
+# First-class SQLite FTS5 full-text search, safe query
+# sanitization, BM25 ranking, and highlight snippets over
+# `@tree/database/sqlite/base`.
+mark stable
+
+load @term/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name byte-length
+  find slice, name slice-bytes
+  find to-text, name bytes-to-text
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find write-text
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/text
+  find lower
+  find replace-all
+  find rune-count
+  find trim
+
+load ../value
+  find sql-number
+  find sql-param
+  find sql-row
+  find sql-text
+
+load ./base
+  find sqlite-db
+
+load ./migration
+  find quote-sqlite-identifier
+
+# Virtual table specification for a SQLite FTS5 index.
+form fts5-table-specification
+  link table-name, like text
+  link columns, like list, like text
+
+  link tokenizer, like text
+    fall 'unicode61'
+
+# One BM25-ranked full-text hit returned by SQLite FTS5.
+form fts5-search-hit
+  link document-identifier, like text
+  link title, like text
+  link snippet, like text
+  link score, like float
+
+# Return true when a Unicode code point is ASCII alphanumeric or
+# an extended non-ASCII word character safe inside an FTS5
+# token.
+task is-safe-fts5-code, mark private
+  take code-point, like number
+  like boolean
+
+  firm is-digit
+    and
+      is-minimum(code-point, 48)
+      is-maximum(code-point, 57)
+
+  case is-digit
+    back true
+
+  firm is-upper
+    and
+      is-minimum(code-point, 65)
+      is-maximum(code-point, 90)
+
+  case is-upper
+    back true
+
+  firm is-lower
+    and
+      is-minimum(code-point, 97)
+      is-maximum(code-point, 122)
+
+  case is-lower
+    back true
+  case is-equal(code-point, 95)
+    back true
+
+  back is-minimum(code-point, 128)
+
+# Extract safe FTS5 word tokens in a single O(N) UTF-8 byte
+# pass. ASCII punctuation/operators split tokens; all UTF-8
+# multi-byte bytes (>= 128) stay intact inside tokens.
+task extract-fts5-tokens, mark private
+  take raw-query, like text
+  like list, like text
+
+  flex tokens, like list, like text
+    make list
+
+  firm trimmed, trim(raw-query)
+
+  case is-equal(trimmed, '')
+    back tokens
+
+  firm raw, bytes-from-text(trimmed)
+  firm total, byte-length(raw)
+
+  flex index, 0
+  flex token-start, -1
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw, index, 0)
+
+    fork
+      case is-safe-fts5-code(octet)
+        case is-below(token-start, 0)
+          save token-start, index
+      miss
+        case is-minimum(token-start, 0)
+          tokens.push(bytes-to-text(slice-bytes(raw, token-start, index)))
+
+          save token-start, -1
+
+    save index, add(index, 1)
+
+  case is-minimum(token-start, 0)
+    tokens.push(bytes-to-text(slice-bytes(raw, token-start, total)))
+
+  back tokens
+
+# Sanitize arbitrary user search input into safe quoted FTS5
+# prefix terms (`"token"*`) so punctuation, quotes, or operator
+# keywords (`NOT`, `NEAR`, `OR`, `AND`) never cause syntax
+# errors or column-prefix injection.
+task sanitize-fts5-query
+  take raw-query, like text
+  like text
+
+  firm tokens, extract-fts5-tokens(raw-query)
+
+  flex terms, like list, like text
+    make list
+
+  walk tokens
+    take token
+
+    terms.push('"{token}"*')
+
+  back join(terms, ' ')
+
+# Return true for common English filler words excluded from
+# natural-language question matching.
+task is-search-stop-word, mark private
+  take token, like text
+  like boolean
+
+  sift token
+    case 'a'
+      back true
+    case 'an'
+      back true
+    case 'the'
+      back true
+    case 'about'
+      back true
+    case 'and'
+      back true
+    case 'are'
+      back true
+    case 'at'
+      back true
+    case 'did'
+      back true
+    case 'do'
+      back true
+    case 'for'
+      back true
+    case 'from'
+      back true
+    case 'had'
+      back true
+    case 'have'
+      back true
+    case 'how'
+      back true
+    case 'in'
+      back true
+    case 'is'
+      back true
+    case 'me'
+      back true
+    case 'of'
+      back true
+    case 'on'
+      back true
+    case 'or'
+      back true
+    case 'tell'
+      back true
+    case 'that'
+      back true
+    case 'this'
+      back true
+    case 'time'
+      back true
+    case 'to'
+      back true
+    case 'was'
+      back true
+    case 'what'
+      back true
+    case 'when'
+      back true
+    case 'why'
+      back true
+    case 'with'
+      back true
+    case 'you'
+      back true
+    case 'your'
+      back true
+    miss back false
+
+# Sanitize a natural-language question into a safe BM25 `OR`
+# FTS5 query by removing short stop words so documents matching
+# the most substantive terms rank highest.
+task sanitize-fts5-any-query
+  take raw-query, like text
+  like text
+
+  firm tokens, extract-fts5-tokens(raw-query)
+
+  flex terms, like list, like text
+    make list
+
+  walk tokens
+    take raw-token
+
+    firm token, lower(raw-token)
+
+    case
+      and
+        is-minimum(rune-count(token), 3)
+        not(is-search-stop-word(token))
+
+      terms.push('"{token}"*')
+
+  case is-equal(terms.length, 0)
+    back sanitize-fts5-query(raw-query)
+
+  back join(terms, ' OR ')
+
+# Build a
+# `CREATE VIRTUAL TABLE IF NOT EXISTS ... USING fts5(...)`
+# statement using `@term/base/lace/sink` and identifier quoting.
+task build-fts5-create-sql
+  take specification, like fts5-table-specification
+  like text
+
+  firm sink, make-text-sink()
+  firm quoted-table, quote-sqlite-identifier(specification.table-name)
+
+  write-text(sink, 'CREATE VIRTUAL TABLE IF NOT EXISTS ')
+  write-text(sink, quoted-table)
+  write-text(sink, ' USING fts5(')
+
+  flex index, 0
+  firm total, specification.columns.length
+
+  walk case, is-below(index, total)
+    case is-above(index, 0)
+      write-text(sink, ', ')
+
+    firm column-name, specification.columns.get(index)
+
+    write-text(sink, quote-sqlite-identifier(column-name))
+
+    save index, add(index, 1)
+
+  firm safe-tokenizer, replace-all(specification.tokenizer, '\'', '\'\'')
+
+  write-text(sink, ', tokenize=\'')
+  write-text(sink, safe-tokenizer)
+  write-text(sink, '\')')
+
+  back finish-text(sink)
+
+# Create the FTS5 virtual table on `database` if it does not
+# already exist.
+task ensure-fts5-table
+  take database, like sqlite-db
+  take specification, like fts5-table-specification
+  like void
+
+  firm ddl, build-fts5-create-sql(specification)
+
+  flex empty, like list, like sql-param
+    make list
+
+  database.run(ddl, empty)
+
+# Remove every indexed FTS5 row matching `document-identifier`.
+task delete-fts5-document
+  take database, like sqlite-db
+  take table-name, like text
+  take identifier-column, like text
+  take document-identifier, like text
+  like void
+
+  firm quoted-table, quote-sqlite-identifier(table-name)
+  firm quoted-column, quote-sqlite-identifier(identifier-column)
+  firm sql, 'DELETE FROM {quoted-table} WHERE {quoted-column} = ?'
+
+  flex parameters, like list, like sql-param
+    make list
+
+  parameters.push(sql-text(document-identifier))
+  database.run(sql, parameters)
+
+# Replace an indexed FTS5 document cleanly (delete prior entry
+# for `document-identifier`, then insert bound column values).
+task upsert-fts5-document
+  take database, like sqlite-db
+  take table-name, like text
+  take identifier-column, like text
+  take document-identifier, like text
+  take columns, like list, like text
+  take values, like list, like text
+  like void
+
+  delete-fts5-document
+    bind database, database
+    bind table-name, table-name
+    bind identifier-column, identifier-column
+    bind document-identifier, document-identifier
+
+  firm sink, make-text-sink()
+  firm quoted-table, quote-sqlite-identifier(table-name)
+
+  write-text(sink, 'INSERT INTO ')
+  write-text(sink, quoted-table)
+  write-text(sink, ' (')
+
+  flex column-index, 0
+  firm column-total, columns.length
+
+  walk case, is-below(column-index, column-total)
+    case is-above(column-index, 0)
+      write-text(sink, ', ')
+
+    write-text(sink, quote-sqlite-identifier(columns.get(column-index)))
+
+    save column-index, add(column-index, 1)
+
+  write-text(sink, ') VALUES (')
+
+  flex value-index, 0
+
+  flex parameters, like list, like sql-param
+    make list
+
+  walk case, is-below(value-index, column-total)
+    case is-above(value-index, 0)
+      write-text(sink, ', ')
+
+    write-text(sink, '?')
+
+    fork
+      case is-below(value-index, values.length)
+        parameters.push(sql-text(values.get(value-index)))
+      miss
+        parameters.push(sql-text(''))
+
+    save value-index, add(value-index, 1)
+
+  write-text(sink, ')')
+  database.run(finish-text(sink), parameters)
+
+# Read a text column from `row` with an empty-string fallback.
+task row-text-or-empty, mark private
+  take row, like sql-row
+  take column-name, like text
+  like text
+
+  sift row.get-text(column-name)
+    case some
+      take value
+      back value
+    case none
+      back ''
+
+# Read a float score column from `row` with `0.0` fallback.
+task row-float-or-zero, mark private
+  take row, like sql-row
+  take column-name, like text
+  like float
+
+  sift row.get-float(column-name)
+    case some
+      take value
+      back value
+    case none
+      back 0.0
+
+# Execute an already-sanitized FTS5 MATCH expression with BM25
+# ranking and snippet extraction.
+task run-fts5-bm25-match, mark private
+  take database, like sqlite-db
+  take table-name, like text
+  take identifier-column, like text
+  take title-column, like text
+  take snippet-column-index, like number
+  take match-expression, like text
+  take maximum-results, like number
+  like list, like fts5-search-hit
+
+  flex hits, like list, like fts5-search-hit
+    make list
+
+  case is-equal(match-expression, '')
+    back hits
+
+  firm quoted-table, quote-sqlite-identifier(table-name)
+  firm quoted-id, quote-sqlite-identifier(identifier-column)
+  firm quoted-title, quote-sqlite-identifier(title-column)
+  firm sink, make-text-sink()
+
+  write-text(sink, 'SELECT ')
+  write-text(sink, quoted-id)
+  write-text(sink, ' AS doc_id, ')
+  write-text(sink, quoted-title)
+  write-text(sink, ' AS doc_title, snippet(')
+  write-text(sink, quoted-table)
+  write-text(sink, ', {snippet-column-index}, \'[\', \']\', \'...\', 24)')
+  write-text(sink, ' AS doc_snippet, bm25(')
+  write-text(sink, quoted-table)
+  write-text(sink, ') AS doc_score FROM ')
+  write-text(sink, quoted-table)
+  write-text(sink, ' WHERE ')
+  write-text(sink, quoted-table)
+  write-text(sink, ' MATCH ? ORDER BY doc_score LIMIT ?')
+
+  flex parameters, like list, like sql-param
+    make list
+
+  parameters.push(sql-text(match-expression))
+  parameters.push(sql-number(maximum-results))
+
+  firm rows, database.query-all(finish-text(sink), parameters)
+
+  walk rows
+    take row
+
+    hits.push
+      make fts5-search-hit
+        bind document-identifier, row-text-or-empty(row, 'doc_id')
+        bind title, row-text-or-empty(row, 'doc_title')
+        bind snippet, row-text-or-empty(row, 'doc_snippet')
+        bind score, row-float-or-zero(row, 'doc_score')
+
+  back hits
+
+# Run a BM25-ranked SQLite FTS5 query with highlight snippets
+# (`[match]`) and safe query sanitization.
+task search-fts5-bm25
+  take database, like sqlite-db
+  take table-name, like text
+  take identifier-column, like text
+  take title-column, like text
+  take snippet-column-index, like number
+  take raw-query, like text
+  take maximum-results, like number
+    fall 20
+  like list, like fts5-search-hit
+
+  back
+    run-fts5-bm25-match
+      bind database, database
+      bind table-name, table-name
+      bind identifier-column, identifier-column
+      bind title-column, title-column
+      bind snippet-column-index, snippet-column-index
+      bind match-expression, sanitize-fts5-query(raw-query)
+      bind maximum-results, maximum-results
+
+# Run a natural-language BM25-ranked SQLite FTS5 query (`OR`
+# over substantive non-stop-word tokens) for interview debriefs
+# and question matching.
+task search-fts5-any-bm25
+  take database, like sqlite-db
+  take table-name, like text
+  take identifier-column, like text
+  take title-column, like text
+  take snippet-column-index, like number
+  take raw-query, like text
+  take maximum-results, like number
+    fall 20
+  like list, like fts5-search-hit
+
+  back
+    run-fts5-bm25-match
+      bind database, database
+      bind table-name, table-name
+      bind identifier-column, identifier-column
+      bind title-column, title-column
+      bind snippet-column-index, snippet-column-index
+      bind match-expression, sanitize-fts5-any-query(raw-query)
+      bind maximum-results, maximum-results

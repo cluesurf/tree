@@ -1,0 +1,382 @@
+# Pure-Term Stripe Checkout form encoder, constant-time
+# HMAC-SHA256 webhook signature verifier (300-second replay
+# window), and signed R2 download lock token codec
+# (`lock.land.base.surf/?lock=`).
+mark stable
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+
+load @term/base/cryptography/hmac
+  find hmac-algorithm
+  find hmac-sync
+  find is-equal-secret
+
+load @term/base/encoding/hex
+  find encode, name hex-encode
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find replace-all
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+
+# Parsed `Stripe-Signature` header (`t=<unix>,v1=<hex>`).
+form stripe-signature-header
+  link timestamp-seconds, like number
+  link signatures, like list, like text
+
+# Verification result for an incoming Stripe webhook delivery.
+form stripe-webhook-verification
+  link valid, like boolean
+  link timestamp-seconds, like number
+  link reason, like text
+
+# One-time Stripe Checkout session request fields.
+form stripe-checkout-request
+  link product-name, like text
+  link product-description, like text
+  link unit-amount-cents, like number
+
+  link currency, like text
+    fall 'usd'
+
+  link success-url, like text
+  link cancel-url, like text
+  link product-slug, like text
+  link site-host, like text
+
+  link allow-promotion-codes, like boolean
+    fall true
+
+  link require-terms-consent, like boolean
+    fall true
+
+# Parsed signed download lock token (`<expires>.<hmac-hex>`).
+form download-lock-verification
+  link valid, like boolean
+  link expires-unix-seconds, like number
+  link reason, like text
+
+# Parse a `Stripe-Signature` header into its timestamp and `v1`
+# hex signature candidates.
+task parse-stripe-signature
+  take header-value, like text
+  like stripe-signature-header
+
+  flex timestamp, 0
+
+  flex signatures, like list, like text
+    make list
+
+  firm parts, split(header-value, ',')
+
+  walk parts
+    take segment
+
+    firm cleaned, trim(segment)
+
+    fork
+      case starts-with(cleaned, 't=')
+        firm raw-timestamp, substring(cleaned, 2, cleaned.length)
+
+        fork
+          mark unsafe
+          save timestamp, parse-integer(raw-timestamp, 10)
+
+        halt take
+          take problem
+
+          read problem
+
+          save timestamp, 0
+      case starts-with(cleaned, 'v1=')
+        firm sig, trim(substring(cleaned, 3, cleaned.length))
+
+        case is-unequal(sig, '')
+          signatures.push(sig)
+
+  back
+    make stripe-signature-header
+      bind timestamp-seconds, timestamp
+      bind signatures, signatures
+
+# Compute the lowercase hex HMAC-SHA256 tag for a Stripe webhook
+# signed payload (`<timestamp>.<raw-body>`).
+task compute-stripe-signature
+  take signing-secret, like text
+  take timestamp-seconds, like number
+  take raw-body, like text
+  like text
+
+  firm signed-payload, '{timestamp-seconds}.{raw-body}'
+
+  firm tag-bytes
+    hmac-sync
+      bind key, bytes-from-text(signing-secret)
+      bind data, bytes-from-text(signed-payload)
+      bind algorithm, make hmac-algorithm.sha-256
+
+  back hex-encode(tag-bytes)
+
+# Verify an incoming Stripe webhook delivery in constant time
+# with replay-window enforcement (default 300 seconds).
+task verify-stripe-webhook
+  take raw-body, like text
+  take signature-header, like text
+  take signing-secret, like text
+  take current-unix-seconds, like number
+  take tolerance-seconds, like number
+    fall 300
+  like stripe-webhook-verification
+
+  case is-equal(trim(signing-secret), '')
+    back
+      make stripe-webhook-verification
+        bind valid, false
+        bind timestamp-seconds, 0
+        bind reason, 'missing stripe webhook signing secret'
+
+  firm parsed, parse-stripe-signature(signature-header)
+
+  case is-maximum(parsed.timestamp-seconds, 0)
+    back
+      make stripe-webhook-verification
+        bind valid, false
+        bind timestamp-seconds, 0
+        bind reason, 'missing or invalid stripe signature timestamp'
+
+  case is-equal(parsed.signatures.length, 0)
+    back
+      make stripe-webhook-verification
+        bind valid, false
+        bind timestamp-seconds, parsed.timestamp-seconds
+        bind reason, 'missing v1 stripe signature'
+
+  firm age, subtract(current-unix-seconds, parsed.timestamp-seconds)
+
+  firm absolute-age
+    fork
+      case is-below(age, 0)
+        subtract(0, age)
+      miss
+        age
+
+  case is-above(absolute-age, tolerance-seconds)
+    back
+      make stripe-webhook-verification
+        bind valid, false
+        bind timestamp-seconds, parsed.timestamp-seconds
+        bind reason, 'stripe webhook timestamp outside replay tolerance window'
+
+  firm expected-hex
+    compute-stripe-signature
+      bind signing-secret, signing-secret
+      bind timestamp-seconds, parsed.timestamp-seconds
+      bind raw-body, raw-body
+
+  firm expected-bytes, bytes-from-text(expected-hex)
+  flex matched, false
+
+  walk parsed.signatures
+    take candidate
+
+    case is-equal-secret(expected-bytes, bytes-from-text(candidate))
+      save matched, true
+
+  case matched
+    back
+      make stripe-webhook-verification
+        bind valid, true
+        bind timestamp-seconds, parsed.timestamp-seconds
+        bind reason, 'verified'
+
+  back
+    make stripe-webhook-verification
+      bind valid, false
+      bind timestamp-seconds, parsed.timestamp-seconds
+      bind reason, 'stripe signature mismatch'
+
+# Percent-encode a single form value for
+# `application/x-www-form-urlencoded`.
+task encode-form-component, mark private
+  take raw-text, like text
+  like text
+
+  flex value, replace-all(raw-text, '%', '%25')
+  save value, replace-all(value, '&', '%26')
+  save value, replace-all(value, '=', '%3D')
+  save value, replace-all(value, '+', '%2B')
+  save value, replace-all(value, ' ', '%20')
+  save value, replace-all(value, '?', '%3F')
+  save value, replace-all(value, '#', '%23')
+  save value, replace-all(value, ':', '%3A')
+  save value, replace-all(value, '/', '%2F')
+
+  back value
+
+# Append a `key=value` form pair onto `sink`.
+task write-form-pair, mark private
+  take sink, like text-sink
+  take is-first, like boolean
+  take key, like text
+  take value, like text
+  like void
+
+  case not(is-first)
+    write-text(sink, '&')
+
+  write-text(sink, encode-form-component(key))
+  write-text(sink, '=')
+  write-text(sink, encode-form-component(value))
+
+# Encode a one-time Stripe Checkout Session creation request
+# (`POST /v1/checkout/sessions`, `mode=payment`) using
+# `lace/sink`.
+task encode-stripe-checkout-form
+  take request, like stripe-checkout-request
+  like text
+
+  firm sink, make-text-sink()
+
+  write-form-pair(sink, true, 'mode', 'payment')
+  write-form-pair(sink, false, 'line_items[0][quantity]', '1')
+
+  write-form-pair sink
+    false
+    'line_items[0][price_data][currency]'
+    request.currency
+
+  write-form-pair
+    bind sink, sink
+    bind is-first, false
+    bind key, 'line_items[0][price_data][unit_amount]'
+    bind value, '{request.unit-amount-cents}'
+
+  write-form-pair
+    bind sink, sink
+    bind is-first, false
+    bind key, 'line_items[0][price_data][product_data][name]'
+    bind value, request.product-name
+
+  write-form-pair
+    bind sink, sink
+    bind is-first, false
+    bind key, 'line_items[0][price_data][product_data][description]'
+    bind value, request.product-description
+
+  write-form-pair(sink, false, 'success_url', request.success-url)
+  write-form-pair(sink, false, 'cancel_url', request.cancel-url)
+  write-form-pair(sink, false, 'metadata[kind]', 'base_app_license')
+  write-form-pair(sink, false, 'metadata[site]', request.site-host)
+
+  write-form-pair sink
+    false
+    'metadata[product_slug]'
+    request.product-slug
+
+  case request.allow-promotion-codes
+    write-form-pair(sink, false, 'allow_promotion_codes', 'true')
+
+  case request.require-terms-consent
+    write-form-pair sink
+      false
+      'consent_collection[terms_of_service]'
+      'required'
+
+  back finish-text(sink)
+
+# Mint a time-limited HMAC-SHA256 signed download lock token
+# (`<expires>.<hmac-hex>`) for private `lock.land.base.surf` R2
+# binary downloads.
+task sign-download-lock
+  take lock-secret, like text
+  take lock-key, like text
+  take expires-unix-seconds, like number
+  like text
+
+  firm payload, '{lock-key}:{expires-unix-seconds}'
+
+  firm tag-bytes
+    hmac-sync
+      bind key, bytes-from-text(lock-secret)
+      bind data, bytes-from-text(payload)
+      bind algorithm, make hmac-algorithm.sha-256
+
+  firm tag-hex, hex-encode(tag-bytes)
+  back '{expires-unix-seconds}.{tag-hex}'
+
+# Verify a `lock.land.base.surf` `?lock=` download token in
+# constant time and reject expired tokens.
+task verify-download-lock
+  take lock-secret, like text
+  take lock-key, like text
+  take token, like text
+  take current-unix-seconds, like number
+  like download-lock-verification
+
+  firm parts, split(trim(token), '.')
+
+  case is-unequal(parts.length, 2)
+    back
+      make download-lock-verification
+        bind valid, false
+        bind expires-unix-seconds, 0
+        bind reason, 'malformed download lock token'
+
+  flex expires, 0
+
+  fork
+    mark unsafe
+    save expires, parse-integer(parts.get(0), 10)
+
+  halt take
+    take problem
+
+    read problem
+
+    save expires, 0
+
+  case is-maximum(expires, 0)
+    back
+      make download-lock-verification
+        bind valid, false
+        bind expires-unix-seconds, 0
+        bind reason, 'invalid expiration timestamp'
+
+  case is-above(current-unix-seconds, expires)
+    back
+      make download-lock-verification
+        bind valid, false
+        bind expires-unix-seconds, expires
+        bind reason, 'download lock token expired'
+
+  firm expected, sign-download-lock(lock-secret, lock-key, expires)
+
+  firm matched
+    is-equal-secret(bytes-from-text(expected), bytes-from-text(trim(token)))
+
+  case matched
+    back
+      make download-lock-verification
+        bind valid, true
+        bind expires-unix-seconds, expires
+        bind reason, 'verified'
+
+  back
+    make download-lock-verification
+      bind valid, false
+      bind expires-unix-seconds, expires
+      bind reason, 'download lock signature mismatch'

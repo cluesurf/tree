@@ -1,0 +1,884 @@
+# End-to-end verification suite for Wave 1B local-first Tree
+# primitives: SQLite FTS5 BM25, local Ollama provider preset,
+# offline Ed25519 buy-once licenses, Stripe webhook + signed R2
+# download locks, and confined Markdown + SQLite/FTS5 local
+# vault.
+load @term/base/bytes
+  find from-byte-list
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/list
+  find list
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/text
+  find contains
+
+load @term/base/uuid
+  find version4
+
+load @tree/database/sqlite/base
+  find open-sqlite
+
+load @tree/database/sqlite/fts5
+  find build-fts5-create-sql
+  find ensure-fts5-table
+  find fts5-table-specification
+  find sanitize-fts5-query
+  find search-fts5-bm25
+  find upsert-fts5-document
+
+load @tree/provider/intelligence/ollama
+  find decode-ollama-tags
+  find ollama-endpoint
+  find ollama-tags-url
+
+load @tree/provider/stripe/webhook
+  find compute-stripe-signature
+  find encode-stripe-checkout-form
+  find sign-download-lock
+  find stripe-checkout-request
+  find verify-download-lock
+  find verify-stripe-webhook
+
+load @tree/security/license
+  find compute-device-fingerprint-hash
+  find compute-pkce-s256-challenge
+  find derive-license-public-key
+  find device-lease-payload
+  find evaluate-free-or-lease-allowance
+  find evaluate-free-or-licensed-allowance
+  find issue-device-lease
+  find issue-license-key
+  find license-payload
+  find verify-device-lease
+  find verify-license-key
+  find verify-pkce-s256
+
+load @tree/workspace/vault
+  find classify-managed-file
+  find close-local-vault
+  find export-vault-snapshot-json
+  find find-vault-entity
+  find format-managed-markdown
+  find format-vault-markdown
+  find get-vault-app-state
+  find is-document-allowed-for-policy
+  find is-document-cloud-safe
+  find list-incoming-links
+  find list-outgoing-links
+  find list-vault-entities
+  find managed-file-status
+  find open-local-vault
+  find parse-vault-markdown
+  find read-vault-data-version
+  find read-vault-document
+  find search-vault-documents
+  find search-vault-scoped
+  find set-vault-app-state
+  find upsert-vault-document-lossless
+  find upsert-vault-link
+  find vault-document
+  find vault-field
+  find vault-link-record
+  find vault-scope-policy
+  find write-vault-document
+  find write-vault-document-cas
+
+task make-test-seed, mark private
+  like bytes
+
+  flex raw, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, 32)
+    raw.push(add(index, 7))
+
+    save index, add(index, 1)
+
+  back from-byte-list(raw)
+
+test 'SQLite FTS5 sanitizes unsafe queries and returns BM25 hits'
+  firm safe-query
+    sanitize-fts5-query('system-design "distributed" NOT hack:foo')
+
+  want contains(safe-query, '"system"*')
+  want contains(safe-query, '"design"*')
+  want contains(safe-query, '"distributed"*')
+  want not(contains(safe-query, ':'))
+
+  firm database, open-sqlite(':memory:')
+
+  flex columns, like list, like text
+    make list
+
+  columns.push('id')
+  columns.push('title')
+  columns.push('body')
+
+  firm spec
+    make fts5-table-specification
+      bind table-name, 'career_docs'
+      bind columns, columns
+      bind tokenizer, 'unicode61'
+
+  want contains(build-fts5-create-sql(spec), 'USING fts5')
+
+  ensure-fts5-table(database, spec)
+
+  flex values-one, like list, like text
+    make list
+
+  values-one.push('story-1')
+  values-one.push('Product Manager Disagreement')
+  values-one.push 'Resolved scope disagreement with product manager by shipping phased rollout metrics.'
+
+  upsert-fts5-document
+    bind database, database
+    bind table-name, 'career_docs'
+    bind identifier-column, 'id'
+    bind document-identifier, 'story-1'
+    bind columns, columns
+    bind values, values-one
+
+  flex values-two, like list, like text
+    make list
+
+  values-two.push('story-2')
+  values-two.push('Latency Optimization')
+  values-two.push 'Cut p99 API latency from 420ms to 38ms with connection pooling.'
+
+  upsert-fts5-document
+    bind database, database
+    bind table-name, 'career_docs'
+    bind identifier-column, 'id'
+    bind document-identifier, 'story-2'
+    bind columns, columns
+    bind values, values-two
+
+  firm hits
+    search-fts5-bm25
+      bind database, database
+      bind table-name, 'career_docs'
+      bind identifier-column, 'id'
+      bind title-column, 'title'
+      bind snippet-column-index, 2
+      bind raw-query, 'disagreement manager'
+      bind maximum-results, 5
+
+  want is-equal(hits.length, 1)
+  want is-equal(hits.get(0).document-identifier, 'story-1')
+  want contains(hits.get(0).snippet, '[disagreement]')
+
+  database.close()
+
+test 'Ollama provider preset resolves /api/tags and decodes installed models'
+  firm endpoint, ollama-endpoint('qwen2.5:14b')
+
+  want is-equal(endpoint.base-url, 'http://127.0.0.1:11434/v1')
+  want
+    is-equal(ollama-tags-url(endpoint), 'http://127.0.0.1:11434/api/tags')
+
+  firm sample-tags
+    text
+      {"models":[{"name":"qwen2.5:14b","size":9000000000,"modified_at":"2026-12-21T10:00:00Z","details":{"family":"qwen2","parameter_size":"14B","quantization_level":"Q4_K_M"}}]}
+
+  firm models, decode-ollama-tags(sample-tags)
+
+  want is-equal(models.length, 1)
+  want is-equal(models.get(0).name, 'qwen2.5:14b')
+  want is-equal(models.get(0).parameter-size, '14B')
+
+test 'Offline Ed25519 license keys sign, verify, reject tamper, and gate free allowance'
+  firm seed, make-test-seed()
+  firm public-key, derive-license-public-key(seed)
+
+  firm payload
+    make license-payload
+      bind license-identifier, 'lic-0001'
+      bind product, 'interview'
+      bind edition, 'lifetime'
+      bind issued-at, '2026-12-21T12:00:00Z'
+      bind buyer-hash, 'sha256:buyer-demo'
+      bind maximum-seats, 1
+
+  firm key, issue-license-key(seed, payload)
+
+  flex empty-revocations, like list, like text
+    make list
+
+  firm verified
+    verify-license-key
+      bind public-key, public-key
+      bind license-key, key
+      bind expected-product, 'interview'
+      bind revoked-identifiers, empty-revocations
+
+  want verified.valid
+
+  firm wrong-product
+    verify-license-key
+      bind public-key, public-key
+      bind license-key, key
+      bind expected-product, 'garden'
+      bind revoked-identifiers, empty-revocations
+
+  want not(wrong-product.valid)
+
+  firm tampered
+    verify-license-key
+      bind public-key, public-key
+      bind license-key, '{key}x'
+      bind expected-product, 'interview'
+      bind revoked-identifiers, empty-revocations
+
+  want not(tampered.valid)
+
+  flex revoked, like list, like text
+    make list
+
+  revoked.push('lic-0001')
+
+  firm revoked-check
+    verify-license-key
+      bind public-key, public-key
+      bind license-key, key
+      bind expected-product, 'interview'
+      bind revoked-identifiers, revoked
+
+  want not(revoked-check.valid)
+
+  firm free-first
+    evaluate-free-or-licensed-allowance(0, 1, wrong-product)
+
+  firm free-second
+    evaluate-free-or-licensed-allowance(1, 1, wrong-product)
+
+  firm licensed-second
+    evaluate-free-or-licensed-allowance(5, 1, verified)
+
+  want free-first.allowed
+  want not(free-second.allowed)
+  want free-second.requires-upgrade
+  want licensed-second.allowed
+  want not(licensed-second.requires-upgrade)
+
+test 'PKCE S256 and BASE-2 hardware-bound Ed25519 device leases defeat copying, clock rollback, tampering, expiry, and revocation'
+  # RFC 7636 Appendix B test vector: verifier -> S256 challenge.
+  firm verifier, 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'
+  firm challenge, compute-pkce-s256-challenge(verifier)
+
+  want is-equal(challenge, 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM')
+  want verify-pkce-s256(verifier, challenge)
+  want
+    not
+      verify-pkce-s256('wrong-verifier-with-43-valid-characters-12345', challenge)
+  want is-equal(compute-pkce-s256-challenge('too-short'), '')
+
+  # Domain-separated salted hardware fingerprint hash.
+  firm laptop-a
+    compute-device-fingerprint-hash
+      bind hardware-identifier, 'IOPlatformUUID-AAA-1111'
+      bind product, 'interview'
+      bind domain-salt, 'base.surf'
+
+  firm laptop-b
+    compute-device-fingerprint-hash
+      bind hardware-identifier, 'IOPlatformUUID-BBB-2222'
+      bind product, 'interview'
+      bind domain-salt, 'base.surf'
+
+  want contains(laptop-a, 'dev-sha256:')
+  want is-unequal(laptop-a, laptop-b)
+
+  firm seed, make-test-seed()
+  firm public-key, derive-license-public-key(seed)
+  firm issued-at, 1798000000
+  firm refresh-after, add(issued-at, 604800)
+  firm expires-at, add(issued-at, 2592000)
+
+  firm lease-token
+    issue-device-lease
+      bind signing-seed, seed
+      bind payload
+        make device-lease-payload
+          bind license-identifier, 'lease-0001'
+          bind product, 'interview'
+          bind edition, 'lifetime'
+          bind buyer-hash, 'sha256:buyer-demo'
+          bind device-hash, laptop-a
+          bind seat-number, 1
+          bind maximum-seats, 3
+          bind issued-at-unix, issued-at
+          bind refresh-after-unix, refresh-after
+          bind expires-at-unix, expires-at
+
+  want contains(lease-token, 'BASE-2.')
+
+  flex empty-revocations, like list, like text
+    make list
+
+  # Valid offline verification on laptop A (within first 7 days:
+  # no refresh needed).
+  firm valid-fresh
+    verify-device-lease
+      bind public-key, public-key
+      bind lease-token, lease-token
+      bind expected-product, 'interview'
+      bind expected-device-hash, laptop-a
+      bind current-unix-seconds, add(issued-at, 86400)
+      bind last-seen-unix-seconds, issued-at
+      bind revoked-identifiers, empty-revocations
+
+  want valid-fresh.valid
+  want not(valid-fresh.needs-refresh)
+  want not(valid-fresh.device-mismatch)
+  want not(valid-fresh.clock-tampered)
+
+  # After 8 days offline: still valid, signals silent background
+  # refresh.
+  firm valid-refresh-due
+    verify-device-lease
+      bind public-key, public-key
+      bind lease-token, lease-token
+      bind expected-product, 'interview'
+      bind expected-device-hash, laptop-a
+      bind current-unix-seconds, add(issued-at, 691200)
+      bind last-seen-unix-seconds, add(issued-at, 86400)
+      bind revoked-identifiers, empty-revocations
+
+  want valid-refresh-due.valid
+  want valid-refresh-due.needs-refresh
+
+  # Attack 1: Copying the signed lease file to Laptop B fails
+  # immediately.
+  firm copied-to-laptop-b
+    verify-device-lease
+      bind public-key, public-key
+      bind lease-token, lease-token
+      bind expected-product, 'interview'
+      bind expected-device-hash, laptop-b
+      bind current-unix-seconds, add(issued-at, 86400)
+      bind last-seen-unix-seconds, 0
+      bind revoked-identifiers, empty-revocations
+
+  want not(copied-to-laptop-b.valid)
+  want copied-to-laptop-b.device-mismatch
+
+  # Attack 2: Rolling the OS clock backward 2 hours past
+  # last_seen fails immediately.
+  firm clock-rollback
+    verify-device-lease
+      bind public-key, public-key
+      bind lease-token, lease-token
+      bind expected-product, 'interview'
+      bind expected-device-hash, laptop-a
+      bind current-unix-seconds, add(issued-at, 10000)
+      bind last-seen-unix-seconds, add(issued-at, 50000)
+      bind revoked-identifiers, empty-revocations
+
+  want not(clock-rollback.valid)
+  want clock-rollback.clock-tampered
+
+  # Attack 3: Expired 30-day lease fails cleanly until
+  # refreshed.
+  firm expired-lease
+    verify-device-lease
+      bind public-key, public-key
+      bind lease-token, lease-token
+      bind expected-product, 'interview'
+      bind expected-device-hash, laptop-a
+      bind current-unix-seconds, add(expires-at, 60)
+      bind last-seen-unix-seconds, expires-at
+      bind revoked-identifiers, empty-revocations
+
+  want not(expired-lease.valid)
+  want expired-lease.expired
+
+  # Attack 4: Tampered lease bytes fail Ed25519 signature
+  # verification.
+  firm tampered-lease
+    verify-device-lease
+      bind public-key, public-key
+      bind lease-token, '{lease-token}A'
+      bind expected-product, 'interview'
+      bind expected-device-hash, laptop-a
+      bind current-unix-seconds, add(issued-at, 86400)
+      bind last-seen-unix-seconds, issued-at
+      bind revoked-identifiers, empty-revocations
+
+  want not(tampered-lease.valid)
+
+  # Attack 5: Revoked/refunded lease id fails immediately.
+  flex revoked-leases, like list, like text
+    make list
+
+  revoked-leases.push('lease-0001')
+
+  firm revoked-lease
+    verify-device-lease
+      bind public-key, public-key
+      bind lease-token, lease-token
+      bind expected-product, 'interview'
+      bind expected-device-hash, laptop-a
+      bind current-unix-seconds, add(issued-at, 86400)
+      bind last-seen-unix-seconds, issued-at
+      bind revoked-identifiers, revoked-leases
+
+  want not(revoked-lease.valid)
+  want revoked-lease.revoked
+
+  # Allowance gate integrates cleanly with BASE-2 device leases.
+  firm unlocked-allowance
+    evaluate-free-or-lease-allowance(10, 1, valid-fresh)
+
+  firm blocked-allowance
+    evaluate-free-or-lease-allowance(1, 1, copied-to-laptop-b)
+
+  want unlocked-allowance.allowed
+  want not(unlocked-allowance.requires-upgrade)
+  want not(blocked-allowance.allowed)
+  want blocked-allowance.requires-upgrade
+
+test 'Stripe webhook HMAC-SHA256, checkout form, and download lock tokens verify strictly'
+  firm secret, 'whsec_test_secret_123'
+  firm body, '{"id":"evt_1","type":"checkout.session.completed"}'
+  firm timestamp, 1798000000
+  firm signature, compute-stripe-signature(secret, timestamp, body)
+  firm header, 't={timestamp},v1={signature}'
+
+  firm good
+    verify-stripe-webhook
+      bind raw-body, body
+      bind signature-header, header
+      bind signing-secret, secret
+      bind current-unix-seconds, 1798000045
+      bind tolerance-seconds, 300
+
+  want good.valid
+
+  firm replayed
+    verify-stripe-webhook
+      bind raw-body, body
+      bind signature-header, header
+      bind signing-secret, secret
+      bind current-unix-seconds, 1798000900
+      bind tolerance-seconds, 300
+
+  want not(replayed.valid)
+
+  firm form-body
+    encode-stripe-checkout-form
+      make stripe-checkout-request
+        bind product-name, 'BaseSurf Interview Unlimited'
+        bind product-description
+          'One-time lifetime unlock for unlimited companies'
+        bind unit-amount-cents, 4000
+        bind currency, 'usd'
+        bind success-url
+          'https://base.surf/checkout/return!?session=\{CHECKOUT_SESSION_ID\}'
+        bind cancel-url, 'https://base.surf/interview'
+        bind product-slug, 'interview'
+        bind site-host, 'base.surf'
+        bind allow-promotion-codes, true
+        bind require-terms-consent, true
+
+  want contains(form-body, 'mode=payment')
+  want contains(form-body, '[unit_amount]=4000')
+  want contains(form-body, 'product_slug')
+
+  firm lock-secret, 'lock-secret-test'
+  firm lock-key, 'interview-0.1.0-darwin-arm64.dmg'
+  firm token, sign-download-lock(lock-secret, lock-key, 1798003600)
+
+  firm lock-ok
+    verify-download-lock(lock-secret, lock-key, token, 1798000100)
+
+  firm lock-expired
+    verify-download-lock(lock-secret, lock-key, token, 1798004000)
+
+  want lock-ok.valid
+  want not(lock-expired.valid)
+
+test 'Local-first Markdown + SQLite/FTS5 vault writes, searches, and refuses traversal'
+  firm temp-root
+    path-join(known-directory('temporary'), 'base-vault-{version4()}')
+
+  firm opened
+    open-local-vault(temp-root, '.index.sqlite', 'vault_search')
+
+  want opened.ok
+
+  sift opened.vault
+    case none
+      want false
+
+    case some
+      take vault
+
+      flex fields, like list, like vault-field
+        make list
+
+      fields.push
+        make vault-field
+          bind key, 'stage'
+          bind value, 'hiring-manager'
+
+      firm doc
+        make vault-document
+          bind relative-path, 'companies/hinge-health.md'
+          bind identifier, 'company-hinge-health'
+          bind kind, 'company'
+          bind title, 'Hinge Health'
+          bind fields, fields
+          bind body
+            'Senior Frontend interview prep focused on accessibility and React performance.'
+
+      want write-vault-document(vault, doc)
+
+      # Traversal escape must fail closed.
+      firm evil
+        make vault-document
+          bind relative-path, '../escape.md'
+          bind identifier, 'evil'
+          bind kind, 'company'
+          bind title, 'Evil'
+          bind fields, fields
+          bind body, 'should never write'
+
+      want not(write-vault-document(vault, evil))
+
+      sift read-vault-document(vault, 'companies/hinge-health.md')
+        case none
+          want false
+
+        case some
+          take loaded
+
+          want is-equal(loaded.title, 'Hinge Health')
+          want contains(loaded.body, 'accessibility')
+
+      firm hits
+        search-vault-documents(vault, 'accessibility performance', 10)
+
+      want is-equal(hits.length, 1)
+      want is-equal(hits.get(0).document-identifier, 'company-hinge-health')
+
+      flex snapshot-docs, like list, like vault-document
+        make list
+
+      snapshot-docs.push(doc)
+
+      firm snapshot, export-vault-snapshot-json('interview', snapshot-docs)
+
+      want contains(snapshot, 'Hinge Health')
+
+      # Privacy gate: public doc passes, private: true doc fails
+      # closed.
+      want is-document-cloud-safe(vault, 'companies/hinge-health.md')
+
+      flex private-fields, like list, like vault-field
+        make list
+
+      private-fields.push
+        make vault-field
+          bind key, 'private'
+          bind value, 'true'
+
+      firm secret-doc
+        make vault-document
+          bind relative-path, 'offers/private-offer.md'
+          bind identifier, 'offer-private'
+          bind kind, 'offer'
+          bind title, 'Confidential Offer'
+          bind fields, private-fields
+          bind body, 'Base salary 240k with confidential equity grant.'
+
+      want write-vault-document(vault, secret-doc)
+      want not(is-document-cloud-safe(vault, 'offers/private-offer.md'))
+
+      # Compare-and-swap detects stale hash conflict.
+      firm cas-bad, write-vault-document-cas(vault, secret-doc, 'wrong-hash')
+
+      want not(cas-bad.ok)
+      want cas-bad.conflict
+
+      # Managed skill classifier detects current, stale, and
+      # user-edited conflicts.
+      firm v1-body
+        text
+          # Base Interview Skill v1
+          Use base-interview mcp.
+
+      firm v2-body
+        text
+          # Base Interview Skill v2
+          Use base-interview mcp.
+
+      firm v1-file, format-managed-markdown(v1-body)
+      firm v1-some, make some, bind value, v1-file
+      firm v1-edited, make some, bind value, '{v1-file}user edit'
+
+      sift classify-managed-file(v1-some, v1-body)
+        case current
+          want true
+        miss want false
+
+      sift classify-managed-file(v1-some, v2-body)
+        case stale
+          want true
+        miss want false
+
+      sift classify-managed-file(v1-edited, v2-body)
+        case conflict
+          want true
+        miss want false
+
+      close-local-vault(vault)
+
+test 'Central local vault shares entities losslessly across apps with typed links, WAL data_version, and scope ACLs'
+  firm temp-root
+    path-join(known-directory('temporary'), 'base-shared-hub-{version4()}')
+
+  firm opened-a
+    open-local-vault(temp-root, '.base/index.sqlite', 'vault_search')
+
+  firm opened-b
+    open-local-vault(temp-root, '.base/index.sqlite', 'vault_search')
+
+  want opened-a.ok
+  want opened-b.ok
+
+  sift opened-a.vault
+    case none
+      want false
+
+    case some
+      take app-a
+
+      sift opened-b.vault
+        case none
+          want false
+
+        case some
+          take app-b
+
+          firm version-before, read-vault-data-version(app-b)
+
+          # App A (Interview) writes an organization with
+          # interview-specific frontmatter.
+          flex fields-a, like list, like vault-field
+            make list
+
+          fields-a.push
+            make vault-field
+              bind key, 'slug'
+              bind value, 'hinge-health'
+
+          fields-a.push
+            make vault-field
+              bind key, 'scope'
+              bind value, 'organizations'
+
+          fields-a.push
+            make vault-field
+              bind key, 'interview_stage'
+              bind value, 'hiring_manager'
+
+          firm org-a
+            make vault-document
+              bind relative-path, 'organizations/hinge-health.md'
+              bind identifier, 'org-hinge-health'
+              bind kind, 'organization'
+              bind title, 'Hinge Health'
+              bind fields, fields-a
+              bind body, 'Digital musculoskeletal care platform.'
+
+          firm saved-a, upsert-vault-document-lossless(app-a, org-a, '')
+
+          want saved-a.ok
+
+          # App B (CRM/Notes) detects the external WAL write via
+          # PRAGMA data_version and adds CRM fields losslessly
+          # without clobbering interview_stage.
+          firm version-after, read-vault-data-version(app-b)
+
+          want is-unequal(version-before, version-after)
+
+          flex fields-b, like list, like vault-field
+            make list
+
+          fields-b.push
+            make vault-field
+              bind key, 'crm_owner'
+              bind value, 'lance'
+
+          fields-b.push
+            make vault-field
+              bind key, 'tags'
+              bind value, 'healthcare, remote'
+
+          firm org-b
+            make vault-document
+              bind relative-path, 'organizations/hinge-health.md'
+              bind identifier, 'org-hinge-health'
+              bind kind, 'organization'
+              bind title, 'Hinge Health'
+              bind fields, fields-b
+              bind body, 'Digital musculoskeletal care platform. Met Alex Rivera.'
+
+          firm saved-b
+            upsert-vault-document-lossless(app-b, org-b, saved-a.content-hash)
+
+          want saved-b.ok
+
+          sift read-vault-document(app-a, 'organizations/hinge-health.md')
+            case none
+              want false
+
+            case some
+              take roundtripped
+
+              flex saw-stage, false
+              flex saw-owner, false
+
+              walk roundtripped.fields
+                take field
+
+                case
+                  and
+                    is-equal(field.key, 'interview_stage')
+                    is-equal(field.value, 'hiring_manager')
+
+                  save saw-stage, true
+
+                case
+                  and
+                    is-equal(field.key, 'crm_owner')
+                    is-equal(field.value, 'lance')
+
+                  save saw-owner, true
+
+              want saw-stage
+              want saw-owner
+
+          # Typed cross-app links connect shared people to
+          # organizations and query cleanly both ways.
+          flex person-fields, like list, like vault-field
+            make list
+
+          person-fields.push
+            make vault-field
+              bind key, 'scope'
+              bind value, 'people'
+
+          person-fields.push
+            make vault-field
+              bind key, 'role'
+              bind value, 'Technical Recruiter'
+
+          want
+            write-vault-document app-b
+              make vault-document
+                bind relative-path, 'people/alex-rivera.md'
+                bind identifier, 'person-alex-rivera'
+                bind kind, 'person'
+                bind title, 'Alex Rivera'
+                bind fields, person-fields
+                bind body, 'Senior technical recruiter at Hinge Health.'
+
+          upsert-vault-link app-a
+            make vault-link-record
+              bind source-id, 'person-alex-rivera'
+              bind relation, 'recruiter_for'
+              bind target-id, 'org-hinge-health'
+              bind note, 'Staff Frontend loop'
+
+          firm outgoing, list-outgoing-links(app-b, 'person-alex-rivera')
+          firm incoming, list-incoming-links(app-b, 'org-hinge-health')
+
+          want is-equal(outgoing.length, 1)
+          want is-equal(outgoing.get(0).target-id, 'org-hinge-health')
+          want is-equal(incoming.length, 1)
+          want is-equal(incoming.get(0).source-id, 'person-alex-rivera')
+
+          # Namespaced per-app state stays isolated across apps.
+          set-vault-app-state(app-a, 'interview', 'default_filter', 'today')
+          set-vault-app-state(app-b, 'crm', 'default_filter', 'warm')
+
+          sift get-vault-app-state(app-b, 'interview', 'default_filter')
+            case some
+              take val
+              want is-equal(val, 'today')
+            case none
+              want false
+
+          # Scope ACL blocks finances/offers even when not
+          # marked private and always blocks private: true.
+          flex finance-fields, like list, like vault-field
+            make list
+
+          finance-fields.push
+            make vault-field
+              bind key, 'scope'
+              bind value, 'finances'
+
+          want
+            write-vault-document app-b
+              make vault-document
+                bind relative-path, 'finances/budget-2026.md'
+                bind identifier, 'finance-budget-2026'
+                bind kind, 'finance'
+                bind title, '2026 Personal Budget'
+                bind fields, finance-fields
+                bind body, 'Monthly mortgage and Hinge Health compensation projection.'
+
+          flex allow-list, like list, like text
+            make list
+
+          allow-list.push('organizations')
+          allow-list.push('people')
+
+          flex deny-list, like list, like text
+            make list
+
+          deny-list.push('finances')
+          deny-list.push('offers')
+
+          firm ai-policy
+            make vault-scope-policy
+              bind allow-scopes, allow-list
+              bind deny-scopes, deny-list
+              bind include-private, false
+
+          want
+            is-document-allowed-for-policy app-a
+              'organizations/hinge-health.md'
+              ai-policy
+          want
+            not
+              is-document-allowed-for-policy(app-a, 'finances/budget-2026.md', ai-policy)
+
+          firm scoped-hits, search-vault-scoped(app-a, 'Hinge', ai-policy, 10)
+
+          want is-equal(scoped-hits.length, 2)
+
+          firm org-entities, list-vault-entities(app-a, 'organization', '')
+
+          want is-equal(org-entities.length, 1)
+
+          sift find-vault-entity(app-a, 'org-hinge-health')
+            case some
+              take found
+              want is-equal(found.title, 'Hinge Health')
+            case none
+              want false
+
+          close-local-vault(app-b)
+          close-local-vault(app-a)
