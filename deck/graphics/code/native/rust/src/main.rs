@@ -5,9 +5,8 @@ mod ibl;
 mod render_graph;
 mod renderer_2d;
 mod renderer_3d;
-mod scene;
-mod shasta_dem;
 mod video;
+mod world;
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -20,15 +19,16 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use assets::{woodland_terrain_height, DefaultTextures};
-use camera::{woodland_presets, InteractiveCamera};
+use assets::DefaultTextures;
+use camera::{CameraPreset, InteractiveCamera};
 use ibl::{build_ibl_from_hdri, IblResources};
 use render_graph::{FrameBudgetGovernor, RenderGraphTargets};
 use renderer_2d::{HudTelemetry, VelloOverlayRenderer};
 use renderer_3d::Renderer3d;
-use scene::WoodlandScene;
+use world::{WorldManifest, WorldScene};
 
 struct CliOptions {
+    world_manifest_path: PathBuf,
     audit_directory: Option<PathBuf>,
     record_video_path: Option<PathBuf>,
     width: u32,
@@ -36,16 +36,13 @@ struct CliOptions {
     frames_per_second: u32,
     seconds: f32,
     hud_enabled: bool,
-    polyhaven_root: PathBuf,
-    terrain_pbr_directory: PathBuf,
-    shasta_dem_path: PathBuf,
-    dark_rock_directory: PathBuf,
-    snow_directory: PathBuf,
-    crowmark_font_path: PathBuf,
 }
 
 fn parse_cli_options() -> CliOptions {
     let mut options = CliOptions {
+        world_manifest_path: PathBuf::from(
+            "/Users/lancepollard/base/crew/cluesurf/deck/term/deck/tree/tmp/mount-shasta-world.json",
+        ),
         audit_directory: None,
         record_video_path: None,
         width: 1600,
@@ -53,28 +50,16 @@ fn parse_cli_options() -> CliOptions {
         frames_per_second: 60,
         seconds: 20.0,
         hud_enabled: true,
-        polyhaven_root: PathBuf::from("/Users/lancepollard/base/land/asset/polyhaven"),
-        terrain_pbr_directory: PathBuf::from(
-            "/Volumes/Data/datasets/polyhaven-shasta-natural-2k/forest_ground_04",
-        ),
-        shasta_dem_path: PathBuf::from(
-            "/Users/lancepollard/base/crew/cluesurf/deck/term/deck/tree/case/shasta/code/shasta-dem.term",
-        ),
-        dark_rock_directory: PathBuf::from(
-            "/Volumes/Data/datasets/polyhaven-shasta-natural-2k/dark_rock",
-        ),
-        snow_directory: PathBuf::from(
-            "/Volumes/Data/datasets/polyhaven-nature-textures/snow_02",
-        ),
-        crowmark_font_path: PathBuf::from(
-            "/Users/lancepollard/base/crew/cluesurf/mesh/base/site/public/CrowMark.otf",
-        ),
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--world" if i + 1 < args.len() => {
+                options.world_manifest_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
             "--audit" if i + 1 < args.len() => {
                 options.audit_directory = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -96,7 +81,7 @@ fn parse_cli_options() -> CliOptions {
                 i += 2;
             }
             "--seconds" if i + 1 < args.len() => {
-                options.seconds = args[i + 1].parse().unwrap_or(5.0);
+                options.seconds = args[i + 1].parse().unwrap_or(20.0);
                 i += 2;
             }
             "--no-hud" => {
@@ -134,7 +119,7 @@ fn create_headless_device() -> Result<(wgpu::Device, wgpu::Queue)> {
 }
 
 struct InteractiveApp {
-    options: CliOptions,
+    manifest: WorldManifest,
     window: Option<Arc<Window>>,
     surface: Option<wgpu::Surface<'static>>,
     surface_config: Option<wgpu::SurfaceConfiguration>,
@@ -144,9 +129,9 @@ struct InteractiveApp {
     renderer_3d: Option<Renderer3d>,
     renderer_2d: Option<VelloOverlayRenderer>,
     ibl: Option<IblResources>,
-    scene: Option<WoodlandScene>,
+    scene: Option<WorldScene>,
     camera: InteractiveCamera,
-    presets: Vec<camera::CameraPreset>,
+    presets: Vec<CameraPreset>,
     governor: FrameBudgetGovernor,
     dragging: bool,
     last_cursor: Option<(f64, f64)>,
@@ -156,13 +141,13 @@ struct InteractiveApp {
 }
 
 impl InteractiveApp {
-    fn new(options: CliOptions) -> Self {
-        let presets = woodland_presets();
+    fn new(manifest: WorldManifest, hud_enabled: bool) -> Self {
+        let presets = manifest.camera_presets();
         let camera = InteractiveCamera::from_preset(&presets[0]);
         let now = Instant::now();
         Self {
-            hud_enabled: options.hud_enabled,
-            options,
+            hud_enabled,
+            manifest,
             window: None,
             surface: None,
             surface_config: None,
@@ -233,23 +218,20 @@ impl InteractiveApp {
 
         let targets = RenderGraphTargets::new(&device, surface_config.width, surface_config.height);
         let renderer_3d = Renderer3d::new(&device, format);
-        let renderer_2d = VelloOverlayRenderer::new(&device, &self.options.crowmark_font_path)?;
+        let renderer_2d =
+            VelloOverlayRenderer::new(&device, std::path::Path::new(&self.manifest.crowmark_font_path))?;
         let defaults = DefaultTextures::new(&device, &queue);
-        let hdri_path = self
-            .options
-            .polyhaven_root
-            .join("hdris/drakensberg_solitary_mountain_puresky_2k.hdr");
-        let ibl = build_ibl_from_hdri(&device, &queue, &hdri_path)?;
-        let scene = WoodlandScene::load(
+        let ibl = build_ibl_from_hdri(
+            &device,
+            &queue,
+            std::path::Path::new(&self.manifest.lighting.hdri_path),
+        )?;
+        let scene = WorldScene::from_manifest(
             &device,
             &queue,
             &renderer_3d.material_bgl,
             &defaults,
-            &self.options.polyhaven_root,
-            &self.options.terrain_pbr_directory,
-            &self.options.shasta_dem_path,
-            &self.options.dark_rock_directory,
-            &self.options.snow_directory,
+            &self.manifest,
         )?;
 
         self.window = Some(window.clone());
@@ -363,7 +345,8 @@ impl ApplicationHandler for InteractiveApp {
                 let dt = (now - self.last_frame_time).as_secs_f32().clamp(0.001, 0.1);
                 self.last_frame_time = now;
                 self.governor.record_frame_seconds(dt);
-                self.camera.step_keyboard(dt, woodland_terrain_height);
+                self.camera
+                    .step_keyboard(dt, |x, z| self.manifest.terrain_height(x, z));
 
                 if let (
                     Some(surface),
@@ -448,26 +431,27 @@ impl ApplicationHandler for InteractiveApp {
 
 fn main() -> Result<()> {
     let options = parse_cli_options();
+    let manifest = WorldManifest::load(&options.world_manifest_path)?;
+    let presets = manifest.camera_presets();
+    let keyframes = manifest.camera_keyframes();
 
     if options.audit_directory.is_some() || options.record_video_path.is_some() {
         let (device, queue) = create_headless_device()?;
         let renderer_3d = Renderer3d::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let mut renderer_2d = VelloOverlayRenderer::new(&device, &options.crowmark_font_path)?;
+        let mut renderer_2d =
+            VelloOverlayRenderer::new(&device, std::path::Path::new(&manifest.crowmark_font_path))?;
         let defaults = DefaultTextures::new(&device, &queue);
-        let hdri_path = options
-            .polyhaven_root
-            .join("hdris/drakensberg_solitary_mountain_puresky_2k.hdr");
-        let ibl = build_ibl_from_hdri(&device, &queue, &hdri_path)?;
-        let scene = WoodlandScene::load(
+        let ibl = build_ibl_from_hdri(
+            &device,
+            &queue,
+            std::path::Path::new(&manifest.lighting.hdri_path),
+        )?;
+        let scene = WorldScene::from_manifest(
             &device,
             &queue,
             &renderer_3d.material_bgl,
             &defaults,
-            &options.polyhaven_root,
-            &options.terrain_pbr_directory,
-            &options.shasta_dem_path,
-            &options.dark_rock_directory,
-            &options.snow_directory,
+            &manifest,
         )?;
 
         if let Some(ref audit_dir) = options.audit_directory {
@@ -478,6 +462,8 @@ fn main() -> Result<()> {
                 &mut renderer_2d,
                 &ibl,
                 &scene,
+                &presets,
+                &keyframes,
                 audit_dir,
                 options.width,
                 options.height,
@@ -492,6 +478,7 @@ fn main() -> Result<()> {
                 &mut renderer_2d,
                 &ibl,
                 &scene,
+                &keyframes,
                 video_path,
                 options.width,
                 options.height,
@@ -505,7 +492,7 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = InteractiveApp::new(options);
+    let mut app = InteractiveApp::new(manifest, options.hud_enabled);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

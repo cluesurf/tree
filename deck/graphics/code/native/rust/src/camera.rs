@@ -2,51 +2,19 @@ use glam::{Mat4, Vec3};
 
 #[derive(Clone, Debug)]
 pub struct CameraPreset {
-    pub name: &'static str,
+    pub name: String,
     pub position: Vec3,
     pub target: Vec3,
     pub fov_degrees: f32,
 }
 
-pub fn woodland_presets() -> Vec<CameraPreset> {
-    vec![
-        CameraPreset {
-            name: "Mount Shasta Vista",
-            position: Vec3::new(-0.85, 2.15, 9.2),
-            target: Vec3::new(3.2, 14.5, -110.0),
-            fov_degrees: 46.0,
-        },
-        CameraPreset {
-            name: "Alpine Aerial Overview",
-            position: Vec3::new(-4.5, 11.8, 22.5),
-            target: Vec3::new(7.0, 19.5, -135.0),
-            fov_degrees: 48.0,
-        },
-        CameraPreset {
-            name: "Snowmelt Creek and Log",
-            position: Vec3::new(2.15, 1.38, 4.45),
-            target: Vec3::new(4.15, 0.35, -3.5),
-            fov_degrees: 44.0,
-        },
-        CameraPreset {
-            name: "Pine and Fern Glade",
-            position: Vec3::new(-2.15, 1.15, 2.65),
-            target: Vec3::new(-0.15, 0.42, -0.15),
-            fov_degrees: 42.0,
-        },
-        CameraPreset {
-            name: "Botanical Macro",
-            position: Vec3::new(-1.12, 0.56, 1.14),
-            target: Vec3::new(-0.28, 0.34, 0.32),
-            fov_degrees: 35.0,
-        },
-        CameraPreset {
-            name: "Cascade Conifer Canopy",
-            position: Vec3::new(-2.4, 1.4, 3.2),
-            target: Vec3::new(-5.8, 12.5, -8.5),
-            fov_degrees: 50.0,
-        },
-    ]
+#[derive(Clone, Debug)]
+pub struct CameraKeyframe {
+    pub time_normalized: f32,
+    pub stage_name: String,
+    pub position: Vec3,
+    pub target: Vec3,
+    pub fov_degrees: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -75,8 +43,8 @@ impl InteractiveCamera {
             pitch: 0.0,
             fov_degrees: preset.fov_degrees,
             near: 0.03,
-            far: 2600.0,
-            active_preset_name: preset.name.to_string(),
+            far: 12000.0,
+            active_preset_name: preset.name.clone(),
             move_forward: false,
             move_backward: false,
             move_left: false,
@@ -180,60 +148,28 @@ impl InteractiveCamera {
         self.projection_matrix(aspect) * self.view_matrix()
     }
 
-    /// Continuous 20-second multiscale-to-macro Mount Shasta spline flight:
-    /// Cascade aerial vista (4,312m summit) -> towering conifers & snowmelt creek ->
-    /// sunlit fern/bunchgrass clearing -> 35 cm botanical macro (pine needles, moss, stump, flowers).
-    pub fn evaluate_cinema_path(t_normalized: f32) -> Self {
+    /// Evaluates a C2 Catmull-Rom cinema spline from pure-Term world keyframes.
+    pub fn evaluate_keyframes(keys: &[CameraKeyframe], t_normalized: f32) -> Self {
         let t = t_normalized.clamp(0.0, 1.0);
-
-        struct Keyframe {
-            t: f32,
-            pos: Vec3,
-            target: Vec3,
-            fov: f32,
+        if keys.is_empty() {
+            return Self::from_preset(&CameraPreset {
+                name: "Default".to_string(),
+                position: Vec3::new(0.0, 2.0, 8.0),
+                target: Vec3::ZERO,
+                fov_degrees: 45.0,
+            });
+        }
+        if keys.len() == 1 {
+            return Self::from_preset(&CameraPreset {
+                name: keys[0].stage_name.clone(),
+                position: keys[0].position,
+                target: keys[0].target,
+                fov_degrees: keys[0].fov_degrees,
+            });
         }
 
-        let keys = [
-            Keyframe {
-                t: 0.00,
-                pos: Vec3::new(-4.5, 11.8, 22.5),
-                target: Vec3::new(7.5, 19.5, -135.0),
-                fov: 48.0,
-            },
-            Keyframe {
-                t: 0.24,
-                pos: Vec3::new(0.8, 5.4, 13.5),
-                target: Vec3::new(4.2, 10.5, -80.0),
-                fov: 46.0,
-            },
-            Keyframe {
-                t: 0.50,
-                pos: Vec3::new(2.35, 2.15, 6.4),
-                target: Vec3::new(2.2, 1.15, -8.0),
-                fov: 44.0,
-            },
-            Keyframe {
-                t: 0.74,
-                pos: Vec3::new(-1.85, 1.25, 2.75),
-                target: Vec3::new(-0.18, 0.45, 0.05),
-                fov: 41.0,
-            },
-            Keyframe {
-                t: 0.90,
-                pos: Vec3::new(-1.18, 0.62, 1.24),
-                target: Vec3::new(-0.28, 0.36, 0.34),
-                fov: 36.0,
-            },
-            Keyframe {
-                t: 1.00,
-                pos: Vec3::new(-0.96, 0.48, 0.96),
-                target: Vec3::new(-0.34, 0.35, 0.42),
-                fov: 33.0,
-            },
-        ];
-
         let mut seg = 0usize;
-        while seg + 1 < keys.len() - 1 && t > keys[seg + 1].t {
+        while seg + 1 < keys.len() - 1 && t > keys[seg + 1].time_normalized {
             seg += 1;
         }
         let k0 = &keys[seg.saturating_sub(1)];
@@ -241,8 +177,8 @@ impl InteractiveCamera {
         let k2 = &keys[(seg + 1).min(keys.len() - 1)];
         let k3 = &keys[(seg + 2).min(keys.len() - 1)];
 
-        let span = (k2.t - k1.t).max(1e-4);
-        let u = ((t - k1.t) / span).clamp(0.0, 1.0);
+        let span = (k2.time_normalized - k1.time_normalized).max(1e-4);
+        let u = ((t - k1.time_normalized) / span).clamp(0.0, 1.0);
         let u2 = u * u;
         let u3 = u2 * u;
 
@@ -259,22 +195,12 @@ impl InteractiveCamera {
                 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
         };
 
-        let position = catmull(k0.pos, k1.pos, k2.pos, k3.pos);
+        let position = catmull(k0.position, k1.position, k2.position, k3.position);
         let target = catmull(k0.target, k1.target, k2.target, k3.target);
-        let fov_degrees = catmull_f(k0.fov, k1.fov, k2.fov, k3.fov).clamp(30.0, 52.0);
-
-        let stage_name = if t < 0.25 {
-            "Mount Shasta Aerial Vista"
-        } else if t < 0.52 {
-            "Cascade Conifer Valley"
-        } else if t < 0.78 {
-            "Snowmelt Creek and Glade"
-        } else {
-            "Botanical Macro Study"
-        };
+        let fov_degrees = catmull_f(k0.fov_degrees, k1.fov_degrees, k2.fov_degrees, k3.fov_degrees).clamp(28.0, 56.0);
 
         let preset = CameraPreset {
-            name: stage_name,
+            name: k1.stage_name.clone(),
             position,
             target,
             fov_degrees,

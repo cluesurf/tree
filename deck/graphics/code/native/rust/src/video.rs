@@ -3,12 +3,12 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::camera::InteractiveCamera;
+use crate::camera::{CameraKeyframe, InteractiveCamera};
 use crate::ibl::IblResources;
 use crate::render_graph::RenderGraphTargets;
 use crate::renderer_2d::{HudTelemetry, VelloOverlayRenderer};
 use crate::renderer_3d::Renderer3d;
-use crate::scene::WoodlandScene;
+use crate::world::WorldScene;
 
 pub fn readback_rgba_texture(
     device: &wgpu::Device,
@@ -88,7 +88,8 @@ pub fn record_cinema_video(
     renderer_3d: &Renderer3d,
     renderer_2d: &mut VelloOverlayRenderer,
     ibl: &IblResources,
-    scene: &WoodlandScene,
+    scene: &WorldScene,
+    keyframes: &[CameraKeyframe],
     output_mp4_path: &Path,
     width: u32,
     height: u32,
@@ -161,7 +162,7 @@ pub fn record_cinema_video(
     for frame_idx in 0..total_frames {
         let t_norm = (frame_idx as f32) / ((total_frames.saturating_sub(1)).max(1) as f32);
         let time_seconds = (frame_idx as f32) / (frames_per_second as f32);
-        let camera = InteractiveCamera::evaluate_cinema_path(t_norm);
+        let camera = InteractiveCamera::evaluate_keyframes(keyframes, t_norm);
 
         if show_hud {
             let telemetry = HudTelemetry {

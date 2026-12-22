@@ -17,6 +17,8 @@ pub struct FrameUniform {
     pub fog_color: [f32; 4],
     pub render_params: [f32; 4],
     pub viewport_size: [f32; 4],
+    pub campfire_position: [f32; 4],
+    pub campfire_color: [f32; 4],
 }
 
 #[repr(C)]

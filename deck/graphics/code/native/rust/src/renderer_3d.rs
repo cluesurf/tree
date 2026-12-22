@@ -6,7 +6,7 @@ use crate::ibl::{IblResources, PREFILTER_MIP_COUNT};
 use crate::render_graph::{
     CompositeUniform, FrameUniform, RenderGraphTargets, ShadowCascadeUniform, MSAA_SAMPLE_COUNT,
 };
-use crate::scene::WoodlandScene;
+use crate::world::WorldScene;
 
 const SKY_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/sky.wgsl"));
 const SCENE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/scene.wgsl"));
@@ -30,6 +30,8 @@ pub struct Renderer3d {
     sky_pipeline: wgpu::RenderPipeline,
     scene_opaque_pipeline: wgpu::RenderPipeline,
     scene_foliage_pipeline: wgpu::RenderPipeline,
+    scene_water_pipeline: wgpu::RenderPipeline,
+    scene_emissive_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
 }
 
@@ -605,6 +607,90 @@ impl Renderer3d {
                 cache: None,
             });
 
+        // Transparent alpha-blended physical water pipeline (depth-tested against riverbed, zero depth-write)
+        let scene_water_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("r3d.scene_water_transparent"),
+                layout: Some(&scene_layout),
+                vertex: wgpu::VertexState {
+                    module: &scene_shader,
+                    entry_point: Some("vsMain"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(Vertex::layout()), Some(InstanceRaw::layout())],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &scene_shader,
+                    entry_point: Some("fsMain"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: MSAA_SAMPLE_COUNT,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            });
+
+        // Radiative-transfer premultiplied-alpha HDR volumetric pipeline (3D raymarched fire, smoke & embers)
+        let scene_emissive_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("r3d.scene_volumetric_fire"),
+                layout: Some(&scene_layout),
+                vertex: wgpu::VertexState {
+                    module: &scene_shader,
+                    entry_point: Some("vsMain"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(Vertex::layout()), Some(InstanceRaw::layout())],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &scene_shader,
+                    entry_point: Some("fsMain"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: MSAA_SAMPLE_COUNT,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            });
+
         let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("r3d.composite_layout"),
             bind_group_layouts: &[Some(&composite_bgl)],
@@ -659,6 +745,8 @@ impl Renderer3d {
             sky_pipeline,
             scene_opaque_pipeline,
             scene_foliage_pipeline,
+            scene_water_pipeline,
+            scene_emissive_pipeline,
             composite_pipeline,
         }
     }
@@ -672,7 +760,7 @@ impl Renderer3d {
         targets: &RenderGraphTargets,
         output_view: &wgpu::TextureView,
         ibl: &IblResources,
-        scene: &WoodlandScene,
+        scene: &WorldScene,
         camera: &InteractiveCamera,
         time_seconds: f32,
         hud_enabled: bool,
@@ -680,28 +768,42 @@ impl Renderer3d {
         let aspect = (targets.width as f32) / (targets.height.max(1) as f32);
         let view_proj = camera.view_projection(aspect);
         let inv_view_proj = view_proj.inverse();
+        let l = &scene.lighting;
 
         let focus_near = camera.position + camera.forward() * 5.5;
-        let light_vp_0 = build_directional_light_matrix(focus_near, ibl.sun_direction, 11.5);
-        let light_vp_1 = build_directional_light_matrix(Vec3::new(0.0, 2.0, -8.0), ibl.sun_direction, 38.0);
+        let light_vp_0 =
+            build_directional_light_matrix(focus_near, ibl.sun_direction, l.cascade_near_extent);
+        let light_vp_1 = build_directional_light_matrix(
+            Vec3::new(0.0, 2.0, -8.0),
+            ibl.sun_direction,
+            l.cascade_far_extent,
+        );
 
-        // Crisp high-altitude Cascade alpine afternoon Rayleigh atmospheric haze
-        let alpine_fog = Vec3::new(0.54, 0.70, 0.90).lerp(ibl.fog_color, 0.20);
+        let cf = &scene.campfire;
+        let cf_pos = scene.campfire_world_pos;
+        let alpine_fog = Vec3::from(l.fog_color).lerp(ibl.fog_color, 0.18);
         let frame_uniform = FrameUniform {
             view_projection: view_proj.to_cols_array_2d(),
             inverse_view_projection: inv_view_proj.to_cols_array_2d(),
             light_view_projection_0: light_vp_0.to_cols_array_2d(),
             light_view_projection_1: light_vp_1.to_cols_array_2d(),
             camera_position: [camera.position.x, camera.position.y, camera.position.z, time_seconds],
-            sun_direction: [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z, 6.45],
-            sun_color: [ibl.sun_color.x, ibl.sun_color.y, ibl.sun_color.z, 0.60],
-            fog_color: [alpine_fog.x, alpine_fog.y, alpine_fog.z, 0.00058],
-            render_params: [1.08, 13.0, 0.00045, (PREFILTER_MIP_COUNT - 1) as f32],
+            sun_direction: [ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z, l.sun_intensity],
+            sun_color: [ibl.sun_color.x, ibl.sun_color.y, ibl.sun_color.z, l.ibl_intensity],
+            fog_color: [alpine_fog.x, alpine_fog.y, alpine_fog.z, l.fog_density],
+            render_params: [l.exposure, 13.0, l.shadow_bias, (PREFILTER_MIP_COUNT - 1) as f32],
             viewport_size: [
                 targets.width as f32,
                 targets.height as f32,
                 1.0 / (targets.width.max(1) as f32),
                 1.0 / (targets.height.max(1) as f32),
+            ],
+            campfire_position: [cf_pos.x, cf_pos.y + 0.34, cf_pos.z, cf.radius],
+            campfire_color: [
+                cf.color[0],
+                cf.color[1],
+                cf.color[2],
+                if cf.enabled { cf.intensity } else { 0.0 },
             ],
         };
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame_uniform));
@@ -722,9 +824,9 @@ impl Renderer3d {
         );
 
         let composite_uniform = CompositeUniform {
-            exposure: 1.15,
+            exposure: l.exposure,
             hud_enabled: if hud_enabled { 1.0 } else { 0.0 },
-            vignette_strength: 0.16,
+            vignette_strength: l.vignette_strength,
             padding: 0.0,
         };
         queue.write_buffer(
@@ -840,7 +942,7 @@ impl Renderer3d {
             shadow_pass.set_bind_group(2, &self.cascade_bind_groups[cascade_index], &[]);
 
             for batch in &scene.batches {
-                if cascade_index == 1 && batch.asset_index >= 9 {
+                if cascade_index == 1 && !scene.asset_cast_far_shadow.get(batch.asset_index).copied().unwrap_or(false) {
                     continue;
                 }
                 let asset = &scene.assets[batch.asset_index];
@@ -904,27 +1006,21 @@ impl Renderer3d {
             );
             main_pass.draw_indexed(0..scene.terrain_primitive.index_count, 0, 0..1);
 
-            // Real USGS 3DEP Mount Shasta + Shastina volcano massif (4,312m summit)
-            main_pass.set_bind_group(1, &scene.massif_material.bind_group, &[]);
-            main_pass.set_vertex_buffer(0, scene.massif_primitive.vertex_buffer.slice(..));
-            main_pass.set_vertex_buffer(1, scene.terrain_instance_buffer.slice(..));
-            main_pass.set_index_buffer(
-                scene.massif_primitive.index_buffer.slice(..),
-                wgpu::IndexFormat::Uint32,
-            );
-            main_pass.draw_indexed(0..scene.massif_primitive.index_count, 0, 0..1);
+            // Distant real USGS DEM + aerial ortho mountain massif
+            if let (Some(massif_prim), Some(massif_mat)) =
+                (&scene.massif_primitive, &scene.massif_material)
+            {
+                main_pass.set_bind_group(1, &massif_mat.bind_group, &[]);
+                main_pass.set_vertex_buffer(0, massif_prim.vertex_buffer.slice(..));
+                main_pass.set_vertex_buffer(1, scene.terrain_instance_buffer.slice(..));
+                main_pass.set_index_buffer(
+                    massif_prim.index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                main_pass.draw_indexed(0..massif_prim.index_count, 0, 0..1);
+            }
 
-            // Glistening Mount Shasta snowmelt creek water surface
-            main_pass.set_bind_group(1, &scene.creek_material.bind_group, &[]);
-            main_pass.set_vertex_buffer(0, scene.creek_primitive.vertex_buffer.slice(..));
-            main_pass.set_vertex_buffer(1, scene.terrain_instance_buffer.slice(..));
-            main_pass.set_index_buffer(
-                scene.creek_primitive.index_buffer.slice(..),
-                wgpu::IndexFormat::Uint32,
-            );
-            main_pass.draw_indexed(0..scene.creek_primitive.index_count, 0, 0..1);
-
-            // Opaque scanned assets first (trunks, branches, stumps, mossy boulders)
+            // Opaque scanned assets first (trunks, branches, stumps, mossy/lichen boulders)
             for batch in &scene.batches {
                 let asset = &scene.assets[batch.asset_index];
                 let primitive = &asset.primitives[batch.primitive_index];
@@ -939,7 +1035,7 @@ impl Renderer3d {
                 main_pass.draw_indexed(0..primitive.index_count, 0, 0..batch.instance_count);
             }
 
-            // Alpha-to-Coverage foliage (trees, ferns, shrubs)
+            // Alpha-to-Coverage foliage (trees, oaks, ferns, lupine, sage, buckwheat)
             main_pass.set_pipeline(&self.scene_foliage_pipeline);
             for batch in &scene.batches {
                 let asset = &scene.assets[batch.asset_index];
@@ -955,10 +1051,42 @@ impl Renderer3d {
                 main_pass.draw_indexed(0..primitive.index_count, 0, 0..batch.instance_count);
             }
 
-            // HDR Equirectangular Sky Dome (rendered at z = 0.99999 where depth == 1.0)
+            // HDR Equirectangular Sky Dome + volumetric Cascade clouds (rendered where depth == 1.0)
             main_pass.set_pipeline(&self.sky_pipeline);
             main_pass.set_bind_group(0, &sky_bg, &[]);
             main_pass.draw(0..3, 0..1);
+
+            // Transparent alpha-blended physical flowing water pass (reveals submerged wet riverbed!)
+            if let (Some(water_prim), Some(water_mat)) =
+                (&scene.water_primitive, &scene.water_material)
+            {
+                main_pass.set_pipeline(&self.scene_water_pipeline);
+                main_pass.set_bind_group(0, &frame_bg, &[]);
+                main_pass.set_bind_group(1, &water_mat.bind_group, &[]);
+                main_pass.set_vertex_buffer(0, water_prim.vertex_buffer.slice(..));
+                main_pass.set_vertex_buffer(1, scene.terrain_instance_buffer.slice(..));
+                main_pass.set_index_buffer(
+                    water_prim.index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                main_pass.draw_indexed(0..water_prim.index_count, 0, 0..1);
+            }
+
+            // Additive HDR volumetric campfire flames, glowing embers, and rising sparks
+            if let (Some(cf_prim), Some(cf_mat)) =
+                (&scene.campfire_primitive, &scene.campfire_material)
+            {
+                main_pass.set_pipeline(&self.scene_emissive_pipeline);
+                main_pass.set_bind_group(0, &frame_bg, &[]);
+                main_pass.set_bind_group(1, &cf_mat.bind_group, &[]);
+                main_pass.set_vertex_buffer(0, cf_prim.vertex_buffer.slice(..));
+                main_pass.set_vertex_buffer(1, scene.terrain_instance_buffer.slice(..));
+                main_pass.set_index_buffer(
+                    cf_prim.index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                main_pass.draw_indexed(0..cf_prim.index_count, 0, 0..1);
+            }
         }
 
         // Pass 4: Final AgX Filmic Tonemap + Vello 2D Vector HUD Composite

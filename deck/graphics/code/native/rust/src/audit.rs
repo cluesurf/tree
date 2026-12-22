@@ -3,13 +3,13 @@ use image::{ImageBuffer, Rgba};
 use std::path::Path;
 use std::time::Instant;
 
-use crate::camera::{woodland_presets, InteractiveCamera};
+use crate::camera::{CameraKeyframe, CameraPreset, InteractiveCamera};
 use crate::ibl::IblResources;
 use crate::render_graph::RenderGraphTargets;
 use crate::renderer_2d::{HudTelemetry, VelloOverlayRenderer};
 use crate::renderer_3d::Renderer3d;
-use crate::scene::WoodlandScene;
 use crate::video::readback_rgba_texture;
+use crate::world::WorldScene;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run_visual_audit(
@@ -18,7 +18,9 @@ pub fn run_visual_audit(
     renderer_3d: &Renderer3d,
     renderer_2d: &mut VelloOverlayRenderer,
     ibl: &IblResources,
-    scene: &WoodlandScene,
+    scene: &WorldScene,
+    presets: &[CameraPreset],
+    keyframes: &[CameraKeyframe],
     output_directory: &Path,
     width: u32,
     height: u32,
@@ -42,51 +44,27 @@ pub fn run_visual_audit(
     });
     let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let presets = woodland_presets();
-    let shots: Vec<(&str, InteractiveCamera, f32, bool)> = vec![
-        (
-            "01-shasta-vista.png",
-            InteractiveCamera::from_preset(&presets[0]),
-            0.0,
+    let mut shots: Vec<(String, InteractiveCamera, f32, bool)> = Vec::new();
+    for (idx, preset) in presets.iter().enumerate() {
+        let slug: String = preset
+            .name
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        shots.push((
+            format!("{:02}-{slug}.png", idx + 1),
+            InteractiveCamera::from_preset(preset),
+            (idx as f32) * 1.4,
             true,
-        ),
-        (
-            "02-alpine-aerial.png",
-            InteractiveCamera::from_preset(&presets[1]),
-            1.2,
-            true,
-        ),
-        (
-            "03-snowmelt-creek.png",
-            InteractiveCamera::from_preset(&presets[2]),
-            2.4,
-            true,
-        ),
-        (
-            "04-pine-fern-glade.png",
-            InteractiveCamera::from_preset(&presets[3]),
-            3.6,
-            true,
-        ),
-        (
-            "05-botanical-macro.png",
-            InteractiveCamera::from_preset(&presets[4]),
-            4.8,
-            true,
-        ),
-        (
-            "06-conifer-canopy.png",
-            InteractiveCamera::from_preset(&presets[5]),
-            6.0,
-            true,
-        ),
-        (
-            "07-cinema-clean-no-hud.png",
-            InteractiveCamera::evaluate_cinema_path(0.08),
-            7.2,
-            false,
-        ),
-    ];
+        ));
+    }
+    shots.push((
+        "07-cinema-clean-no-hud.png".to_string(),
+        InteractiveCamera::evaluate_keyframes(keyframes, 0.06),
+        2.5,
+        false,
+    ));
 
     // Warm up Metal shader compilation (frame 0) then measure steady-state GPU time (frame 1)
     let mut last_gpu_ms = 16.6f32;
