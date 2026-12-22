@@ -1,0 +1,591 @@
+# Direct ISO 32000 `%PDF-2.0` binary emitter for `@tree/book`.
+# Zero TeX Live dependency: streams every PDF object, exact UTF-8 byte
+# stream length, clickable `/URI` annotation, `/Outlines` bookmark tree,
+# exact `text-sink-offset` `xref` table, and `%%EOF` trailer directly
+# through `@term/base/lace/sink` (`finish-mixed-bytes`).
+
+load @term/base/bytes
+  find bytes
+
+load @term/base/lace/sink
+  find finish-mixed-bytes
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find text-sink-offset
+  find utf8-byte-length
+  find write-pad
+  find write-raw-bytes
+  find write-text
+
+load @term/base/list
+  find list
+
+load ../form
+  find figure-graphic
+
+load ../layout
+  find laid-out-document
+  find laid-out-page
+  find measure-text-width
+  find outline-page-entry
+  find placed-span
+  find positioned-item
+
+load ../style
+  find resolved-style
+
+load ./pdf-draw
+  find write-pdf-callout-box
+  find write-pdf-figure-graphic
+  find write-pdf-fill-color
+  find write-pdf-rule
+  find write-pdf-table
+
+load ./pdf-font
+  find format-pdf-number
+  find pdf-font-object-body
+  find pdf-font-resource-key
+  find write-pdf-font-resources
+  find write-pdf-literal-into
+
+load ./pdf-math
+  find write-pdf-math-box
+
+# ---- Internal PDF binary stream helpers ----
+
+task write-pdf-header, mark private
+  take sink, like text-sink
+  like text-sink
+
+  write-text(sink, '%PDF-2.0\n')
+
+  # ISO 32000 binary file comment with 4 high-bit octets (`>= 128`).
+  flex binary-comment, like list, like number
+    make list
+
+  binary-comment.push(37)
+  binary-comment.push(226)
+  binary-comment.push(227)
+  binary-comment.push(207)
+  binary-comment.push(211)
+  binary-comment.push(10)
+
+  write-raw-bytes(sink, binary-comment)
+  back sink
+
+form pdf-xref-table, mark shared
+  link offsets, like list, like number
+
+task write-indirect-object, mark private
+  take sink, like text-sink
+  take xref, like pdf-xref-table
+  take object-id, like number
+  take body, like text
+  like void
+
+  xref.offsets.push(text-sink-offset(sink))
+  write-text(sink, '{object-id} 0 obj\n')
+  write-text(sink, body)
+  write-text(sink, '\nendobj\n')
+
+task write-stream-object, mark private
+  take sink, like text-sink
+  take xref, like pdf-xref-table
+  take object-id, like number
+  take stream-text, like text
+  like void
+
+  firm byte-len, utf8-byte-length(stream-text)
+
+  xref.offsets.push(text-sink-offset(sink))
+  write-text(sink, '{object-id} 0 obj\n<< /Length {byte-len} >>\nstream\n')
+  write-text(sink, stream-text)
+  write-text(sink, 'endstream\nendobj\n')
+
+task write-xref-and-trailer, mark private
+  take sink, like text-sink
+  take xref, like pdf-xref-table
+  take catalog-id, like number
+  take info-id, like number
+  like void
+
+  firm xref-offset, text-sink-offset(sink)
+  firm size, add(xref.offsets.length, 1)
+
+  write-text(sink, 'xref\n0 {size}\n0000000000 65535 f \n')
+
+  walk xref.offsets
+    take offset
+
+    write-pad(sink, '0', 10, '{offset}')
+    write-text(sink, ' 00000 n \n')
+
+  write-text(sink, 'trailer\n<< /Size {size} /Root {catalog-id} 0 R')
+
+  case is-above(info-id, 0)
+    write-text(sink, ' /Info {info-id} 0 R')
+
+  write-text(sink, ' >>\nstartxref\n{xref-offset}\n%%EOF\n')
+
+# ---- Page content stream rendering ----
+
+form page-link-record, mark hide
+  link rect-x0, like float
+  link rect-y0, like float
+  link rect-x1, like float
+  link rect-y1, like float
+  link url, like text
+
+form rendered-page-stream, mark hide
+  link stream-text, like text
+  link links, like list, like page-link-record
+
+task render-page-stream, mark private
+  take style, like resolved-style
+  take page, like laid-out-page
+  like rendered-page-stream
+
+  firm sink, make-text-sink()
+  flex links, like list, like page-link-record
+    make list
+
+  firm page-height, page.height
+
+  # Blank verso pages stay cleanly empty (matching print monograph rules).
+  case page.is-blank-verso
+    back
+      make rendered-page-stream
+        bind stream-text, ''
+        bind links, links
+
+  # Running header (when enabled, skipped on page 1).
+  case and(style.show-running-header, is-above(page.page-number, 1), is-unequal(page.running-header, ''))
+    firm header-y, subtract(page-height, subtract(style.margin-top, 18.0))
+    write-pdf-fill-color(sink, style.muted)
+    write-text(sink, 'BT /F1 {format-pdf-number(style.footnote-size)} Tf ')
+    write-text(sink, '{format-pdf-number(style.margin-left)} {format-pdf-number(header-y)} Td ')
+    write-pdf-literal-into(sink, page.running-header)
+    write-text(sink, ' Tj ET\n')
+
+  # Render every positioned layout item on the page.
+  walk page.items
+    take item
+
+    sift item
+      case box-rect
+        take x
+        take y
+        take width
+        take height
+        take fill-color
+        take stroke-color
+        take stroke-width
+        write-pdf-callout-box
+          bind sink, sink
+          bind page-height, page-height
+          bind x, x
+          bind layout-y, y
+          bind width, width
+          bind height, height
+          bind fill-color, fill-color
+          bind stroke-color, stroke-color
+          bind stroke-width, stroke-width
+      case rule-line
+        take x
+        take y
+        take width
+        take thickness
+        take color
+        write-pdf-rule
+          bind sink, sink
+          bind page-height, page-height
+          bind x, x
+          bind layout-y, y
+          bind width, width
+          bind thickness, thickness
+          bind color, color
+      case text-line
+        take x
+        take y
+        take font-size
+        take spans
+        firm baseline-y, subtract(page-height, add(y, multiply(font-size, 0.82)))
+
+        walk spans
+          take span
+
+          firm draw-x, add(x, span.x-offset)
+          firm font-key, pdf-font-resource-key(span.role, span.bold, span.italic)
+
+          write-pdf-fill-color(sink, span.color)
+          write-text(sink, 'BT {font-key} {format-pdf-number(font-size)} Tf ')
+          write-text(sink, '{format-pdf-number(draw-x)} {format-pdf-number(baseline-y)} Td ')
+          write-pdf-literal-into(sink, span.content)
+          write-text(sink, ' Tj ET\n')
+      case math-box
+        take x
+        take y
+        take width
+        take height
+        take latex
+        take equation-number
+        take font-size
+        take color
+        firm baseline-y, subtract(page-height, add(y, divide(height, 2.0)))
+
+        write-pdf-math-box
+          bind sink, sink
+          bind x, x
+          bind pdf-baseline-y, baseline-y
+          bind box-width, width
+          bind latex, latex
+          bind equation-number, equation-number
+          bind font-size, font-size
+          bind color, color
+      case table-box
+        take x
+        take y
+        take width
+        take column-widths
+        take columns
+        take header-texts
+        take row-texts
+        take caption
+        take font-size
+        write-pdf-table
+          bind sink, sink
+          bind style, style
+          bind page-height, page-height
+          bind x, x
+          bind layout-y, y
+          bind width, width
+          bind column-widths, column-widths
+          bind columns, columns
+          bind header-texts, header-texts
+          bind row-texts, row-texts
+          bind caption, caption
+          bind font-size, font-size
+      case figure-box
+        take x
+        take y
+        take height
+        take graphic
+        take caption-lines
+        take font-size
+        write-pdf-figure-graphic
+          bind sink, sink
+          bind style, style
+          bind page-height, page-height
+          bind origin-x, x
+          bind origin-layout-y, y
+          bind graphic, graphic
+
+        flex cap-y, add(y, add(height, 12.0))
+
+        walk caption-lines
+          take cap-line
+
+          firm pdf-cap-y, subtract(page-height, cap-y)
+          write-pdf-fill-color(sink, style.muted)
+          write-text(sink, 'BT /F1 {format-pdf-number(font-size)} Tf ')
+          write-text(sink, '{format-pdf-number(x)} {format-pdf-number(pdf-cap-y)} Td ')
+          write-pdf-literal-into(sink, cap-line)
+          write-text(sink, ' Tj ET\n')
+          save cap-y, add(cap-y, 13.0)
+      case link-annotation
+        take x
+        take y
+        take width
+        take height
+        take url
+        firm y1, subtract(page-height, y)
+        firm y0, subtract(y1, height)
+
+        links.push
+          make page-link-record
+            bind rect-x0, x
+            bind rect-y0, y0
+            bind rect-x1, add(x, width)
+            bind rect-y1, y1
+            bind url, url
+
+  # Centered footer page number (`-- N --`).
+  case style.show-page-numbers
+    firm footer-text, '-- {page.page-number} --'
+    firm footer-w, measure-text-width(footer-text, style.body-font, style.footnote-size, false)
+    firm footer-x, divide(subtract(page.width, footer-w), 2.0)
+    firm footer-y, divide(style.margin-bottom, 2.0)
+
+    write-pdf-fill-color(sink, style.muted)
+    write-text(sink, 'BT /F4 {format-pdf-number(style.footnote-size)} Tf ')
+    write-text(sink, '{format-pdf-number(footer-x)} {format-pdf-number(footer-y)} Td ')
+    write-pdf-literal-into(sink, footer-text)
+    write-text(sink, ' Tj ET\n')
+
+  back
+    make rendered-page-stream
+      bind stream-text, finish-text(sink)
+      bind links, links
+
+# ---- Full document `%PDF-2.0` binary emitter ----
+
+task emit-pdf-bytes
+  take laid-out, like laid-out-document
+  like bytes
+
+  firm sink, make-text-sink()
+  firm style, laid-out.style
+  firm document, laid-out.resolved.document
+  firm metadata, document.metadata
+  firm pages, laid-out.pages
+  firm outlines, laid-out.outline-pages
+
+  write-pdf-header(sink)
+
+  # Pre-render page streams and link annotations so object IDs are
+  # assigned sequentially with exact `xref` byte offsets.
+  flex rendered-pages, like list, like rendered-page-stream
+    make list
+
+  walk pages
+    take page
+
+    rendered-pages.push(render-page-stream(style, page))
+
+  # Object ID layout:
+  # 1: /Catalog
+  # 2: /Pages
+  # 3: /Info
+  # 4..11: /F1../F8 Type 1 Fonts
+  # Next: per-page (content-stream, optional link annots..., /Page)
+  # Final: /Outlines root + outline item objects
+  firm catalog-id, 1
+  firm pages-id, 2
+  firm info-id, 3
+  firm first-font-id, 4
+
+  flex next-id, 12
+  flex page-object-ids, like list, like number
+    make list
+
+  flex content-object-ids, like list, like number
+    make list
+
+  flex page-annot-starts, like list, like number
+    make list
+
+  flex page-index, 0
+
+  walk case, is-below(page-index, rendered-pages.length)
+    firm rendered, rendered-pages.get(page-index)
+    content-object-ids.push(next-id)
+    save next-id, add(next-id, 1)
+
+    page-annot-starts.push(next-id)
+    save next-id, add(next-id, rendered.links.length)
+
+    page-object-ids.push(next-id)
+    save next-id, add(next-id, 1)
+    save page-index, add(page-index, 1)
+
+  firm outlines-id, next-id
+  firm first-outline-item-id, add(outlines-id, 1)
+
+  firm xref
+    make pdf-xref-table
+      bind offsets, make list
+
+  # 1. /Catalog object.
+  firm catalog-sink, make-text-sink()
+  write-text(catalog-sink, '<< /Type /Catalog /Pages {pages-id} 0 R')
+  case is-above(outlines.length, 0)
+    write-text(catalog-sink, ' /Outlines {outlines-id} 0 R /PageMode /UseOutlines')
+  write-text(catalog-sink, ' >>')
+  write-indirect-object(sink, xref, catalog-id, finish-text(catalog-sink))
+
+  # 2. /Pages object.
+  firm pages-sink, make-text-sink()
+  write-text(pages-sink, '<< /Type /Pages /Kids [ ')
+
+  walk page-object-ids
+    take pid
+
+    write-text(pages-sink, '{pid} 0 R ')
+
+  write-text(pages-sink, '] /Count {page-object-ids.length} >>')
+  write-indirect-object(sink, xref, pages-id, finish-text(pages-sink))
+
+  # 3. /Info metadata object.
+  firm info-sink, make-text-sink()
+  write-text(info-sink, '<< /Title ')
+  write-pdf-literal-into(info-sink, metadata.title)
+  write-text(info-sink, ' /Author ')
+  write-pdf-literal-into(info-sink, metadata.authors.join(', '))
+  write-text(info-sink, ' /Subject ')
+  write-pdf-literal-into(info-sink, metadata.subject)
+  write-text(info-sink, ' /Keywords ')
+  write-pdf-literal-into(info-sink, metadata.keywords.join(', '))
+  write-text(info-sink, ' /Creator (Term Book Typesetter) /Producer (Term PDF 2.0) >>')
+  write-indirect-object(sink, xref, info-id, finish-text(info-sink))
+
+  # 4..11. Standard Type 1 fonts.
+  flex slot, 1
+
+  walk case, is-maximum(slot, 8)
+    write-indirect-object
+      bind sink, sink
+      bind xref, xref
+      bind object-id, add(first-font-id, subtract(slot, 1))
+      bind body, pdf-font-object-body(slot)
+
+    save slot, add(slot, 1)
+
+  # Per-page stream, link annotations, and `/Page` dictionary.
+  flex emit-index, 0
+
+  walk case, is-below(emit-index, pages.length)
+    firm page, pages.get(emit-index)
+    firm rendered, rendered-pages.get(emit-index)
+    firm stream-id, content-object-ids.get(emit-index)
+    firm annot-start, page-annot-starts.get(emit-index)
+    firm page-id, page-object-ids.get(emit-index)
+
+    write-stream-object(sink, xref, stream-id, rendered.stream-text)
+
+    flex annot-index, 0
+
+    walk case, is-below(annot-index, rendered.links.length)
+      firm link-rec, rendered.links.get(annot-index)
+      firm annot-sink, make-text-sink()
+      write-text(annot-sink, '<< /Type /Annot /Subtype /Link /Border [0 0 0] ')
+      write-text(annot-sink, '/Rect [{format-pdf-number(link-rec.rect-x0)} ')
+      write-text(annot-sink, '{format-pdf-number(link-rec.rect-y0)} ')
+      write-text(annot-sink, '{format-pdf-number(link-rec.rect-x1)} ')
+      write-text(annot-sink, '{format-pdf-number(link-rec.rect-y1)}] ')
+      write-text(annot-sink, '/A << /S /URI /URI ')
+      write-pdf-literal-into(annot-sink, link-rec.url)
+      write-text(annot-sink, ' >> >>')
+
+      write-indirect-object(sink, xref, add(annot-start, annot-index), finish-text(annot-sink))
+      save annot-index, add(annot-index, 1)
+
+    firm page-dict, make-text-sink()
+    write-text(page-dict, '<< /Type /Page /Parent {pages-id} 0 R ')
+    write-text(page-dict, '/MediaBox [0 0 {format-pdf-number(page.width)} {format-pdf-number(page.height)}] ')
+    write-text(page-dict, '/Resources << ')
+    write-pdf-font-resources(page-dict, first-font-id)
+    write-text(page-dict, ' >> /Contents {stream-id} 0 R')
+
+    case is-above(rendered.links.length, 0)
+      write-text(page-dict, ' /Annots [ ')
+      flex ref-index, 0
+
+      walk case, is-below(ref-index, rendered.links.length)
+        write-text(page-dict, '{add(annot-start, ref-index)} 0 R ')
+        save ref-index, add(ref-index, 1)
+
+      write-text(page-dict, ']')
+
+    write-text(page-dict, ' >>')
+    write-indirect-object(sink, xref, page-id, finish-text(page-dict))
+    save emit-index, add(emit-index, 1)
+
+  # `/Outlines` bookmark tree for PDF viewers.
+  case is-above(outlines.length, 0)
+    firm last-outline-id, add(first-outline-item-id, subtract(outlines.length, 1))
+    firm root-outline
+      '<< /Type /Outlines /First {first-outline-item-id} 0 R /Last {last-outline-id} 0 R /Count {outlines.length} >>'
+
+    write-indirect-object(sink, xref, outlines-id, root-outline)
+
+    flex out-index, 0
+
+    walk case, is-below(out-index, outlines.length)
+      firm entry, outlines.get(out-index)
+      firm item-id, add(first-outline-item-id, out-index)
+      firm target-page-idx, subtract(entry.page-number, 1)
+      firm target-page-obj
+        fork
+          case and(is-minimum(target-page-idx, 0), is-below(target-page-idx, page-object-ids.length))
+            page-object-ids.get(target-page-idx)
+          miss page-object-ids.get(0)
+
+      firm dest-y, subtract(style.page-height, entry.y-top)
+      firm item-sink, make-text-sink()
+
+      write-text(item-sink, '<< /Title ')
+      write-pdf-literal-into(item-sink, entry.title)
+      write-text(item-sink, ' /Parent {outlines-id} 0 R')
+
+      case is-above(out-index, 0)
+        write-text(item-sink, ' /Prev {subtract(item-id, 1)} 0 R')
+
+      case is-below(add(out-index, 1), outlines.length)
+        write-text(item-sink, ' /Next {add(item-id, 1)} 0 R')
+
+      write-text(item-sink, ' /Dest [{target-page-obj} 0 R /XYZ 0 {format-pdf-number(dest-y)} 0] >>')
+      write-indirect-object(sink, xref, item-id, finish-text(item-sink))
+      save out-index, add(out-index, 1)
+
+  write-xref-and-trailer(sink, xref, catalog-id, info-id)
+  back finish-mixed-bytes(sink)
+
+# ---- Standalone cropped vector PDF emitter for figures (`figures/fig-NN-<slug>.pdf`) ----
+
+task emit-figure-pdf
+  take graphic, like figure-graphic
+  take style, like resolved-style
+  like bytes
+
+  firm sink, make-text-sink()
+  write-pdf-header(sink)
+
+  firm width
+    fork
+      case is-above(graphic.width-points, 1.0)
+        graphic.width-points
+      miss 360.0
+
+  firm height
+    fork
+      case is-above(graphic.height-points, 1.0)
+        graphic.height-points
+      miss 180.0
+
+  firm stream-sink, make-text-sink()
+  write-pdf-figure-graphic
+    bind sink, stream-sink
+    bind style, style
+    bind page-height, height
+    bind origin-x, 0.0
+    bind origin-layout-y, 0.0
+    bind graphic, graphic
+
+  firm stream-text, finish-text(stream-sink)
+  firm xref
+    make pdf-xref-table
+      bind offsets, make list
+
+  # 1: Catalog, 2: Pages, 3..10: Fonts, 11: Content Stream, 12: Page
+  write-indirect-object(sink, xref, 1, '<< /Type /Catalog /Pages 2 0 R >>')
+  write-indirect-object(sink, xref, 2, '<< /Type /Pages /Kids [ 12 0 R ] /Count 1 >>')
+
+  flex slot, 1
+
+  walk case, is-maximum(slot, 8)
+    write-indirect-object(sink, xref, add(2, slot), pdf-font-object-body(slot))
+    save slot, add(slot, 1)
+
+  write-stream-object(sink, xref, 11, stream-text)
+
+  firm page-dict, make-text-sink()
+  write-text(page-dict, '<< /Type /Page /Parent 2 0 R ')
+  write-text(page-dict, '/MediaBox [0 0 {format-pdf-number(width)} {format-pdf-number(height)}] ')
+  write-text(page-dict, '/Resources << ')
+  write-pdf-font-resources(page-dict, 3)
+  write-text(page-dict, ' >> /Contents 11 0 R >>')
+  write-indirect-object(sink, xref, 12, finish-text(page-dict))
+
+  write-xref-and-trailer(sink, xref, 1, 0)
+  back finish-mixed-bytes(sink)

@@ -1,0 +1,954 @@
+# Polished multi-file arXiv LaTeX emitter for `@tree/book`.
+# Streams every `.tex` and `.bib` file via `@term/base/lace/{sink,layout}`
+# with 80-column prose wrapping, minimal author-only `macros.tex`,
+# gold-standard `preamble.tex` (US Letter 1.00in geometry, Tailwind
+# zinc/violet/blue/emerald/pink palette, widow/club penalties 10000),
+# standalone vector `figures/fig-NN-<slug>.pdf` rendered by
+# `emit/pdf.term`, and austere `references.bib` (zero `note={...}`
+# blurbs).
+
+load @term/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @term/base/lace/layout
+  find layout-document
+  find layout-empty
+  find layout-group
+  find layout-join
+  find layout-soft
+  find layout-text
+  find render-layout-into
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find pad-left
+  find split
+  find trim
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/grammar/text/math/form
+  find math-document
+
+load @term/grammar/text/math/render
+  find to-latex
+
+load ../form
+  find book-block
+  find book-document
+  find citation-entry
+  find figure-graphic
+  find inline-run
+  find list-entry
+  find macro-definition
+  find table-cell
+  find table-column-align
+  find table-row
+  find theorem-kind-environment
+
+load ../resolve
+  find resolved-document
+  find slugify-text
+
+load ../style
+  find resolved-style
+
+load ./pdf
+  find emit-figure-pdf
+
+# ---- Output bundle types ----
+
+form emitted-text-file
+  link path, like text
+  link content, like text
+
+form emitted-binary-file
+  link path, like text
+  link content, like bytes
+
+form latex-bundle
+  link main-tex, like text
+  link preamble-tex, like text
+  link macros-tex, like text
+  link sections, like list, like emitted-text-file
+  link figures, like list, like emitted-binary-file
+  link figure-sources, like list, like emitted-text-file
+  link references-bib, like text
+
+form latex-asset-collector, mark shared
+  link figures, like list, like emitted-binary-file
+  link figure-sources, like list, like emitted-text-file
+
+# ---- LaTeX escaping and 80-column Wadler-Lindig wrapping ----
+
+task write-latex-escaped-into, mark private
+  take sink, like text-sink
+  take value, like text
+  like text-sink
+
+  firm octets, bytes-from-text(value)
+  firm total, bytes-length(octets)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(octets, index, 0)
+
+    sift octet
+      case 35
+        write-text(sink, '\\#')
+      case 36
+        write-text(sink, '\\$')
+      case 37
+        write-text(sink, '\\%')
+      case 38
+        write-text(sink, '\\&')
+      case 95
+        write-text(sink, '\\_')
+      case 123
+        write-text(sink, '\\\{')
+      case 125
+        write-text(sink, '\\\}')
+      case 126
+        write-text(sink, '\\textasciitilde\{\}')
+      case 94
+        write-text(sink, '\\textasciicircum\{\}')
+      case 92
+        write-text(sink, '\\textbackslash\{\}')
+      miss
+        write-text(sink, rune-to-text(octet))
+
+    save index, add(index, 1)
+
+  back sink
+
+task escape-latex-text, mark private
+  take value, like text
+  like text
+
+  firm sink, make-text-sink()
+  write-latex-escaped-into(sink, value)
+  back finish-text(sink)
+
+# Wrap a rendered LaTeX prose paragraph cleanly at 80 columns using
+# `@term/base/lace/layout`'s Wadler-Lindig streaming layout engine.
+task write-wrapped-latex-paragraph, mark private
+  take sink, like text-sink
+  take rendered, like text
+  like text-sink
+
+  firm cleaned, trim(rendered)
+
+  case is-equal(cleaned, '')
+    back sink
+
+  firm words, split(cleaned, ' ')
+  flex parts, like list, like layout-document
+    make list
+
+  walk words
+    take word
+
+    case is-unequal(word, '')
+      parts.push(layout-text(word))
+
+  case is-equal(parts.length, 0)
+    back sink
+
+  # Wrap each word after the first inside its own soft-break group so
+  # lines fill greedily up to 80 columns without overfull lines.
+  flex cursor, 0
+  flex line-len, 0
+
+  walk case, is-below(cursor, words.length)
+    firm word, words.get(cursor)
+
+    case is-unequal(word, '')
+      firm octets-len, bytes-length(bytes-from-text(word))
+      firm group-doc
+        fork
+          case is-equal(line-len, 0)
+            layout-text(word)
+          miss
+            layout-group
+              layout-join
+                bind separator, layout-soft()
+                bind items, make list, layout-empty(), layout-text(word)
+
+      fork
+        case is-equal(line-len, 0)
+          render-layout-into(sink, group-doc, 80)
+          save line-len, octets-len
+        case is-maximum(add(add(line-len, 1), octets-len), 80)
+          write-text(sink, ' ')
+          render-layout-into(sink, layout-text(word), 80)
+          save line-len, add(add(line-len, 1), octets-len)
+        miss
+          write-text(sink, '\n')
+          render-layout-into(sink, layout-text(word), 80)
+          save line-len, octets-len
+
+    save cursor, add(cursor, 1)
+
+  write-text(sink, '\n')
+  back sink
+
+task resolve-latex-math, mark private
+  take source, like text
+  take latex, like text
+  take math-ast, like maybe, like math-document
+  like text
+
+  sift math-ast
+    case some
+      take value, name parsed
+      firm rendered, to-latex(parsed)
+      case is-unequal(rendered, '')
+        back rendered
+      back source
+    case none
+      case is-unequal(latex, '')
+        back latex
+      back source
+
+# ---- Inline runs to LaTeX ----
+
+task write-latex-runs-into, mark private
+  take sink, like text-sink
+  take runs, like list, like inline-run
+  like void
+
+  walk runs
+    take run
+
+    sift run
+      case plain
+        take content
+        write-latex-escaped-into(sink, content)
+      case emphasis
+        take children
+        write-text(sink, '\\emph\{')
+        write-latex-runs-into(sink, children)
+        write-text(sink, '\}')
+      case strong
+        take children
+        write-text(sink, '\\textbf\{')
+        write-latex-runs-into(sink, children)
+        write-text(sink, '\}')
+      case code
+        take content
+        write-text(sink, '\\code\{')
+        write-latex-escaped-into(sink, content)
+        write-text(sink, '\}')
+      case inline-math
+        take source
+        take latex
+        take math-ast
+        firm expr, resolve-latex-math(source, latex, math-ast)
+        write-text(sink, '${expr}$')
+      case reference
+        take target
+        take prefix
+        case is-unequal(prefix, '')
+          write-latex-escaped-into(sink, prefix)
+          write-text(sink, '~')
+        write-text(sink, '\\ref\{')
+        write-text(sink, target)
+        write-text(sink, '\}')
+      case equation-reference
+        take target
+        write-text(sink, '\\eqref\{')
+        write-text(sink, target)
+        write-text(sink, '\}')
+      case citation
+        take keys
+        write-text(sink, '\\cite\{')
+        write-text(sink, keys.join(','))
+        write-text(sink, '\}')
+      case link
+        take url
+        take children
+        write-text(sink, '\\href\{')
+        write-text(sink, url)
+        write-text(sink, '\}\{')
+        write-latex-runs-into(sink, children)
+        write-text(sink, '\}')
+      case spliced-value
+        take fallback
+        write-latex-escaped-into(sink, fallback)
+      case line-break
+        write-text(sink, '\\\\\n')
+
+task render-latex-runs, mark private
+  take runs, like list, like inline-run
+  like text
+
+  firm sink, make-text-sink()
+  write-latex-runs-into(sink, runs)
+  back finish-text(sink)
+
+# ---- Blocks to LaTeX ----
+
+task table-column-spec, mark private
+  take columns, like list, like table-column-align
+  take fallback-count, like number
+  like text
+
+  firm sink, make-text-sink()
+
+  fork
+    case is-above(columns.length, 0)
+      walk columns
+        take col
+
+        sift col
+          case left
+            write-text(sink, 'l')
+          case center
+            write-text(sink, 'c')
+          case right
+            write-text(sink, 'r')
+    miss
+      flex idx, 0
+
+      walk case, is-below(idx, fallback-count)
+        write-text(sink, 'l')
+        save idx, add(idx, 1)
+
+  back finish-text(sink)
+
+task write-latex-blocks-into, mark private
+  take sink, like text-sink
+  take style, like resolved-style
+  take blocks, like list, like book-block
+  take assets, like latex-asset-collector
+  like void
+
+  walk blocks
+    take block
+
+    sift block
+      case part
+        take identifier
+        take title
+        take children
+        write-text(sink, '\\part\{')
+        write-latex-escaped-into(sink, title)
+        write-text(sink, '\}\n')
+        case is-unequal(identifier, '')
+          write-text(sink, '\\label\{')
+          write-text(sink, identifier)
+          write-text(sink, '\}\n')
+        write-text(sink, '\n')
+        write-latex-blocks-into(sink, style, children, assets)
+      case section
+        take identifier
+        take title
+        take level
+        take children
+        firm command
+          fork
+            case is-equal(level, 1)
+              '\\section'
+            case is-equal(level, 2)
+              '\\subsection'
+            miss '\\paragraph'
+
+        write-text(sink, '{command}\{')
+        write-latex-escaped-into(sink, title)
+        write-text(sink, '\}\n')
+        case is-unequal(identifier, '')
+          write-text(sink, '\\label\{')
+          write-text(sink, identifier)
+          write-text(sink, '\}\n')
+        write-text(sink, '\n')
+        write-latex-blocks-into(sink, style, children, assets)
+      case paragraph
+        take runs
+        firm rendered, render-latex-runs(runs)
+        write-wrapped-latex-paragraph(sink, rendered)
+        write-text(sink, '\n')
+      case display-math
+        take identifier
+        take source
+        take latex
+        take math-ast
+        take numbered
+        firm expr, resolve-latex-math(source, latex, math-ast)
+
+        fork
+          case numbered
+            write-text(sink, '\\begin\{equation\}\n')
+            case is-unequal(identifier, '')
+              write-text(sink, '  \\label\{')
+              write-text(sink, identifier)
+              write-text(sink, '\}\n')
+            write-text(sink, '  {expr}\n')
+            write-text(sink, '\\end\{equation\}\n\n')
+          miss
+            write-text(sink, '\\[\n  {expr}\n\\]\n\n')
+      case theorem
+        take identifier
+        take kind
+        take title
+        take body
+        take proof
+        firm environment, theorem-kind-environment(kind)
+
+        write-text(sink, '\\begin\{')
+        write-text(sink, environment)
+        write-text(sink, '\}')
+
+        case is-unequal(title, '')
+          write-text(sink, '[')
+          write-latex-escaped-into(sink, title)
+          write-text(sink, ']')
+
+        write-text(sink, '\n')
+
+        case is-unequal(identifier, '')
+          write-text(sink, '\\label\{')
+          write-text(sink, identifier)
+          write-text(sink, '\}\n')
+
+        write-latex-blocks-into(sink, style, body, assets)
+        write-text(sink, '\\end\{')
+        write-text(sink, environment)
+        write-text(sink, '\}\n\n')
+
+        case is-above(proof.length, 0)
+          write-text(sink, '\\begin\{proof\}\n')
+          write-latex-blocks-into(sink, style, proof, assets)
+          write-text(sink, '\\end\{proof\}\n\n')
+      case bullet-list
+        take ordered
+        take items
+        firm env
+          fork
+            case ordered
+              'enumerate'
+            miss 'itemize'
+
+        write-text(sink, '\\begin\{')
+        write-text(sink, env)
+        write-text(sink, '\}\n')
+
+        walk items
+          take entry
+
+          write-text(sink, '  \\item ')
+          firm item-sink, make-text-sink()
+          write-latex-blocks-into(item-sink, style, entry.blocks, assets)
+          write-text(sink, trim(finish-text(item-sink)))
+          write-text(sink, '\n')
+
+        write-text(sink, '\\end\{')
+        write-text(sink, env)
+        write-text(sink, '\}\n\n')
+      case table
+        take identifier
+        take caption
+        take columns
+        take headers
+        take rows
+        firm spec, table-column-spec(columns, headers.length)
+
+        write-text(sink, '\\begin\{table\}[htbp]\n')
+        write-text(sink, '  \\centering\n')
+        case is-unequal(caption, '')
+          write-text(sink, '  \\caption\{')
+          write-latex-escaped-into(sink, caption)
+          write-text(sink, '\}\n')
+        case is-unequal(identifier, '')
+          write-text(sink, '  \\label\{')
+          write-text(sink, identifier)
+          write-text(sink, '\}\n')
+        write-text(sink, '  \\begin\{tabular\}\{')
+        write-text(sink, spec)
+        write-text(sink, '\}\n')
+        write-text(sink, '    \\toprule\n')
+
+        # Header row.
+        write-text(sink, '    ')
+        flex h-idx, 0
+
+        walk case, is-below(h-idx, headers.length)
+          case is-above(h-idx, 0)
+            write-text(sink, ' & ')
+          write-text(sink, '\\textbf\{')
+          write-latex-runs-into(sink, headers.get(h-idx).runs)
+          write-text(sink, '\}')
+          save h-idx, add(h-idx, 1)
+
+        write-text(sink, ' \\\\\n    \\midrule\n')
+
+        # Data rows.
+        walk rows
+          take row
+
+          write-text(sink, '    ')
+          flex c-idx, 0
+
+          walk case, is-below(c-idx, row.cells.length)
+            case is-above(c-idx, 0)
+              write-text(sink, ' & ')
+            write-latex-runs-into(sink, row.cells.get(c-idx).runs)
+            save c-idx, add(c-idx, 1)
+
+          write-text(sink, ' \\\\\n')
+
+        write-text(sink, '    \\bottomrule\n')
+        write-text(sink, '  \\end\{tabular\}\n')
+        write-text(sink, '\\end\{table\}\n\n')
+      case figure
+        take identifier
+        take caption
+        take graphic
+        take file-name
+
+        write-text(sink, '\\begin\{figure\}[htbp]\n')
+        write-text(sink, '  \\centering\n')
+
+        fork
+          case is-unequal(graphic.latex-override, '')
+            firm tex-path, 'figures/{identifier}.tex'
+            assets.figure-sources.push
+              make emitted-text-file
+                bind path, tex-path
+                bind content, graphic.latex-override
+
+            write-text(sink, '  \\input\{')
+            write-text(sink, tex-path)
+            write-text(sink, '\}\n')
+          miss
+            firm pdf-path, 'figures/{file-name}'
+            firm pdf-bytes, emit-figure-pdf(graphic, style)
+            assets.figures.push
+              make emitted-binary-file
+                bind path, pdf-path
+                bind content, pdf-bytes
+
+            write-text(sink, '  \\includegraphics[width=\\linewidth]\{')
+            write-text(sink, pdf-path)
+            write-text(sink, '\}\n')
+
+        case is-unequal(caption, '')
+          write-text(sink, '  \\caption\{')
+          write-latex-escaped-into(sink, caption)
+          write-text(sink, '\}\n')
+
+        case is-unequal(identifier, '')
+          write-text(sink, '  \\label\{')
+          write-text(sink, identifier)
+          write-text(sink, '\}\n')
+
+        write-text(sink, '\\end\{figure\}\n\n')
+      case callout
+        take title
+        take body
+        write-text(sink, '\\begin\{quote\}\n')
+        case is-unequal(title, '')
+          write-text(sink, '\\textbf\{')
+          write-latex-escaped-into(sink, title)
+          write-text(sink, '.\} ')
+        write-latex-blocks-into(sink, style, body, assets)
+        write-text(sink, '\\end\{quote\}\n\n')
+      case code-block
+        take content
+        write-text(sink, '\\begin\{verbatim\}\n')
+        write-text(sink, content)
+        write-text(sink, '\n\\end\{verbatim\}\n\n')
+      case page-break
+        write-text(sink, '\\clearpage\n\n')
+      case horizontal-rule
+        write-text(sink, '\\medskip\\noindent\\rule\{\\linewidth\}\{0.4pt\}\\medskip\n\n')
+      miss
+        save style, style
+
+# ---- Preamble, Macros, BibTeX, and Main Driver ----
+
+task build-preamble-tex, mark private
+  take document, like book-document
+  like text
+
+  firm meta, document.metadata
+  firm sink, make-text-sink()
+
+  write-text(sink, '\\usepackage[english]\{babel\}\n')
+  write-text(sink, '\\usepackage\{graphicx\}\n')
+  write-text(sink, '\\usepackage\{amsmath\}\n')
+  write-text(sink, '\\usepackage\{amssymb\}\n')
+  write-text(sink, '\\usepackage\{amsfonts\}\n')
+  write-text(sink, '\\usepackage\{mathrsfs\}\n')
+  write-text(sink, '\\usepackage[thmmarks, amsmath]\{ntheorem\}\n')
+  write-text(sink, '\\usepackage\{setspace\}\n')
+  write-text(sink, '\\usepackage\{enumitem\}\n')
+  write-text(sink, '\\usepackage\{parskip\}\n')
+  write-text(sink, '\\usepackage\{microtype\}\n')
+  write-text(sink, '\\usepackage\{booktabs\}\n')
+  write-text(sink, '\\usepackage\{array\}\n')
+  write-text(sink, '\\usepackage\{tabularx\}\n')
+  write-text(sink, '\\usepackage\{xcolor\}\n')
+  write-text(sink, '\\usepackage\{placeins\}\n')
+  write-text(sink, '\\usepackage\{flafter\}\n')
+  write-text(sink, '\\usepackage\{needspace\}\n')
+  write-text(sink, '\\usepackage[hyphens]\{url\}\n')
+  write-text(sink, '\\usepackage[labelfont=bf,font=small,skip=3pt]\{caption\}\n')
+  write-text(sink, '\\usepackage[hmargin=1.00in,vmargin=1.00in]\{geometry\}\n')
+  write-text(sink, '\\usepackage\{fancyhdr\}\n')
+  write-text(sink, '\\usepackage\{titlesec\}\n')
+  write-text(sink, '\\usepackage[nocompress]\{cite\}\n')
+  write-text(sink, '\\usepackage[\n')
+  write-text(sink, '    pdfauthor=\{')
+  write-latex-escaped-into(sink, meta.authors.join(', '))
+  write-text(sink, '\},\n')
+  write-text(sink, '    pdftitle=\{')
+  write-latex-escaped-into(sink, meta.title)
+  write-text(sink, '\},\n')
+
+  case is-unequal(meta.subject, '')
+    write-text(sink, '    pdfsubject=\{')
+    write-latex-escaped-into(sink, meta.subject)
+    write-text(sink, '\},\n')
+
+  case is-above(meta.keywords.length, 0)
+    write-text(sink, '    pdfkeywords=\{')
+    write-latex-escaped-into(sink, meta.keywords.join(', '))
+    write-text(sink, '\},\n')
+
+  write-text(sink, '    colorlinks=true,\n')
+  write-text(sink, '    linkcolor=black,\n')
+  write-text(sink, '    urlcolor=black,\n')
+  write-text(sink, '    citecolor=black\n')
+  write-text(sink, ']\{hyperref\}\n\n')
+
+  write-text(sink, '\\definecolor\{twViolet\}\{HTML\}\{6D28D9\}\n')
+  write-text(sink, '\\definecolor\{twBlue\}\{HTML\}\{1D4ED8\}\n')
+  write-text(sink, '\\definecolor\{twEmerald\}\{HTML\}\{047857\}\n')
+  write-text(sink, '\\definecolor\{twPink\}\{HTML\}\{BE185D\}\n')
+  write-text(sink, '\\definecolor\{twZincInk\}\{HTML\}\{27272A\}\n')
+  write-text(sink, '\\definecolor\{twZinc\}\{HTML\}\{52525B\}\n')
+  write-text(sink, '\\definecolor\{twZincRule\}\{HTML\}\{D4D4D8\}\n\n')
+
+  write-text(sink, '\\widowpenalty=10000\n')
+  write-text(sink, '\\clubpenalty=10000\n')
+  write-text(sink, '\\setlength\{\\parindent\}\{0pt\}\n')
+  write-text(sink, '\\setlength\{\\parskip\}\{0.26em\}\n')
+  write-text(sink, '\\tolerance=1000\n')
+  write-text(sink, '\\emergencystretch=1.5em\n\n')
+
+  write-text(sink, '\\pagestyle\{fancy\}\n')
+  write-text(sink, '\\fancyhf\{\}\n')
+  write-text(sink, '\\renewcommand\{\\headrulewidth\}\{0pt\}\n')
+  write-text(sink, '\\fancyfoot[C]\{-- \\thepage\\ --\}\n\n')
+
+  write-text(sink, '\\titleformat\{\\section\}\{\\large\\bfseries\\boldmath\}\{\\thesection.\}\{0.5em\}\{\}\n')
+  write-text(sink, '\\titleformat\{\\subsection\}\{\\normalsize\\bfseries\\boldmath\}\{\\thesubsection.\}\{0.5em\}\{\}\n\n')
+
+  write-text(sink, '\\theoremheaderfont\{\\bfseries\}\n')
+  write-text(sink, '\\theorembodyfont\{\\normalfont\}\n')
+  write-text(sink, '\\theoremseparator\{.\}\n')
+  write-text(sink, '\\theoremindent0pt\n')
+  write-text(sink, '\\newtheorem\{theorem\}\{Theorem\}\n')
+  write-text(sink, '\\newtheorem\{lemma\}[theorem]\{Lemma\}\n')
+  write-text(sink, '\\newtheorem\{corollary\}[theorem]\{Corollary\}\n')
+  write-text(sink, '\\newtheorem\{proposition\}[theorem]\{Proposition\}\n')
+  write-text(sink, '\\newtheorem\{definition\}[theorem]\{Definition\}\n')
+  write-text(sink, '\\newtheorem\{remark\}[theorem]\{Remark\}\n\n')
+
+  write-text(sink, '\\theoremstyle\{nonumberplain\}\n')
+  write-text(sink, '\\theoremheaderfont\{\\itshape\}\n')
+  write-text(sink, '\\theorembodyfont\{\\normalfont\}\n')
+  write-text(sink, '\\theoremseparator\{.\}\n')
+  write-text(sink, '\\theoremsymbol\{\\ensuremath\{\\square\}\}\n')
+  write-text(sink, '\\newtheorem\{proof\}\{Proof\}\n\n')
+
+  write-text(sink, '\\title\{\\vspace\{-1.5em\}\{\\LARGE\\bfseries\\boldmath ')
+  write-latex-escaped-into(sink, meta.title)
+  write-text(sink, '\}\}\n')
+
+  firm author-text
+    fork
+      case is-unequal(meta.contact-email, '')
+        '{escape-latex-text(meta.authors.join(' \\and '))} \\\\ \\small {escape-latex-text(meta.contact-email)}'
+      miss escape-latex-text(meta.authors.join(' \\and '))
+
+  write-text(sink, '\\author\{')
+  write-text(sink, author-text)
+  write-text(sink, '\}\n')
+  write-text(sink, '\\date\{')
+  write-latex-escaped-into(sink, meta.date)
+  write-text(sink, '\}\n')
+
+  back finish-text(sink)
+
+# Emit ONLY author semantic macros (and `\code` when needed). Zero bloat.
+task build-macros-tex, mark private
+  take document, like book-document
+  like text
+
+  firm sink, make-text-sink()
+  write-text(sink, '% Author semantic macros\n')
+  write-text(sink, '\\newcommand\{\\code\}[1]\{\\texttt\{#1\}\}\n')
+
+  walk document.macros
+    take macro
+
+    fork
+      case macro.is-operator
+        write-text(sink, '\\DeclareMathOperator\{\\')
+        write-text(sink, macro.name)
+        write-text(sink, '\}\{')
+        write-text(sink, macro.body)
+        write-text(sink, '\}\n')
+      case is-above(macro.parameter-count, 0)
+        write-text(sink, '\\newcommand\{\\')
+        write-text(sink, macro.name)
+        write-text(sink, '\}[{macro.parameter-count}]\{')
+        write-text(sink, macro.body)
+        write-text(sink, '\}\n')
+      miss
+        write-text(sink, '\\newcommand\{\\')
+        write-text(sink, macro.name)
+        write-text(sink, '\}\{')
+        write-text(sink, macro.body)
+        write-text(sink, '\}\n')
+
+  back finish-text(sink)
+
+# Emit austere, normalized BibTeX entries with ZERO `note = {...}` blurbs.
+task build-references-bib, mark private
+  take citations, like list, like citation-entry
+  like text
+
+  firm sink, make-text-sink()
+
+  walk citations
+    take entry
+
+    firm kind
+      fork
+        case is-unequal(entry.kind, '')
+          entry.kind
+        miss 'misc'
+
+    write-text(sink, '@{kind}\{')
+    write-text(sink, entry.key)
+    write-text(sink, ',\n')
+
+    case is-unequal(entry.author, '')
+      write-text(sink, '  author = \{')
+      write-text(sink, entry.author)
+      write-text(sink, '\},\n')
+
+    case is-unequal(entry.title, '')
+      write-text(sink, '  title = \{')
+      write-text(sink, entry.title)
+      write-text(sink, '\},\n')
+
+    case is-unequal(entry.venue, '')
+      firm venue-field
+        sift kind
+          case 'article'
+            'journal'
+          case 'inproceedings'
+            'booktitle'
+          case 'book'
+            'publisher'
+          miss 'howpublished'
+
+      write-text(sink, '  {venue-field} = \{')
+      write-text(sink, entry.venue)
+      write-text(sink, '\},\n')
+
+    case is-unequal(entry.volume, '')
+      write-text(sink, '  volume = \{')
+      write-text(sink, entry.volume)
+      write-text(sink, '\},\n')
+
+    case is-unequal(entry.pages, '')
+      write-text(sink, '  pages = \{')
+      write-text(sink, entry.pages)
+      write-text(sink, '\},\n')
+
+    case is-unequal(entry.year, '')
+      write-text(sink, '  year = \{')
+      write-text(sink, entry.year)
+      write-text(sink, '\},\n')
+
+    case is-unequal(entry.identifier, '')
+      write-text(sink, '  doi = \{')
+      write-text(sink, entry.identifier)
+      write-text(sink, '\},\n')
+
+    case is-unequal(entry.url, '')
+      write-text(sink, '  url = \{')
+      write-text(sink, entry.url)
+      write-text(sink, '\},\n')
+
+    write-text(sink, '\}\n\n')
+
+  back finish-text(sink)
+
+# ---- Public multi-file arXiv LaTeX bundle emitter ----
+
+task emit-latex-bundle
+  take resolved, like resolved-document
+  take style, like resolved-style
+  like latex-bundle
+
+  firm document, resolved.document
+  flex sections, like list, like emitted-text-file
+    make list
+
+  firm assets
+    make latex-asset-collector
+      bind figures, make list
+      bind figure-sources, make list
+
+  flex section-inputs, like list, like text
+    make list
+
+  flex section-index, 0
+  flex loose-blocks, like list, like book-block
+    make list
+
+  # Partition top-level parts/sections into clean `sections/NN-<slug>.tex`
+  # files (folding any leading loose paragraphs into `00-front.tex`).
+  walk document.body
+    take block
+
+    sift block
+      case part
+        take slug
+        take title
+        save section-index, add(section-index, 1)
+        firm num, pad-left('{section-index}', 2, '0')
+        firm safe-slug
+          fork
+            case is-unequal(slug, '')
+              slug
+            miss slugify-text(title)
+
+        firm rel-path, 'sections/{num}-{safe-slug}.tex'
+        firm sec-sink, make-text-sink()
+        flex single, like list, like book-block
+          make list
+
+        single.push(block)
+        write-latex-blocks-into(sec-sink, style, single, assets)
+
+        sections.push
+          make emitted-text-file
+            bind path, rel-path
+            bind content, finish-text(sec-sink)
+
+        section-inputs.push('sections/{num}-{safe-slug}')
+      case section
+        take slug
+        take title
+        save section-index, add(section-index, 1)
+        firm num, pad-left('{section-index}', 2, '0')
+        firm safe-slug
+          fork
+            case is-unequal(slug, '')
+              slug
+            miss slugify-text(title)
+
+        firm rel-path, 'sections/{num}-{safe-slug}.tex'
+        firm sec-sink, make-text-sink()
+        flex single, like list, like book-block
+          make list
+
+        single.push(block)
+        write-latex-blocks-into(sec-sink, style, single, assets)
+
+        sections.push
+          make emitted-text-file
+            bind path, rel-path
+            bind content, finish-text(sec-sink)
+
+        section-inputs.push('sections/{num}-{safe-slug}')
+      miss
+        loose-blocks.push(block)
+
+  case is-above(loose-blocks.length, 0)
+    firm loose-sink, make-text-sink()
+    write-latex-blocks-into(loose-sink, style, loose-blocks, assets)
+
+    flex all-sections, like list, like emitted-text-file
+      make list
+
+    all-sections.push
+      make emitted-text-file
+        bind path, 'sections/00-overview.tex'
+        bind content, finish-text(loose-sink)
+
+    walk sections
+      take sec
+
+      all-sections.push(sec)
+
+    save sections, all-sections
+
+    flex all-inputs, like list, like text
+      make list
+
+    all-inputs.push('sections/00-overview')
+
+    walk section-inputs
+      take inp
+
+      all-inputs.push(inp)
+
+    save section-inputs, all-inputs
+
+  # Build clean ~35-line `main.tex` driver.
+  firm main-sink, make-text-sink()
+  write-text(main-sink, '\\documentclass[11pt,letterpaper]\{article\}\n')
+  write-text(main-sink, '\\input\{preamble\}\n')
+  write-text(main-sink, '\\input\{macros\}\n\n')
+  write-text(main-sink, '\\begin\{document\}\n')
+  write-text(main-sink, '\\maketitle\n\n')
+
+  case is-above(document.abstract-blocks.length, 0)
+    write-text(main-sink, '\\begin\{abstract\}\n')
+    write-latex-blocks-into(main-sink, style, document.abstract-blocks, assets)
+    write-text(main-sink, '\\end\{abstract\}\n\n')
+
+  walk section-inputs
+    take input-path
+
+    write-text(main-sink, '\\input\{')
+    write-text(main-sink, input-path)
+    write-text(main-sink, '\}\n')
+
+  case is-above(document.citations.length, 0)
+    write-text(main-sink, '\n\\bibliographystyle\{plain\}\n')
+    write-text(main-sink, '\\bibliography\{references\}\n')
+
+  write-text(main-sink, '\\end\{document\}\n')
+
+  back
+    make latex-bundle
+      bind main-tex, finish-text(main-sink)
+      bind preamble-tex, build-preamble-tex(document)
+      bind macros-tex, build-macros-tex(document)
+      bind sections, sections
+      bind figures, assets.figures
+      bind figure-sources, assets.figure-sources
+      bind references-bib, build-references-bib(document.citations)

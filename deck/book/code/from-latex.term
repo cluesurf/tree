@@ -1,0 +1,1770 @@
+# Declarative LaTeX + BibTeX loader for `@tree/book`.
+# Consumes `parse-latex-scope` and `parse-bibtex` ASTs directly
+# (zero manual parsers), resolves relative `\input{...}` and
+# `\bibliography{...}` files, extracts metadata, macros, sections,
+# paragraphs, math, theorems/proofs, lists, tables, figures, and
+# cross-references into a semantic `book-document`.
+
+load @term/base/file/blocking
+  find exists, name file-exists-blocking
+  find read, name read-text-blocking
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/path
+  find directory, name path-directory
+  find file-name, name path-file-name
+  find resolve-path
+
+load @term/base/text
+  find contains
+  find ends-with
+  find index-of
+  find replace-all
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load @term/grammar/text/bibtex/form
+  find bibtex-item
+
+load @term/grammar/text/bibtex/read
+  find bibtex-entry-field
+  find parse-bibtex
+
+load @term/grammar/text/latex/scope-form
+  find latex-scope-argument
+  find latex-scope-node
+
+load @term/grammar/text/latex/scope-read
+  find parse-latex-scope
+
+load ./form
+  find book-block
+  find book-document
+  find book-profile
+  find callout-tone
+  find citation-entry
+  find code-run
+  find document-metadata
+  find equation-reference-run
+  find figure-graphic
+  find inline-math-run
+  find inline-run
+  find link-run
+  find list-entry
+  find look-sheet
+  find macro-definition
+  find plain-run
+  find reference-run
+  find table-cell
+  find table-column-align
+  find table-row
+  find text-paragraph
+  find theorem-kind
+  find value-binding
+  find vector-shape
+  find view-definition
+
+load ./resolve
+  find slugify-text
+
+# ---- Shared mutable state for lifting a LaTeX document ----
+
+form latex-lift-state, mark shared
+  link base-directory, like text
+  link title, like text
+  link subtitle, like text
+  link authors, like list, like text
+  link contact-email, like text
+  link date, like text
+  link subject, like text
+  link keywords, like list, like text
+  link copyright, like text
+  link profile, like book-profile
+  link macros, like list, like macro-definition
+  link abstract-blocks, like list, like book-block
+  link citations, like list, like citation-entry
+
+# ---- Argument and plain-text normalization helpers ----
+
+task first-required-arg, mark private
+  take arguments, like list, like latex-scope-argument
+  like text
+
+  walk arguments
+    take arg
+    case not(arg.optional)
+      back arg.value
+
+  back ''
+
+task nth-required-arg, mark private
+  take arguments, like list, like latex-scope-argument
+  take target-index, like number
+  like text
+
+  flex seen, 0
+
+  walk arguments
+    take arg
+    case not(arg.optional)
+      case is-equal(seen, target-index)
+        back arg.value
+      save seen, add(seen, 1)
+
+  back ''
+
+task first-optional-arg, mark private
+  take arguments, like list, like latex-scope-argument
+  like text
+
+  walk arguments
+    take arg
+    case arg.optional
+      back arg.value
+
+  back ''
+
+task unwrap-maybe-text, mark private
+  take value, like maybe, like text
+  like text
+
+  sift value
+    case some
+      take value, name found
+      back found
+    case none
+      back ''
+
+# Clean LaTeX spacing/tilde/dashes in plain prose chunks without
+# creating forbidden em-dashes or collapsed words.
+task normalize-latex-prose, mark private
+  take raw, like text
+  like text
+
+  flex out, replace-all(raw, '\r\n', '\n')
+  save out, replace-all(out, '\n', ' ')
+  save out, replace-all(out, '\t', ' ')
+  save out, replace-all(out, '~', ' ')
+  save out, replace-all(out, '---', ' - ')
+  save out, replace-all(out, '--', '-')
+  save out, replace-all(out, '``', '"')
+  save out, replace-all(out, '\'\'', '"')
+
+  # Collapse repeated spaces linearly through a text sink.
+  firm parts, split(out, ' ')
+  firm sink, make-text-sink()
+  flex saw-word, false
+  firm leading-space, starts-with(out, ' ')
+  firm trailing-space, ends-with(out, ' ')
+
+  case leading-space
+    write-text(sink, ' ')
+
+  walk parts
+    take part
+    case is-unequal(part, '')
+      case saw-word
+        write-text(sink, ' ')
+      write-text(sink, part)
+      save saw-word, true
+
+  case and(trailing-space, saw-word)
+    write-text(sink, ' ')
+
+  back finish-text(sink)
+
+# Convert a small LaTeX fragment (like a `\title{...}`, `\section{...}`,
+# or `\caption{...}` argument) into clean plain text via `parse-latex-scope`.
+task latex-fragment-to-plain, mark private
+  take fragment, like text
+  like text
+
+  firm trimmed, trim(fragment)
+  case is-equal(trimmed, '')
+    back ''
+
+  firm parsed, parse-latex-scope(trimmed)
+  case not(parsed.ok)
+    back trim(normalize-latex-prose(trimmed))
+
+  firm sink, make-text-sink()
+  write-nodes-as-plain(sink, parsed.nodes)
+  back trim(normalize-latex-prose(finish-text(sink)))
+
+task write-nodes-as-plain, mark private
+  take sink, like text-sink
+  take nodes, like list, like latex-scope-node
+  like void
+
+  walk nodes
+    take node
+
+    sift node
+      case latex-scope-text
+        take value
+        write-text(sink, value)
+      case latex-scope-group
+        take body
+        firm inner, parse-latex-scope(body)
+        fork
+          case inner.ok
+            write-nodes-as-plain(sink, inner.nodes)
+          miss
+            write-text(sink, body)
+      case latex-scope-math
+        take body
+        write-text(sink, body)
+      case latex-scope-verbatim
+        take body
+        write-text(sink, body)
+      case latex-scope-command
+        take name
+        take arguments
+
+        sift name
+          case '\\'
+            write-text(sink, ' ')
+          case ' '
+            write-text(sink, ' ')
+          case '%'
+            write-text(sink, '%')
+          case '_'
+            write-text(sink, '_')
+          case '&'
+            write-text(sink, '&')
+          case '#'
+            write-text(sink, '#')
+          case '$'
+            write-text(sink, '$')
+          case '\{'
+            write-text(sink, '\{')
+          case '\}'
+            write-text(sink, '\}')
+          case 'vspace'
+            write-text(sink, '')
+          case 'hspace'
+            write-text(sink, ' ')
+          case 'LARGE'
+            write-text(sink, '')
+          case 'Large'
+            write-text(sink, '')
+          case 'large'
+            write-text(sink, '')
+          case 'small'
+            write-text(sink, '')
+          case 'bfseries'
+            write-text(sink, '')
+          case 'boldmath'
+            write-text(sink, '')
+          case 'normalfont'
+            write-text(sink, '')
+          case 'itshape'
+            write-text(sink, '')
+          case 'emph'
+            write-text(sink, latex-fragment-to-plain(first-required-arg(arguments)))
+          case 'textit'
+            write-text(sink, latex-fragment-to-plain(first-required-arg(arguments)))
+          case 'textbf'
+            write-text(sink, latex-fragment-to-plain(first-required-arg(arguments)))
+          case 'texttt'
+            write-text(sink, first-required-arg(arguments))
+          case 'code'
+            write-text(sink, first-required-arg(arguments))
+          case 'mathrm'
+            write-text(sink, first-required-arg(arguments))
+          case 'mathbb'
+            write-text(sink, first-required-arg(arguments))
+          case 'mathscr'
+            write-text(sink, first-required-arg(arguments))
+          case 'href'
+            write-text(sink, latex-fragment-to-plain(nth-required-arg(arguments, 1)))
+          case 'url'
+            write-text(sink, first-required-arg(arguments))
+          miss
+            firm arg-text, first-required-arg(arguments)
+            case is-unequal(arg-text, '')
+              write-text(sink, latex-fragment-to-plain(arg-text))
+      miss
+        write-text(sink, '')
+
+# ---- `\input` & `\bibliography` file resolution ----
+
+task resolve-tex-include-path, mark private
+  take base-dir, like text
+  take raw-target, like text
+  like text
+
+  firm target, trim(raw-target)
+  case or(is-equal(base-dir, ''), is-equal(target, ''))
+    back ''
+
+  firm direct, resolve-path(base-dir, target)
+  case file-exists-blocking(direct)
+    back direct
+
+  case not(ends-with(target, '.tex'))
+    firm with-ext, resolve-path(base-dir, '{target}.tex')
+    case file-exists-blocking(with-ext)
+      back with-ext
+
+  back ''
+
+task resolve-bib-path, mark private
+  take base-dir, like text
+  take raw-target, like text
+  like text
+
+  firm target, trim(raw-target)
+  case or(is-equal(base-dir, ''), is-equal(target, ''))
+    back ''
+
+  firm direct, resolve-path(base-dir, target)
+  case file-exists-blocking(direct)
+    back direct
+
+  case not(ends-with(target, '.bib'))
+    firm with-ext, resolve-path(base-dir, '{target}.bib')
+    case file-exists-blocking(with-ext)
+      back with-ext
+
+  back ''
+
+task load-bibtex-entries-into, mark private
+  take state, like latex-lift-state
+  take bib-source, like text
+  like void
+
+  firm db, parse-bibtex(bib-source)
+
+  walk db.entries
+    take item
+
+    sift item
+      case bibtex-entry
+        take entry-type
+        take key
+
+        firm author, unwrap-maybe-text(bibtex-entry-field(item, 'author'))
+        firm title, unwrap-maybe-text(bibtex-entry-field(item, 'title'))
+        firm year, unwrap-maybe-text(bibtex-entry-field(item, 'year'))
+        firm volume, unwrap-maybe-text(bibtex-entry-field(item, 'volume'))
+        firm pages, unwrap-maybe-text(bibtex-entry-field(item, 'pages'))
+        firm doi, unwrap-maybe-text(bibtex-entry-field(item, 'doi'))
+        firm url, unwrap-maybe-text(bibtex-entry-field(item, 'url'))
+
+        flex venue, unwrap-maybe-text(bibtex-entry-field(item, 'journal'))
+        case is-equal(venue, '')
+          save venue, unwrap-maybe-text(bibtex-entry-field(item, 'booktitle'))
+        case is-equal(venue, '')
+          save venue, unwrap-maybe-text(bibtex-entry-field(item, 'publisher'))
+        case is-equal(venue, '')
+          save venue, unwrap-maybe-text(bibtex-entry-field(item, 'institution'))
+        case is-equal(venue, '')
+          save venue, unwrap-maybe-text(bibtex-entry-field(item, 'school'))
+        case is-equal(venue, '')
+          save venue, unwrap-maybe-text(bibtex-entry-field(item, 'howpublished'))
+
+        state.citations.push
+          make citation-entry
+            bind key, key
+            bind kind, entry-type
+            bind author, latex-fragment-to-plain(author)
+            bind title, latex-fragment-to-plain(title)
+            bind venue, latex-fragment-to-plain(venue)
+            bind year, year
+            bind volume, volume
+            bind pages, pages
+            bind identifier, doi
+            bind url, url
+      miss
+        save state.title, state.title
+
+# Expand `\input{...}` and `\include{...}` recursively up to depth 16.
+task expand-latex-inputs, mark private
+  take nodes, like list, like latex-scope-node
+  take base-dir, like text
+  take depth, like number
+  like list, like latex-scope-node
+
+  flex out, like list, like latex-scope-node
+    make list
+
+  walk nodes
+    take node
+
+    sift node
+      case latex-scope-command
+        take name
+        take arguments
+
+        fork
+          case and(or(is-equal(name, 'input'), is-equal(name, 'include')), is-below(depth, 16))
+            firm target, first-required-arg(arguments)
+            firm resolved, resolve-tex-include-path(base-dir, target)
+
+            fork
+              case is-unequal(resolved, '')
+                firm raw-included, read-text-blocking(resolved)
+                firm parsed-inc, parse-latex-scope(raw-included)
+                case parsed-inc.ok
+                  firm expanded-inc, expand-latex-inputs(parsed-inc.nodes, base-dir, add(depth, 1))
+                  walk expanded-inc
+                    take child
+                    out.push(child)
+              miss
+                out.push(node)
+          miss
+            out.push(node)
+      case latex-scope-environment
+        take name
+        take arguments
+        take children
+        take math-mode
+        take raw-body
+
+        firm expanded-children
+          fork
+            case math-mode
+              children
+            miss expand-latex-inputs(children, base-dir, depth)
+
+        out.push
+          make latex-scope-environment
+            bind name, name
+            bind arguments, arguments
+            bind children, expanded-children
+            bind math-mode, math-mode
+            bind raw-body, raw-body
+      miss
+        out.push(node)
+
+  back out
+
+# ---- Preamble & metadata harvesting ----
+
+task is-internal-layout-macro, mark private
+  take macro-name, like text
+  like boolean
+
+  sift macro-name
+    case 'code'
+      back true
+    case 'headrulewidth'
+      back true
+    case 'topfraction'
+      back true
+    case 'bottomfraction'
+      back true
+    case 'textfraction'
+      back true
+    case 'floatpagefraction'
+      back true
+    case 'arraystretch'
+      back true
+    miss back false
+
+task strip-leading-backslash, mark private
+  take raw, like text
+  like text
+
+  firm trimmed, trim(raw)
+  case starts-with(trimmed, '\\')
+    back substring(trimmed, 1, rune-count(trimmed))
+  back trimmed
+
+task parse-author-field, mark private
+  take state, like latex-lift-state
+  take raw, like text
+  like void
+
+  firm chunks, split(raw, '\\and')
+
+  walk chunks
+    take chunk
+    firm slash-idx, index-of(chunk, '\\\\')
+
+    fork
+      case is-minimum(slash-idx, 0)
+        firm name-part, latex-fragment-to-plain(substring(chunk, 0, slash-idx))
+        firm tail-part, latex-fragment-to-plain(substring(chunk, add(slash-idx, 2), rune-count(chunk)))
+        case is-unequal(name-part, '')
+          state.authors.push(name-part)
+        case and(contains(tail-part, '@'), is-equal(state.contact-email, ''))
+          save state.contact-email, tail-part
+      miss
+        firm name-part, latex-fragment-to-plain(chunk)
+        case is-unequal(name-part, '')
+          state.authors.push(name-part)
+
+task extract-hyperref-option, mark private
+  take opt-text, like text
+  take key, like text
+  like text
+
+  firm needle, '{key}='
+  firm pos, index-of(opt-text, needle)
+  case is-below(pos, 0)
+    back ''
+
+  firm after, trim(substring(opt-text, add(pos, rune-count(needle)), rune-count(opt-text)))
+  case not(starts-with(after, '\{'))
+    back ''
+
+  # Balanced brace read for the value of `key={...}`.
+  firm total, rune-count(after)
+  flex depth, 0
+  flex idx, 0
+
+  walk case, is-below(idx, total)
+    firm ch, substring(after, idx, add(idx, 1))
+    fork
+      case is-equal(ch, '\{')
+        save depth, add(depth, 1)
+      case is-equal(ch, '\}')
+        save depth, subtract(depth, 1)
+        case is-equal(depth, 0)
+          back trim(substring(after, 1, idx))
+    save idx, add(idx, 1)
+
+  back ''
+
+task harvest-preamble-command, mark private
+  take state, like latex-lift-state
+  take name, like text
+  take arguments, like list, like latex-scope-argument
+  like void
+
+  sift name
+    case 'documentclass'
+      firm cls, to-lower-case(trim(first-required-arg(arguments)))
+      case or(is-equal(cls, 'book'), is-equal(cls, 'report'), is-equal(cls, 'memoir'))
+        save state.profile, make book-profile.book
+    case 'title'
+      firm clean, latex-fragment-to-plain(first-required-arg(arguments))
+      case is-unequal(clean, '')
+        save state.title, clean
+    case 'subtitle'
+      save state.subtitle, latex-fragment-to-plain(first-required-arg(arguments))
+    case 'author'
+      parse-author-field(state, first-required-arg(arguments))
+    case 'date'
+      save state.date, latex-fragment-to-plain(first-required-arg(arguments))
+    case 'usepackage'
+      firm pkg, trim(first-required-arg(arguments))
+      case is-equal(pkg, 'hyperref')
+        firm opts, first-optional-arg(arguments)
+        firm pdf-title, extract-hyperref-option(opts, 'pdftitle')
+        firm pdf-author, extract-hyperref-option(opts, 'pdfauthor')
+        firm pdf-subject, extract-hyperref-option(opts, 'pdfsubject')
+        firm pdf-keywords, extract-hyperref-option(opts, 'pdfkeywords')
+
+        case and(is-equal(state.title, ''), is-unequal(pdf-title, ''))
+          save state.title, pdf-title
+        case and(is-equal(state.authors.length, 0), is-unequal(pdf-author, ''))
+          state.authors.push(pdf-author)
+        case is-unequal(pdf-subject, '')
+          save state.subject, pdf-subject
+        case is-unequal(pdf-keywords, '')
+          walk split(pdf-keywords, ',')
+            take kw
+            firm clean-kw, trim(kw)
+            case is-unequal(clean-kw, '')
+              state.keywords.push(clean-kw)
+    case 'newcommand'
+      firm macro-name, strip-leading-backslash(nth-required-arg(arguments, 0))
+      firm body, nth-required-arg(arguments, 1)
+      firm opt-count, trim(first-optional-arg(arguments))
+      flex param-count, 0
+      sift opt-count
+        case '1'
+          save param-count, 1
+        case '2'
+          save param-count, 2
+        case '3'
+          save param-count, 3
+        case '4'
+          save param-count, 4
+        miss
+          save param-count, 0
+      case and(is-unequal(macro-name, ''), not(is-internal-layout-macro(macro-name)))
+        state.macros.push
+          make macro-definition
+            bind name, macro-name
+            bind parameter-count, param-count
+            bind body, body
+            bind is-operator, false
+    case 'DeclareMathOperator'
+      firm macro-name, strip-leading-backslash(nth-required-arg(arguments, 0))
+      firm body, nth-required-arg(arguments, 1)
+      case is-unequal(macro-name, '')
+        state.macros.push
+          make macro-definition
+            bind name, macro-name
+            bind parameter-count, 0
+            bind body, body
+            bind is-operator, true
+    case 'bibliography'
+      firm bib-list, first-required-arg(arguments)
+      walk split(bib-list, ',')
+        take bib-entry
+        firm resolved, resolve-bib-path(state.base-directory, bib-entry)
+        case is-unequal(resolved, '')
+          load-bibtex-entries-into(state, read-text-blocking(resolved))
+    case 'addbibresource'
+      firm resolved, resolve-bib-path(state.base-directory, first-required-arg(arguments))
+      case is-unequal(resolved, '')
+        load-bibtex-entries-into(state, read-text-blocking(resolved))
+    miss
+      save state.title, state.title
+
+# ---- Inline run lifting from `latex-scope-node` ----
+
+task is-section-command, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'part'
+      back true
+    case 'chapter'
+      back true
+    case 'section'
+      back true
+    case 'subsection'
+      back true
+    case 'subsubsection'
+      back true
+    case 'paragraph'
+      back true
+    miss back false
+
+task is-block-level-command, mark private
+  take name, like text
+  like boolean
+
+  case is-section-command(name)
+    back true
+
+  sift name
+    case 'clearpage'
+      back true
+    case 'newpage'
+      back true
+    case 'pagebreak'
+      back true
+    case 'hrule'
+      back true
+    case 'hrulefill'
+      back true
+    case 'maketitle'
+      back true
+    case 'tableofcontents'
+      back true
+    case 'bibliographystyle'
+      back true
+    case 'bibliography'
+      back true
+    case 'setcounter'
+      back true
+    case 'label'
+      back true
+    case 'FloatBarrier'
+      back true
+    case 'needspace'
+      back true
+    case 'vspace'
+      back true
+    case 'medskip'
+      back true
+    case 'bigskip'
+      back true
+    case 'smallskip'
+      back true
+    case 'noindent'
+      back true
+    case 'centering'
+      back true
+    miss back false
+
+task lift-inline-fragment, mark private
+  take fragment, like text
+  like list, like inline-run
+
+  firm trimmed, trim(fragment)
+  flex runs, like list, like inline-run
+    make list
+
+  case is-equal(trimmed, '')
+    back runs
+
+  firm parsed, parse-latex-scope(trimmed)
+  case not(parsed.ok)
+    runs.push(plain-run(normalize-latex-prose(trimmed)))
+    back runs
+
+  walk parsed.nodes
+    take node
+    walk lift-inline-node(node)
+      take child-run
+      runs.push(child-run)
+
+  back runs
+
+task lift-inline-node, mark private
+  take node, like latex-scope-node
+  like list, like inline-run
+
+  flex runs, like list, like inline-run
+    make list
+
+  sift node
+    case latex-scope-text
+      take value
+      firm cleaned, normalize-latex-prose(value)
+      case is-unequal(cleaned, '')
+        runs.push(plain-run(cleaned))
+    case latex-scope-math
+      take display
+      take body
+      case not(display)
+        runs.push(inline-math-run(body, body, make none))
+    case latex-scope-verbatim
+      take inline
+      take body
+      case inline
+        runs.push(code-run(body))
+    case latex-scope-group
+      take body
+      walk lift-inline-fragment(body)
+        take child-run
+        runs.push(child-run)
+    case latex-scope-command
+      take name
+      take arguments
+
+      sift name
+        case 'emph'
+          runs.push
+            make inline-run.emphasis
+              bind children, lift-inline-fragment(first-required-arg(arguments))
+        case 'textit'
+          runs.push
+            make inline-run.emphasis
+              bind children, lift-inline-fragment(first-required-arg(arguments))
+        case 'textbf'
+          runs.push
+            make inline-run.strong
+              bind children, lift-inline-fragment(first-required-arg(arguments))
+        case 'texttt'
+          runs.push(code-run(first-required-arg(arguments)))
+        case 'code'
+          runs.push(code-run(first-required-arg(arguments)))
+        case 'ref'
+          runs.push(reference-run(trim(first-required-arg(arguments)), ''))
+        case 'cref'
+          runs.push(reference-run(trim(first-required-arg(arguments)), ''))
+        case 'Cref'
+          runs.push(reference-run(trim(first-required-arg(arguments)), ''))
+        case 'eqref'
+          runs.push(equation-reference-run(trim(first-required-arg(arguments))))
+        case 'cite'
+          flex keys, like list, like text
+            make list
+          walk split(first-required-arg(arguments), ',')
+            take raw-key
+            firm trimmed-key, trim(raw-key)
+            case is-unequal(trimmed-key, '')
+              keys.push(trimmed-key)
+          case is-above(keys.length, 0)
+            runs.push
+              make inline-run.citation
+                bind keys, keys
+        case 'citep'
+          flex keys, like list, like text
+            make list
+          walk split(first-required-arg(arguments), ',')
+            take raw-key
+            firm trimmed-key, trim(raw-key)
+            case is-unequal(trimmed-key, '')
+              keys.push(trimmed-key)
+          case is-above(keys.length, 0)
+            runs.push
+              make inline-run.citation
+                bind keys, keys
+        case 'citet'
+          flex keys, like list, like text
+            make list
+          walk split(first-required-arg(arguments), ',')
+            take raw-key
+            firm trimmed-key, trim(raw-key)
+            case is-unequal(trimmed-key, '')
+              keys.push(trimmed-key)
+          case is-above(keys.length, 0)
+            runs.push
+              make inline-run.citation
+                bind keys, keys
+        case 'href'
+          firm url, trim(nth-required-arg(arguments, 0))
+          firm label, nth-required-arg(arguments, 1)
+          runs.push
+            make inline-run.link
+              bind url, url
+              bind children, lift-inline-fragment(label)
+        case 'url'
+          firm url, trim(first-required-arg(arguments))
+          runs.push(link-run(url, url))
+        case '\\'
+          runs.push(make inline-run.line-break)
+        case ' '
+          runs.push(plain-run(' '))
+        case '%'
+          runs.push(plain-run('%'))
+        case '_'
+          runs.push(plain-run('_'))
+        case '&'
+          runs.push(plain-run('&'))
+        case '#'
+          runs.push(plain-run('#'))
+        case '$'
+          runs.push(plain-run('$'))
+        case '\{'
+          runs.push(plain-run('\{'))
+        case '\}'
+          runs.push(plain-run('\}'))
+        case '"'
+          firm accented, first-required-arg(arguments)
+          case is-unequal(accented, '')
+            runs.push(plain-run(accented))
+        case '\''
+          firm accented, first-required-arg(arguments)
+          case is-unequal(accented, '')
+            runs.push(plain-run(accented))
+        miss
+          firm arg, first-required-arg(arguments)
+          case and(is-unequal(arg, ''), not(is-block-level-command(name)))
+            runs.push(plain-run(latex-fragment-to-plain(arg)))
+    miss
+      save runs, runs
+
+  back runs
+
+task trim-edge-plain-runs, mark private
+  take runs, like list, like inline-run
+  like list, like inline-run
+
+  flex cleaned, like list, like inline-run
+    make list
+  flex has-visible, false
+
+  walk runs
+    take run
+    sift run
+      case plain
+        take content
+        case is-unequal(content, '')
+          cleaned.push(run)
+          case is-unequal(trim(content), '')
+            save has-visible, true
+      miss
+        cleaned.push(run)
+        save has-visible, true
+
+  case or(is-equal(cleaned.length, 0), not(has-visible))
+    flex empty, like list, like inline-run
+      make list
+    back empty
+
+  flex out, like list, like inline-run
+    make list
+
+  flex idx, 0
+  firm last, subtract(cleaned.length, 1)
+
+  walk case, is-below(idx, cleaned.length)
+    firm item, cleaned.get(idx)
+
+    sift item
+      case plain
+        take content
+        flex next-text, content
+        case is-equal(idx, 0)
+          case starts-with(next-text, ' ')
+            save next-text, substring(next-text, 1, rune-count(next-text))
+        case is-equal(idx, last)
+          case ends-with(next-text, ' ')
+            save next-text, substring(next-text, 0, subtract(rune-count(next-text), 1))
+        case is-unequal(next-text, '')
+          out.push(plain-run(next-text))
+      miss
+        out.push(item)
+
+    save idx, add(idx, 1)
+
+  back out
+
+# ---- Environment lifters (math, theorem, list, tabular, figure) ----
+
+task extract-first-label, mark private
+  take nodes, like list, like latex-scope-node
+  like text
+
+  walk nodes
+    take node
+    sift node
+      case latex-scope-command
+        take name
+        take arguments
+        case is-equal(name, 'label')
+          back trim(first-required-arg(arguments))
+      miss
+        firm nothing, 0
+
+  back ''
+
+task strip-label-from-math, mark private
+  take raw, like text
+  take label-id, like text
+  like text
+
+  case is-equal(label-id, '')
+    back trim(raw)
+
+  firm token, '\\label\{{label-id}\}'
+  back trim(replace-all(raw, token, ''))
+
+task theorem-kind-of-env, mark private
+  take env-name, like text
+  like maybe, like theorem-kind
+
+  sift to-lower-case(env-name)
+    case 'theorem'
+      back make some, bind value, make theorem-kind.theorem
+    case 'lemma'
+      back make some, bind value, make theorem-kind.lemma
+    case 'proposition'
+      back make some, bind value, make theorem-kind.proposition
+    case 'corollary'
+      back make some, bind value, make theorem-kind.corollary
+    case 'definition'
+      back make some, bind value, make theorem-kind.definition
+    case 'remark'
+      back make some, bind value, make theorem-kind.remark
+    miss back make none
+
+task parse-tabular-columns, mark private
+  take spec, like text
+  like list, like table-column-align
+
+  flex cols, like list, like table-column-align
+    make list
+
+  firm total, rune-count(spec)
+  flex idx, 0
+  flex brace-depth, 0
+
+  walk case, is-below(idx, total)
+    firm ch, substring(spec, idx, add(idx, 1))
+    fork
+      case is-equal(ch, '\{')
+        save brace-depth, add(brace-depth, 1)
+      case is-equal(ch, '\}')
+        case is-above(brace-depth, 0)
+          save brace-depth, subtract(brace-depth, 1)
+      case is-equal(brace-depth, 0)
+        sift ch
+          case 'l'
+            cols.push(make table-column-align.left)
+          case 'p'
+            cols.push(make table-column-align.left)
+          case 'X'
+            cols.push(make table-column-align.left)
+          case 'c'
+            cols.push(make table-column-align.center)
+          case 'r'
+            cols.push(make table-column-align.right)
+          miss
+            save idx, idx
+
+    save idx, add(idx, 1)
+
+  back cols
+
+task lift-tabular-env, mark private
+  take env-name, like text
+  take arguments, like list, like latex-scope-argument
+  take raw-body, like text
+  take identifier, like text
+  take caption, like text
+  like book-block
+
+  # `tabular` takes `{cols}`; `tabularx` takes `{width}{cols}`.
+  firm col-spec
+    fork
+      case is-equal(env-name, 'tabularx')
+        nth-required-arg(arguments, 1)
+      miss first-required-arg(arguments)
+
+  firm columns, parse-tabular-columns(col-spec)
+
+  # Strip booktabs/hline rules and split rows on `\\`.
+  flex cleaned, replace-all(raw-body, '\\toprule', '')
+  save cleaned, replace-all(cleaned, '\\midrule', '')
+  save cleaned, replace-all(cleaned, '\\bottomrule', '')
+  save cleaned, replace-all(cleaned, '\\hline', '')
+
+  firm raw-rows, split(cleaned, '\\\\')
+  flex headers, like list, like table-cell
+    make list
+  flex rows, like list, like table-row
+    make list
+
+  walk raw-rows
+    take raw-row
+    firm trimmed-row, trim(raw-row)
+    case is-unequal(trimmed-row, '')
+      firm raw-cells, split(trimmed-row, '&')
+      flex cells, like list, like table-cell
+        make list
+
+      walk raw-cells
+        take raw-cell
+        firm cell-runs, trim-edge-plain-runs(lift-inline-fragment(raw-cell))
+        cells.push
+          make table-cell
+            bind runs, cell-runs
+            bind column-span, 1
+
+      fork
+        case is-equal(headers.length, 0)
+          walk cells
+            take cell
+            headers.push(cell)
+        miss
+          rows.push
+            make table-row
+              bind cells, cells
+
+  back
+    make book-block.table
+      bind identifier, identifier
+      bind caption, caption
+      bind columns, columns
+      bind headers, headers
+      bind rows, rows
+      bind number-text, ''
+
+task lift-list-env, mark private
+  take state, like latex-lift-state
+  take ordered, like boolean
+  take children, like list, like latex-scope-node
+  like book-block
+
+  flex items, like list, like list-entry
+    make list
+  flex current-nodes, like list, like latex-scope-node
+    make list
+  flex started, false
+
+  walk children
+    take child
+
+    flex is-item-cmd, false
+    sift child
+      case latex-scope-command
+        take name
+        case is-equal(name, 'item')
+          save is-item-cmd, true
+      miss
+        save is-item-cmd, false
+
+    fork
+      case is-item-cmd
+        case started
+          firm entry-blocks, lift-flat-blocks(state, current-nodes)
+          case is-above(entry-blocks.length, 0)
+            items.push
+              make list-entry
+                bind blocks, entry-blocks
+        save current-nodes, make list
+        save started, true
+      miss
+        case started
+          current-nodes.push(child)
+
+  case started
+    firm tail-blocks, lift-flat-blocks(state, current-nodes)
+    case is-above(tail-blocks.length, 0)
+      items.push
+        make list-entry
+          bind blocks, tail-blocks
+
+  back
+    make book-block.bullet-list
+      bind ordered, ordered
+      bind items, items
+
+task lift-table-wrapper, mark private
+  take children, like list, like latex-scope-node
+  like book-block
+
+  flex caption, ''
+  flex identifier, ''
+  flex found-table, false
+  flex tab-env-name, 'tabular'
+  flex tab-args, like list, like latex-scope-argument
+    make list
+  flex tab-raw, ''
+
+  walk children
+    take child
+    sift child
+      case latex-scope-command
+        take name
+        take arguments
+        case is-equal(name, 'caption')
+          save caption, latex-fragment-to-plain(first-required-arg(arguments))
+        case is-equal(name, 'label')
+          save identifier, trim(first-required-arg(arguments))
+      case latex-scope-environment
+        take name
+        take arguments
+        take raw-body
+        case or(is-equal(name, 'tabular'), is-equal(name, 'tabularx'), is-equal(name, 'longtable'))
+          save found-table, true
+          save tab-env-name, name
+          save tab-args, arguments
+          save tab-raw, raw-body
+      miss
+        save found-table, found-table
+
+  case found-table
+    back lift-tabular-env(tab-env-name, tab-args, tab-raw, identifier, caption)
+
+  back
+    make book-block.table
+      bind identifier, identifier
+      bind caption, caption
+      bind columns, make list
+      bind headers, make list
+      bind rows, make list
+      bind number-text, ''
+
+task lift-figure-wrapper, mark private
+  take children, like list, like latex-scope-node
+  like book-block
+
+  flex caption, ''
+  flex identifier, ''
+  flex override-tex, ''
+
+  walk children
+    take child
+    sift child
+      case latex-scope-command
+        take name
+        take arguments
+        case is-equal(name, 'caption')
+          save caption, latex-fragment-to-plain(first-required-arg(arguments))
+        case is-equal(name, 'label')
+          save identifier, trim(first-required-arg(arguments))
+        case is-equal(name, 'includegraphics')
+          firm img, first-required-arg(arguments)
+          save override-tex, '\\includegraphics[width=\\linewidth]\{{img}\}'
+      case latex-scope-environment
+        take name
+        take raw-body
+        case is-equal(name, 'tikzpicture')
+          save override-tex, '\\begin\{tikzpicture\}\n{raw-body}\n\\end\{tikzpicture\}'
+      miss
+        save caption, caption
+
+  flex shapes, like list, like vector-shape
+    make list
+
+  shapes.push
+    make vector-shape.rectangle
+      bind x, 4.0
+      bind y, 4.0
+      bind width, 288.0
+      bind height, 84.0
+      bind stroke-color, 'twZincRule'
+      bind fill-color, 'surface'
+      bind stroke-width, 1.0
+      bind corner-radius, 4.0
+
+  shapes.push
+    make vector-shape.label
+      bind x, 16.0
+      bind y, 46.0
+      bind content
+        fork
+          case is-unequal(caption, '')
+            caption
+          miss 'Figure'
+      bind font-size, 10.0
+      bind color, 'twZincInk'
+      bind bold, false
+      bind align, 'left'
+
+  firm graphic
+    make figure-graphic
+      bind width-points, 296.0
+      bind height-points, 92.0
+      bind shapes, shapes
+      bind latex-override, override-tex
+
+  firm slug
+    fork
+      case is-unequal(identifier, '')
+        slugify-text(identifier)
+      miss slugify-text(caption)
+
+  back
+    make book-block.figure
+      bind identifier, identifier
+      bind slug, slug
+      bind caption, caption
+      bind graphic, graphic
+      bind number-text, ''
+      bind file-name, ''
+
+# ---- Flat block stream lifting + hierarchical section folding ----
+
+form flat-item
+  case heading
+    link kind, like text
+    link level, like number
+    link title, like text
+    link identifier, like text
+  case block
+    link value, like book-block
+
+task lift-flat-items, mark private
+  take state, like latex-lift-state
+  take nodes, like list, like latex-scope-node
+  like list, like flat-item
+
+  flex items, like list, like flat-item
+    make list
+
+  flex pending-runs, like list, like inline-run
+    make list
+
+  flex index, 0
+  firm total, nodes.length
+
+  walk case, is-below(index, total)
+    firm node, nodes.get(index)
+
+    sift node
+      case latex-scope-comment
+        save index, add(index, 1)
+      case latex-scope-paragraph-break
+        firm trimmed, trim-edge-plain-runs(pending-runs)
+        case is-above(trimmed.length, 0)
+          items.push
+            make flat-item.block
+              bind value
+                make book-block.paragraph
+                  bind runs, trimmed
+        save pending-runs, make list
+        save index, add(index, 1)
+      case latex-scope-math
+        take display
+        take body
+        fork
+          case display
+            firm trimmed, trim-edge-plain-runs(pending-runs)
+            case is-above(trimmed.length, 0)
+              items.push
+                make flat-item.block
+                  bind value
+                    make book-block.paragraph
+                      bind runs, trimmed
+            save pending-runs, make list
+            items.push
+              make flat-item.block
+                bind value
+                  make book-block.display-math
+                    bind identifier, ''
+                    bind source, body
+                    bind latex, body
+                    bind math-ast, make none
+                    bind numbered, false
+                    bind number-text, ''
+          miss
+            pending-runs.push(inline-math-run(body, body, make none))
+        save index, add(index, 1)
+      case latex-scope-verbatim
+        take inline
+        take name
+        take arguments
+        take body
+        fork
+          case inline
+            pending-runs.push(code-run(body))
+          miss
+            firm trimmed, trim-edge-plain-runs(pending-runs)
+            case is-above(trimmed.length, 0)
+              items.push
+                make flat-item.block
+                  bind value
+                    make book-block.paragraph
+                      bind runs, trimmed
+            save pending-runs, make list
+
+            flex lang, ''
+            case is-equal(name, 'minted')
+              save lang, first-required-arg(arguments)
+            case is-equal(name, 'lstlisting')
+              firm opt, first-optional-arg(arguments)
+              case contains(opt, 'language=')
+                firm eq-pos, index-of(opt, 'language=')
+                save lang, trim(substring(opt, add(eq-pos, 9), rune-count(opt)))
+
+            items.push
+              make flat-item.block
+                bind value
+                  make book-block.code-block
+                    bind language, lang
+                    bind content, trim(body)
+                    bind caption, ''
+        save index, add(index, 1)
+      case latex-scope-command
+        take name
+        take arguments
+
+        fork
+          case is-section-command(name)
+            firm trimmed, trim-edge-plain-runs(pending-runs)
+            case is-above(trimmed.length, 0)
+              items.push
+                make flat-item.block
+                  bind value
+                    make book-block.paragraph
+                      bind runs, trimmed
+            save pending-runs, make list
+
+            firm heading-title, latex-fragment-to-plain(first-required-arg(arguments))
+            firm level
+              sift name
+                case 'part'
+                  0
+                case 'chapter'
+                  1
+                case 'section'
+                  1
+                case 'subsection'
+                  2
+                miss 3
+
+            # Look ahead past whitespace/comments for an immediately following `\label{...}`.
+            flex found-label, ''
+            flex look-idx, add(index, 1)
+
+            walk case, is-below(look-idx, total)
+              firm probe, nodes.get(look-idx)
+              sift probe
+                case latex-scope-comment
+                  save look-idx, add(look-idx, 1)
+                case latex-scope-text
+                  take value
+                  fork
+                    case is-equal(trim(value), '')
+                      save look-idx, add(look-idx, 1)
+                    miss
+                      save look-idx, total
+                case latex-scope-command
+                  take name, name cmd-name
+                  take arguments, name cmd-args
+                  case is-equal(cmd-name, 'label')
+                    save found-label, trim(first-required-arg(cmd-args))
+                    save index, look-idx
+                  save look-idx, total
+                miss
+                  save look-idx, total
+
+            items.push
+              make flat-item.heading
+                bind kind, name
+                bind level, level
+                bind title, heading-title
+                bind identifier, found-label
+            save index, add(index, 1)
+          case is-block-level-command(name)
+            harvest-preamble-command(state, name, arguments)
+
+            case or(is-equal(name, 'clearpage'), is-equal(name, 'newpage'), is-equal(name, 'pagebreak'))
+              firm trimmed, trim-edge-plain-runs(pending-runs)
+              case is-above(trimmed.length, 0)
+                items.push
+                  make flat-item.block
+                    bind value
+                      make book-block.paragraph
+                        bind runs, trimmed
+              save pending-runs, make list
+              items.push
+                make flat-item.block
+                  bind value, make book-block.page-break
+
+            case or(is-equal(name, 'hrule'), is-equal(name, 'hrulefill'))
+              firm trimmed, trim-edge-plain-runs(pending-runs)
+              case is-above(trimmed.length, 0)
+                items.push
+                  make flat-item.block
+                    bind value
+                      make book-block.paragraph
+                        bind runs, trimmed
+              save pending-runs, make list
+              items.push
+                make flat-item.block
+                  bind value, make book-block.horizontal-rule
+
+            save index, add(index, 1)
+          miss
+            walk lift-inline-node(node)
+              take lifted-run
+              pending-runs.push(lifted-run)
+            save index, add(index, 1)
+      case latex-scope-environment
+        take name
+        take arguments
+        take children
+        take math-mode
+        take raw-body
+
+        firm trimmed, trim-edge-plain-runs(pending-runs)
+        case is-above(trimmed.length, 0)
+          items.push
+            make flat-item.block
+              bind value
+                make book-block.paragraph
+                  bind runs, trimmed
+        save pending-runs, make list
+
+        fork
+          case is-equal(name, 'abstract')
+            walk lift-flat-blocks(state, children)
+              take abs-block
+              state.abstract-blocks.push(abs-block)
+          case math-mode
+            firm label-id, extract-first-label(children)
+            firm clean-math, strip-label-from-math(raw-body, label-id)
+            firm numbered, not(ends-with(name, '*'))
+
+            items.push
+              make flat-item.block
+                bind value
+                  make book-block.display-math
+                    bind identifier, label-id
+                    bind source, clean-math
+                    bind latex, clean-math
+                    bind math-ast, make none
+                    bind numbered, numbered
+                    bind number-text, ''
+          case or(is-equal(name, 'itemize'), is-equal(name, 'enumerate'))
+            items.push
+              make flat-item.block
+                bind value, lift-list-env(state, is-equal(name, 'enumerate'), children)
+          case or(is-equal(name, 'table'), is-equal(name, 'table*'))
+            items.push
+              make flat-item.block
+                bind value, lift-table-wrapper(children)
+          case or(is-equal(name, 'tabular'), is-equal(name, 'tabularx'), is-equal(name, 'longtable'))
+            items.push
+              make flat-item.block
+                bind value, lift-tabular-env(name, arguments, raw-body, '', '')
+          case or(is-equal(name, 'figure'), is-equal(name, 'figure*'))
+            items.push
+              make flat-item.block
+                bind value, lift-figure-wrapper(children)
+          case or(is-equal(name, 'quote'), is-equal(name, 'quotation'))
+            items.push
+              make flat-item.block
+                bind value
+                  make book-block.callout
+                    bind title, ''
+                    bind tone, make callout-tone.neutral
+                    bind body, lift-flat-blocks(state, children)
+          case is-equal(name, 'proof')
+            items.push
+              make flat-item.block
+                bind value
+                  make book-block.callout
+                    bind title, 'Proof'
+                    bind tone, make callout-tone.neutral
+                    bind body, lift-flat-blocks(state, children)
+          case or(is-equal(name, 'center'), is-equal(name, 'minipage'))
+            walk lift-flat-blocks(state, children)
+              take child-blk
+              items.push
+                make flat-item.block
+                  bind value, child-blk
+          miss
+            sift theorem-kind-of-env(name)
+              case some
+                take value, name thm-kind
+                firm label-id, extract-first-label(children)
+                firm thm-title, latex-fragment-to-plain(first-optional-arg(arguments))
+                firm thm-body, lift-flat-blocks(state, children)
+
+                # Attach an immediately following `\begin{proof}...\end{proof}`.
+                flex proof-blocks, like list, like book-block
+                  make list
+                flex look-idx, add(index, 1)
+
+                walk case, is-below(look-idx, total)
+                  firm probe, nodes.get(look-idx)
+                  sift probe
+                    case latex-scope-comment
+                      save look-idx, add(look-idx, 1)
+                    case latex-scope-paragraph-break
+                      save look-idx, add(look-idx, 1)
+                    case latex-scope-text
+                      take value
+                      fork
+                        case is-equal(trim(value), '')
+                          save look-idx, add(look-idx, 1)
+                        miss
+                          save look-idx, total
+                    case latex-scope-environment
+                      take name, name env-next
+                      take children, name proof-nodes
+                      case is-equal(env-next, 'proof')
+                        save proof-blocks, lift-flat-blocks(state, proof-nodes)
+                        save index, look-idx
+                      save look-idx, total
+                    miss
+                      save look-idx, total
+
+                items.push
+                  make flat-item.block
+                    bind value
+                      make book-block.theorem
+                        bind identifier, label-id
+                        bind kind, thm-kind
+                        bind title, thm-title
+                        bind number-text, ''
+                        bind body, thm-body
+                        bind proof, proof-blocks
+                        bind proof-binding, make none
+              case none
+                walk lift-flat-blocks(state, children)
+                  take child-blk
+                  items.push
+                    make flat-item.block
+                      bind value, child-blk
+
+        save index, add(index, 1)
+      miss
+        walk lift-inline-node(node)
+          take lifted-run
+          pending-runs.push(lifted-run)
+        save index, add(index, 1)
+
+  firm tail-trimmed, trim-edge-plain-runs(pending-runs)
+  case is-above(tail-trimmed.length, 0)
+    items.push
+      make flat-item.block
+        bind value
+          make book-block.paragraph
+            bind runs, tail-trimmed
+
+  back items
+
+task lift-flat-blocks, mark private
+  take state, like latex-lift-state
+  take nodes, like list, like latex-scope-node
+  like list, like book-block
+
+  firm flat, lift-flat-items(state, nodes)
+  back fold-headings-clean(flat, 0, flat.length)
+
+task find-scope-end, mark private
+  take items, like list, like flat-item
+  take start-index, like number
+  take end-index, like number
+  take heading-level, like number
+  like number
+
+  flex cursor, start-index
+
+  walk case, is-below(cursor, end-index)
+    firm probe, items.get(cursor)
+    sift probe
+      case heading
+        take level, name probe-level
+        case is-maximum(probe-level, heading-level)
+          back cursor
+      case block
+        save cursor, cursor
+    save cursor, add(cursor, 1)
+
+  back end-index
+
+# ---- Public LaTeX loaders ----
+
+# Lift a LaTeX document string (plus base directory for resolving
+# `\input{...}` and `\bibliography{...}`) into a semantic `book-document`.
+task book-from-latex
+  take source, like text
+  take base-directory, like text
+  take identifier, like text
+  like book-document
+
+  firm state
+    make latex-lift-state
+      bind base-directory, base-directory
+      bind title, ''
+      bind subtitle, ''
+      bind authors, make list
+      bind contact-email, ''
+      bind date, ''
+      bind subject, ''
+      bind keywords, make list
+      bind copyright, ''
+      bind profile, make book-profile.paper
+      bind macros, make list
+      bind abstract-blocks, make list
+      bind citations, make list
+
+  firm parsed, parse-latex-scope(source)
+  firm expanded, expand-latex-inputs(parsed.nodes, base-directory, 0)
+
+  # Separate preamble commands from `\begin{document}...\end{document}` body.
+  flex body-nodes, like list, like latex-scope-node
+    make list
+  flex saw-document-env, false
+
+  walk expanded
+    take node
+
+    sift node
+      case latex-scope-command
+        take name
+        take arguments
+        harvest-preamble-command(state, name, arguments)
+      case latex-scope-environment
+        take name
+        take children
+        fork
+          case is-equal(name, 'document')
+            save saw-document-env, true
+            walk children
+              take child
+              body-nodes.push(child)
+          miss
+            body-nodes.push(node)
+      miss
+        body-nodes.push(node)
+
+  case not(saw-document-env)
+    save body-nodes, expanded
+
+  firm flat, lift-flat-items(state, body-nodes)
+  firm body, fold-headings-clean(flat, 0, flat.length)
+
+  firm metadata
+    make document-metadata
+      bind title, state.title
+      bind subtitle, state.subtitle
+      bind authors, state.authors
+      bind contact-email, state.contact-email
+      bind date, state.date
+      bind subject, state.subject
+      bind keywords, state.keywords
+      bind copyright, state.copyright
+
+  back
+    make book-document
+      bind identifier, identifier
+      bind metadata, metadata
+      bind profile, state.profile
+      bind page-multiple, 2
+      bind active-look, ''
+      bind looks, make list
+      bind views, make list
+      bind macros, state.macros
+      bind value-bindings, make list
+      bind abstract-blocks, state.abstract-blocks
+      bind body, body
+      bind citations, state.citations
+
+task fold-headings-clean, mark private
+  take items, like list, like flat-item
+  take start-index, like number
+  take end-index, like number
+  like list, like book-block
+
+  flex output, like list, like book-block
+    make list
+
+  flex idx, start-index
+
+  walk case, is-below(idx, end-index)
+    firm current, items.get(idx)
+
+    sift current
+      case block
+        take value
+        output.push(value)
+        save idx, add(idx, 1)
+      case heading
+        take kind
+        take level
+        take title
+        take identifier
+
+        firm scope-end, find-scope-end(items, add(idx, 1), end-index, level)
+        firm children, fold-headings-clean(items, add(idx, 1), scope-end)
+        firm slug, slugify-text(title)
+
+        fork
+          case is-equal(kind, 'part')
+            output.push
+              make book-block.part
+                bind identifier, identifier
+                bind slug, slug
+                bind title, title
+                bind number-text, ''
+                bind children, children
+          miss
+            output.push
+              make book-block.section
+                bind identifier, identifier
+                bind slug, slug
+                bind title, title
+                bind level, level
+                bind number-text, ''
+                bind children, children
+
+        save idx, scope-end
+
+  back output
+
+# Load and lift a `.tex` file from disk, resolving relative `\input{...}`
+# and `\bibliography{...}` files automatically.
+task book-from-latex-file
+  take file-path, like text
+  like book-document
+
+  firm raw, read-text-blocking(file-path)
+  firm base-dir, path-directory(file-path)
+  firm stem, slugify-text(path-file-name(file-path))
+
+  back book-from-latex(raw, base-dir, stem)

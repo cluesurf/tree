@@ -1,0 +1,1287 @@
+# Semantic resolution pass for `@tree/book`:
+# 1. Expands `view-call` invocations against `view-definition`
+#    templates with typed prop substitution and `site-slot` splicing.
+# 2. Assigns hierarchical numbers to parts, sections, theorems,
+#    equations, tables, and figures (plus deterministic figure file
+#    names `fig-01-<slug>.pdf`).
+# 3. Resolves cross-references (`ref`, `eqref`), citations (`cite`),
+#    and compile-time `value-binding` splices.
+# 4. Audits every `proof-binding` and records unproven or vacuous
+#    bindings for fail-closed verification.
+
+load @term/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @term/base/hash
+  find hash
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find pad-left
+  find replace-all
+  find to-lower-case
+  find trim
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load ./form
+  find book-block
+  find book-document
+  find citation-entry
+  find figure-graphic
+  find inline-run
+  find list-entry
+  find prop-binding
+  find proof-binding
+  find proof-status
+  find table-cell
+  find table-row
+  find theorem-kind-label
+  find value-binding
+  find vector-shape
+  find view-definition
+
+# ---- Resolution output types ----
+
+form resolved-label
+  link identifier, like text
+  link kind, like text
+  link number-text, like text
+  link title, like text
+
+form outline-entry
+  link identifier, like text
+  link title, like text
+  link level, like number
+  link number-text, like text
+
+form resolved-document
+  link document, like book-document
+  link labels
+    like hash
+      like text
+      like resolved-label
+  link duplicate-labels, like list, like text
+  link unresolved-references, like list, like text
+  link unresolved-citations, like list, like text
+  link unresolved-values, like list, like text
+  link unresolved-views, like list, like text
+  link used-citations, like list, like text
+  link proof-failures, like list, like text
+  link outline, like list, like outline-entry
+
+form resolve-state, mark shared
+  link views
+    like hash
+      like text
+      like view-definition
+  link values
+    like hash
+      like text
+      like value-binding
+  link citations
+    like hash
+      like text
+      like citation-entry
+  link labels
+    like hash
+      like text
+      like resolved-label
+  link used-citation-set
+    like hash
+      like text
+      like boolean
+  link used-citations, like list, like text
+  link duplicate-labels, like list, like text
+  link unresolved-references, like list, like text
+  link unresolved-citations, like list, like text
+  link unresolved-values, like list, like text
+  link unresolved-views, like list, like text
+  link proof-failures, like list, like text
+  link outline, like list, like outline-entry
+  link part-counter, like number
+  link section-counter, like number
+  link subsection-counter, like number
+  link theorem-counter, like number
+  link equation-counter, like number
+  link table-counter, like number
+  link figure-counter, like number
+
+# ---- Slugify helper (linear over UTF-8 bytes) ----
+
+task slugify-text
+  take source, like text
+  like text
+
+  firm lowered, to-lower-case(trim(source))
+  firm octets, bytes-from-text(lowered)
+  firm total, bytes-length(octets)
+  firm sink, make-text-sink()
+
+  flex last-dash, true
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(octets, index, 0)
+
+    firm is-alpha-num
+      or
+        and(is-minimum(octet, 97), is-maximum(octet, 122))
+        and(is-minimum(octet, 48), is-maximum(octet, 57))
+
+    fork
+      case is-alpha-num
+        write-text(sink, rune-to-text(octet))
+        save last-dash, false
+      case not(last-dash)
+        write-text(sink, '-')
+        save last-dash, true
+
+    save index, add(index, 1)
+
+  firm raw, finish-text(sink)
+
+  case is-equal(raw, '')
+    back 'item'
+
+  back raw
+
+task format-two-digits, mark private
+  take value, like number
+  like text
+
+  back pad-left('{value}', 2, '0')
+
+# ---- Prop substitution for `view` components ----
+
+task substitute-props-text, mark private
+  take content, like text
+  take props
+    like hash
+      like text
+      like text
+  take prop-keys, like list, like text
+  like text
+
+  flex output, content
+
+  walk prop-keys
+    take key
+
+    firm replacement, props.get-or(key, '')
+    firm placeholder, '\{'
+    firm full-token, '{placeholder}{key}\}'
+
+    save output, replace-all(output, full-token, replacement)
+
+  back output
+
+task substitute-props-runs, mark private
+  take runs, like list, like inline-run
+  take props
+    like hash
+      like text
+      like text
+  take prop-keys, like list, like text
+  like list, like inline-run
+
+  flex output, like list, like inline-run
+    make list
+
+  walk runs
+    take run
+
+    sift run
+      case plain
+        take content
+        output.push
+          make inline-run.plain
+            bind content, substitute-props-text(content, props, prop-keys)
+      case emphasis
+        take children
+        output.push
+          make inline-run.emphasis
+            bind children, substitute-props-runs(children, props, prop-keys)
+      case strong
+        take children
+        output.push
+          make inline-run.strong
+            bind children, substitute-props-runs(children, props, prop-keys)
+      case code
+        take content
+        output.push
+          make inline-run.code
+            bind content, substitute-props-text(content, props, prop-keys)
+      case inline-math
+        take source
+        take latex
+        take math-ast
+        output.push
+          make inline-run.inline-math
+            bind source, substitute-props-text(source, props, prop-keys)
+            bind latex, substitute-props-text(latex, props, prop-keys)
+            bind math-ast, math-ast
+      case reference
+        take target
+        take prefix
+        output.push
+          make inline-run.reference
+            bind target, substitute-props-text(target, props, prop-keys)
+            bind prefix, substitute-props-text(prefix, props, prop-keys)
+      case equation-reference
+        take target
+        output.push
+          make inline-run.equation-reference
+            bind target, substitute-props-text(target, props, prop-keys)
+      case citation
+        take keys
+        output.push
+          make inline-run.citation
+            bind keys, keys
+      case link
+        take url
+        take children
+        output.push
+          make inline-run.link
+            bind url, substitute-props-text(url, props, prop-keys)
+            bind children, substitute-props-runs(children, props, prop-keys)
+      case spliced-value
+        take key
+        take fallback
+        output.push
+          make inline-run.spliced-value
+            bind key, substitute-props-text(key, props, prop-keys)
+            bind fallback, substitute-props-text(fallback, props, prop-keys)
+      case line-break
+        output.push(make inline-run.line-break)
+
+  back output
+
+task substitute-props-shapes, mark private
+  take shapes, like list, like vector-shape
+  take props
+    like hash
+      like text
+      like text
+  take prop-keys, like list, like text
+  like list, like vector-shape
+
+  flex output, like list, like vector-shape
+    make list
+
+  walk shapes
+    take shape
+
+    sift shape
+      case label
+        take x
+        take y
+        take content
+        take font-size
+        take color
+        take bold
+        take align
+        output.push
+          make vector-shape.label
+            bind x, x
+            bind y, y
+            bind content, substitute-props-text(content, props, prop-keys)
+            bind font-size, font-size
+            bind color, color
+            bind bold, bold
+            bind align, align
+      miss
+        output.push(shape)
+
+  back output
+
+task expand-view-blocks, mark private
+  take state, like resolve-state
+  take blocks, like list, like book-block
+  take props
+    like hash
+      like text
+      like text
+  take prop-keys, like list, like text
+  take slot-children, like list, like book-block
+  take depth, like number
+  like list, like book-block
+
+  flex output, like list, like book-block
+    make list
+
+  walk blocks
+    take block
+
+    sift block
+      case site-slot
+        walk slot-children
+          take slot-item
+
+          output.push(slot-item)
+      case view-call
+        take name
+        take props, name call-props
+        take slot-children, name call-slot
+        take look-name
+
+        firm expanded-slot
+          expand-view-blocks
+            bind state, state
+            bind blocks, call-slot
+            bind props, props
+            bind prop-keys, prop-keys
+            bind slot-children, slot-children
+            bind depth, depth
+
+        fork
+          case is-minimum(depth, 16)
+            state.unresolved-views.push('{name} (max depth exceeded)')
+          case state.views.has(name)
+            firm empty-view
+              make view-definition
+                bind name, ''
+                bind parameters, make list
+                bind look-name, ''
+                bind body, make list
+
+            firm definition, state.views.get-or(name, empty-view)
+            flex child-props
+              like hash
+                like text
+                like text
+              make hash
+
+            flex child-keys, like list, like text
+              make list
+
+            walk definition.parameters
+              take parameter
+
+              child-props.set(parameter.name, parameter.default-value)
+              child-keys.push(parameter.name)
+
+            walk call-props
+              take binding
+
+              firm resolved-val, substitute-props-text(binding.value, props, prop-keys)
+
+              case not(child-props.has(binding.name))
+                child-keys.push(binding.name)
+
+              child-props.set(binding.name, resolved-val)
+
+            firm expanded-body
+              expand-view-blocks
+                bind state, state
+                bind blocks, definition.body
+                bind props, child-props
+                bind prop-keys, child-keys
+                bind slot-children, expanded-slot
+                bind depth, add(depth, 1)
+
+            walk expanded-body
+              take item
+
+              output.push(item)
+          miss
+            state.unresolved-views.push(name)
+      case part
+        take identifier
+        take slug
+        take title
+        take number-text
+        take children
+        output.push
+          make book-block.part
+            bind identifier, substitute-props-text(identifier, props, prop-keys)
+            bind slug, substitute-props-text(slug, props, prop-keys)
+            bind title, substitute-props-text(title, props, prop-keys)
+            bind number-text, number-text
+            bind children
+              expand-view-blocks
+                bind state, state
+                bind blocks, children
+                bind props, props
+                bind prop-keys, prop-keys
+                bind slot-children, slot-children
+                bind depth, depth
+      case section
+        take identifier
+        take slug
+        take title
+        take level
+        take number-text
+        take children
+        output.push
+          make book-block.section
+            bind identifier, substitute-props-text(identifier, props, prop-keys)
+            bind slug, substitute-props-text(slug, props, prop-keys)
+            bind title, substitute-props-text(title, props, prop-keys)
+            bind level, level
+            bind number-text, number-text
+            bind children
+              expand-view-blocks
+                bind state, state
+                bind blocks, children
+                bind props, props
+                bind prop-keys, prop-keys
+                bind slot-children, slot-children
+                bind depth, depth
+      case paragraph
+        take runs
+        output.push
+          make book-block.paragraph
+            bind runs, substitute-props-runs(runs, props, prop-keys)
+      case display-math
+        take identifier
+        take source
+        take latex
+        take math-ast
+        take numbered
+        take number-text
+        output.push
+          make book-block.display-math
+            bind identifier, substitute-props-text(identifier, props, prop-keys)
+            bind source, substitute-props-text(source, props, prop-keys)
+            bind latex, substitute-props-text(latex, props, prop-keys)
+            bind math-ast, math-ast
+            bind numbered, numbered
+            bind number-text, number-text
+      case theorem
+        take identifier
+        take kind
+        take title
+        take number-text
+        take body
+        take proof
+        take proof-binding
+        output.push
+          make book-block.theorem
+            bind identifier, substitute-props-text(identifier, props, prop-keys)
+            bind kind, kind
+            bind title, substitute-props-text(title, props, prop-keys)
+            bind number-text, number-text
+            bind body
+              expand-view-blocks
+                bind state, state
+                bind blocks, body
+                bind props, props
+                bind prop-keys, prop-keys
+                bind slot-children, slot-children
+                bind depth, depth
+            bind proof
+              expand-view-blocks
+                bind state, state
+                bind blocks, proof
+                bind props, props
+                bind prop-keys, prop-keys
+                bind slot-children, slot-children
+                bind depth, depth
+            bind proof-binding, proof-binding
+      case bullet-list
+        take ordered
+        take items
+        flex next-items, like list, like list-entry
+          make list
+
+        walk items
+          take entry
+
+          next-items.push
+            make list-entry
+              bind blocks
+                expand-view-blocks
+                  bind state, state
+                  bind blocks, entry.blocks
+                  bind props, props
+                  bind prop-keys, prop-keys
+                  bind slot-children, slot-children
+                  bind depth, depth
+
+        output.push
+          make book-block.bullet-list
+            bind ordered, ordered
+            bind items, next-items
+      case table
+        take identifier
+        take caption
+        take columns
+        take headers
+        take rows
+        take number-text
+        flex next-headers, like list, like table-cell
+          make list
+
+        walk headers
+          take cell
+
+          next-headers.push
+            make table-cell
+              bind runs, substitute-props-runs(cell.runs, props, prop-keys)
+              bind column-span, cell.column-span
+
+        flex next-rows, like list, like table-row
+          make list
+
+        walk rows
+          take row
+
+          flex next-cells, like list, like table-cell
+            make list
+
+          walk row.cells
+            take cell
+
+            next-cells.push
+              make table-cell
+                bind runs, substitute-props-runs(cell.runs, props, prop-keys)
+                bind column-span, cell.column-span
+
+          next-rows.push
+            make table-row
+              bind cells, next-cells
+
+        output.push
+          make book-block.table
+            bind identifier, substitute-props-text(identifier, props, prop-keys)
+            bind caption, substitute-props-text(caption, props, prop-keys)
+            bind columns, columns
+            bind headers, next-headers
+            bind rows, next-rows
+            bind number-text, number-text
+      case figure
+        take identifier
+        take slug
+        take caption
+        take graphic
+        take number-text
+        take file-name
+        firm updated-graphic
+          make figure-graphic
+            bind width-points, graphic.width-points
+            bind height-points, graphic.height-points
+            bind shapes, substitute-props-shapes(graphic.shapes, props, prop-keys)
+            bind latex-override, substitute-props-text(graphic.latex-override, props, prop-keys)
+
+        output.push
+          make book-block.figure
+            bind identifier, substitute-props-text(identifier, props, prop-keys)
+            bind slug, substitute-props-text(slug, props, prop-keys)
+            bind caption, substitute-props-text(caption, props, prop-keys)
+            bind graphic, updated-graphic
+            bind number-text, number-text
+            bind file-name, file-name
+      case callout
+        take title
+        take tone
+        take body
+        output.push
+          make book-block.callout
+            bind title, substitute-props-text(title, props, prop-keys)
+            bind tone, tone
+            bind body
+              expand-view-blocks
+                bind state, state
+                bind blocks, body
+                bind props, props
+                bind prop-keys, prop-keys
+                bind slot-children, slot-children
+                bind depth, depth
+      case code-block
+        take language
+        take content
+        take caption
+        output.push
+          make book-block.code-block
+            bind language, language
+            bind content, substitute-props-text(content, props, prop-keys)
+            bind caption, substitute-props-text(caption, props, prop-keys)
+      case page-break
+        output.push(make book-block.page-break)
+      case horizontal-rule
+        output.push(make book-block.horizontal-rule)
+
+  back output
+
+# ---- Pass 2: Numbering, label registration, proof checks ----
+
+task register-label, mark private
+  take state, like resolve-state
+  take identifier, like text
+  take kind, like text
+  take number-text, like text
+  take title, like text
+  like void
+
+  case is-equal(identifier, '')
+    back
+
+  case state.labels.has(identifier)
+    state.duplicate-labels.push(identifier)
+
+  state.labels.set
+    bind key, identifier
+    bind value
+      make resolved-label
+        bind identifier, identifier
+        bind kind, kind
+        bind number-text, number-text
+        bind title, title
+
+task audit-proof-binding, mark private
+  take state, like resolve-state
+  take theorem-id, like text
+  take binding-maybe, like maybe, like proof-binding
+  like void
+
+  sift binding-maybe
+    case none
+      back
+    case some
+      take value, name binding
+
+      sift binding.status
+        case verified
+          back
+        case skipped
+          back
+        case unproven
+          state.proof-failures.push
+            'Theorem {theorem-id}: proof-binding {binding.theorem-name} is unproven ({binding.reason})'
+        case vacuous
+          state.proof-failures.push
+            'Theorem {theorem-id}: proof-binding {binding.theorem-name} is vacuous ({binding.reason})'
+
+task number-blocks, mark private
+  take state, like resolve-state
+  take blocks, like list, like book-block
+  like list, like book-block
+
+  flex output, like list, like book-block
+    make list
+
+  walk blocks
+    take block
+
+    sift block
+      case part
+        take identifier
+        take slug
+        take title
+        take number-text
+        take children
+
+        save state.part-counter, add(state.part-counter, 1)
+        firm assigned, '{state.part-counter}'
+        firm resolved-slug
+          fork
+            case is-unequal(slug, '')
+              slug
+            miss slugify-text(title)
+
+        register-label
+          bind state, state
+          bind identifier, identifier
+          bind kind, 'part'
+          bind number-text, assigned
+          bind title, title
+
+        state.outline.push
+          make outline-entry
+            bind identifier, identifier
+            bind title, title
+            bind level, 0
+            bind number-text, assigned
+
+        firm numbered-children, number-blocks(state, children)
+
+        output.push
+          make book-block.part
+            bind identifier, identifier
+            bind slug, resolved-slug
+            bind title, title
+            bind number-text, assigned
+            bind children, numbered-children
+      case section
+        take identifier
+        take slug
+        take title
+        take level
+        take number-text
+        take children
+
+        flex assigned, number-text
+
+        fork
+          case is-equal(level, 1)
+            save state.section-counter, add(state.section-counter, 1)
+            save state.subsection-counter, 0
+            save assigned, '{state.section-counter}'
+          case is-equal(level, 2)
+            save state.subsection-counter, add(state.subsection-counter, 1)
+            save assigned, '{state.section-counter}.{state.subsection-counter}'
+          miss
+            save assigned, ''
+
+        firm resolved-slug
+          fork
+            case is-unequal(slug, '')
+              slug
+            miss slugify-text(title)
+
+        register-label
+          bind state, state
+          bind identifier, identifier
+          bind kind, 'section'
+          bind number-text, assigned
+          bind title, title
+
+        case is-maximum(level, 2)
+          state.outline.push
+            make outline-entry
+              bind identifier, identifier
+              bind title, title
+              bind level, level
+              bind number-text, assigned
+
+        firm numbered-children, number-blocks(state, children)
+
+        output.push
+          make book-block.section
+            bind identifier, identifier
+            bind slug, resolved-slug
+            bind title, title
+            bind level, level
+            bind number-text, assigned
+            bind children, numbered-children
+      case display-math
+        take identifier
+        take source
+        take latex
+        take math-ast
+        take numbered
+        take number-text
+
+        flex assigned, ''
+
+        case numbered
+          save state.equation-counter, add(state.equation-counter, 1)
+          save assigned, '{state.equation-counter}'
+
+          register-label
+            bind state, state
+            bind identifier, identifier
+            bind kind, 'equation'
+            bind number-text, assigned
+            bind title, ''
+
+        output.push
+          make book-block.display-math
+            bind identifier, identifier
+            bind source, source
+            bind latex, latex
+            bind math-ast, math-ast
+            bind numbered, numbered
+            bind number-text, assigned
+      case theorem
+        take identifier
+        take kind
+        take title
+        take number-text
+        take body
+        take proof
+        take proof-binding
+
+        save state.theorem-counter, add(state.theorem-counter, 1)
+        firm assigned, '{state.theorem-counter}'
+
+        register-label
+          bind state, state
+          bind identifier, identifier
+          bind kind, theorem-kind-label(kind)
+          bind number-text, assigned
+          bind title, title
+
+        audit-proof-binding(state, identifier, proof-binding)
+
+        output.push
+          make book-block.theorem
+            bind identifier, identifier
+            bind kind, kind
+            bind title, title
+            bind number-text, assigned
+            bind body, number-blocks(state, body)
+            bind proof, number-blocks(state, proof)
+            bind proof-binding, proof-binding
+      case table
+        take identifier
+        take caption
+        take columns
+        take headers
+        take rows
+        take number-text
+
+        save state.table-counter, add(state.table-counter, 1)
+        firm assigned, '{state.table-counter}'
+
+        register-label
+          bind state, state
+          bind identifier, identifier
+          bind kind, 'Table'
+          bind number-text, assigned
+          bind title, caption
+
+        output.push
+          make book-block.table
+            bind identifier, identifier
+            bind caption, caption
+            bind columns, columns
+            bind headers, headers
+            bind rows, rows
+            bind number-text, assigned
+      case figure
+        take identifier
+        take slug
+        take caption
+        take graphic
+        take number-text
+        take file-name
+
+        save state.figure-counter, add(state.figure-counter, 1)
+        firm assigned, '{state.figure-counter}'
+        firm resolved-slug
+          fork
+            case is-unequal(slug, '')
+              slug
+            miss slugify-text(caption)
+
+        firm resolved-file
+          fork
+            case is-unequal(file-name, '')
+              file-name
+            miss 'fig-{format-two-digits(state.figure-counter)}-{resolved-slug}.pdf'
+
+        register-label
+          bind state, state
+          bind identifier, identifier
+          bind kind, 'Figure'
+          bind number-text, assigned
+          bind title, caption
+
+        output.push
+          make book-block.figure
+            bind identifier, identifier
+            bind slug, resolved-slug
+            bind caption, caption
+            bind graphic, graphic
+            bind number-text, assigned
+            bind file-name, resolved-file
+      case callout
+        take title
+        take tone
+        take body
+        output.push
+          make book-block.callout
+            bind title, title
+            bind tone, tone
+            bind body, number-blocks(state, body)
+      case bullet-list
+        take ordered
+        take items
+        flex next-items, like list, like list-entry
+          make list
+
+        walk items
+          take entry
+
+          next-items.push
+            make list-entry
+              bind blocks, number-blocks(state, entry.blocks)
+
+        output.push
+          make book-block.bullet-list
+            bind ordered, ordered
+            bind items, next-items
+      miss
+        output.push(block)
+
+  back output
+
+# ---- Pass 3: Resolve references, citations, and value bindings ----
+
+task resolve-inline-runs, mark private
+  take state, like resolve-state
+  take runs, like list, like inline-run
+  like list, like inline-run
+
+  flex output, like list, like inline-run
+    make list
+
+  walk runs
+    take run
+
+    sift run
+      case reference
+        take target
+        take prefix
+
+        case not(state.labels.has(target))
+          state.unresolved-references.push(target)
+
+        output.push
+          make inline-run.reference
+            bind target, target
+            bind prefix, prefix
+      case equation-reference
+        take target
+
+        case not(state.labels.has(target))
+          state.unresolved-references.push(target)
+
+        output.push
+          make inline-run.equation-reference
+            bind target, target
+      case citation
+        take keys
+
+        walk keys
+          take key
+
+          fork
+            case state.citations.has(key)
+              case not(state.used-citation-set.has(key))
+                state.used-citation-set.set(key, true)
+                state.used-citations.push(key)
+            miss
+              state.unresolved-citations.push(key)
+
+        output.push
+          make inline-run.citation
+            bind keys, keys
+      case spliced-value
+        take key
+        take fallback
+
+        fork
+          case state.values.has(key)
+            firm empty-binding
+              make value-binding
+                bind key, ''
+                bind value, fallback
+                bind source-expression, ''
+                bind unit, ''
+
+            firm found, state.values.get-or(key, empty-binding)
+            firm rendered
+              fork
+                case is-unequal(found.unit, '')
+                  '{found.value} {found.unit}'
+                miss found.value
+
+            output.push
+              make inline-run.plain
+                bind content, rendered
+          miss
+            state.unresolved-values.push(key)
+            output.push
+              make inline-run.plain
+                bind content, fallback
+      case emphasis
+        take children
+        output.push
+          make inline-run.emphasis
+            bind children, resolve-inline-runs(state, children)
+      case strong
+        take children
+        output.push
+          make inline-run.strong
+            bind children, resolve-inline-runs(state, children)
+      case link
+        take url
+        take children
+        output.push
+          make inline-run.link
+            bind url, url
+            bind children, resolve-inline-runs(state, children)
+      miss
+        output.push(run)
+
+  back output
+
+task resolve-block-references, mark private
+  take state, like resolve-state
+  take blocks, like list, like book-block
+  like list, like book-block
+
+  flex output, like list, like book-block
+    make list
+
+  walk blocks
+    take block
+
+    sift block
+      case part
+        take identifier
+        take slug
+        take title
+        take number-text
+        take children
+        output.push
+          make book-block.part
+            bind identifier, identifier
+            bind slug, slug
+            bind title, title
+            bind number-text, number-text
+            bind children, resolve-block-references(state, children)
+      case section
+        take identifier
+        take slug
+        take title
+        take level
+        take number-text
+        take children
+        output.push
+          make book-block.section
+            bind identifier, identifier
+            bind slug, slug
+            bind title, title
+            bind level, level
+            bind number-text, number-text
+            bind children, resolve-block-references(state, children)
+      case paragraph
+        take runs
+        output.push
+          make book-block.paragraph
+            bind runs, resolve-inline-runs(state, runs)
+      case theorem
+        take identifier
+        take kind
+        take title
+        take number-text
+        take body
+        take proof
+        take proof-binding
+        output.push
+          make book-block.theorem
+            bind identifier, identifier
+            bind kind, kind
+            bind title, title
+            bind number-text, number-text
+            bind body, resolve-block-references(state, body)
+            bind proof, resolve-block-references(state, proof)
+            bind proof-binding, proof-binding
+      case bullet-list
+        take ordered
+        take items
+        flex next-items, like list, like list-entry
+          make list
+
+        walk items
+          take entry
+
+          next-items.push
+            make list-entry
+              bind blocks, resolve-block-references(state, entry.blocks)
+
+        output.push
+          make book-block.bullet-list
+            bind ordered, ordered
+            bind items, next-items
+      case table
+        take identifier
+        take caption
+        take columns
+        take headers
+        take rows
+        take number-text
+        flex next-headers, like list, like table-cell
+          make list
+
+        walk headers
+          take cell
+
+          next-headers.push
+            make table-cell
+              bind runs, resolve-inline-runs(state, cell.runs)
+              bind column-span, cell.column-span
+
+        flex next-rows, like list, like table-row
+          make list
+
+        walk rows
+          take row
+
+          flex next-cells, like list, like table-cell
+            make list
+
+          walk row.cells
+            take cell
+
+            next-cells.push
+              make table-cell
+                bind runs, resolve-inline-runs(state, cell.runs)
+                bind column-span, cell.column-span
+
+          next-rows.push
+            make table-row
+              bind cells, next-cells
+
+        output.push
+          make book-block.table
+            bind identifier, identifier
+            bind caption, caption
+            bind columns, columns
+            bind headers, next-headers
+            bind rows, next-rows
+            bind number-text, number-text
+      case callout
+        take title
+        take tone
+        take body
+        output.push
+          make book-block.callout
+            bind title, title
+            bind tone, tone
+            bind body, resolve-block-references(state, body)
+      miss
+        output.push(block)
+
+  back output
+
+# ---- Public entry point ----
+
+task resolve-document
+  take document, like book-document
+  like resolved-document
+
+  flex view-map
+    like hash
+      like text
+      like view-definition
+    make hash
+
+  walk document.views
+    take definition
+
+    view-map.set(definition.name, definition)
+
+  flex value-map
+    like hash
+      like text
+      like value-binding
+    make hash
+
+  walk document.value-bindings
+    take binding
+
+    value-map.set(binding.key, binding)
+
+  flex citation-map
+    like hash
+      like text
+      like citation-entry
+    make hash
+
+  walk document.citations
+    take entry
+
+    citation-map.set(entry.key, entry)
+
+  firm state
+    make resolve-state
+      bind views, view-map
+      bind values, value-map
+      bind citations, citation-map
+      bind labels, make hash
+      bind used-citation-set, make hash
+      bind used-citations, make list
+      bind duplicate-labels, make list
+      bind unresolved-references, make list
+      bind unresolved-citations, make list
+      bind unresolved-values, make list
+      bind unresolved-views, make list
+      bind proof-failures, make list
+      bind outline, make list
+      bind part-counter, 0
+      bind section-counter, 0
+      bind subsection-counter, 0
+      bind theorem-counter, 0
+      bind equation-counter, 0
+      bind table-counter, 0
+      bind figure-counter, 0
+
+  firm empty-props
+    like hash
+      like text
+      like text
+    make hash
+
+  firm empty-keys, like list, like text
+    make list
+
+  firm empty-slot, like list, like book-block
+    make list
+
+  firm expanded-abstract
+    expand-view-blocks
+      bind state, state
+      bind blocks, document.abstract-blocks
+      bind props, empty-props
+      bind prop-keys, empty-keys
+      bind slot-children, empty-slot
+      bind depth, 0
+
+  firm expanded-body
+    expand-view-blocks
+      bind state, state
+      bind blocks, document.body
+      bind props, empty-props
+      bind prop-keys, empty-keys
+      bind slot-children, empty-slot
+      bind depth, 0
+
+  firm numbered-body, number-blocks(state, expanded-body)
+  firm resolved-abstract, resolve-block-references(state, expanded-abstract)
+  firm resolved-body, resolve-block-references(state, numbered-body)
+
+  firm resolved-doc
+    make book-document
+      bind identifier, document.identifier
+      bind metadata, document.metadata
+      bind profile, document.profile
+      bind page-multiple, document.page-multiple
+      bind active-look, document.active-look
+      bind looks, document.looks
+      bind views, document.views
+      bind macros, document.macros
+      bind value-bindings, document.value-bindings
+      bind abstract-blocks, resolved-abstract
+      bind body, resolved-body
+      bind citations, document.citations
+
+  back
+    make resolved-document
+      bind document, resolved-doc
+      bind labels, state.labels
+      bind duplicate-labels, state.duplicate-labels
+      bind unresolved-references, state.unresolved-references
+      bind unresolved-citations, state.unresolved-citations
+      bind unresolved-values, state.unresolved-values
+      bind unresolved-views, state.unresolved-views
+      bind used-citations, state.used-citations
+      bind proof-failures, state.proof-failures
+      bind outline, state.outline

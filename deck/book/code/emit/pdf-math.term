@@ -1,0 +1,460 @@
+# 2D mathematical expression box renderer for native PDF 2.0 content
+# streams. Handles display equations with stacked fractions,
+# superscripts, subscripts, big operators (`\sum`, `\prod`, `\int`),
+# square roots, Greek symbols, and right-aligned equation numbers `(n)`
+# streaming directly into `@term/base/lace/sink`.
+
+load @term/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-text
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find replace-all
+  find split
+  find trim
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load ../form
+  find book-color
+
+load ../layout
+  find measure-text-width
+
+load ./pdf-font
+  find format-pdf-channel
+  find format-pdf-number
+  find write-pdf-literal-into
+
+# ---- 2D math box atoms ----
+
+form pdf-math-atom
+  case text-atom
+    link content, like text
+    link italic, like boolean
+    link size-scale, like float
+  case script-atom
+    link base, like text
+    link subscript, like text
+    link superscript, like text
+  case fraction-atom
+    link numerator, like text
+    link denominator, like text
+  case radical-atom
+    link radicand, like text
+
+# Clean common LaTeX control sequences into crisp readable tokens for
+# Type 1 PDF rendering.
+task clean-math-symbols
+  take raw, like text
+  like text
+
+  flex out, trim(raw)
+
+  save out, replace-all(out, '\\sum', 'SUM')
+  save out, replace-all(out, '\\prod', 'PROD')
+  save out, replace-all(out, '\\int', 'INT')
+  save out, replace-all(out, '\\infty', 'inf')
+  save out, replace-all(out, '\\in', 'in')
+  save out, replace-all(out, '\\cdot', '*')
+  save out, replace-all(out, '\\times', 'x')
+  save out, replace-all(out, '\\leq', '<=')
+  save out, replace-all(out, '\\geq', '>=')
+  save out, replace-all(out, '\\neq', '!=')
+  save out, replace-all(out, '\\approx', '~=')
+  save out, replace-all(out, '\\to', '->')
+  save out, replace-all(out, '\\rightarrow', '->')
+  save out, replace-all(out, '\\partial', 'd')
+  save out, replace-all(out, '\\nabla', 'grad')
+  save out, replace-all(out, '\\alpha', 'alpha')
+  save out, replace-all(out, '\\beta', 'beta')
+  save out, replace-all(out, '\\gamma', 'gamma')
+  save out, replace-all(out, '\\delta', 'delta')
+  save out, replace-all(out, '\\epsilon', 'eps')
+  save out, replace-all(out, '\\zeta', 'zeta')
+  save out, replace-all(out, '\\theta', 'theta')
+  save out, replace-all(out, '\\lambda', 'lambda')
+  save out, replace-all(out, '\\mu', 'mu')
+  save out, replace-all(out, '\\pi', 'pi')
+  save out, replace-all(out, '\\rho', 'rho')
+  save out, replace-all(out, '\\sigma', 'sigma')
+  save out, replace-all(out, '\\tau', 'tau')
+  save out, replace-all(out, '\\phi', 'phi')
+  save out, replace-all(out, '\\psi', 'psi')
+  save out, replace-all(out, '\\omega', 'omega')
+  save out, replace-all(out, '\\Delta', 'Delta')
+  save out, replace-all(out, '\\Sigma', 'Sigma')
+  save out, replace-all(out, '\\Omega', 'Omega')
+  save out, replace-all(out, '\\mathbb\{Z\}', 'Z')
+  save out, replace-all(out, '\\mathbb\{R\}', 'R')
+  save out, replace-all(out, '\\mathbb\{C\}', 'C')
+  save out, replace-all(out, '\\mathbb\{N\}', 'N')
+  save out, replace-all(out, '\\left', '')
+  save out, replace-all(out, '\\right', '')
+  save out, replace-all(out, '\\,', ' ')
+  save out, replace-all(out, '\\;', ' ')
+  save out, replace-all(out, '\\!', '')
+  save out, replace-all(out, '\{', '')
+  save out, replace-all(out, '\}', '')
+  back out
+
+# Extract a balanced `{...}` group starting at `start` (pointing at `{`)
+# over UTF-8 bytes in linear time. Returns `[inner-text, next-index]`.
+form group-extract-result, mark hide
+  link inner, like text
+  link next-index, like number
+
+task extract-braced-group, mark private
+  take octets, like bytes
+  take total, like number
+  take start, like number
+  like group-extract-result
+
+  case is-minimum(start, total)
+    back
+      make group-extract-result
+        bind inner, ''
+        bind next-index, total
+
+  firm first, byte-at-or(octets, start, 0)
+
+  case is-unequal(first, 123)
+    back
+      make group-extract-result
+        bind inner, rune-to-text(first)
+        bind next-index, add(start, 1)
+
+  firm sink, make-text-sink()
+  flex depth, 1
+  flex index, add(start, 1)
+
+  walk case, and(is-below(index, total), is-above(depth, 0))
+    firm octet, byte-at-or(octets, index, 0)
+
+    fork
+      case is-equal(octet, 123)
+        save depth, add(depth, 1)
+        write-text(sink, '\{')
+      case is-equal(octet, 125)
+        save depth, subtract(depth, 1)
+        case is-above(depth, 0)
+          write-text(sink, '\}')
+      miss
+        write-text(sink, rune-to-text(octet))
+
+    save index, add(index, 1)
+
+  back
+    make group-extract-result
+      bind inner, finish-text(sink)
+      bind next-index, index
+
+# Lower a LaTeX math string into a linear sequence of 2D `pdf-math-atom`
+# boxes (recognizing `\frac{a}{b}`, `\sqrt{x}`, and `base_{sub}^{sup}`).
+task lower-math-atoms, mark private
+  take raw, like text
+  like list, like pdf-math-atom
+
+  firm octets, bytes-from-text(trim(raw))
+  firm total, bytes-length(octets)
+  flex atoms, like list, like pdf-math-atom
+    make list
+
+  flex buffer, make-text-sink()
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(octets, index, 0)
+
+    # Check for `\frac` or `\sqrt`.
+    firm is-frac
+      and
+        is-equal(octet, 92)
+        is-below(add(index, 4), total)
+        is-equal(byte-at-or(octets, add(index, 1), 0), 102)
+        is-equal(byte-at-or(octets, add(index, 2), 0), 114)
+        is-equal(byte-at-or(octets, add(index, 3), 0), 97)
+        is-equal(byte-at-or(octets, add(index, 4), 0), 99)
+
+    firm is-sqrt
+      and
+        is-equal(octet, 92)
+        is-below(add(index, 4), total)
+        is-equal(byte-at-or(octets, add(index, 1), 0), 115)
+        is-equal(byte-at-or(octets, add(index, 2), 0), 113)
+        is-equal(byte-at-or(octets, add(index, 3), 0), 114)
+        is-equal(byte-at-or(octets, add(index, 4), 0), 116)
+
+    fork
+      case is-frac
+        firm pending, clean-math-symbols(finish-text(buffer))
+        case is-unequal(pending, '')
+          atoms.push
+            make pdf-math-atom.text-atom
+              bind content, pending
+              bind italic, true
+              bind size-scale, 1.0
+        save buffer, make-text-sink()
+
+        firm num-group, extract-braced-group(octets, total, add(index, 5))
+        firm den-group, extract-braced-group(octets, total, num-group.next-index)
+
+        atoms.push
+          make pdf-math-atom.fraction-atom
+            bind numerator, clean-math-symbols(num-group.inner)
+            bind denominator, clean-math-symbols(den-group.inner)
+
+        save index, den-group.next-index
+      case is-sqrt
+        firm pending, clean-math-symbols(finish-text(buffer))
+        case is-unequal(pending, '')
+          atoms.push
+            make pdf-math-atom.text-atom
+              bind content, pending
+              bind italic, true
+              bind size-scale, 1.0
+        save buffer, make-text-sink()
+
+        firm rad-group, extract-braced-group(octets, total, add(index, 5))
+
+        atoms.push
+          make pdf-math-atom.radical-atom
+            bind radicand, clean-math-symbols(rad-group.inner)
+
+        save index, rad-group.next-index
+      case or(is-equal(octet, 95), is-equal(octet, 94))
+        firm base-text, clean-math-symbols(finish-text(buffer))
+        save buffer, make-text-sink()
+
+        flex sub-text, ''
+        flex sup-text, ''
+        flex cursor, index
+
+        walk case, is-below(cursor, total)
+          firm script-octet, byte-at-or(octets, cursor, 0)
+
+          fork
+            case is-equal(script-octet, 95)
+              firm sub-group, extract-braced-group(octets, total, add(cursor, 1))
+              save sub-text, clean-math-symbols(sub-group.inner)
+              save cursor, sub-group.next-index
+            case is-equal(script-octet, 94)
+              firm sup-group, extract-braced-group(octets, total, add(cursor, 1))
+              save sup-text, clean-math-symbols(sup-group.inner)
+              save cursor, sup-group.next-index
+            miss
+              halt
+
+        atoms.push
+          make pdf-math-atom.script-atom
+            bind base, base-text
+            bind subscript, sub-text
+            bind superscript, sup-text
+
+        save index, cursor
+      miss
+        write-text(buffer, rune-to-text(octet))
+        save index, add(index, 1)
+
+  firm tail, clean-math-symbols(finish-text(buffer))
+
+  case is-unequal(tail, '')
+    atoms.push
+      make pdf-math-atom.text-atom
+        bind content, tail
+        bind italic, true
+        bind size-scale, 1.0
+
+  back atoms
+
+# Measure width of a single 2D `pdf-math-atom` in points.
+task measure-math-atom, mark private
+  take atom, like pdf-math-atom
+  take font-size, like float
+  like float
+
+  firm script-size, multiply(font-size, 0.72)
+
+  sift atom
+    case text-atom
+      take content
+      take size-scale
+      back add(measure-text-width(content, 'Times', multiply(font-size, size-scale), false), 2.5)
+    case script-atom
+      take base
+      take subscript
+      take superscript
+      firm base-w, measure-text-width(base, 'Times', font-size, false)
+      firm sub-w, measure-text-width(subscript, 'Times', script-size, false)
+      firm sup-w, measure-text-width(superscript, 'Times', script-size, false)
+      firm script-w
+        fork
+          case is-above(sub-w, sup-w)
+            sub-w
+          miss sup-w
+
+      back add(base-w, add(script-w, 4.0))
+    case fraction-atom
+      take numerator
+      take denominator
+      firm num-w, measure-text-width(numerator, 'Times', script-size, false)
+      firm den-w, measure-text-width(denominator, 'Times', script-size, false)
+      firm body-w
+        fork
+          case is-above(num-w, den-w)
+            num-w
+          miss den-w
+
+      back add(body-w, 8.0)
+    case radical-atom
+      take radicand
+      firm body-w, measure-text-width(radicand, 'Times', font-size, false)
+      back add(body-w, 12.0)
+
+# Emit a centered 2D display math box (with optional right-aligned
+# equation number `(n)`) directly into a PDF page content stream `sink`.
+task write-pdf-math-box
+  take sink, like text-sink
+  take x, like float
+  take pdf-baseline-y, like float
+  take box-width, like float
+  take latex, like text
+  take equation-number, like text
+  take font-size, like float
+  take color, like book-color
+  like text-sink
+
+  firm atoms, lower-math-atoms(latex)
+  flex total-math-width, 0.0
+
+  walk atoms
+    take atom
+
+    save total-math-width, add(total-math-width, measure-math-atom(atom, font-size))
+
+  firm red, format-pdf-channel(color.red)
+  firm green, format-pdf-channel(color.green)
+  firm blue, format-pdf-channel(color.blue)
+  firm script-size, multiply(font-size, 0.72)
+
+  write-text(sink, '{red} {green} {blue} rg {red} {green} {blue} RG\n')
+
+  flex cursor-x, add(x, divide(subtract(box-width, total-math-width), 2.0))
+
+  case is-below(cursor-x, x)
+    save cursor-x, x
+
+  walk atoms
+    take atom
+
+    firm atom-width, measure-math-atom(atom, font-size)
+
+    sift atom
+      case text-atom
+        take content
+        take italic
+        take size-scale
+        firm font-key
+          fork
+            case italic
+              '/F6'
+            miss '/F4'
+
+        firm eff-size, multiply(font-size, size-scale)
+
+        write-text(sink, 'BT {font-key} {format-pdf-number(eff-size)} Tf ')
+        write-text(sink, '{format-pdf-number(cursor-x)} {format-pdf-number(pdf-baseline-y)} Td ')
+        write-pdf-literal-into(sink, content)
+        write-text(sink, ' Tj ET\n')
+      case script-atom
+        take base
+        take subscript
+        take superscript
+        firm base-w, measure-text-width(base, 'Times', font-size, false)
+        firm script-x, add(cursor-x, add(base-w, 1.0))
+
+        case is-unequal(base, '')
+          write-text(sink, 'BT /F6 {format-pdf-number(font-size)} Tf ')
+          write-text(sink, '{format-pdf-number(cursor-x)} {format-pdf-number(pdf-baseline-y)} Td ')
+          write-pdf-literal-into(sink, base)
+          write-text(sink, ' Tj ET\n')
+
+        case is-unequal(subscript, '')
+          firm sub-y, subtract(pdf-baseline-y, multiply(font-size, 0.28))
+          write-text(sink, 'BT /F6 {format-pdf-number(script-size)} Tf ')
+          write-text(sink, '{format-pdf-number(script-x)} {format-pdf-number(sub-y)} Td ')
+          write-pdf-literal-into(sink, subscript)
+          write-text(sink, ' Tj ET\n')
+
+        case is-unequal(superscript, '')
+          firm sup-y, add(pdf-baseline-y, multiply(font-size, 0.42))
+          write-text(sink, 'BT /F6 {format-pdf-number(script-size)} Tf ')
+          write-text(sink, '{format-pdf-number(script-x)} {format-pdf-number(sup-y)} Td ')
+          write-pdf-literal-into(sink, superscript)
+          write-text(sink, ' Tj ET\n')
+      case fraction-atom
+        take numerator
+        take denominator
+        firm num-w, measure-text-width(numerator, 'Times', script-size, false)
+        firm den-w, measure-text-width(denominator, 'Times', script-size, false)
+        firm bar-y, add(pdf-baseline-y, multiply(font-size, 0.30))
+        firm bar-x0, add(cursor-x, 2.0)
+        firm bar-x1, subtract(add(cursor-x, atom-width), 2.0)
+        firm num-x, add(cursor-x, divide(subtract(atom-width, num-w), 2.0))
+        firm den-x, add(cursor-x, divide(subtract(atom-width, den-w), 2.0))
+
+        write-text(sink, '0.6 w {format-pdf-number(bar-x0)} {format-pdf-number(bar-y)} m ')
+        write-text(sink, '{format-pdf-number(bar-x1)} {format-pdf-number(bar-y)} l S\n')
+
+        write-text(sink, 'BT /F6 {format-pdf-number(script-size)} Tf ')
+        write-text(sink, '{format-pdf-number(num-x)} {format-pdf-number(add(bar-y, 3.0))} Td ')
+        write-pdf-literal-into(sink, numerator)
+        write-text(sink, ' Tj ET\n')
+
+        write-text(sink, 'BT /F6 {format-pdf-number(script-size)} Tf ')
+        write-text(sink, '{format-pdf-number(den-x)} {format-pdf-number(subtract(bar-y, add(script-size, 1.5)))} Td ')
+        write-pdf-literal-into(sink, denominator)
+        write-text(sink, ' Tj ET\n')
+      case radical-atom
+        take radicand
+        firm top-y, add(pdf-baseline-y, multiply(font-size, 0.95))
+        firm x0, add(cursor-x, 1.0)
+        firm x1, add(cursor-x, 4.0)
+        firm x2, add(cursor-x, 7.0)
+        firm x3, subtract(add(cursor-x, atom-width), 1.0)
+
+        write-text(sink, '0.65 w {format-pdf-number(x0)} {format-pdf-number(add(pdf-baseline-y, 3.0))} m ')
+        write-text(sink, '{format-pdf-number(x1)} {format-pdf-number(subtract(pdf-baseline-y, 1.0))} l ')
+        write-text(sink, '{format-pdf-number(x2)} {format-pdf-number(top-y)} l ')
+        write-text(sink, '{format-pdf-number(x3)} {format-pdf-number(top-y)} l S\n')
+
+        write-text(sink, 'BT /F6 {format-pdf-number(font-size)} Tf ')
+        write-text(sink, '{format-pdf-number(add(cursor-x, 9.0))} {format-pdf-number(pdf-baseline-y)} Td ')
+        write-pdf-literal-into(sink, radicand)
+        write-text(sink, ' Tj ET\n')
+
+    save cursor-x, add(cursor-x, atom-width)
+
+  # Right-aligned equation number `(1)`.
+  case is-unequal(equation-number, '')
+    firm tag, '({equation-number})'
+    firm tag-w, measure-text-width(tag, 'Times', font-size, false)
+    firm tag-x, subtract(add(x, box-width), tag-w)
+
+    write-text(sink, 'BT /F4 {format-pdf-number(font-size)} Tf ')
+    write-text(sink, '{format-pdf-number(tag-x)} {format-pdf-number(pdf-baseline-y)} Td ')
+    write-pdf-literal-into(sink, tag)
+    write-text(sink, ' Tj ET\n')
+
+  back sink
